@@ -643,6 +643,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn native_backup_omits_the_private_exa_pool() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = Library::open(dir.path().join("source")).unwrap();
+        let chat = library.create_session(None, Some("Backup source")).unwrap();
+        let mut history = History::default();
+        history.turns.push(mercury_engine::Turn {
+            message_times: vec![], prompt: "Synthetic transcript".into(), context: String::new(),
+            attachments: vec![], model: "fixture".into(), entries: vec![],
+            status: mercury_engine::Status::Complete,
+        });
+        crate::tests::save_history(&chat.directory, &history);
+        let providers = library.root().join("providers");
+        fs::create_dir_all(&providers).unwrap();
+        fs::write(providers.join("exa-pool.json"), "mercury-sealed:1:synthetic-envelope").unwrap();
+        fs::write(providers.join("exa_keys.json"), "exa-synthetic-file-fixture").unwrap();
+        let archive = dir.path().join("native-backup.json");
+        library.export_native_backup(&archive).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&fs::read(archive).unwrap()).unwrap();
+        assert!(!data.to_string().contains("synthetic-envelope"));
+        assert!(!data.to_string().contains("exa-synthetic-file-fixture"));
+        assert!(data["profile"].as_array().unwrap().iter().all(|blob| blob["path"] != "providers/exa-pool.json"));
+    }
+
+    #[test]
     fn restored_bot_and_group_conversations_are_visible_detached_chats() {
         let dir = tempfile::tempdir().unwrap();
         let source = Library::open(dir.path().join("source")).unwrap();

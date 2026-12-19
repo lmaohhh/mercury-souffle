@@ -26,6 +26,19 @@ fn peer(local_native: bool) -> Peer {
     Peer { id: new_id(), events: Arc::default(), stop: CancellationToken::new(), canonical: true, local_native, provider_admin: local_native, verified_identity: None, member: None, principal: None, allow_unattached: false }
 }
 
+#[test]
+fn exa_web_tools_are_grouped_and_profile_toggleable() {
+    let mut settings = ProfileSettings::default();
+    let group = |settings: &ProfileSettings| toolsets(settings).into_iter()
+        .find(|group| group["name"] == "web").expect("Exa web toolset");
+    let enabled = group(&settings);
+    assert_eq!(enabled["enabled"], true);
+    assert_eq!(enabled["tools"], json!(["web_search", "web_extract"]));
+    assert_eq!(tool_setting_key("web"), Some("web_tools"));
+    settings.web_tools = false;
+    assert_eq!(group(&settings)["enabled"], false);
+}
+
 #[tokio::test]
 async fn session_control_reads_idle_and_drives_the_live_loop_state() {
     let dir = tempfile::tempdir().unwrap();

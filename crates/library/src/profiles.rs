@@ -52,12 +52,34 @@ const LIVE_DATABASE_FILES: [&str; 5] = [
     "mercury.db.setup",
 ];
 
+fn is_private_exa_archive_member(member: &Path) -> bool {
+    member.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("exa_keys.json"))
+        || [Path::new("providers/exa-pool.json"), Path::new("providers/.exa-pool.lock")]
+            .iter().any(|reserved| member.to_string_lossy().eq_ignore_ascii_case(&reserved.to_string_lossy()))
+}
+
+fn private_exa_archive_members(profile: &Path) -> Result<Vec<PathBuf>> {
+    let mut pending = vec![PathBuf::new()];
+    let mut protected = Vec::new();
+    while let Some(parent) = pending.pop() {
+        for entry in fs::read_dir(profile.join(&parent))? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            let member = parent.join(entry.file_name());
+            if kind.is_dir() {
+                pending.push(member);
+            } else if kind.is_file() && is_private_exa_archive_member(&member) {
+                protected.push(member);
+            }
+        }
+    }
+    Ok(protected)
+}
+
 fn omit_profile_archive_member(member: &Path) -> bool {
-    // Managed enrollment is installation-local, as is the top-level migration store.
-    member == Path::new("plugin-data/reliquary-storage.json")
+    is_private_exa_archive_member(member)
+        || member == Path::new("plugin-data/reliquary-storage.json")
         || (member.parent() == Some(Path::new("")) && member.file_name().is_some_and(|leaf| {
-            // Leave out exact installed names even if an optional companion appeared
-            // after capturing the protected identities. Do not fold user filenames.
             is_migration_store(leaf) || LIVE_DATABASE_FILES.iter().any(|name| leaf == *name)
         }))
 }
@@ -447,7 +469,11 @@ impl Library {
         // restored profile refuses to open.
         let archive = Library::open_holding(&profile, locks.last())?.holding_catalog(|| {
             let _copy = archive::snapshot(&profile, &copy)?;
-            backup_archive::write(&profile, name, dest, &LIVE_DATABASE_FILES, omit_profile_archive_member)
+            let secrets = private_exa_archive_members(&profile)?;
+            let protected = LIVE_DATABASE_FILES.iter().map(|name| profile.join(*name))
+                .chain(secrets.into_iter().map(|path| profile.join(path)))
+                .collect::<Vec<_>>();
+            backup_archive::write(&profile, name, dest, protected, omit_profile_archive_member)
         })?;
         archive.persist(dest).context("Could not write the profile archive")?;
         Ok(())

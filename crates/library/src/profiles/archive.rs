@@ -211,6 +211,34 @@ mod tests {
     }
 
     #[test]
+    fn named_profile_export_omits_the_private_exa_pool() {
+        let root = tempfile::tempdir().unwrap();
+        let library = Library::open(root.path().join("source")).unwrap();
+        let profile = library.create_profile("work").unwrap().path;
+        let providers = profile.join("providers");
+        fs::create_dir_all(&providers).unwrap();
+        fs::write(providers.join("exa-pool.json"), "mercury-sealed:1:synthetic-envelope").unwrap();
+        fs::write(providers.join(".exa-pool.lock"), "").unwrap();
+        fs::write(providers.join("public.json"), "{}").unwrap();
+        fs::write(profile.join("exa_keys.json"), "exa-synthetic-file-fixture").unwrap();
+        fs::create_dir_all(profile.join("project")).unwrap();
+        fs::write(profile.join("project/exa_keys.json"), "exa-synthetic-nested-fixture").unwrap();
+        fs::hard_link(providers.join("exa-pool.json"), profile.join("project/pool-alias.json")).unwrap();
+        let archive = root.path().join("work.tar.gz");
+        library.export_profile("work", &archive).unwrap();
+        let output = std::process::Command::new("tar").arg("-tzf").arg(&archive).output().unwrap();
+        assert!(output.status.success());
+        let listing = String::from_utf8(output.stdout).unwrap();
+        assert!(listing.lines().any(|path| path.trim_start_matches("./") == "work/providers/public.json"));
+        assert!(!listing.lines().any(|path| {
+            let path = path.trim_start_matches("./");
+            path.contains("exa-pool.json") || path.contains(".exa-pool.lock")
+                || path == "work/exa_keys.json" || path == "work/project/exa_keys.json"
+                || path == "work/project/pool-alias.json"
+        }));
+    }
+
+    #[test]
     fn named_profile_archives_relocate_only_proven_private_workspaces() {
         let temporary = tempfile::tempdir().unwrap();
         let source = Library::open(temporary.path().join("source")).unwrap();

@@ -178,16 +178,16 @@ pub unsafe fn capture_launch_environment() {
 #[cfg(any(windows, test))]
 fn gateway_cli_needs_console(role: Option<&str>, action: Option<&std::ffi::OsStr>, missing_output: bool, missing_error: bool) -> bool {
     let command = if role == Some("gateway") { action.and_then(std::ffi::OsStr::to_str) } else { role };
-    matches!(command, Some("status" | "drain" | "-h" | "--help" | "-V" | "--version"))
+    matches!(command, Some("status" | "drain" | "import-exa-keys" | "-h" | "--help" | "-V" | "--version"))
         && missing_output && missing_error
 }
 
 #[test]
 fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
-    for command in ["status", "drain", "--help", "--version", "run", "host"] {
+    for command in ["status", "drain", "import-exa-keys", "--help", "--version", "run", "host"] {
         for (missing_output, missing_error) in [(true, true), (true, false), (false, true), (false, false)] {
             let expected = match command {
-                "status" | "drain" | "--help" | "--version" => missing_output && missing_error,
+                "status" | "drain" | "import-exa-keys" | "--help" | "--version" => missing_output && missing_error,
                 _ => false,
             };
             assert_eq!(
@@ -200,6 +200,7 @@ fn gateway_control_attaches_only_when_neither_output_stream_was_inherited() {
     assert!(!gateway_cli_needs_console(Some("gateway"), None, true, true));
     assert!(gateway_cli_needs_console(Some("--version"), None, true, true));
     assert!(!gateway_cli_needs_console(Some("--help"), None, false, true));
+    assert!(gateway_cli_needs_console(Some("import-exa-keys"), None, true, true));
 }
 
 /// The HUD band names itself; the app window carries the build label, so a development build can be
@@ -254,12 +255,32 @@ fn toggling_a_folder_folds_it_and_toggling_again_unfolds_it() {
     });
 }
 
+fn import_exa_key_file(path: &std::ffi::OsStr) -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Read as _;
+
+    let path = std::path::PathBuf::from(path);
+    let metadata = std::fs::symlink_metadata(&path)?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "The Exa key source must be a regular file").into());
+    }
+    let mut source = String::new();
+    std::fs::File::open(&path)?.take(65_537).read_to_string(&mut source)?;
+    if source.len() > 65_536 {
+        return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "The Exa key source exceeds 64 KiB").into());
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
+    let profile_root = runtime.block_on(mercury_gateway::owner::default_dir())?;
+    let count = mercury_engine::tools::import_exa_keys(&profile_root, &source)?;
+    println!("Imported {count} Exa API key(s) into this Mercury profile.");
+    Ok(())
+}
+
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(code) = mercury_gateway::owner::dispatch_role() { std::process::exit(code); }
     // Owner processes must reach their entry point before Iced creates a window.
     let command = std::env::args_os().nth(1);
     let role = command.as_deref().and_then(std::ffi::OsStr::to_str);
-    if matches!(role, Some("gateway" | "-h" | "--help" | "-V" | "--version")) {
+    if matches!(role, Some("gateway" | "import-exa-keys" | "-h" | "--help" | "-V" | "--version")) {
         #[cfg(windows)]
         {
             use windows_sys::Win32::{
@@ -277,11 +298,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
             }
         }
+        if role == Some("import-exa-keys") {
+            let mut arguments = std::env::args_os().skip(2);
+            let path = arguments.next().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "Usage: mercury import-exa-keys <key-file>"))?;
+            if arguments.next().is_some() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "Usage: mercury import-exa-keys <key-file>").into());
+            }
+            import_exa_key_file(&path)?;
+            return Ok(());
+        }
         if role != Some("gateway") {
             println!("Mercury {}", updates::current());
             if matches!(role, Some("-h" | "--help")) {
                 let usage = mercury_engine::language::Language::detect().select("Usage: ", "用法：", "用法：");
-                println!("{usage}mercury [mercury://…]\n       mercury gateway --help\n       mercury --version");
+                println!("{usage}mercury [mercury://…]\n       mercury gateway --help\n       mercury import-exa-keys <key-file>\n       mercury --version");
             }
             return Ok(());
         }

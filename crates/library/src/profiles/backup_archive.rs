@@ -11,14 +11,14 @@ pub(super) fn write(
     profile: &Path,
     name: &str,
     dest: &Path,
-    protected_names: &[&str],
+    protected_paths: Vec<PathBuf>,
     omit: impl Fn(&Path) -> bool,
 ) -> Result<tempfile::TempPath> {
     let parent = dest.parent().filter(|parent| !parent.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let archive = tempfile::NamedTempFile::new_in(parent).context("Could not write the profile archive")?;
     // The output can itself be inside the profile. Never read the file we are writing.
     let protected = ProtectedFiles::load(
-        protected_names.iter().map(|name| profile.join(name)).chain([archive.path().to_owned()]),
+        protected_paths.into_iter().chain([archive.path().to_owned()]),
     ).context("Could not identify files to leave out of the profile archive")?;
     let gzip = flate2::write::GzEncoder::new(archive.as_file(), flate2::Compression::default());
     let mut tar = tar::Builder::new(gzip);
