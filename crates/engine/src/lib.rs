@@ -241,6 +241,20 @@ pub(crate) fn opencode_conversation_session(profile_root: &Path, directory: &Pat
     id
 }
 
+fn should_retry_context_error(
+    provider: &Provider,
+    error: &anyhow::Error,
+    streamed: bool,
+    turn_has_delivered_text: bool,
+    model_turn_limit_retried: bool,
+    cancelled: bool,
+    retried: bool,
+) -> bool {
+    (provider::is_response_turn_limit(provider, error)
+        && !streamed && !turn_has_delivered_text && !model_turn_limit_retried && !cancelled)
+        || (context::is_overflow(error) && !streamed && !retried)
+}
+
 impl Session {
     /// Grant this gateway-owned conversation its own local process registry.
     pub fn enable_local_processes(&mut self, conversation:&str) -> Result<ProcessControls> {
@@ -786,6 +800,44 @@ impl Session {
         Ok(true)
     }
 
+    async fn retry_context_error(
+        &mut self,
+        index: usize,
+        provider: &Provider,
+        error: anyhow::Error,
+        model_turn_limit_retried: &mut bool,
+        retried: &mut bool,
+        budget: usize,
+        request_size: usize,
+        summary_dispatch_budget: &mut context::SummaryDispatchBudget,
+        messages: &mut Vec<Value>,
+        advertised: &[Value],
+        continuation_route: Option<&str>,
+        events: &Sender<Event>,
+        defer_commit: bool,
+        restricted: bool,
+        cancel: &CancellationToken,
+    ) -> Result<()> {
+        if provider::is_response_turn_limit(provider, &error) {
+            hosted_effects::check()?;
+            *model_turn_limit_retried = true;
+            if !self.recover_response_turn_limit(
+                index, provider, budget, summary_dispatch_budget, messages,
+                continuation_route, events, defer_commit, cancel,
+            ).await? {
+                return Err(error);
+            }
+            return Ok(());
+        }
+        hosted_effects::check()?;
+        *retried = true;
+        let budget = context::note_overflow(provider, request_size);
+        self.fit_model_messages(
+            index, provider, messages, advertised, budget, continuation_route,
+            summary_dispatch_budget, events, restricted,
+        ).await
+    }
+
     async fn run_model(
         &mut self, index: usize, mut provider: Provider, mut fallbacks: fallback::Chain,
         mut tried: std::collections::HashSet<[u8; 32]>,
@@ -1277,26 +1329,15 @@ impl Session {
                     }
                 }
                 match reply {
-                    Err(error) if provider::is_response_turn_limit(&provider, &error)
-                        && !streamed && !turn_has_delivered_text && !model_turn_limit_retried
-                        && !cancel.is_cancelled() =>
-                    {
-                        hosted_effects::check()?;
-                        model_turn_limit_retried = true;
-                        if !self.recover_response_turn_limit(
-                            index, &provider, budget, &mut summary_dispatch_budget, &mut messages,
-                            continuation_route.as_deref(), events, controls.defer_history(), cancel,
-                        ).await? {
-                            return Err(error);
-                        }
-                    }
-                    Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
-                        // The window is smaller than it was thought to be. Fit this request and send it again.
-                        hosted_effects::check()?;
-                        let budget = context::note_overflow(&provider, request_size);
-                        self.fit_model_messages(
-                            index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(),
-                            &mut summary_dispatch_budget, events, controls.restricted,
+                    Err(error) if should_retry_context_error(
+                        &provider, &error, streamed, turn_has_delivered_text,
+                        model_turn_limit_retried, cancel.is_cancelled(), retried,
+                    ) => {
+                        self.retry_context_error(
+                            index, &provider, error, &mut model_turn_limit_retried, &mut retried,
+                            budget, request_size, &mut summary_dispatch_budget, &mut messages,
+                            advertised, continuation_route.as_deref(), events, controls.defer_history(),
+                            controls.restricted, cancel,
                         ).await?;
                     }
                     Err(error) if !streamed && provider::can_fallback(&error) => {

@@ -2821,7 +2821,7 @@ impl Provider {
             Ok(chunk)
         });
         let bytes = Box::pin(bytes);
-        let bytes = timed_stream(bytes, first_substantive, first_deadline);
+        let bytes = timed_stream(bytes, first_substantive.clone(), first_deadline);
         let mut events = Box::pin(bytes.eventsource());
         // Paid maintenance must meter truncated responses. Ordinary turns
         // must still reject incomplete answers, including ones with usage.
@@ -2848,9 +2848,7 @@ impl Provider {
                 if event.data.trim().is_empty() {
                     continue;
                 }
-                if self.protocol == Protocol::Responses && substantive_responses_event(&event.data) {
-                    first_substantive.store(true, Ordering::SeqCst);
-                }
+                mark_substantive_responses(self.protocol, &first_substantive, &event.data);
                 if event.event == "error" && self.protocol == Protocol::OpenAi {
                     let error: Value = serde_json::from_str(&event.data).unwrap_or(Value::Null);
                     return Err(provider_error(&error));
@@ -2944,6 +2942,12 @@ where
             }
         },
     )
+}
+
+fn mark_substantive_responses(protocol: Protocol, first_substantive: &AtomicBool, data: &str) {
+    if protocol == Protocol::Responses && substantive_responses_event(data) {
+        first_substantive.store(true, Ordering::SeqCst);
+    }
 }
 
 fn stream_final_event(

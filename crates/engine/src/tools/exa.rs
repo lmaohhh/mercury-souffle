@@ -5,7 +5,6 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     fs::{self, File, OpenOptions},
-    io::Write,
     path::{Path, PathBuf},
     time::{Duration, Instant},
 };

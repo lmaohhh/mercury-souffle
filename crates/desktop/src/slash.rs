@@ -237,7 +237,7 @@ fn reference_items(app: &Mercury, line: &str) -> Option<Vec<Item>> {
 
 /// Keys the composer hands to the popup while it is open.
 #[derive(Clone)]
-pub(super) enum Action { Up, Down, Pick(usize), Accept, Dismiss, CatalogLoaded(String,Result<serde_json::Value,String>), PluginFinished(std::sync::Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), CompressionFinished(Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), SkillFinished(Arc<super::remote::Connection>,String,u64,String,Result<serde_json::Value,String>) }
+pub(super) enum Action { Up, Down, Pick(usize), Accept, Dismiss, CatalogLoaded(String,Result<serde_json::Value,String>), PluginFinished(std::sync::Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), SkillFinished(Arc<super::remote::Connection>,String,u64,String,Result<serde_json::Value,String>) }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let action = match action {
@@ -261,7 +261,6 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         if app.plugin_target_is_current(&connection,&session_id,epoch) {match result { Ok(value) => app.note(value["output"].as_str().unwrap_or_default().to_owned()), Err(error) => app.error(error) }}
         return Task::none();
     },
-    Action::CompressionFinished(connection,session_id,epoch,result) => return compression_finished(app, connection, session_id, epoch, result),
     Action::SkillFinished(connection,session_id,epoch,request_id,result) => {
         let Some(request) = app.slash.skill_request.as_mut().filter(|request| request.request_id == request_id).map(|request| {
             request.in_flight = false;
@@ -331,23 +330,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             app.slash.index = 0;
             return iced::widget::operation::focus(super::COMPOSER_ID);
         }
-        Action::CatalogLoaded(..) | Action::PluginFinished(..) | Action::CompressionFinished(..) | Action::SkillFinished(..) => unreachable!(),
-    }
-    Task::none()
-}
-
-fn compression_finished(
-    app: &mut Mercury,
-    connection: Arc<super::remote::Connection>,
-    session_id: String,
-    epoch: u64,
-    result: Result<serde_json::Value, String>,
-) -> Task<Message> {
-    if app.plugin_target_is_current(&connection, &session_id, epoch) {
-        match result {
-            Ok(value) => app.note(compression_result_text(&value)),
-            Err(error) => app.error(error),
-        }
+        Action::CatalogLoaded(..) | Action::PluginFinished(..) | Action::SkillFinished(..) => unreachable!(),
     }
     Task::none()
 }
@@ -469,7 +452,7 @@ fn manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline() {
                     }
                     panic!("the compression request produced no result")
                 }).await.expect("the synthetic gateway did not answer");
-                let Message::Slash(Action::CompressionFinished(reply_connection, session_id, epoch, result)) = message else {
+                let Message::Slash(Action::PluginFinished(reply_connection, session_id, epoch, result)) = message else {
                     panic!("the compression request returned the wrong Desktop action")
                 };
                 assert!(Arc::ptr_eq(&reply_connection, &connection));
@@ -477,7 +460,7 @@ fn manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline() {
                 assert_eq!(epoch, app.run_id);
                 let result = result.expect("the gateway compression operation should succeed");
                 assert_eq!(result["status"], "noop");
-                drop(app.update(Message::Slash(Action::CompressionFinished(
+                drop(app.update(Message::Slash(Action::PluginFinished(
                     reply_connection, session_id, epoch, Ok(result),
                 ))));
                 assert_eq!(app.banner.as_ref().unwrap().text, "Nothing to summarize");
@@ -720,7 +703,16 @@ fn dispatch_manual_compression(app: &mut Mercury) -> Task<Message> {
                 MANUAL_COMPRESSION_RPC_TIMEOUT,
             ).await
         },
-        move |result| Message::Slash(Action::CompressionFinished(connection, session_id, epoch, result)),
+        move |result| {
+            let result = result.map(|mut value| {
+                let output = compression_result_text(&value);
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("output".into(), serde_json::Value::String(output));
+                }
+                value
+            });
+            Message::Slash(Action::PluginFinished(connection, session_id, epoch, result))
+        },
     )
 }
 
