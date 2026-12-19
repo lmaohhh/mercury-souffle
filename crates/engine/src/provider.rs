@@ -2833,7 +2833,7 @@ impl Provider {
                 }
             },
         );
-        let mut events = bytes.eventsource();
+        let mut events = Box::pin(bytes.eventsource());
         // Paid maintenance must meter truncated responses. Ordinary turns
         // must still reject incomplete answers, including ones with usage.
         let mut openai = OpenAiStream {

@@ -355,7 +355,7 @@ impl Transport for HttpTransport {
                     if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES { return Err(TransportFailure); }
                     bytes.extend_from_slice(&chunk);
                 }
-                let body = serde_json::from_slice(&bytes).map_err(|_| TransportFailure)?;
+                let body: Value = serde_json::from_slice(&bytes).map_err(|_| TransportFailure)?;
                 if !body.is_object() { return Err(TransportFailure); }
                 Ok(HttpReply { status, body })
             })
