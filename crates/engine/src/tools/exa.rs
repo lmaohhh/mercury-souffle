@@ -257,9 +257,19 @@ pub(super) fn parse_extract(arguments: &Value) -> Result<ExtractArgs> {
     for url in &urls {
         ensure!(url.len() <= 2048, "Each extraction address is too long");
         let parsed = reqwest::Url::parse(url).map_err(|_| anyhow!("Each extraction address must be an HTTP or HTTPS URL"))?;
-        ensure!(matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some() && parsed.username().is_empty() && parsed.password().is_none(), "Each extraction address must be an HTTP or HTTPS URL without embedded credentials");
+        let host = parsed.host_str().context("Each extraction address must have a public hostname")?;
+        ensure!(public_extraction_host(host), "Each extraction address must use a public DNS hostname, not a local name or IP literal");
+        ensure!(matches!(parsed.scheme(), "http" | "https") && parsed.username().is_empty() && parsed.password().is_none(), "Each extraction address must be an HTTP or HTTPS URL without embedded credentials");
     }
     Ok(ExtractArgs { urls })
+}
+
+fn public_extraction_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let address = host.strip_prefix('[').and_then(|host| host.strip_suffix(']')).unwrap_or(&host);
+    !(host == "localhost" || host.ends_with(".localhost")
+        || host.ends_with(".local") || host.ends_with(".internal")
+        || address.parse::<std::net::IpAddr>().is_ok())
 }
 
 #[derive(Clone, Copy)]
@@ -546,6 +556,21 @@ mod tests {
         assert_eq!(parse_extract(&json!({"urls":"https://example.test/a"})).unwrap().urls, vec!["https://example.test/a".to_owned()]);
         assert_eq!(parse_extract(&json!({"urls":["https://example.test/a","https://example.test/b"]})).unwrap().urls.len(), 2);
         assert!(parse_extract(&json!({"urls":true})).is_err());
+    }
+
+    #[test]
+    fn extraction_rejects_local_names_and_ip_literals() {
+        for url in [
+            "http://localhost/private",
+            "http://service.localhost/private",
+            "http://router.local/admin",
+            "http://service.internal/secret",
+            "http://127.0.0.1/secret",
+            "http://[::1]/secret",
+        ] {
+            assert!(parse_extract(&json!({"urls":url})).is_err(), "{url}");
+        }
+        assert!(parse_extract(&json!({"urls":"https://example.com/public"})).is_ok());
     }
 
     #[test]
