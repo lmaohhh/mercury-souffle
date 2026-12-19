@@ -1754,6 +1754,131 @@ fn classified_rejections_do_not_retry_and_context_overflow_stays_distinct() {
 }
 
 #[test]
+fn response_turn_limit_matches_only_exact_http_400_messages() {
+    let source = |turns| source_turn_limit_message(turns);
+    let positives = [
+        TURN_LIMIT_MESSAGE.to_owned(),
+        source(100),
+        source(105),
+        format!("HTTP 400: {}", TURN_LIMIT_MESSAGE),
+        format!("HTTP 400: {}", source(100)),
+        format!("HTTP 400: {}", source(105)),
+    ];
+    for message in positives {
+        assert!(is_turn_limit_response(StatusCode::BAD_REQUEST, &json!({"error":{"message":message}})), "{message}");
+    }
+    for message in [
+        source(104), source(106), format!("quoted: {}", source(105)),
+        format!("{} extra", source(100)), "This conversation has reached 100 model turns.".into(),
+    ] {
+        assert!(!is_turn_limit_response(StatusCode::BAD_REQUEST, &json!({"error":{"message":message}})), "{message}");
+    }
+    assert!(!is_turn_limit_response(StatusCode::FORBIDDEN, &json!({"error":{"message":source(105)}})));
+    assert!(!is_turn_limit_response(StatusCode::BAD_REQUEST, &json!({"error":source(105)})));
+    assert!(is_turn_limit_response(StatusCode::BAD_REQUEST, &json!({"message":source(105)})));
+}
+
+#[test]
+fn turn_limit_recovery_is_responses_only_and_precommit() {
+    let mut provider = Provider::new(config("http://127.0.0.1:1/v1")).unwrap();
+    let error = ProviderFailure {
+        message: "exact fixture rejection".into(), kind: FailureKind::Rejection,
+        status: Some(StatusCode::BAD_REQUEST), retry_until: None, cooldown_route: None,
+        committed: false, turn_limit: true,
+    }.into();
+    provider.protocol = Protocol::Responses;
+    assert!(is_response_turn_limit(&provider, &error));
+    provider.protocol = Protocol::OpenAi;
+    assert!(!is_response_turn_limit(&provider, &error));
+    provider.protocol = Protocol::Responses;
+    let committed: anyhow::Error = ProviderFailure {
+        message: "exact fixture rejection".into(), kind: FailureKind::Rejection,
+        status: Some(StatusCode::BAD_REQUEST), retry_until: None, cooldown_route: None,
+        committed: true, turn_limit: true,
+    }.into();
+    assert!(!is_response_turn_limit(&provider, &committed));
+}
+
+#[tokio::test]
+async fn a_responses_turn_limit_http_400_is_not_retried_inside_the_provider() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let router = Router::new().route("/responses", post(move || {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async { (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":source_turn_limit_message(105)}}))) }
+    }));
+    let (base, server) = serve(router).await;
+    let mut provider = Provider::new(config(&base)).unwrap();
+    provider.protocol = Protocol::Responses;
+    provider.endpoint = format!("{base}/responses").parse().unwrap();
+    let error = provider.stream_with_evidence(user_messages(), &[], |_| Ok(()) ).await.unwrap_err();
+    assert!(is_response_turn_limit(&provider, &error), "{error:#}");
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[test]
+fn openai_compatible_reasoning_uses_one_configured_carrier_and_a_safe_fallback() {
+    let mut messages = vec![json!({
+        "role":"assistant", "content":"answer", "reasoning_content":"private state",
+        "reasoning":"duplicate", "reasoning_details":[{"text":"duplicate"}],
+    })];
+    apply_reasoning_carrier(&mut messages, "reasoning_text");
+    let message = &messages[0];
+    assert_eq!(message["reasoning_text"], "private state");
+    assert!(message.get("reasoning").is_none());
+    assert!(message.get("reasoning_content").is_none());
+    assert!(message.get("reasoning_details").is_none());
+    let provider = Provider::new_with_options(config("http://127.0.0.1:1/v1"), crate::models::GenerationOptions {
+        reasoning_field: Some("reasoning_text".into()),
+        ..Default::default()
+    }).unwrap();
+    let body = provider.stream_body(&[json!({"role":"user","content":"question"}), messages[0].clone()], &[]).unwrap();
+    let wire = &body["messages"][1];
+    assert_eq!(wire["reasoning_text"], "private state");
+    assert!(wire.get("reasoning").is_none() && wire.get("reasoning_content").is_none()
+        && wire.get("reasoning_details").is_none());
+
+    let mut fallback = vec![json!({"role":"assistant", "content":"answer", "reasoning_content":"private state"})];
+    apply_reasoning_carrier(&mut fallback, "reasoning.content");
+    assert_eq!(fallback[0]["reasoning_content"], "private state");
+    assert!(fallback[0].get("reasoning.content").is_none());
+}
+
+#[tokio::test]
+async fn a_summary_provider_failure_is_not_retried_inside_the_dispatch_budget() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let observed = attempts.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move || {
+        let attempt = observed.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if attempt == 0 {
+                (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"error":{"message":"synthetic summary outage"}}))).into_response()
+            } else {
+                sse(OPENAI_TEXT)
+            }
+        }
+    }));
+    let (base, server) = serve(app).await;
+    let provider = Provider::new(config(format!("{base}/v1"))).unwrap();
+    let result = provider.stream_for_summary(user_messages(), |_| Ok(())).await;
+    assert!(result.is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), 1, "one summary dispatch is one HTTP request, even for a transient failure");
+    server.abort();
+}
+
+#[test]
+fn responses_first_event_grace_is_long_and_protocol_scoped() {
+    assert_eq!(read_timeout_for(Protocol::Responses).as_secs(), 2_390);
+    assert_eq!(read_timeout_for(Protocol::OpenAi).as_secs(), 180);
+    assert_eq!(read_timeout_for(Protocol::Anthropic).as_secs(), 180);
+    assert!(!substantive_responses_event(r#"{"type":"response.created"}"#));
+    assert!(!substantive_responses_event(r#"{"type":"response.in_progress"}"#));
+    assert!(substantive_responses_event(r#"{"type":"response.output_text.delta","delta":"hi"}"#));
+    assert!(substantive_responses_event(r#"{"type":"response.completed"}"#));
+}
+
+#[test]
 fn work_started_from_a_managed_turn_resolves_its_sign_in_again() {
     let account = crate::accounts::CATALOG.iter().find(|a| crate::accounts::for_base_url(a.base_url).is_some()).unwrap();
     let original = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
@@ -1795,6 +1920,11 @@ async fn provider_continuations_survive_a_tool_round_and_reopen_only_on_the_orig
     let requests = requests.lock().unwrap();
     let values = |index:usize| requests[index]["messages"].as_array().unwrap().iter()
         .filter_map(|m| m["reasoning_content"].as_str()).collect::<Vec<_>>();
+    // Custom proxy routes use one reasoning carrier, never duplicate aliases.
+    assert!(requests.iter().flat_map(|request| request["messages"].as_array().unwrap()).all(|message| {
+        ["reasoning", "reasoning_content", "reasoning_details", "reasoning_text"]
+            .into_iter().filter(|field| message.get(*field).is_some()).count() <= 1
+    }));
     assert_eq!(values(1), ["tool continuation"]);
     assert_eq!(values(2), ["tool continuation","answer continuation"]);
     assert!(values(3).is_empty());
@@ -2691,6 +2821,7 @@ mod commandcode_tests {
                 retry_until: None,
                 cooldown_route: None,
                 committed: false,
+                turn_limit: false,
             }.into()
         };
         let cc = provider(ProviderKind::CommandCode);

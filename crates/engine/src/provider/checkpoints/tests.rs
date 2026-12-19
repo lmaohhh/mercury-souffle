@@ -336,6 +336,7 @@ async fn recording_server_replays_only_one_checkpoint_after_reopen_and_keeps_the
     let mut session = crate::Session::open(root.path().join("renewed").as_path()).unwrap();
     session.history = reopened.clone();
     let (events, _rx) = async_channel::unbounded();
+    let mut dispatch_budget = crate::context::SummaryDispatchBudget::default();
     let mut route = Some(scope.clone());
     session
         .refit_checkpoint(
@@ -346,6 +347,7 @@ async fn recording_server_replays_only_one_checkpoint_after_reopen_and_keeps_the
             &mut large,
             &[],
             budget,
+            &mut dispatch_budget,
             &events,
             true,
         )
