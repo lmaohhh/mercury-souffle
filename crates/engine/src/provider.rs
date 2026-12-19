@@ -1197,7 +1197,7 @@ impl ProviderFailure {
 
 fn source_turn_limit_message(turns: u16) -> String {
     format!(
-        "当前会话模型已回复 {turns} 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached {turns} model turns. Run /compact to continue with a summarized context, or /new to start a new session."
+        "当前会话模型已回复 {turns} 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached {turns} model turns."
     )
 }
 
@@ -1205,7 +1205,7 @@ fn is_turn_limit_message(message: &str) -> bool {
     let message = message.trim();
     let message = message.strip_prefix("HTTP 400: ").unwrap_or(message);
     message == TURN_LIMIT_MESSAGE
-        || message == source_turn_limit_message(105)
+        || [100, 105].into_iter().any(|turns| message == source_turn_limit_message(turns))
 }
 
 fn is_turn_limit_response(status: reqwest::StatusCode, value: &Value) -> bool {

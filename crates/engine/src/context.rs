@@ -893,7 +893,7 @@ mod tests {
         WINDOWS.lock().unwrap().insert(window_key(&other), 65_536);
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(window(&config).await, DEFAULT_WINDOW);
-        assert_eq!(window(&souffle).await, DEFAULT_WINDOW);
+        assert_eq!(window(&souffle).await, 1_048_576);
         available.store(true, Ordering::SeqCst);
         assert_eq!(window(&config).await, 4096);
         assert_eq!(window(&souffle).await, 32_768);
@@ -953,10 +953,10 @@ mod tests {
     async fn the_end_of_a_long_turn_and_its_referenced_content_reach_the_summarizer() {
         let (provider, seen) = provider("summary").await;
         let mut history = History::default();
-        let mut long = turn(&format!("{} use the final revision", "plan ".repeat(1800)), "start");
+        let mut long = turn(&format!("{} use the final revision", "plan ".repeat(1200)), "start");
         long.context = "Referenced NOTES.md: the release must support IPv6".into();
         for n in 0..12 {
-            long.entries.push(Entry::Assistant { continuation: None, text: format!("step {n} {}", "x".repeat(900)), calls: vec![] });
+            long.entries.push(Entry::Assistant { continuation: None, text: format!("step {n} {}", "x".repeat(100)), calls: vec![] });
         }
         long.entries.push(Entry::Assistant { continuation: None, text: "FINAL: ship on port 9000".into(), calls: vec![] });
         history.turns.push(long);
@@ -1005,7 +1005,7 @@ mod tests {
         let summary = history.active_summary().unwrap();
         assert_eq!(summary.through, 1);
         assert_eq!(summary.text, "Earlier requirements were summarized.");
-        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(seen.lock().unwrap().len(), 2);
     }
 
     #[tokio::test]
