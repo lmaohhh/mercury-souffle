@@ -40,7 +40,7 @@
   {"path": "crates/desktop/src/plugin_pages.rs", "literal": "@hermes/plugin-sdk", "count": 3, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
   {"path": "crates/desktop/src/remote.rs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/desktop/src/remote/tests.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
-  {"path": "crates/desktop/src/remote/tests.rs", "literal": "hermes-gateway-v1", "count": 11, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/desktop/src/remote/tests.rs", "literal": "hermes-gateway-v1", "count": 12, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/desktop/src/screens.rs", "literal": "HERMES_HOME", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
   {"path": "crates/desktop/src/screens.rs", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "crates/desktop/src/ssh_tunnel.rs", "literal": "\"hermes\"", "count": 2, "reason": "Reserved profile ID in the stock SSH CLI and its rejection test", "remove_when": "Upstream profile validation drops the reserved ID"},
