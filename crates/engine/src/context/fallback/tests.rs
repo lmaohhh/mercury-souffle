@@ -1,5 +1,5 @@
 use super::*;
-use crate::context::{Config, Provider, Summarizer, Summary, compress, describe};
+use crate::context::{Config, Provider, Summarizer, Summary, SummaryDispatchBudget, compress, describe};
 use crate::{Status, ToolCall, Turn};
 use axum::{Json, Router, routing::post};
 use serde_json::{Value, json};
@@ -193,10 +193,13 @@ async fn a_timed_out_summary_keeps_the_refusal_in_the_next_request_after_restart
     let (provider, seen, server) = model(vec![]).await;
     let mut history = conversation();
     let original = history.turns.clone();
-    let summarizer = Summarizer {
+    let mut dispatch_budget = SummaryDispatchBudget::default();
+    let mut summarizer = Summarizer {
         provider: &provider,
         redact: true,
         timeout: Duration::from_millis(750),
+        dispatch_budget: &mut dispatch_budget,
+        use_fallback: true,
     };
     assert!(
         summarizer
@@ -277,26 +280,31 @@ async fn an_exact_fit_uses_one_request_and_the_next_byte_starts_a_second_piece()
     let room = describe(&history.turns[0], path).unwrap().len()
         + 1
         + describe(&history.turns[1], path).unwrap().len();
-    let summarizer = Summarizer {
-        provider: &provider,
-        redact: false,
-        timeout: Duration::from_secs(3),
+    let first = {
+        let mut dispatch_budget = SummaryDispatchBudget::default();
+        let mut summarizer = Summarizer {
+            provider: &provider,
+            redact: false,
+            timeout: Duration::from_secs(3),
+            dispatch_budget: &mut dispatch_budget,
+            use_fallback: true,
+        };
+        summarizer.summarize_range(&history, 0..2, room, path).await.unwrap()
     };
-    assert_eq!(
-        summarizer
-            .summarize_range(&history, 0..2, room, path)
-            .await
-            .unwrap(),
-        "exact"
-    );
+    assert_eq!(first, "exact");
     history.turns[1].prompt.push('!');
-    assert_eq!(
-        summarizer
-            .summarize_range(&history, 0..2, room, path)
-            .await
-            .unwrap(),
-        "split"
-    );
+    let second = {
+        let mut dispatch_budget = SummaryDispatchBudget::default();
+        let mut summarizer = Summarizer {
+            provider: &provider,
+            redact: false,
+            timeout: Duration::from_secs(3),
+            dispatch_budget: &mut dispatch_budget,
+            use_fallback: true,
+        };
+        summarizer.summarize_range(&history, 0..2, room, path).await.unwrap()
+    };
+    assert_eq!(second, "split");
     server.abort();
     assert_eq!(seen.lock().unwrap().len(), 3);
 }
@@ -335,14 +343,18 @@ async fn a_failed_middle_piece_stops_requests_and_retains_later_decisions() {
     let mut history = conversation();
     history.turns.insert(1, turn("Already summarized"));
     history.turns[2].prompt = "multiline ".repeat(1500);
-    let text = Summarizer {
+    let mut dispatch_budget = SummaryDispatchBudget::default();
+    let mut summarizer = Summarizer {
         provider: &provider,
         redact: false,
         timeout: Duration::from_secs(3),
-    }
-    .summarize_range(&history, 1..3, 4000, Path::new("."))
-    .await
-    .unwrap();
+        dispatch_budget: &mut dispatch_budget,
+        use_fallback: true,
+    };
+    let text = summarizer
+        .summarize_range(&history, 1..3, 4000, Path::new("."))
+        .await
+        .unwrap();
     server.abort();
     assert_eq!(seen.lock().unwrap().len(), 2);
     assert!(text.starts_with("Successful prefix."));

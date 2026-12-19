@@ -130,6 +130,8 @@ impl View {
     pub(super) fn connection(&self) -> Option<Arc<remote::Connection>> { self.connection.clone() }
     /// The session this window has attached; a surface outside this module addresses it by id.
     pub(super) fn session_id(&self) -> Option<&str> { self.sid.as_deref() }
+    #[cfg(test)]
+    pub(super) fn set_session_id_for_test(&mut self, sid: Option<String>) { self.sid = sid; }
     pub(super) fn connected(&self) -> bool { self.connection.as_ref().is_some_and(|connection|connection.is_open()) }
     pub fn remote_not_ready(&self) -> bool {
         !self.ready && self.is_remote()

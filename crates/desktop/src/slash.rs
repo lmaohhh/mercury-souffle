@@ -434,7 +434,7 @@ fn manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline() {
 
             let (mut app, _boot) = Mercury::new();
             app.current = None;
-            app.chat.sid = None;
+            app.chat.set_session_id_for_test(None);
             app.chat.ready = false;
             app.composer = text_editor::Content::with_text("/compress");
             let task = run_with_origin(&mut app, "/compress", true).unwrap();
@@ -449,7 +449,7 @@ fn manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline() {
             let route = super::remote::Route::selected(&root, &app.connections).unwrap();
             let connection = super::remote::Connection::new(root, route, app.config.clone());
             app.chat.connection = Some(connection.clone());
-            app.chat.sid = Some("synthetic-session".into());
+            app.chat.set_session_id_for_test(Some("synthetic-session".into()));
             app.chat.ready = true;
 
             for command in ["/compress", "/compact"] {
@@ -704,7 +704,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
 }
 
 fn dispatch_manual_compression(app: &mut Mercury) -> Task<Message> {
-    let Some(session_id) = app.chat.sid.clone().filter(|_| app.chat.ready) else {
+    let Some(session_id) = app.chat.session_id().filter(|_| app.chat.ready).map(str::to_owned) else {
         app.note(tr("Open a conversation before compressing its context."));
         return Task::none();
     };
@@ -712,7 +712,7 @@ fn dispatch_manual_compression(app: &mut Mercury) -> Task<Message> {
         Ok(connection) => connection,
         Err(error) => { app.error(error); return Task::none(); }
     };
-    if !app.chat.ready || app.chat.sid.as_deref() != Some(session_id.as_str()) {
+    if !app.chat.ready || app.chat.session_id() != Some(session_id.as_str()) {
         app.note(tr("Wait for the conversation to finish loading before compressing it."));
         return Task::none();
     }

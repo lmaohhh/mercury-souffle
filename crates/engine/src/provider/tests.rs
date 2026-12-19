@@ -1811,7 +1811,8 @@ async fn a_responses_turn_limit_http_400_is_not_retried_inside_the_provider() {
     let mut provider = Provider::new(config(&base)).unwrap();
     provider.protocol = Protocol::Responses;
     provider.endpoint = format!("{base}/responses").parse().unwrap();
-    let error = provider.stream_with_evidence(user_messages(), &[], |_| Ok(()) ).await.unwrap_err();
+    let error = provider.stream_with_evidence(user_messages(), &[], |_| Ok(()) ).await.err()
+        .expect("expected turn-limit rejection");
     assert!(is_response_turn_limit(&provider, &error), "{error:#}");
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
     server.abort();

@@ -1336,7 +1336,7 @@ async fn a_codex_responses_105_turn_limit_compacts_once_without_replaying_a_comp
         "approval_mode":"off", "mcp_tools":true, "memory_provider":"off",
     }).as_object().unwrap()).unwrap();
     let config = Config {
-        kind: mercury_engine::provider::ProviderKind::CommandCode,
+        kind: mercury_engine::ProviderKind::CommandCode,
         commandcode_env_zdr: None,
         cliproxyapi: None,
         base_url: format!("{origin}/v1"),
