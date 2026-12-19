@@ -144,7 +144,7 @@ mod tests {
         fs::create_dir(&destination).unwrap();
         fs::write(profile.join("notes.txt"), "ordinary notes").unwrap();
 
-        let archive = write(&profile, "work", &destination.join("work.tar.gz"), &[], |_| false).unwrap();
+        let archive = write(&profile, "work", &destination.join("work.tar.gz"), Vec::new(), |_| false).unwrap();
         assert_eq!(archive.parent(), Some(destination.as_path()));
     }
 
@@ -158,7 +158,7 @@ mod tests {
         std::os::unix::fs::symlink("notes", profile.join("folder-link")).unwrap();
 
         // A destination inside the profile must not add the temporary output to itself.
-        let archive = write(&profile, "work", &profile.join("backup.tar.gz"), &[], |_| false).unwrap();
+        let archive = write(&profile, "work", &profile.join("backup.tar.gz"), Vec::new(), |_| false).unwrap();
         let gzip = flate2::read::GzDecoder::new(fs::File::open(&archive).unwrap());
         let mut archive = tar::Archive::new(gzip);
         let mut paths = Vec::new();
@@ -201,7 +201,7 @@ mod tests {
         fs::hard_link(profile.join("notes/original.txt"), profile.join("alias.txt")).unwrap();
         fs::write(profile.join("independent.txt"), TEXT).unwrap();
 
-        let backup = write(&profile, "work", &root.path().join("backup.tar.gz"), &[], |_| false).unwrap();
+        let backup = write(&profile, "work", &root.path().join("backup.tar.gz"), Vec::new(), |_| false).unwrap();
         let open_backup = || {
             tar::Archive::new(flate2::read::GzDecoder::new(fs::File::open(&backup).unwrap()))
         };
@@ -276,7 +276,7 @@ mod tests {
             assert_eq!(fs::metadata(path).unwrap().modified().unwrap(), mtime);
         }
 
-        let backup = write(&profile, "work", &root.path().join("backup.tar.gz"), &[], |_| false).unwrap();
+        let backup = write(&profile, "work", &root.path().join("backup.tar.gz"), Vec::new(), |_| false).unwrap();
         let gzip = flate2::read::GzDecoder::new(fs::File::open(&backup).unwrap());
         let mut parsed = tar::Archive::new(gzip);
         let mut checked = [false; 2];
@@ -392,7 +392,7 @@ mod tests {
             assert_eq!(fs::metadata(&full).unwrap().modified().unwrap(), mtime);
         }
 
-        let backup = write(&profile, "work", &root.path().join("backup.tar.gz"), &[], |_| false).unwrap();
+        let backup = write(&profile, "work", &root.path().join("backup.tar.gz"), Vec::new(), |_| false).unwrap();
         let gzip = flate2::read::GzDecoder::new(fs::File::open(&backup).unwrap());
         let mut parsed = tar::Archive::new(gzip);
         let mut checked = [false; 2];
