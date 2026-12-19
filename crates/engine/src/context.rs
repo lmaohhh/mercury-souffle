@@ -66,7 +66,16 @@ pub(crate) fn estimate(messages: &[Value], tools: &[Value]) -> usize {
 /// The context window a model family is known to have, for endpoints that do not report one.
 fn known_window(model: &str) -> usize {
     let model = model.to_ascii_lowercase();
+    if model == "sol" {
+        return 1_048_576;
+    }
     [
+        ("deepseek-reasoner", 1_000_000),
+        ("deepseek-flash", 1_000_000),
+        ("deepseek-souffle", 1_048_576),
+        ("deepseek-sol", 1_048_576),
+        // Keep the provider's broad family fallback after its specialized models.
+        ("deepseek", 1_048_576),
         ("gemini", 1_000_000),
         ("gpt-4.1", 1_000_000),
         ("claude", 200_000),
@@ -676,6 +685,30 @@ mod tests {
         assert_eq!(turn_tokens(&sized), 4);
     }
 
+    #[test]
+    fn deepseek_windows_keep_the_family_fallback_after_specialized_models() {
+        for model in ["deepseek-souffle", "deepseek-sol", "deepseek", "sol"] {
+            assert_eq!(known_window(model), 1_048_576, "{model}");
+        }
+        for model in ["deepseek-reasoner", "deepseek-flash"] {
+            assert_eq!(known_window(model), 1_000_000, "{model}");
+        }
+        assert_eq!(known_window("deepseek-other"), 1_048_576);
+        assert_eq!(known_window("console"), DEFAULT_WINDOW, "the short alias is exact");
+    }
+
+    #[test]
+    fn learned_provider_windows_override_deepseek_fallbacks() {
+        let config = Config {
+            base_url: "https://fixture.invalid/v1".into(),
+            model: "deepseek-souffle".into(),
+            ..Default::default()
+        };
+        WINDOWS.lock().unwrap().insert(window_key(&config), 65_536);
+        assert_eq!(endpoint_window(&config), 65_536);
+        assert_eq!(known_window(&config.model), 1_048_576);
+    }
+
     async fn provider(reply: &'static str) -> (Provider, Arc<Mutex<Vec<Value>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -757,19 +790,23 @@ mod tests {
         let app = Router::new().route("/v1/models", get(move || {
             let ok = ready.load(Ordering::SeqCst);
             async move {
-                if ok { Json(json!({"data":[{"id":"same-id","context_length":4096}]})).into_response() }
+                if ok { Json(json!({"data":[{"id":"same-id","context_length":4096},{"id":"deepseek-souffle","context_length":32768}]})).into_response() }
                 else { StatusCode::SERVICE_UNAVAILABLE.into_response() }
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"same-id".into(), api_key:String::new(), kind:Default::default(), commandcode_env_zdr: None, cliproxyapi:None };
+        let souffle = Config { model: "deepseek-souffle".into(), ..config.clone() };
         let other = Config { base_url: "second-endpoint".into(), ..config.clone() };
         WINDOWS.lock().unwrap().insert(window_key(&other), 65_536);
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(window(&config).await, DEFAULT_WINDOW);
+        assert_eq!(window(&souffle).await, DEFAULT_WINDOW);
         available.store(true, Ordering::SeqCst);
         assert_eq!(window(&config).await, 4096);
+        assert_eq!(window(&souffle).await, 32_768);
         assert_eq!(endpoint_window(&config), 4096);
+        assert_eq!(endpoint_window(&souffle), 32_768);
         assert_eq!(endpoint_window(&other), 65_536);
         server.abort();
     }
