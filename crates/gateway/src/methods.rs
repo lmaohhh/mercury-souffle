@@ -1515,14 +1515,16 @@ fn tool_setting_key(name: &str) -> Option<&'static str> {
         | "archive_read" | "echo_read" | "create_memory" | "memory_context_retrieval"
         | "memory_read" | "memory_traverse" | "list_pins" | "pin_anchor" | "modify_anchor"
         | "delete_anchor" => "memory_tool",
+        "web" | "web_search" | "web_extract" => "web_tools",
         "get_current_time" => "clock_tools",
         _ => return None,
     })
 }
 
 fn toolsets(settings: &ProfileSettings) -> Vec<Value> {
-    let groups: [(&str, &str, &[&str]); 4] = [
+    let groups: [(&str, &str, &[&str]); 5] = [
         ("file", "Read and change files in the project folder", &["list_directory", "read_file", "write_file", "patch", "search_files"]),
+        ("web", "Search and extract public web content through Exa", &["web_search", "web_extract"]),
         ("terminal", "Run commands", &["terminal", "process_manage"]),
         ("skills", "Read skills and propose managed changes", &["skills_list", "skill_view", "skill_manage"]),
         ("memory", "Remember across conversations", &["memory"]),

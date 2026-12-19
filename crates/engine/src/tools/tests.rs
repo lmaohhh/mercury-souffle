@@ -117,7 +117,7 @@ fn approved_file_writes_keep_a_restorable_checkpoint() {
 #[test]
 fn registry_has_mercury_names_and_closed_json_schemas() {
     let specs = tool_specs();
-    assert_eq!(specs.len(), 9);
+    assert_eq!(specs.len(), 11);
     for spec in &specs {
         assert_eq!(spec["type"], "function");
         assert_eq!(spec["function"]["parameters"]["type"], "object");
@@ -135,9 +135,14 @@ fn registry_has_mercury_names_and_closed_json_schemas() {
         "skills_list",
         "skill_view",
         "skill_manage",
+        "web_search",
+        "web_extract",
     ] {
         assert!(specs.iter().any(|spec| spec["function"]["name"] == name));
     }
+    let search = specs.iter().find(|spec| spec["function"]["name"] == "search_files").unwrap();
+    assert!(search["function"]["parameters"]["required"].as_array().unwrap().contains(&json!("path")));
+    assert!(search["function"]["parameters"]["properties"]["path"].get("default").is_none());
 }
 
 #[test]
@@ -146,8 +151,43 @@ fn a_path_glob_matches_from_the_default_search_folder() {
     std::fs::create_dir(directory.path().join("src")).unwrap();
     std::fs::write(directory.path().join("src/a.rs"), "foo\n").unwrap();
     std::fs::write(directory.path().join("b.rs"), "foo\n").unwrap();
-    let found = invoke("search_files", &json!({"pattern":"foo","file_glob":"src/*.rs"}), &context).unwrap().to_string();
+    let found = invoke("search_files", &json!({"pattern":"foo","path":".","file_glob":"src/*.rs"}), &context).unwrap().to_string();
     assert!(found.contains("a.rs") && !found.contains("b.rs"), "{found}");
+}
+
+#[test]
+fn search_requires_an_explicit_root_and_reports_the_selected_scope() {
+    let (directory, context) = workspace();
+    std::fs::create_dir(directory.path().join("src")).unwrap();
+    std::fs::write(directory.path().join("src/a.rs"), "needle\n").unwrap();
+    for args in [
+        json!({"pattern":"needle","path":null}),
+        json!({"pattern":"needle","path":""}),
+        json!({"pattern":"needle","path":7}),
+    ] {
+        assert!(validate("search_files", &args, &context).is_err());
+        assert!(invoke("search_files", &args, &context).is_err());
+    }
+    let legacy = invoke("search_files", &json!({"pattern":"needle"}), &context).unwrap();
+    assert_eq!(legacy["search_root"], ".", "old pinned prompts omitted path and historically searched the workspace root");
+    assert_eq!(legacy["matches"].as_array().unwrap().len(), 1);
+    let result = invoke("search_files", &json!({"pattern":"needle","path":"src"}), &context).unwrap();
+    assert_eq!(result["search_root"], "src");
+    assert_eq!(result["matches"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn generic_file_tools_cannot_read_write_or_search_exa_key_sources() {
+    let (directory, context) = workspace();
+    let path = directory.path().join("exa_keys.json");
+    std::fs::write(&path, "exa-synthetic-file-fixture").unwrap();
+    let read_error = invoke("read_file", &json!({"path":"exa_keys.json"}), &context).unwrap_err().to_string();
+    assert!(!read_error.contains("exa-synthetic-file-fixture"));
+    assert!(invoke("write_file", &json!({"path":"exa_keys.json","content":"replacement"}), &context.with_write_approval(true)).is_err());
+    let results = invoke("search_files", &json!({"pattern":"exa-synthetic-file-fixture","path":"."}), &context).unwrap();
+    assert!(results["matches"].as_array().unwrap().is_empty());
+    let listing = invoke("list_directory", &json!({"path":"."}), &context).unwrap();
+    assert!(listing["entries"].as_array().unwrap().iter().all(|entry| entry["name"] != "exa_keys.json"));
 }
 
 #[test]
@@ -169,7 +209,7 @@ fn clock_and_validation_do_not_need_write_authority() {
     assert!(
         validate(
             "search_files",
-            &json!({"pattern":"x","limit":201}),
+            &json!({"pattern":"x","path":".","limit":201}),
             &context
         )
         .is_err()
@@ -342,7 +382,7 @@ fn list_and_literal_content_or_glob_search_are_bounded() {
     assert_eq!(listing["truncated"], true);
     let literal = invoke(
         "search_files",
-        &json!({"pattern":"[literal]","file_glob":"*.rs"}),
+        &json!({"pattern":"[literal]","path":".","file_glob":"*.rs"}),
         &context,
     )
     .unwrap();
@@ -350,7 +390,7 @@ fn list_and_literal_content_or_glob_search_are_bounded() {
     assert_eq!(literal["matches"][0]["line"], 1);
     let limited = invoke(
         "search_files",
-        &json!({"pattern":"needle","case_sensitive":false,"limit":1}),
+        &json!({"pattern":"needle","path":".","case_sensitive":false,"limit":1}),
         &context,
     )
     .unwrap();
@@ -358,7 +398,7 @@ fn list_and_literal_content_or_glob_search_are_bounded() {
     assert_eq!(limited["truncated"], true);
     let files = invoke(
         "search_files",
-        &json!({"pattern":"*.rs","target":"files"}),
+        &json!({"pattern":"*.rs","path":".","target":"files"}),
         &context,
     )
     .unwrap();
@@ -456,7 +496,7 @@ fn symlink_escapes_are_rejected_for_read_write_search_and_skills() {
         .is_err()
     );
     assert!(
-        invoke("search_files", &json!({"pattern":"external"}), &context).unwrap()["matches"]
+        invoke("search_files", &json!({"pattern":"external","path":"."}), &context).unwrap()["matches"]
             .as_array()
             .unwrap()
             .is_empty()

@@ -44,6 +44,7 @@ const MAX_CACHE_BYTES: usize = 8_388_608;
 pub struct Context {
     root: PathBuf,
     input_root: PathBuf,
+    profile_root: Option<PathBuf>,
     profile_homes: crate::migration_files::ProfileHomes,
     dir: Arc<Dir>,
     observations: Arc<Mutex<VecDeque<Observation>>>,
@@ -90,6 +91,7 @@ impl Context {
         Ok(Self {
             root,
             input_root,
+            profile_root: None,
             profile_homes: crate::migration_files::ProfileHomes::configured(),
             dir: Arc::new(dir),
             observations: Arc::new(Mutex::new(VecDeque::new())),
@@ -122,6 +124,7 @@ impl Context {
     }
     pub fn with_checkpoints(&self, profile_root: &Path, enabled: bool, max_snapshots: usize) -> Result<Self> {
         let mut next = self.clone();
+        next.profile_root = Some(profile_root.to_owned());
         next.profile_homes.include(profile_root);
         next.checkpoints = if enabled { Some(crate::checkpoint::Store::open(profile_root, max_snapshots)?) } else { None };
         Ok(next)
@@ -224,13 +227,13 @@ pub fn tool_specs() -> Vec<Value> {
             json!({
                 "pattern":{"type":"string","minLength":1,"maxLength":512},
                 "target":{"type":"string","enum":["content","files"],"default":"content"},
-                "path":{"type":"string","default":".","description":"Workspace directory or file"},
+                "path":{"type":"string","description":"Required workspace-relative directory or file, or an absolute path inside the selected workspace"},
                 "file_glob":{"type":"string","description":"Optional '*'/'?' filename filter"},
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
                 "offset":{"type":"integer","minimum":0,"maximum":10000,"default":0},
                 "case_sensitive":{"type":"boolean","default":true}
             }),
-            &["pattern"],
+            &["pattern", "path"],
         ),
         spec(
             "write_file",
@@ -266,14 +269,39 @@ pub fn tool_specs() -> Vec<Value> {
             }),
             &["name"],
         ),
+        spec(
+            "web_search",
+            "Search the public web through this profile's Exa provider. Search results are scrubbed of configured credentials before they are returned.",
+            json!({
+                "query":{"type":"string","minLength":1,"maxLength":2048},
+                "num_results":{"type":"integer","minimum":1,"maximum":20,"default":10},
+                "type":{"type":"string","enum":["auto","instant","fast","deep-lite","deep","deep-reasoning"],"default":"auto"}
+            }),
+            &["query"],
+        ),
+        spec(
+            "web_extract",
+            "Fetch text for one or more public HTTP(S) URLs through this profile's Exa provider. Crawl-origin errors are returned as per-URL statuses and do not rotate credentials.",
+            json!({
+                "urls":{"anyOf":[{"type":"string","maxLength":2048},{"type":"array","minItems":1,"maxItems":10,"items":{"type":"string","maxLength":2048}}]}
+            }),
+            &["urls"],
+        ),
     ];
     specs.push(crate::managed_skill_tool::spec());
     specs
 }
 
 mod catalog;
+mod exa;
 mod patch;
 pub use catalog::{builtin_tool_spec, builtin_tool_specs, tool_spec};
+
+/// Import caller-supplied Exa key text into one profile after verifying that
+/// the credential service sealed every key. The count contains no secret data.
+pub fn import_exa_keys(profile_root: &Path, source: &str) -> Result<usize> {
+    exa::import_keys(profile_root, source)
+}
 
 fn spec(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
     json!({"type":"function","function":{
@@ -332,6 +360,8 @@ pub fn validate(name: &str, args: &Value, context: &Context) -> Result<Approval>
                 false,
             )
         }
+        Operation::WebSearch(_) => ("Send a web search to Exa using this profile's private key pool.".to_owned(), false),
+        Operation::WebExtract(_) => ("Extract web page text through Exa using this profile's private key pool.".to_owned(), false),
         Operation::Write { path, content } => {
             check_path(context, path, true)?;
             if let Ok(metadata) = context.dir.symlink_metadata(path) {
@@ -399,6 +429,14 @@ pub fn invoke(name: &str, args: &Value, context: &Context) -> Result<Value> {
             limit,
         } => read_file(context, &path, offset, limit),
         Operation::Search { args, path } => search_files(context, &path, &args),
+        Operation::WebSearch(args) => {
+            let profile = context.profile_root.as_deref().context("Exa tools require a profile-bound session")?;
+            exa::search(profile, &args)
+        }
+        Operation::WebExtract(args) => {
+            let profile = context.profile_root.as_deref().context("Exa tools require a profile-bound session")?;
+            exa::extract(profile, &args)
+        }
         Operation::Write { path, content } => {
             ensure!(
                 context.write_approved,
@@ -462,6 +500,8 @@ struct SearchArgs {
     pattern: String,
     #[serde(default = "content_target")]
     target: String,
+    // Older pinned conversation snapshots omitted this field; retain their
+    // workspace-root behavior while new tool schemas require it explicitly.
     #[serde(default = "dot")]
     path: String,
     file_glob: Option<String>,
@@ -531,6 +571,8 @@ enum Operation {
         path: PathBuf,
         args: SearchArgs,
     },
+    WebSearch(exa::SearchArgs),
+    WebExtract(exa::ExtractArgs),
     Write {
         path: PathBuf,
         content: String,
@@ -604,6 +646,8 @@ fn parse(name: &str, args: &Value, context: &Context) -> Result<Operation> {
             let path = relative_path(context, &args.path)?;
             Ok(Operation::Search { path, args })
         }
+        "web_search" => Ok(Operation::WebSearch(exa::parse_search(args)?)),
+        "web_extract" => Ok(Operation::WebExtract(exa::parse_extract(args)?)),
         "write_file" => {
             let args: WriteArgs = decode(args)?;
             ensure!(
@@ -725,7 +769,21 @@ fn display(path: &Path) -> String {
     }
 }
 
+fn private_exa_name(name: &OsStr) -> bool {
+    ["exa_keys.json", "exa-pool.json", ".exa-pool.lock"]
+        .iter()
+        .any(|reserved| name.eq_ignore_ascii_case(OsStr::new(reserved)))
+}
+
+fn private_exa_path(path: &Path) -> bool {
+    path.components().any(|component| match component {
+        Component::Normal(name) => private_exa_name(name),
+        _ => false,
+    })
+}
+
 fn check_path(context: &Context, path: &Path, allow_missing: bool) -> Result<()> {
+    ensure!(!private_exa_path(path), "This path is reserved for private Exa credentials");
     ensure!(!context.profile_homes.contains_migration_file(&context.root.join(path)), "This file holds private backend migration data");
     let mut prefix = PathBuf::new();
     let mut components = path.components().peekable();
@@ -956,7 +1014,9 @@ fn entries(context: &Context, path: &Path, budget: usize) -> Result<DirectoryEnt
             result.skipped += 1;
             continue;
         };
-        if context.profile_homes.contains_migration_file(&context.root.join(path).join(name)) {
+        if private_exa_name(OsStr::new(name))
+            || context.profile_homes.contains_migration_file(&context.root.join(path).join(name))
+        {
             result.skipped += 1;
             continue;
         }
@@ -1226,7 +1286,7 @@ fn search_files(context: &Context, path: &Path, args: &SearchArgs) -> Result<Val
         }
     }
     Ok(json!({
-        "matches":matches,"target":args.target,"offset":args.offset,"truncated":walked.truncated,
+        "search_root":display(path),"matches":matches,"target":args.target,"offset":args.offset,"truncated":walked.truncated,
         "scanned_entries":walked.scanned,"scanned_files":scanned_files,"scanned_bytes":scanned_bytes,
         "skipped_entries":walked.skipped
     }))

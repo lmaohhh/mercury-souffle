@@ -118,6 +118,7 @@ pub struct ProfileSettings {
     pub skill_tools: bool,
     pub memory_tool: bool,
     pub mcp_tools: bool,
+    pub web_tools: bool,
     /// Whether an attached audio clip is sent to the model as audio.
     pub audio_input: AudioInput,
     /// Enables the linked Warlock plugin for this profile when present.
@@ -232,7 +233,7 @@ pub enum AudioInput {
 }
 
 impl Default for ProfileSettings {
-    fn default()->Self {Self {fallback_providers: None, credential_pool: None, delegation_fallback_providers: None, provider_routing: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
+    fn default()->Self {Self {fallback_providers: None, credential_pool: None, delegation_fallback_providers: None, provider_routing: None, memory_provider: MemoryProvider::Auto, memory_provider_revision: 0, external_memory_connector: false, memory_embedding: None, memory_phy_perception_enabled: false, memory_ego_enabled: false, memory_persistent_agent: false, memory_shared_phylactery: None, memory_shared_project_rels: BTreeMap::new(), memory_context_enabled: true, checkpoints_enabled:false,checkpoint_max_snapshots:20,redact_secrets:true,clock_tools:true,terminal_tools:true,file_tools:true,skill_tools:true,memory_tool:true,mcp_tools:true,web_tools:true, personality:"default".into(), timezone:String::new(), default_directory:None,
         mcp_server_settings: BTreeMap::new(),
         audio_input: AudioInput::Auto,
         subscription_compaction: false,
@@ -475,7 +476,7 @@ impl ProfileSettings {
     pub fn needs_approval(&self,name:&str,mutates:bool,external:bool)->bool {
         match self.approval_mode.as_str() {
             "off"=>false,
-            "smart"=>mutates||external||name=="memory",
+            "smart"=>mutates||external||matches!(name,"memory"|"web_search"|"web_extract"),
             _=>true,
         }
     }
@@ -483,6 +484,7 @@ impl ProfileSettings {
         match name {
             "get_current_time"=>self.clock_tools,
             "terminal"|"process_manage"=>self.terminal_tools,
+            "web_search"|"web_extract"=>self.web_tools,
             "list_directory"|"read_file"|"write_file"|"patch"|"search_files"|crate::channel_attachments::TOOL=>self.file_tools,
             "skills_list"|"skill_view"|"skill_manage"=>self.skill_tools,
             "memory"|"memory_query"|"refine_query"|"traverse_graph"|"archive_search"|"archive_read"|"echo_read"|"create_memory"|"memory_context_retrieval"|"memory_read"|"memory_traverse"|"list_pins"|"pin_anchor"|"modify_anchor"|"delete_anchor"=>self.memory_tool,
@@ -950,6 +952,12 @@ mod approval_tests {
         assert!(s.needs_approval("write_file",true,false));
         assert!(s.needs_approval("remote_tool",false,true));
         assert!(s.needs_approval("memory",false,false));
+        assert!(s.needs_approval("web_search",false,false));
+        assert!(s.needs_approval("web_extract",false,false));
+        assert!(s.tool_enabled("web_search") && s.tool_enabled("web_extract"));
+        s.web_tools=false;
+        assert!(!s.tool_enabled("web_search") && !s.tool_enabled("web_extract"));
+        s.mcp_tools=false;
         s.approval_mode="manual".into(); assert!(s.needs_approval("get_current_time",false,false));
         s.approval_mode="off".into(); assert!(!s.needs_approval("write_file",true,true));
         s.approval_mode="sometimes".into(); assert!(s.validate().is_err());
