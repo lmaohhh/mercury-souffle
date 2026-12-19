@@ -2944,11 +2944,7 @@ where
     )
 }
 
-fn mark_substantive_responses(protocol: Protocol, first_substantive: &AtomicBool, data: &str) {
-    if protocol == Protocol::Responses && substantive_responses_event(data) {
-        first_substantive.store(true, Ordering::SeqCst);
-    }
-}
+fn mark_substantive_responses(protocol: Protocol, first_substantive: &AtomicBool, data: &str) { if protocol == Protocol::Responses && substantive_responses_event(data) { first_substantive.store(true, Ordering::SeqCst); } }
 
 fn stream_final_event(
     protocol: Protocol,
