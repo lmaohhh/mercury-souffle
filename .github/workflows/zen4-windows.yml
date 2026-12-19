@@ -19,6 +19,9 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup target add --toolchain stable x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Keep Cargo dependency checkout paths short
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       - name: Build Windows x64 release binary with Zen 4 codegen
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
