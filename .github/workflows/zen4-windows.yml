@@ -12,6 +12,10 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true
       - name: Install stable Rust target
         shell: pwsh
         run: |
@@ -27,7 +31,7 @@ jobs:
         with:
           shared-key: zen4-windows
           cache-on-failure: true
-          cache-target: true
+          cache-targets: true
       - name: Configure bundled Python for workspace tests
         shell: pwsh
         run: |
