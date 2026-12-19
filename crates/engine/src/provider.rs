@@ -2629,6 +2629,24 @@ impl Provider {
         Ok((output, scope))
     }
 
+    async fn recover_rejected_credential(
+        &self,
+        credential: &mut RequestCredential,
+        failure: &mut ProviderFailure,
+    ) -> Result<bool> {
+        if self.protocol == Protocol::Responses && failure.turn_limit {
+            return Ok(false);
+        }
+        match credential.recover_rejected(failure).await {
+            Ok(true) => Ok(true),
+            Err(error) => {
+                failure.message.push_str(&format!(" (Could not renew the sign-in: {error:#})"));
+                Ok(false)
+            }
+            Ok(false) => Ok(false),
+        }
+    }
+
     async fn model_request(
         &self,
         endpoint: &Url,
@@ -2706,7 +2724,6 @@ impl Provider {
                 Ok(failure) => failure,
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
-            let is_turn_limit = self.protocol == Protocol::Responses && failure.turn_limit;
             if let Some(attempt) = &compact {
                 // Only the turn has the budget and readable history needed for a retry.
                 attempt.check_rejection(&failure)?;
@@ -2714,12 +2731,8 @@ impl Provider {
             failure.cooldown_route = Some(cooldown_route);
             if !failure.committed && !matches!(format, RequestFormat::Stream { cache_refresh: true, .. })
                 && !matches!(format, RequestFormat::Stream { allow_retries: false, .. }) {
-                if !is_turn_limit {
-                    match credential.recover_rejected(&failure).await {
-                        Ok(true) => continue,
-                        Err(error) => failure.message.push_str(&format!(" (Could not renew the sign-in: {error:#})")),
-                        Ok(false) => {}
-                    }
+                if self.recover_rejected_credential(&mut credential, &mut failure).await? {
+                    continue;
                 }
                 if failure.kind == FailureKind::Transient && !transient_retry {
                     let delay = failure.retry_until.map_or(TRANSIENT_RETRY_DELAY, |until| until.saturating_duration_since(Instant::now()));
@@ -2808,31 +2821,7 @@ impl Provider {
             Ok(chunk)
         });
         let bytes = Box::pin(bytes);
-        let bytes = futures_util::stream::unfold(
-            (bytes, first_substantive.clone(), first_deadline, false),
-            |(mut bytes, first_substantive, first_deadline, finished)| async move {
-                if finished {
-                    return None;
-                }
-                let next = if first_substantive.load(Ordering::SeqCst) {
-                    tokio::time::timeout(STREAM_IDLE_TIMEOUT, bytes.next()).await
-                } else {
-                    tokio::time::timeout_at(first_deadline, bytes.next()).await
-                };
-                match next {
-                    Ok(Some(chunk)) => Some((chunk, (bytes, first_substantive, first_deadline, false))),
-                    Ok(None) => None,
-                    Err(_) => {
-                        let message = if first_substantive.load(Ordering::SeqCst) {
-                            "Provider stream idle timed out"
-                        } else {
-                            "Provider did not produce a substantive Responses event within the grace period"
-                        };
-                        Some((Err(transient(message)), (bytes, first_substantive, first_deadline, true)))
-                    }
-                }
-            },
-        );
+        let bytes = timed_stream(bytes, first_substantive, first_deadline);
         let mut events = Box::pin(bytes.eventsource());
         // Paid maintenance must meter truncated responses. Ordinary turns
         // must still reject incomplete answers, including ones with usage.
@@ -2881,11 +2870,7 @@ impl Provider {
                     break;
                 }
             }
-            let final_event = match self.protocol {
-                Protocol::OpenAi => openai.done,
-                Protocol::Anthropic => anthropic.stopped,
-                Protocol::Responses => responses.done,
-            };
+            let final_event = stream_final_event(self.protocol, &openai, &anthropic, &responses);
             let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
             let response_items = std::mem::take(&mut responses.items);
             let continuation = openai.reasoning_content.take().map(|reasoning_content| {
@@ -2923,6 +2908,54 @@ impl Provider {
             failure.set_retry_after(retry_after);
             failure.into()
         })
+    }
+}
+
+fn timed_stream<S, T>(
+    bytes: S,
+    first_substantive: Arc<AtomicBool>,
+    first_deadline: tokio::time::Instant,
+) -> impl futures_util::Stream<Item = Result<T>>
+where
+    S: futures_util::Stream<Item = Result<T>> + Unpin,
+{
+    futures_util::stream::unfold(
+        (bytes, first_substantive, first_deadline, false),
+        |(mut bytes, first_substantive, first_deadline, finished)| async move {
+            if finished {
+                return None;
+            }
+            let next = if first_substantive.load(Ordering::SeqCst) {
+                tokio::time::timeout(STREAM_IDLE_TIMEOUT, bytes.next()).await
+            } else {
+                tokio::time::timeout_at(first_deadline, bytes.next()).await
+            };
+            match next {
+                Ok(Some(chunk)) => Some((chunk, (bytes, first_substantive, first_deadline, false))),
+                Ok(None) => None,
+                Err(_) => {
+                    let message = if first_substantive.load(Ordering::SeqCst) {
+                        "Provider stream idle timed out"
+                    } else {
+                        "Provider did not produce a substantive Responses event within the grace period"
+                    };
+                    Some((Err(transient(message)), (bytes, first_substantive, first_deadline, true)))
+                }
+            }
+        },
+    )
+}
+
+fn stream_final_event(
+    protocol: Protocol,
+    openai: &OpenAiStream,
+    anthropic: &AnthropicStream,
+    responses: &ResponsesStream,
+) -> bool {
+    match protocol {
+        Protocol::OpenAi => openai.done,
+        Protocol::Anthropic => anthropic.stopped,
+        Protocol::Responses => responses.done,
     }
 }
 

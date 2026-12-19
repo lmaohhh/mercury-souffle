@@ -756,6 +756,36 @@ impl Session {
         Ok(())
     }
 
+    async fn recover_response_turn_limit(
+        &mut self,
+        index: usize,
+        provider: &Provider,
+        budget: usize,
+        summary_dispatch_budget: &mut context::SummaryDispatchBudget,
+        messages: &mut Vec<Value>,
+        continuation_route: Option<&str>,
+        events: &Sender<Event>,
+        defer_commit: bool,
+        cancel: &CancellationToken,
+    ) -> Result<bool> {
+        let before_compaction = self.history.clone();
+        let recovered = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            result = context::compress_for_turn_limit(
+                &mut self.history, index, provider, budget, self.settings.redact_secrets,
+                &self.directory, summary_dispatch_budget,
+            ) => Some(result),
+        };
+        let changed = recovered.and_then(|result| result.ok()).is_some_and(|changed| changed);
+        if cancel.is_cancelled() || !changed {
+            self.history.clone_from(&before_compaction);
+            return Ok(false);
+        }
+        self.refresh_compacted_messages(index, messages, continuation_route, events, defer_commit)?;
+        Ok(true)
+    }
+
     async fn run_model(
         &mut self, index: usize, mut provider: Provider, mut fallbacks: fallback::Chain,
         mut tried: std::collections::HashSet<[u8; 32]>,
@@ -1253,25 +1283,12 @@ impl Session {
                     {
                         hosted_effects::check()?;
                         model_turn_limit_retried = true;
-                        let before_compaction = self.history.clone();
-                        let recovered = tokio::select! {
-                            biased;
-                            _ = cancel.cancelled() => None,
-                            result = context::compress_for_turn_limit(
-                                &mut self.history, index, &provider, budget, self.settings.redact_secrets,
-                                &self.directory, &mut summary_dispatch_budget,
-                            ) => Some(result),
-                        };
-                        if cancel.is_cancelled() || recovered.is_none() {
-                            self.history.clone_from(&before_compaction);
+                        if !self.recover_response_turn_limit(
+                            index, &provider, budget, &mut summary_dispatch_budget, &mut messages,
+                            continuation_route.as_deref(), events, controls.defer_history(), cancel,
+                        ).await? {
                             return Err(error);
                         }
-                        if !recovered.expect("completed strict compaction").is_ok_and(|changed| changed) {
-                            return Err(error);
-                        }
-                        self.refresh_compacted_messages(
-                            index, &mut messages, continuation_route.as_deref(), events, controls.defer_history(),
-                        )?;
                     }
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
                         // The window is smaller than it was thought to be. Fit this request and send it again.

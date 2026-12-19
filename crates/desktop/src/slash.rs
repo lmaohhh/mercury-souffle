@@ -261,15 +261,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         if app.plugin_target_is_current(&connection,&session_id,epoch) {match result { Ok(value) => app.note(value["output"].as_str().unwrap_or_default().to_owned()), Err(error) => app.error(error) }}
         return Task::none();
     },
-    Action::CompressionFinished(connection,session_id,epoch,result) => {
-        if app.plugin_target_is_current(&connection,&session_id,epoch) {
-            match result {
-                Ok(value) => app.note(compression_result_text(&value)),
-                Err(error) => app.error(error),
-            }
-        }
-        return Task::none();
-    },
+    Action::CompressionFinished(connection,session_id,epoch,result) => return compression_finished(app, connection, session_id, epoch, result),
     Action::SkillFinished(connection,session_id,epoch,request_id,result) => {
         let Some(request) = app.slash.skill_request.as_mut().filter(|request| request.request_id == request_id).map(|request| {
             request.in_flight = false;
@@ -340,6 +332,22 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             return iced::widget::operation::focus(super::COMPOSER_ID);
         }
         Action::CatalogLoaded(..) | Action::PluginFinished(..) | Action::CompressionFinished(..) | Action::SkillFinished(..) => unreachable!(),
+    }
+    Task::none()
+}
+
+fn compression_finished(
+    app: &mut Mercury,
+    connection: Arc<super::remote::Connection>,
+    session_id: String,
+    epoch: u64,
+    result: Result<serde_json::Value, String>,
+) -> Task<Message> {
+    if app.plugin_target_is_current(&connection, &session_id, epoch) {
+        match result {
+            Ok(value) => app.note(compression_result_text(&value)),
+            Err(error) => app.error(error),
+        }
     }
     Task::none()
 }
@@ -549,22 +557,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
             if arg.is_empty() { app.update(Message::RenameStart) } else { app.rename = Some(arg.to_owned()); app.update(Message::RenameSave) }
         }
         Some("/model") => { clear(app); app.update(Message::Models(models::Action::Open)) }
-        Some("/wake") => {
-            clear(app);
-            match arg.to_lowercase().as_str() {
-                "on" => app.voice_update(super::voice::Action::Wake(true)),
-                "off" => app.voice_update(super::voice::Action::Wake(false)),
-                _ => {
-                    let phrase = app.voice.preferences.active_wake_phrase();
-                    let status = if app.voice.preferences.wake_word {
-                        if app.voice.wake_listening { crate::tr_format!("Wake word on · listening for “{phrase}”", "已启用唤醒词 · 正在监听「{phrase}」", "已啟用喚醒詞 · 正在監聽「{phrase}」") }
-                        else { tr("Wake word on · not listening right now").into() }
-                    } else { crate::tr_format!("Wake word off · /wake on to listen for “{phrase}”", "唤醒词已关闭 · 输入 /wake on 即可监听「{phrase}」", "喚醒詞已關閉 · 輸入 /wake on 即可監聽「{phrase}」") };
-                    app.note(status);
-                    Task::none()
-                }
-            }
-        }
+        Some("/wake") => { clear(app); wake_command(app, arg) }
         Some("/reasoning") => {
             clear(app);
             let level = arg.to_lowercase();
@@ -729,6 +722,22 @@ fn dispatch_manual_compression(app: &mut Mercury) -> Task<Message> {
         },
         move |result| Message::Slash(Action::CompressionFinished(connection, session_id, epoch, result)),
     )
+}
+
+fn wake_command(app: &mut Mercury, arg: &str) -> Task<Message> {
+    match arg.to_lowercase().as_str() {
+        "on" => app.voice_update(super::voice::Action::Wake(true)),
+        "off" => app.voice_update(super::voice::Action::Wake(false)),
+        _ => {
+            let phrase = app.voice.preferences.active_wake_phrase();
+            let status = if app.voice.preferences.wake_word {
+                if app.voice.wake_listening { crate::tr_format!("Wake word on · listening for “{phrase}”", "已启用唤醒词 · 正在监听「{phrase}」", "已啟用喚醒詞 · 正在監聽「{phrase}」") }
+                else { tr("Wake word on · not listening right now").into() }
+            } else { crate::tr_format!("Wake word off · /wake on to listen for “{phrase}”", "唤醒词已关闭 · 输入 /wake on 即可监听「{phrase}」", "喚醒詞已關閉 · 輸入 /wake on 即可監聽「{phrase}」") };
+            app.note(status);
+            Task::none()
+        }
+    }
 }
 
 fn send_command_prompt(app: &mut Mercury, prompt: String, from_composer: bool, queued: bool) -> Task<Message> {
