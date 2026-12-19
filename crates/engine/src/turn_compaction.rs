@@ -125,6 +125,7 @@ impl Session {
         messages: &mut Vec<serde_json::Value>,
         tools: &[serde_json::Value],
         budget: usize,
+        dispatch_budget: &mut crate::context::SummaryDispatchBudget,
         events: &async_channel::Sender<crate::Event>,
         defer: bool,
     ) -> anyhow::Result<()> {
@@ -137,7 +138,7 @@ impl Session {
         crate::context::shorten_tool_results(messages, tools, budget);
         if TurnCompaction::Local.needs_summary(crate::context::estimate(messages, tools), budget) {
             self.fit_model_messages(
-                index, provider, messages, tools, budget, None, events, defer,
+                index, provider, messages, tools, budget, None, dispatch_budget, events, defer,
             )
             .await?;
         }

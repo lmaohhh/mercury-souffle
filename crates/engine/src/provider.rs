@@ -10,7 +10,7 @@ use std::{
     future::Future,
     path::{Path, PathBuf},
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     time::{Duration, Instant},
 };
 
@@ -30,6 +30,9 @@ const MAX_ARGUMENT_BYTES: usize = 65_536;
 const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_RETRY_WAIT: Duration = Duration::from_millis(300);
+const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const RESPONSES_FIRST_EVENT_GRACE: Duration = Duration::from_secs(2390);
+const TURN_LIMIT_MESSAGE: &str = "当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.";
 
 mod audio;
 mod checkpoints;
@@ -734,6 +737,33 @@ struct FunctionDelta {
     arguments: Option<String>,
 }
 
+fn reasoning_carrier_field(field: &str) -> &str {
+    if !field.is_empty() && field != "reasoning_details" && field.len() <= 64
+        && (field.as_bytes()[0].is_ascii_alphabetic() || field.starts_with('_'))
+        && field.bytes().all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+    {
+        field
+    } else {
+        "reasoning_content"
+    }
+}
+
+fn apply_reasoning_carrier(messages: &mut [Value], field: &str) {
+    let field = reasoning_carrier_field(field);
+    for message in messages {
+        let Some(object) = message.as_object_mut() else { continue };
+        let reasoning = ["reasoning_content", field, "reasoning"]
+            .into_iter().filter_map(|name| object.get(name))
+            .find(|value| value.as_str().is_some_and(|text| !text.is_empty())).cloned();
+        for alias in ["reasoning", "reasoning_content", "reasoning_details"] {
+            object.remove(alias);
+        }
+        if let Some(reasoning) = reasoning.filter(|value| value.as_str().is_some_and(|text| !text.is_empty())) {
+            object.insert(field.to_owned(), reasoning);
+        }
+    }
+}
+
 fn delta_reasoning<'a>(delta: &'a Delta, field: &str) -> Option<&'a str> {
     if field == "reasoning_content" {
         delta.reasoning_content.as_deref()
@@ -749,6 +779,7 @@ struct OpenAiStream {
     reasoning_field: String,
     calls: BTreeMap<usize, ToolCall>,
     finish: Option<String>,
+    done: bool,
     content_bytes: usize,
     usage: Option<crate::usage::Usage>,
 }
@@ -756,6 +787,7 @@ struct OpenAiStream {
 impl OpenAiStream {
     fn accept(&mut self, data: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         if data.trim() == "[DONE]" {
+            self.done = true;
             return Ok(true);
         }
         let chunk: Chunk =
@@ -1146,6 +1178,7 @@ struct ProviderFailure {
     retry_until: Option<Instant>,
     cooldown_route: Option<[u8; 32]>,
     committed: bool,
+    turn_limit: bool,
 }
 
 impl ProviderFailure {
@@ -1157,8 +1190,28 @@ impl ProviderFailure {
             retry_until: None,
             cooldown_route: None,
             committed: false,
+            turn_limit: false,
         }
     }
+}
+
+fn source_turn_limit_message(turns: u16) -> String {
+    format!(
+        "当前会话模型已回复 {turns} 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached {turns} model turns. Run /compact to continue with a summarized context, or /new to start a new session."
+    )
+}
+
+fn is_turn_limit_message(message: &str) -> bool {
+    let message = message.trim();
+    let message = message.strip_prefix("HTTP 400: ").unwrap_or(message);
+    message == TURN_LIMIT_MESSAGE
+        || message == source_turn_limit_message(105)
+}
+
+fn is_turn_limit_response(status: reqwest::StatusCode, value: &Value) -> bool {
+    status == reqwest::StatusCode::BAD_REQUEST
+        && value.get("error").unwrap_or(value).get("message")
+            .and_then(Value::as_str).is_some_and(is_turn_limit_message)
 }
 
 impl std::fmt::Display for ProviderFailure {
@@ -1186,6 +1239,13 @@ pub(crate) fn failed_cooldown_identity(error: &anyhow::Error) -> Option<[u8; 32]
 
 pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
     error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::Overflow && !failure.committed)
+}
+
+pub(crate) fn is_response_turn_limit(provider: &Provider, error: &anyhow::Error) -> bool {
+    provider.protocol == Protocol::Responses
+        && error.downcast_ref::<ProviderFailure>().is_some_and(|failure| {
+            failure.turn_limit && failure.status == Some(reqwest::StatusCode::BAD_REQUEST) && !failure.committed
+        })
 }
 
 /// An error a provider sent inside its stream. `event` is the whole event: the error is its
@@ -1305,6 +1365,47 @@ fn apply_ca_bundle(
         builder = builder.add_root_certificate(cert);
     }
     Ok(builder)
+}
+
+fn read_timeout_for(protocol: Protocol) -> Duration {
+    if protocol == Protocol::Responses { RESPONSES_FIRST_EVENT_GRACE } else { STREAM_IDLE_TIMEOUT }
+}
+
+fn build_client(config: &Config, endpoint: &Url, protocol: Protocol) -> Result<Client> {
+    let builder = Client::builder()
+        .connect_timeout(Duration::from_secs(15))
+        // Responses gets a long initial-event allowance; the stream reader restores the
+        // ordinary idle timeout as soon as its first substantive event arrives.
+        .read_timeout(read_timeout_for(protocol))
+        .user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none());
+    let ca_bundle = (endpoint.scheme() == "https")
+        .then(configured_ssl_cert_file)
+        .flatten();
+    let builder = apply_ca_bundle(builder, ca_bundle.as_deref())?;
+    let builder = if config.kind == ProviderKind::CliProxyApi {
+        cliproxyapi::direct_client(builder, &config.base_url, endpoint)?
+    } else {
+        dialing::apply(builder, endpoint)
+    };
+    builder.build().map_err(|error| {
+        if let Some(path) = ca_bundle.as_deref() {
+            anyhow!("Could not initialize the model provider connection with SSL_CERT_FILE '{}': {error}", path.display())
+        } else {
+            anyhow!("Could not initialize the model provider connection")
+        }
+    })
+}
+
+fn substantive_responses_event(data: &str) -> bool {
+    let Ok(event) = serde_json::from_str::<Value>(data) else { return false };
+    let kind = event["type"].as_str().unwrap_or_default();
+    kind.starts_with("response.output_")
+        || kind.starts_with("response.reasoning")
+        || kind.starts_with("response.function_call_arguments")
+        || kind.starts_with("response.refusal")
+        || kind.starts_with("response.content_part")
+        || matches!(kind, "response.completed" | "response.done" | "response.incomplete" | "response.failed" | "response.error" | "error")
 }
 
 fn transient(message: &'static str) -> anyhow::Error {
@@ -1607,7 +1708,7 @@ struct ActiveKeys {
 #[derive(Clone, Copy)]
 enum RequestFormat {
     Json { limit: usize },
-    Stream { keep_items: bool, timeout: Option<Duration>, cache_refresh: bool, checkpoint_required: bool },
+    Stream { keep_items: bool, timeout: Option<Duration>, cache_refresh: bool, checkpoint_required: bool, allow_retries: bool },
 }
 
 enum ModelResponse {
@@ -1706,35 +1807,7 @@ impl Provider {
         if protocol == Protocol::OpenAi && matches!(model.split('-').next(), Some("o1" | "o3" | "o4")) {
             options.max_completion_tokens = true;
         }
-        let builder = Client::builder()
-            .connect_timeout(Duration::from_secs(15))
-            // Silence, not length: a long reply may stream for many minutes.
-            .read_timeout(Duration::from_secs(180))
-            .user_agent(if config.kind.uses_catalog_route() {
-                concat!("Mercury/", env!("CARGO_PKG_VERSION"))
-            } else {
-                concat!("Mercury/", env!("CARGO_PKG_VERSION"))
-            })
-            .redirect(reqwest::redirect::Policy::none());
-        let ca_bundle = (endpoint.scheme() == "https")
-            .then(configured_ssl_cert_file)
-            .flatten();
-        let builder = apply_ca_bundle(builder, ca_bundle.as_deref())?;
-        let builder = if config.kind == ProviderKind::CliProxyApi {
-            cliproxyapi::direct_client(builder, &config.base_url, &endpoint)?
-        } else {
-            dialing::apply(builder, &endpoint)
-        };
-        let client = builder.build().map_err(|error| {
-            if let Some(path) = ca_bundle.as_deref() {
-                anyhow!(
-                    "Could not initialize the model provider connection with SSL_CERT_FILE '{}': {error}",
-                    path.display()
-                )
-            } else {
-                anyhow!("Could not initialize the model provider connection")
-            }
-        })?;
+        let client = build_client(&config, &endpoint, protocol)?;
         Ok(Self {
             client,
             config,
@@ -1796,10 +1869,17 @@ impl Provider {
     }
 
     fn set_protocol(&mut self, protocol: Protocol) -> Result<()> {
+        if self.protocol == protocol {
+            return Ok(());
+        }
         let base = self.endpoint.path().strip_suffix(self.protocol.path())
             .ok_or_else(|| anyhow!("Invalid CLIProxyAPI inference endpoint"))?;
-        self.endpoint.set_path(&format!("{base}{}", protocol.path()));
+        let mut endpoint = self.endpoint.clone();
+        endpoint.set_path(&format!("{base}{}", protocol.path()));
+        let client = build_client(&self.config, &endpoint, protocol)?;
+        self.endpoint = endpoint;
         self.protocol = protocol;
+        self.client = client;
         Ok(())
     }
 
@@ -1986,10 +2066,30 @@ impl Provider {
 
     pub(crate) async fn stream_with_replay(
         &self,
+        messages: Vec<Value>,
+        tools: &[Value],
+        replay: Option<&str>,
+        checkpoint_required: bool,
+        emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<ProviderOutput> {
+        self.stream_with_replay_policy(messages, tools, replay, checkpoint_required, true, emit).await
+    }
+
+    /// A summary dispatch consumes exactly one unit from the caller's shared budget;
+    /// provider-level retries and protocol correction are disabled for this request.
+    pub(crate) async fn stream_for_summary(
+        &self, messages: Vec<Value>, emit: impl FnMut(&str) -> Result<()>,
+    ) -> Result<ProviderOutput> {
+        self.stream_with_replay_policy(messages, &[], None, false, false, emit).await
+    }
+
+    async fn stream_with_replay_policy(
+        &self,
         mut messages: Vec<Value>,
         tools: &[Value],
         replay: Option<&str>,
         checkpoint_required: bool,
+        allow_retries: bool,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
         if self.fallback_credentials.is_some() {
@@ -2009,11 +2109,11 @@ impl Provider {
             body["include"] = json!(["reasoning.encrypted_content"]);
         }
         let (mut output, scope) = match self
-            .request_stream(&mut body, replay, keep_items, None, checkpoint_required, &mut emit)
+            .request_stream(&mut body, replay, keep_items, None, checkpoint_required, allow_retries, &mut emit)
             .await
         {
             Ok(pair) => pair,
-            Err(error) if self.unsupported_model(&error) => {
+            Err(error) if allow_retries && self.unsupported_model(&error) => {
                 // The saved route can drift: a model may move from one wire to another. Re-resolve
                 // once from the catalog and retry on the corrected path. If the route does not
                 // change, report the original error rather than retrying blindly.
@@ -2030,7 +2130,7 @@ impl Provider {
                     retry_body["include"] = json!(["reasoning.encrypted_content"]);
                 }
                 let (output, scope) = retry
-                    .request_stream(&mut retry_body, replay, keep_items, None, checkpoint_required, &mut emit)
+                    .request_stream(&mut retry_body, replay, keep_items, None, checkpoint_required, allow_retries, &mut emit)
                     .await?;
                 let mut output = output;
                 if keep_items {
@@ -2061,6 +2161,9 @@ impl Provider {
         let mut messages = messages.to_vec();
         if self.protocol != Protocol::Responses {
             responses_reasoning::clear_for_other_protocols(&mut messages);
+        }
+        if self.protocol == Protocol::OpenAi {
+            apply_reasoning_carrier(&mut messages, self.options.reasoning_field.as_deref().unwrap_or_default());
         }
         let mut body = match self.protocol {
             Protocol::OpenAi => {
@@ -2461,7 +2564,7 @@ impl Provider {
     pub(crate) async fn refresh_cache(&self, body: &mut Value) -> Result<ProviderOutput> {
         ensure!(self.cache_marks().is_some() && body["max_tokens"] == 1, "Invalid cache refresh");
         let format = RequestFormat::Stream {
-            keep_items: false, timeout: Some(Duration::from_secs(20)), cache_refresh: true, checkpoint_required: false,
+            keep_items: false, timeout: Some(Duration::from_secs(20)), cache_refresh: true, checkpoint_required: false, allow_retries: false,
         };
         let (response, _) = self.model_request(&self.endpoint, body, None, format, |_| Ok(())).await?;
         let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
@@ -2477,7 +2580,7 @@ impl Provider {
         body[cap] = json!(limit);
         body["stream_options"] = json!({"include_usage":true});
         let format = RequestFormat::Stream {
-            keep_items: false, timeout: Some(Duration::from_secs(30)), cache_refresh: true, checkpoint_required: false,
+            keep_items: false, timeout: Some(Duration::from_secs(30)), cache_refresh: true, checkpoint_required: false, allow_retries: false,
         };
         let mut text = String::new();
         let mut oversized = false;
@@ -2516,10 +2619,11 @@ impl Provider {
         keep_items: bool,
         timeout: Option<Duration>,
         checkpoint_required: bool,
+        allow_retries: bool,
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(ProviderOutput, String)> {
         let (response, scope) = self.model_request(
-            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout, cache_refresh: false, checkpoint_required }, emit,
+            &self.endpoint, body, replay, RequestFormat::Stream { keep_items, timeout, cache_refresh: false, checkpoint_required, allow_retries }, emit,
         ).await?;
         let ModelResponse::Stream(output) = response else { unreachable!("expected model event stream") };
         Ok((output, scope))
@@ -2602,16 +2706,20 @@ impl Provider {
                 Ok(failure) => failure,
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
             };
+            let is_turn_limit = self.protocol == Protocol::Responses && failure.turn_limit;
             if let Some(attempt) = &compact {
                 // Only the turn has the budget and readable history needed for a retry.
                 attempt.check_rejection(&failure)?;
             }
             failure.cooldown_route = Some(cooldown_route);
-            if !failure.committed && !matches!(format, RequestFormat::Stream { cache_refresh: true, .. }) {
-                match credential.recover_rejected(&failure).await {
-                    Ok(true) => continue,
-                    Err(error) => failure.message.push_str(&format!(" (Could not renew the sign-in: {error:#})")),
-                    Ok(false) => {}
+            if !failure.committed && !matches!(format, RequestFormat::Stream { cache_refresh: true, .. })
+                && !matches!(format, RequestFormat::Stream { allow_retries: false, .. }) {
+                if !is_turn_limit {
+                    match credential.recover_rejected(&failure).await {
+                        Ok(true) => continue,
+                        Err(error) => failure.message.push_str(&format!(" (Could not renew the sign-in: {error:#})")),
+                        Ok(false) => {}
+                    }
                 }
                 if failure.kind == FailureKind::Transient && !transient_retry {
                     let delay = failure.retry_until.map_or(TRANSIENT_RETRY_DELAY, |until| until.saturating_duration_since(Instant::now()));
@@ -2688,6 +2796,8 @@ impl Provider {
         );
         let retry_after = retry_after(&response);
         let mut streamed_bytes = 0;
+        let first_substantive = Arc::new(AtomicBool::new(self.protocol != Protocol::Responses));
+        let first_deadline = tokio::time::Instant::now() + RESPONSES_FIRST_EVENT_GRACE;
         let bytes = response.bytes_stream().map(move |chunk| -> Result<_> {
             let chunk = chunk.map_err(|_| transient("Provider stream interrupted"))?;
             streamed_bytes += chunk.len();
@@ -2697,12 +2807,38 @@ impl Provider {
             );
             Ok(chunk)
         });
+        let bytes = Box::pin(bytes);
+        let bytes = futures_util::stream::unfold(
+            (bytes, first_substantive.clone(), first_deadline, false),
+            |(mut bytes, first_substantive, first_deadline, finished)| async move {
+                if finished {
+                    return None;
+                }
+                let next = if first_substantive.load(Ordering::SeqCst) {
+                    tokio::time::timeout(STREAM_IDLE_TIMEOUT, bytes.next()).await
+                } else {
+                    tokio::time::timeout_at(first_deadline, bytes.next()).await
+                };
+                match next {
+                    Ok(Some(chunk)) => Some((chunk, (bytes, first_substantive, first_deadline, false))),
+                    Ok(None) => None,
+                    Err(_) => {
+                        let message = if first_substantive.load(Ordering::SeqCst) {
+                            "Provider stream idle timed out"
+                        } else {
+                            "Provider did not produce a substantive Responses event within the grace period"
+                        };
+                        Some((Err(transient(message)), (bytes, first_substantive, first_deadline, true)))
+                    }
+                }
+            },
+        );
         let mut events = bytes.eventsource();
         // Paid maintenance must meter truncated responses. Ordinary turns
         // must still reject incomplete answers, including ones with usage.
         let mut openai = OpenAiStream {
             cache_refresh,
-            reasoning_field: self.options.reasoning_field.clone().unwrap_or_default(),
+            reasoning_field: reasoning_carrier_field(self.options.reasoning_field.as_deref().unwrap_or_default()).to_owned(),
             ..OpenAiStream::default()
         };
         let mut anthropic = AnthropicStream { cache_refresh, ..Default::default() };
@@ -2723,6 +2859,9 @@ impl Provider {
                 if event.data.trim().is_empty() {
                     continue;
                 }
+                if self.protocol == Protocol::Responses && substantive_responses_event(&event.data) {
+                    first_substantive.store(true, Ordering::SeqCst);
+                }
                 if event.event == "error" && self.protocol == Protocol::OpenAi {
                     let error: Value = serde_json::from_str(&event.data).unwrap_or(Value::Null);
                     return Err(provider_error(&error));
@@ -2742,6 +2881,11 @@ impl Provider {
                     break;
                 }
             }
+            let final_event = match self.protocol {
+                Protocol::OpenAi => openai.done,
+                Protocol::Anthropic => anthropic.stopped,
+                Protocol::Responses => responses.done,
+            };
             let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
             let response_items = std::mem::take(&mut responses.items);
             let continuation = openai.reasoning_content.take().map(|reasoning_content| {
@@ -2767,7 +2911,7 @@ impl Provider {
             };
             Ok(ProviderOutput {
                 usage, truncated, calls, maintenance_error, reasoning_summary, response_items, continuation,
-                rejected_reasoning: false, replay_route: None, cache_body: None,
+                final_event, rejected_reasoning: false, replay_route: None, cache_body: None,
             })
         }.await;
         result.map_err(|error: anyhow::Error| {
@@ -2919,6 +3063,7 @@ pub(crate) struct ProviderOutput {
     pub replay_route: Option<String>,
     pub cache_body: Option<Value>,
     pub truncated: bool,
+    pub final_event: bool,
     pub maintenance_error: Option<anyhow::Error>,
 }
 
@@ -3056,6 +3201,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
     }
     let value = serde_json::from_slice::<Value>(&data).ok();
     let retry_after = retry_after.with_body(value.as_ref().unwrap_or(&Value::Null));
+    let turn_limit = value.as_ref().is_some_and(|value| is_turn_limit_response(status, value));
     let reason = value.as_ref().and_then(|value| {
         value
             .pointer("/error/message")
@@ -3098,6 +3244,7 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
     let failure = |message| {
         let mut failure = ProviderFailure::new(kind, message);
         failure.status = Some(status);
+        failure.turn_limit = turn_limit;
         failure.set_retry_after(retry_after);
         failure.into()
     };

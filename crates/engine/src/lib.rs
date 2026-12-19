@@ -702,28 +702,40 @@ impl Session {
         tools: &[Value],
         budget: usize,
         replay: Option<&str>,
+        dispatch_budget: &mut context::SummaryDispatchBudget,
         events: &Sender<Event>,
         defer_commit: bool,
     ) -> Result<()> {
         let redact = self.settings.redact_secrets;
-        if context::compress(&mut self.history, index, provider, budget, redact, &self.directory, self.optimization_plugin).await? {
-            let entries = self.history.turns[index].entries.len();
-            let mut earlier = provider::conversation_messages(&self.history, &self.directory, replay)?;
-            let prefix = earlier.len().checked_sub(entries + 1).context("Missing history prefix")?;
-            let current = messages.len().checked_sub(entries).context("Missing current turn")?;
-            ensure!(prefix > 0 && current > 0, "Missing system instructions");
-            earlier.truncate(prefix);
-            // The current turn carries its original system snapshot and turn-local input.
-            let current = messages.split_off(current);
-            earlier[0] = std::mem::take(&mut messages[0]);
-            if redact {
-                privacy::redact_messages(&mut earlier);
-            }
-            earlier.extend(current);
-            *messages = earlier;
-            self.publish(events, defer_commit)?;
+        if context::compress_with_budget(
+            &mut self.history, index, provider, budget, redact, &self.directory,
+            self.optimization_plugin, dispatch_budget,
+        ).await? {
+            self.refresh_compacted_messages(index, messages, replay, events, defer_commit)?;
         }
         context::shorten_tool_results(messages, tools, budget);
+        Ok(())
+    }
+
+    fn refresh_compacted_messages(
+        &mut self, index: usize, messages: &mut Vec<Value>, replay: Option<&str>,
+        events: &Sender<Event>, defer_commit: bool,
+    ) -> Result<()> {
+        let entries = self.history.turns[index].entries.len();
+        let mut earlier = provider::conversation_messages(&self.history, &self.directory, replay)?;
+        let prefix = earlier.len().checked_sub(entries + 1).context("Missing history prefix")?;
+        let current = messages.len().checked_sub(entries).context("Missing current turn")?;
+        ensure!(prefix > 0 && current > 0, "Missing system instructions");
+        let current = messages.split_off(current);
+        earlier.truncate(prefix);
+        // The current turn carries its original system snapshot and turn-local input.
+        earlier[0] = std::mem::take(&mut messages[0]);
+        if self.settings.redact_secrets {
+            privacy::redact_messages(&mut earlier);
+        }
+        earlier.extend(current);
+        *messages = earlier;
+        self.publish(events, defer_commit)?;
         Ok(())
     }
 
@@ -751,6 +763,9 @@ impl Session {
         cancel: &CancellationToken, controls: &TurnControls,
     ) -> Result<()> {
         self.reasoning_summaries.clear();
+        let mut summary_dispatch_budget = context::SummaryDispatchBudget::default();
+        let mut model_turn_limit_retried = false;
+        let mut turn_has_delivered_text = false;
         let mut continuation_route = provider.continuation_route();
         let input = if controls.restricted { SessionInput::TextOnly } else { self.input };
         let text_only = input == SessionInput::TextOnly;
@@ -1028,7 +1043,10 @@ impl Session {
             hosted_effects::check()?;
             let compaction = TurnCompaction::begin(self, input, controls, &mut provider, budget);
             if compaction.needs_summary(size, budget) {
-                if context::compress(&mut self.history, index, &provider, budget, self.settings.redact_secrets, &self.directory, self.optimization_plugin).await? {
+                if context::compress_with_budget(
+                    &mut self.history, index, &provider, budget, self.settings.redact_secrets,
+                    &self.directory, self.optimization_plugin, &mut summary_dispatch_budget,
+                ).await? {
                     self.publish(events, controls.defer_history())?;
                 }
             }
@@ -1173,6 +1191,7 @@ impl Session {
                 self.effective_route = Some(identity);
                 let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
                     streamed = true;
+                    turn_has_delivered_text |= !delta.is_empty();
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
                         text.push_str(delta);
                     }
@@ -1212,7 +1231,7 @@ impl Session {
                     }
                     retried = true;
                     checkpoint_refitted = true;
-                    self.refit_checkpoint(reason, &mut continuation_route, index, &mut provider, &mut messages, advertised, budget, events, controls.restricted).await?;
+                    self.refit_checkpoint(reason, &mut continuation_route, index, &mut provider, &mut messages, advertised, budget, &mut summary_dispatch_budget, events, controls.restricted).await?;
                     continue;
                 }
                 if let (Some(query), Some(handoff)) = (context_query, handoff.as_ref()) {
@@ -1228,12 +1247,39 @@ impl Session {
                     }
                 }
                 match reply {
+                    Err(error) if provider::is_response_turn_limit(&provider, &error)
+                        && !streamed && !turn_has_delivered_text && !model_turn_limit_retried
+                        && !cancel.is_cancelled() =>
+                    {
+                        hosted_effects::check()?;
+                        model_turn_limit_retried = true;
+                        let before_compaction = self.history.clone();
+                        let recovered = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => None,
+                            result = context::compress_for_turn_limit(
+                                &mut self.history, index, &provider, budget, self.settings.redact_secrets,
+                                &self.directory, &mut summary_dispatch_budget,
+                            ) => Some(result),
+                        };
+                        if cancel.is_cancelled() || recovered.is_none() {
+                            self.history.clone_from(&before_compaction);
+                            return Err(error);
+                        }
+                        if !recovered.expect("completed strict compaction").is_ok_and(|changed| changed) {
+                            return Err(error);
+                        }
+                        self.refresh_compacted_messages(
+                            index, &mut messages, continuation_route.as_deref(), events, controls.defer_history(),
+                        )?;
+                    }
                     Err(error) if context::is_overflow(&error) && !streamed && !std::mem::replace(&mut retried, true) => {
                         // The window is smaller than it was thought to be. Fit this request and send it again.
                         hosted_effects::check()?;
                         let budget = context::note_overflow(&provider, request_size);
                         self.fit_model_messages(
-                            index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(), events, controls.restricted,
+                            index, &provider, &mut messages, advertised, budget, continuation_route.as_deref(),
+                            &mut summary_dispatch_budget, events, controls.restricted,
                         ).await?;
                     }
                     Err(error) if !streamed && provider::can_fallback(&error) => {
@@ -1255,7 +1301,8 @@ impl Session {
                             let budget = context::budget(&next, request_size).await;
                             if request_size > budget {
                                 self.fit_model_messages(
-                                    index, &next, &mut messages, advertised, budget, route.as_deref(), events, controls.restricted,
+                                    index, &next, &mut messages, advertised, budget, route.as_deref(),
+                                    &mut summary_dispatch_budget, events, controls.restricted,
                                 ).await?;
                                 if context::estimate(&messages, advertised) > budget {
                                     exhausted = anyhow::anyhow!(

@@ -8,6 +8,91 @@ use tokio::sync::{Notify, oneshot};
 
 type Requests = Arc<Mutex<Vec<Value>>>;
 
+#[derive(Clone, Default)]
+struct TurnLimitFixture {
+    requests: Requests,
+    effects: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn responses_events(events: Vec<Value>) -> Response {
+    let events = events.into_iter().map(|event| Ok::<_, Infallible>(SseEvent::default().data(event.to_string())));
+    Sse::new(stream::iter(events)).into_response()
+}
+
+async fn turn_limit_effect_mcp(
+    State(fixture): State<TurnLimitFixture>, Json(request): Json<Value>,
+) -> Response {
+    let id = request["id"].clone();
+    let result = match request["method"].as_str().unwrap() {
+        "initialize" => json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
+        "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+        "tools/list" => json!({"tools":[{
+            "name":"effect", "description":"Record one completed effect", "inputSchema":{"type":"object"}
+        }]}),
+        "tools/call" => {
+            assert_eq!(request["params"]["name"], "effect");
+            fixture.effects.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            json!({"content":[{"type":"text","text":"effect completed once"}]})
+        }
+        method => panic!("unexpected turn-limit MCP method {method}"),
+    };
+    Json(json!({"jsonrpc":"2.0","id":id,"result":result})).into_response()
+}
+
+async fn turn_limit_responses_model(
+    State(fixture): State<TurnLimitFixture>, Json(body): Json<Value>,
+) -> Response {
+    let index = {
+        let mut requests = fixture.requests.lock().unwrap();
+        requests.push(body.clone());
+        requests.len() - 1
+    };
+    let input = body["input"].to_string();
+    match index {
+        0 => responses_events(vec![
+            json!({"type":"response.output_text.delta","delta":"Seeded."}),
+            json!({"type":"response.completed"}),
+        ]),
+        1 => {
+            assert!(input.contains("Keep this current request."));
+            assert!(body["tools"].to_string().contains("mcp__effect"));
+            responses_events(vec![
+                json!({"type":"response.output_item.done","output_index":0,"item":{
+                    "type":"function_call","call_id":"effect-call","name":"mcp__effect","arguments":"{}"
+                }}),
+                json!({"type":"response.completed"}),
+            ])
+        }
+        2 => {
+            assert!(input.contains("Keep this current request."));
+            assert!(input.contains("effect completed once"));
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error":{"message":"当前会话模型已回复 105 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 105 model turns."}})),
+            ).into_response()
+        }
+        3 => {
+            assert!(body["instructions"].as_str().unwrap().starts_with("You compress"));
+            assert!(input.contains("older requirement"));
+            responses_events(vec![
+                json!({"type":"response.output_text.delta","delta":"Prior requirement summarized."}),
+                json!({"type":"response.completed"}),
+            ])
+        }
+        4 => {
+            assert!(input.contains("Prior requirement summarized."));
+            assert!(input.contains("Keep this current request."));
+            assert!(input.contains("effect-call"));
+            assert!(input.contains("effect completed once"));
+            responses_events(vec![
+                json!({"type":"response.output_text.delta","delta":"Recovered."}),
+                json!({"type":"response.completed"}),
+            ])
+        }
+        other => panic!("unexpected Responses request {other}"),
+    }
+}
+
 #[tokio::test]
 async fn external_connector_revocation_keeps_the_advertised_prefix_until_refresh() {
     use mercury_engine::{connector, settings::ProfileSettings};
@@ -1228,6 +1313,65 @@ async fn a_chat_that_outgrows_the_model_is_compressed_and_goes_on() {
     // The summary is part of the saved conversation.
     let reopened = Session::open(dir.path()).unwrap();
     assert!(reopened.history().active_summary().is_some());
+}
+
+#[tokio::test]
+async fn a_codex_responses_105_turn_limit_compacts_once_without_replaying_a_completed_effect() {
+    const CURRENT: &str = "Keep this current request.";
+    let fixture = TurnLimitFixture::default();
+    let app = Router::new()
+        .route("/mcp", post(turn_limit_effect_mcp).delete(|| async { StatusCode::NO_CONTENT }))
+        .route("/v1/responses", post(turn_limit_responses_model))
+        .route("/v1/models", axum::routing::get(|| async {
+            Json(json!({"data":[{"id":"fixture-model","context_length":131072}]}))
+        }))
+        .with_state(fixture.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+    let profile = tempdir().unwrap();
+    let chat = tempdir().unwrap();
+    mercury_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "fixture-principal", false).unwrap();
+    mercury_engine::settings::ProfileSettings::update(profile.path(), json!({
+        "approval_mode":"off", "mcp_tools":true, "memory_provider":"off",
+    }).as_object().unwrap()).unwrap();
+    let config = Config {
+        kind: mercury_engine::provider::ProviderKind::CommandCode,
+        commandcode_env_zdr: None,
+        cliproxyapi: None,
+        base_url: format!("{origin}/v1"),
+        model: "fixture-model".into(),
+        api_key: "synthetic-commandcode-key".into(),
+    };
+    let options = mercury_engine::models::GenerationOptions {
+        api_protocol: Some("responses".into()),
+        ..Default::default()
+    };
+    let mut session = Session::open_for_profile(chat.path(), Some(profile.path()), profile.path()).unwrap();
+    let (events, _receiver) = async_channel::unbounded();
+    let seeded = format!("older requirement {}", "x".repeat(140_000));
+    session.run_controlled_turn(
+        config.clone(), options.clone(), seeded, vec![], events.clone(), CancellationToken::new(),
+        mercury_engine::TurnControls::default(),
+    ).await.unwrap();
+    session.run_controlled_turn(
+        config, options, CURRENT.into(), vec![], events, CancellationToken::new(),
+        mercury_engine::TurnControls::default(),
+    ).await.unwrap();
+
+    assert_eq!(session.history().turns.len(), 2);
+    assert_eq!(session.history().turns[1].prompt, CURRENT);
+    assert_eq!(session.history().turns[1].status, Status::Complete);
+    assert!(matches!(session.history().turns[1].entries.iter().find(|entry| matches!(entry, Entry::Tool { .. })),
+        Some(Entry::Tool { id, result, approved: true, .. }) if id == "effect-call" && result.contains("effect completed once")));
+    assert_eq!(fixture.effects.load(std::sync::atomic::Ordering::SeqCst), 1, "the completed effect is never run again");
+    let requests = fixture.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5, "seed, effect call, turn-limit, summary, single retry");
+    assert!(requests[4]["input"].to_string().contains(CURRENT));
+    assert!(requests[4]["input"].to_string().contains("effect-call"));
+    assert!(requests[4]["input"].to_string().contains("effect completed once"));
+    assert!(requests[4]["input"].to_string().contains("Prior requirement summarized."));
+    server.abort();
 }
 
 #[tokio::test]

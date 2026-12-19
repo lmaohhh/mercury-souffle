@@ -25,7 +25,7 @@ async fn a_plain_responses_stream_cannot_inject_a_checkpoint() {
     local.protocol = Protocol::Responses;
     local.endpoint = format!("{base}/responses").parse().unwrap();
     let (output, _) = local
-        .request_stream(&mut initial(), None, true, None, false, |_| Ok(()))
+        .request_stream(&mut initial(), None, true, None, false, true, |_| Ok(()))
         .await
         .unwrap();
     server.abort();
@@ -221,7 +221,8 @@ async fn a_late_opt_out_refits_plain_text_before_the_first_turn_post() {
     local.endpoint = format!("{base}/responses").parse().unwrap();
 
     let (events, _rx) = async_channel::unbounded();
-    session.refit_checkpoint(reason, &mut route, 1, &mut local, &mut messages, &[], budget, &events, true)
+    let mut dispatch_budget = crate::context::SummaryDispatchBudget::default();
+    session.refit_checkpoint(reason, &mut route, 1, &mut local, &mut messages, &[], budget, &mut dispatch_budget, &events, true)
         .await.unwrap();
     local.stream_with_replay(messages, &[], route.as_deref(), plan.requires_checkpoint(true), |_| Ok(())).await.unwrap();
     let requests = log.lock().unwrap();
@@ -244,7 +245,7 @@ async fn a_checkpoint_with_an_unpaired_tail_is_rejected_before_sending() {
         item("sealed"),
         json!({"type":"function_call","call_id":"unpaired","name":"tool","arguments":"{}"}),
     ]);
-    let reply = owner.request_stream(&mut body, route.as_deref(), true, None, true, |_| Ok(())).await;
+    let reply = owner.request_stream(&mut body, route.as_deref(), true, None, true, true, |_| Ok(())).await;
     assert_eq!(RefitRequired::pending(&reply, false, false), Some(RefitRequired::Unavailable));
 }
 
@@ -339,6 +340,7 @@ pub(super) async fn rejected_replay_is_refitted_before_the_next_post(mut history
     assert_eq!(reason, RefitRequired::Rejected);
     assert_eq!(RefitRequired::pending(&reply, false, true), None);
     let (events, _rx) = async_channel::unbounded();
+    let mut dispatch_budget = crate::context::SummaryDispatchBudget::default();
     session
         .refit_checkpoint(
             reason,
@@ -348,6 +350,7 @@ pub(super) async fn rejected_replay_is_refitted_before_the_next_post(mut history
             &mut messages,
             &[],
             budget,
+            &mut dispatch_budget,
             &events,
             true,
         )

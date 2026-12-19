@@ -29,6 +29,7 @@ const FILL: f64 = 0.75;
 const KEEP: f64 = 0.30;
 pub(crate) const IMAGE_TOKENS: usize = 1_600;
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(120);
+const SUMMARY_DISPATCH_LIMIT: usize = 2;
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(8);
 /// Below this no known chat model is in danger, so its window is not looked up.
 const LOOKUP_FLOOR: usize = 6_000;
@@ -66,7 +67,16 @@ pub(crate) fn estimate(messages: &[Value], tools: &[Value]) -> usize {
 /// The context window a model family is known to have, for endpoints that do not report one.
 fn known_window(model: &str) -> usize {
     let model = model.to_ascii_lowercase();
+    if model == "sol" {
+        return 1_048_576;
+    }
     [
+        ("deepseek-reasoner", 1_000_000),
+        ("deepseek-flash", 1_000_000),
+        ("deepseek-souffle", 1_048_576),
+        ("deepseek-sol", 1_048_576),
+        // Keep the provider's broad family fallback after its specialized models.
+        ("deepseek", 1_048_576),
         ("gemini", 1_000_000),
         ("gpt-4.1", 1_000_000),
         ("claude", 200_000),
@@ -428,26 +438,100 @@ fn fold_through(history: &History, running: usize, keep: usize) -> usize {
     through
 }
 
+/// A single per-turn allowance shared by preflight, overflow, checkpoint and turn-limit recovery.
+#[derive(Default)]
+pub(crate) struct SummaryDispatchBudget {
+    used: usize,
+}
+
+impl SummaryDispatchBudget {
+    fn take(&mut self) -> bool {
+        if self.used >= SUMMARY_DISPATCH_LIMIT {
+            return false;
+        }
+        self.used += 1;
+        true
+    }
+}
+
 /// Summarize older turns so the next request is smaller. Returns whether anything changed.
 pub(crate) async fn compress(
     history: &mut History, running: usize, provider: &Provider, budget: usize, redact: bool,
     session: &Path, plugin: Option<crate::prompt_cache::OptimizationPlugin>,
 ) -> Result<bool> {
+    let mut dispatch_budget = SummaryDispatchBudget::default();
+    compress_with_budget(history, running, provider, budget, redact, session, plugin, &mut dispatch_budget).await
+}
+
+/// Share at most two summary-model dispatches across every recovery path in one turn.
+pub(crate) async fn compress_with_budget(
+    history: &mut History, running: usize, provider: &Provider, budget: usize, redact: bool,
+    session: &Path, plugin: Option<crate::prompt_cache::OptimizationPlugin>,
+    dispatch_budget: &mut SummaryDispatchBudget,
+) -> Result<bool> {
     if plugin.is_some() && prepared::reuse(history, running, provider, budget, redact, session) {
         return Ok(true);
     }
-    Summarizer { provider, redact, timeout: SUMMARY_TIMEOUT }
-        .compact(history, running, budget, session).await
+    Summarizer {
+        provider, redact, timeout: SUMMARY_TIMEOUT, dispatch_budget, use_fallback: true,
+    }.compact(history, running, budget, session).await
+}
+
+/// Turn-limit recovery is stricter than ordinary fitting: no deterministic fallback, no partial
+/// summary, no active-turn edits, and no summary that fails to shrink the replaced transcript.
+pub(crate) async fn compress_for_turn_limit(
+    history: &mut History, running: usize, provider: &Provider, budget: usize, redact: bool,
+    session: &Path, dispatch_budget: &mut SummaryDispatchBudget,
+) -> Result<bool> {
+    if running.checked_add(1) != Some(history.turns.len()) {
+        return Ok(false);
+    }
+    let before = history.clone();
+    let already = history.active_summary().map_or(0, |summary| summary.through);
+    let through = fold_through(history, running, (budget as f64 * KEEP) as usize);
+    if through <= already {
+        return Ok(false);
+    }
+    let replaced_tokens = history.active_summary().map_or(0, |summary| summary.text.len().div_ceil(4))
+        + history.turns[already..through].iter().map(turn_tokens).sum::<usize>();
+    let result = Summarizer {
+        provider, redact, timeout: SUMMARY_TIMEOUT, dispatch_budget, use_fallback: false,
+    }.compact(history, running, budget, session).await;
+    match result {
+        Ok(true) => {
+            let valid = history.turns[running] == before.turns[running]
+                && history.active_summary().is_some_and(|summary| {
+                    summary.through == through && !summary.text.trim().is_empty()
+                        && summary.text.len().div_ceil(4) < replaced_tokens
+                });
+            if valid {
+                Ok(true)
+            } else {
+                history.clone_from(&before);
+                Ok(false)
+            }
+        }
+        Ok(false) => {
+            history.clone_from(&before);
+            Ok(false)
+        }
+        Err(error) => {
+            history.clone_from(&before);
+            Err(error)
+        }
+    }
 }
 
 struct Summarizer<'a> {
     provider: &'a Provider,
     redact: bool,
     timeout: Duration,
+    dispatch_budget: &'a mut SummaryDispatchBudget,
+    use_fallback: bool,
 }
 
 impl Summarizer<'_> {
-    async fn compact(&self, history: &mut History, running: usize, budget: usize, session: &Path) -> Result<bool> {
+    async fn compact(&mut self, history: &mut History, running: usize, budget: usize, session: &Path) -> Result<bool> {
         let previous = history.active_summary();
         let already = previous.map_or(0, |summary| summary.through);
         let compressions = previous.map_or(0, |summary| summary.compressions.max(1)) + 1;
@@ -465,7 +549,7 @@ impl Summarizer<'_> {
     /// A refusal and the corresponding tool request can straddle a chunk boundary.
     /// Keep the unfinished turn in the fallback range until every part is covered.
     async fn summarize_range(
-        &self, history: &History, range: std::ops::Range<usize>, room: usize, session: &Path,
+        &mut self, history: &History, range: std::ops::Range<usize>, room: usize, session: &Path,
     ) -> Result<String> {
         let mut text = history.active_summary().map(|s| s.text.clone()).unwrap_or_default();
         let mut pending = range.clone();
@@ -474,24 +558,35 @@ impl Summarizer<'_> {
             let next = describe(&history.turns[index], session)?;
             for part in parts(&next, room) {
                 if !piece.is_empty() && piece.len() + part.len() > room {
-                    let Some(reply) = self.request(&text, &piece).await else {
-                        return Ok(fallback::summary(&text, history, pending, self.redact));
-                    };
-                    text = reply;
-                    pending.start = index;
-                    piece.clear();
+                    match self.request(&text, &piece).await {
+                        Ok(reply) => {
+                            text = reply;
+                            pending.start = index;
+                            piece.clear();
+                        }
+                        Err(_) if self.use_fallback => {
+                            return Ok(fallback::summary(&text, history, pending, self.redact));
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
                 piece.push_str(part);
             }
             piece.push('\n');
         }
-        Ok(self.request(&text, &piece).await
-            .unwrap_or_else(|| fallback::summary(&text, history, pending, self.redact)))
+        match self.request(&text, &piece).await {
+            Ok(reply) => Ok(reply),
+            Err(_) if self.use_fallback => Ok(fallback::summary(&text, history, pending, self.redact)),
+            Err(error) => Err(error),
+        }
     }
 
-    async fn request(&self, previous: &str, piece: &str) -> Option<String> {
-        let reply = ask(self.provider, previous, piece, self.redact);
-        tokio::time::timeout(self.timeout, reply).await.ok()?.ok()
+    async fn request(&mut self, previous: &str, piece: &str) -> Result<String> {
+        anyhow::ensure!(self.dispatch_budget.take(), "Summary dispatch budget exhausted");
+        match tokio::time::timeout(self.timeout, ask(self.provider, previous, piece, self.redact)).await {
+            Ok(result) => result,
+            Err(_) => anyhow::bail!("Summary request timed out"),
+        }
     }
 }
 
@@ -508,15 +603,21 @@ fn summary_messages(previous: &str, piece: &str, redact: bool) -> Vec<Value> {
     messages
 }
 
-async fn ask(provider: &Provider, previous: &str, piece: &str, redact: bool) -> Result<String> {
+async fn ask(
+    provider: &Provider, previous: &str, piece: &str, redact: bool,
+) -> Result<String> {
     let messages = summary_messages(previous, piece, redact);
     let mut text = String::new();
-    provider.stream_with_evidence(messages, &[], |delta| {
+    let output = provider.stream_for_summary(messages, |delta| {
         text.push_str(delta);
         Ok(())
     }).await?;
+    ensure!(output.calls.is_empty(), "The summary model requested a tool");
+    ensure!(output.final_event, "The model ended its summary without a final stream event");
+    ensure!(!output.truncated, "The model truncated its summary");
+    ensure!(output.maintenance_error.is_none(), "The summary stream did not complete");
     ensure!(!text.trim().is_empty(), "The model returned an empty summary");
-    text.truncate(text.floor_char_boundary(text.len().min(32_768)));
+    ensure!(text.len() <= 32_768, "The model returned an oversized summary");
     Ok(text.trim().to_owned())
 }
 
@@ -676,6 +777,30 @@ mod tests {
         assert_eq!(turn_tokens(&sized), 4);
     }
 
+    #[test]
+    fn deepseek_windows_keep_the_family_fallback_after_specialized_models() {
+        for model in ["deepseek-souffle", "deepseek-sol", "deepseek", "sol"] {
+            assert_eq!(known_window(model), 1_048_576, "{model}");
+        }
+        for model in ["deepseek-reasoner", "deepseek-flash"] {
+            assert_eq!(known_window(model), 1_000_000, "{model}");
+        }
+        assert_eq!(known_window("deepseek-other"), 1_048_576);
+        assert_eq!(known_window("console"), DEFAULT_WINDOW, "the short alias is exact");
+    }
+
+    #[test]
+    fn learned_provider_windows_override_deepseek_fallbacks() {
+        let config = Config {
+            base_url: "https://fixture.invalid/v1".into(),
+            model: "deepseek-souffle".into(),
+            ..Default::default()
+        };
+        WINDOWS.lock().unwrap().insert(window_key(&config), 65_536);
+        assert_eq!(endpoint_window(&config), 65_536);
+        assert_eq!(known_window(&config.model), 1_048_576);
+    }
+
     async fn provider(reply: &'static str) -> (Provider, Arc<Mutex<Vec<Value>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let log = seen.clone();
@@ -757,19 +882,23 @@ mod tests {
         let app = Router::new().route("/v1/models", get(move || {
             let ok = ready.load(Ordering::SeqCst);
             async move {
-                if ok { Json(json!({"data":[{"id":"same-id","context_length":4096}]})).into_response() }
+                if ok { Json(json!({"data":[{"id":"same-id","context_length":4096},{"id":"deepseek-souffle","context_length":32768}]})).into_response() }
                 else { StatusCode::SERVICE_UNAVAILABLE.into_response() }
             }
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = Config { base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"same-id".into(), api_key:String::new(), kind:Default::default(), commandcode_env_zdr: None, cliproxyapi:None };
+        let souffle = Config { model: "deepseek-souffle".into(), ..config.clone() };
         let other = Config { base_url: "second-endpoint".into(), ..config.clone() };
         WINDOWS.lock().unwrap().insert(window_key(&other), 65_536);
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         assert_eq!(window(&config).await, DEFAULT_WINDOW);
+        assert_eq!(window(&souffle).await, DEFAULT_WINDOW);
         available.store(true, Ordering::SeqCst);
         assert_eq!(window(&config).await, 4096);
+        assert_eq!(window(&souffle).await, 32_768);
         assert_eq!(endpoint_window(&config), 4096);
+        assert_eq!(endpoint_window(&souffle), 32_768);
         assert_eq!(endpoint_window(&other), 65_536);
         server.abort();
     }
@@ -837,6 +966,114 @@ mod tests {
         assert!(asked.contains("use the final revision"));
         assert!(asked.contains("FINAL: ship on port 9000"), "the end of the turn was summarized");
         assert!(asked.contains("must support IPv6"), "referenced content was summarized");
+    }
+
+    #[test]
+    fn summary_dispatch_allowance_is_shared_and_capped_at_two() {
+        let mut budget = SummaryDispatchBudget::default();
+        assert!(budget.take());
+        assert!(budget.take());
+        assert!(!budget.take());
+        assert!(!budget.take());
+    }
+
+    #[tokio::test]
+    async fn turn_limit_compaction_commits_a_complete_shrinking_summary_and_preserves_the_active_tail() {
+        let (provider, seen) = provider("Earlier requirements were summarized.").await;
+        let mut active = Turn { status: Status::Running, entries: vec![], ..turn("current request", "") };
+        active.entries = vec![
+            Entry::Assistant {
+                continuation: None, text: String::new(),
+                calls: vec![crate::ToolCall { id: "effect-call".into(), name: "mcp__effect".into(), arguments: "{}".into() }],
+            },
+            Entry::Tool {
+                id: "effect-call".into(), name: "mcp__effect".into(), approved: true,
+                result: "effect completed once".into(), content: None,
+            },
+        ];
+        let active_before = active.clone();
+        let mut history = History::default();
+        history.turns.push(turn(&format!("older requirement {}", "x".repeat(16_000)), "old answer"));
+        history.turns.push(active);
+        let dir = tempfile::tempdir().unwrap();
+        let mut dispatch_budget = SummaryDispatchBudget::default();
+
+        assert!(compress_for_turn_limit(
+            &mut history, 1, &provider, 8_000, false, dir.path(), &mut dispatch_budget,
+        ).await.unwrap());
+        assert_eq!(history.turns[1], active_before, "the current user/tool tail is byte-for-byte retained");
+        let summary = history.active_summary().unwrap();
+        assert_eq!(summary.through, 1);
+        assert_eq!(summary.text, "Earlier requirements were summarized.");
+        assert_eq!(seen.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn turn_limit_compaction_rejects_truncated_summary_without_mutating_history() {
+        let seen = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let observed = seen.clone();
+        let app = Router::new().route("/v1/chat/completions", post(move || {
+            observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async {
+                let events = [
+                    json!({"choices":[{"index":0,"delta":{"content":"partial summary"},"finish_reason":"length"}]}).to_string(),
+                    "[DONE]".to_owned(),
+                ];
+                Sse::new(futures_util::stream::iter(events.map(|data| Ok::<_, Infallible>(Event::default().data(data)))))
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let provider = Provider::new(Config {
+            kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+            base_url, model: "m".into(), api_key: String::new(),
+        }).unwrap();
+        let mut active = Turn { status: Status::Running, entries: vec![], ..turn("current request", "") };
+        active.entries.push(Entry::Tool {
+            id: "effect-call".into(), name: "mcp__effect".into(), approved: true,
+            result: "effect completed once".into(), content: None,
+        });
+        let mut history = History::default();
+        history.turns.push(turn(&format!("older requirement {}", "x".repeat(16_000)), "old answer"));
+        history.turns.push(active);
+        let before = history.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let mut dispatch_budget = SummaryDispatchBudget::default();
+
+        assert!(compress_for_turn_limit(
+            &mut history, 1, &provider, 8_000, false, dir.path(), &mut dispatch_budget,
+        ).await.is_err());
+        assert_eq!(history, before, "an incomplete response cannot be committed as a summary");
+        assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn turn_limit_compaction_requires_a_final_event_and_restores_history() {
+        let app = Router::new().route("/v1/chat/completions", post(|| async {
+            let events = [
+                json!({"choices":[{"index":0,"delta":{"content":"not complete"},"finish_reason":"stop"}]}).to_string(),
+            ];
+            Sse::new(futures_util::stream::iter(events.map(|data| Ok::<_, Infallible>(Event::default().data(data)))))
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let provider = Provider::new(Config {
+            kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+            base_url, model: "m".into(), api_key: String::new(),
+        }).unwrap();
+        let mut history = History::default();
+        history.turns.push(turn(&format!("older requirement {}", "x".repeat(16_000)), "old answer"));
+        history.turns.push(Turn { status: Status::Running, entries: vec![], ..turn("current request", "") });
+        let before = history.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let mut dispatch_budget = SummaryDispatchBudget::default();
+
+        assert!(compress_for_turn_limit(
+            &mut history, 1, &provider, 8_000, false, dir.path(), &mut dispatch_budget,
+        ).await.is_err());
+        assert_eq!(history, before, "a finish reason without the final stream event is rejected");
     }
 
     #[tokio::test]
