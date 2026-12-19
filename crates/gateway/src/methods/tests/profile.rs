@@ -291,11 +291,11 @@ async fn profiles_configure_applies_sections_and_gates_writes() {
     assert!(described["skills"].as_array().unwrap().iter().all(|skill| skill["enabled"] == true));
     let enabled: Vec<_> = described["toolsets"].as_array().unwrap().iter()
         .filter(|toolset| toolset["enabled"] == true).map(|toolset| toolset["name"].as_str().unwrap()).collect();
-    assert_eq!(enabled, ["file", "terminal"]);
+    assert_eq!(enabled, ["file", "web", "terminal"]);
     assert_eq!(fs::read_to_string(home.join("SOUL.md")).unwrap(), "Be terse.");
 
     // Sections are independent: an unknown toolset fails its section, not the save.
-    let partial = call("profiles.configure", json!({"name":"work","soul":"Be short.","enabled_toolsets":["web"],
+    let partial = call("profiles.configure", json!({"name":"work","soul":"Be short.","enabled_toolsets":["not_a_toolset"],
         "enabled_mcp_servers":["no_such_server"],"description":"hi","ui_meta":{"a":1}})).await.unwrap();
     assert_eq!(partial, json!({"ok":false,"applied":{"ui_meta":false,"soul":true,"description":false,"toolsets":false,"mcp_servers":false}}));
     assert_eq!(call("profiles.describe", json!({"name":"work"})).await.unwrap()["soul"], "Be short.");
@@ -775,8 +775,8 @@ async fn tools_show_lists_registered_tools_with_their_settings_state() {
     let local = peer(true);
     let call = async |method: &str, params: Value| shared.dispatch(method, &params, &local).await;
     let shown = call("tools.show", json!({})).await.unwrap();
-    assert_eq!(shown["total"], 14);
-    for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment", "patch"] {
+    assert_eq!(shown["total"], 16);
+    for advertised in ["terminal", "process_manage", "memory", "delegate_task", "read_channel_attachment", "patch", "web_search", "web_extract"] {
         assert!(shown["sections"].as_array().unwrap().iter()
             .flat_map(|s| s["tools"].as_array().into_iter().flatten())
             .any(|t| t["name"] == advertised), "{advertised} missing from tools.show listing");
@@ -843,10 +843,10 @@ async fn tools_configure_persists_toolset_changes_tools_show_reflects() {
     assert_eq!(one["sections"][0]["tools"][0]["enabled"], true);
 
     // Unknown names, bad actions, and empty targets are rejected unchanged.
-    assert!(call("tools.configure", json!({"action":"disable","names":["web"]})).await.is_err());
+    assert!(call("tools.configure", json!({"action":"disable","names":["not_a_toolset"]})).await.is_err());
     assert!(call("tools.configure", json!({"action":"toggle","names":["file"]})).await.is_err());
     assert!(call("tools.configure", json!({"action":"disable","names":[]})).await.is_err());
-    assert!(call("tools.configure", json!({"action":"disable","names":["terminal","web"]})).await.is_err());
+    assert!(call("tools.configure", json!({"action":"disable","names":["terminal","not_a_toolset"]})).await.is_err());
     let listed = call("tools.list", json!({})).await.unwrap();
     let terminal = listed["toolsets"].as_array().unwrap().iter().find(|ts| ts["name"] == "terminal").unwrap();
     assert_eq!(terminal["enabled"], true);
