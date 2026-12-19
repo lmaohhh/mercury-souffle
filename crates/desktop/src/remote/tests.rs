@@ -1462,3 +1462,47 @@ async fn prepared_snapshots_keep_authority_and_drop_wire_history() {
     assert!(matches!(prepare_snapshot(json!({"native_history":false,"messages":[]})).await,
         Update::Snapshot { history: Err(_), .. }));
 }
+
+#[tokio::test]
+async fn a_method_specific_deadline_reaches_the_exact_gateway_request() {
+    use axum::{
+        Json, Router,
+        extract::{WebSocketUpgrade, ws::Message as WsMessage},
+        routing::{get, post},
+    };
+
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let router = Router::new()
+        .route("/api/auth/ws-ticket", post(|| async { Json(json!({"ticket":"fixture"})) }))
+        .route("/api/ws", get(move |ws: WebSocketUpgrade| {
+            let seen_tx = seen_tx.clone();
+            async move {
+                ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                        let request: Value = serde_json::from_str(&text).unwrap();
+                        let _ = seen_tx.send(request);
+                    }
+                })
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let root = tempfile::tempdir().unwrap();
+    let connection = Connection::new(root.path().to_owned(), Route::Remote {
+        profile: None, origin: base, stock_base: None, token: "synthetic-token".into(),
+        binding: "synthetic-binding".into(), tls_ca: None, tls_pin: None,
+    }, Config::default());
+
+    let error = tokio::time::timeout(Duration::from_secs(2), connection.request_with_timeout(
+        "session.compress", json!({"session_id":"synthetic-session"}), Duration::from_millis(100),
+    )).await.expect("the custom deadline should settle the RPC").unwrap_err();
+    assert!(error.contains("did not respond in time"), "{error}");
+    let request = tokio::time::timeout(Duration::from_secs(1), seen_rx.recv()).await.unwrap().unwrap();
+    assert_eq!(request["method"], "session.compress");
+    assert_eq!(request["params"], json!({"session_id":"synthetic-session"}));
+    assert_eq!(mercury_gateway::client::DEFAULT_REQUEST_TIMEOUT, Duration::from_secs(120));
+
+    connection.close();
+    server.abort();
+}
