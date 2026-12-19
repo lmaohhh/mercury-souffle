@@ -500,6 +500,9 @@ struct SearchArgs {
     pattern: String,
     #[serde(default = "content_target")]
     target: String,
+    // Older pinned conversation snapshots omitted this field; retain their
+    // workspace-root behavior while new tool schemas require it explicitly.
+    #[serde(default = "dot")]
     path: String,
     file_glob: Option<String>,
     #[serde(default = "fifty")]

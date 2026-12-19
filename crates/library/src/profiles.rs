@@ -52,10 +52,20 @@ const LIVE_DATABASE_FILES: [&str; 5] = [
     "mercury.db.setup",
 ];
 
+fn has_relative_components(member: &Path, expected: &[&str]) -> bool {
+    let mut components = member.components();
+    expected.iter().all(|expected| {
+        components.next().is_some_and(|component| {
+            matches!(component, std::path::Component::Normal(actual)
+                if actual.to_string_lossy().eq_ignore_ascii_case(expected))
+        })
+    }) && components.next().is_none()
+}
+
 fn is_private_exa_archive_member(member: &Path) -> bool {
     member.file_name().is_some_and(|name| name.to_string_lossy().eq_ignore_ascii_case("exa_keys.json"))
-        || [Path::new("providers/exa-pool.json"), Path::new("providers/.exa-pool.lock")]
-            .iter().any(|reserved| member.to_string_lossy().eq_ignore_ascii_case(&reserved.to_string_lossy()))
+        || has_relative_components(member, &["providers", "exa-pool.json"])
+        || has_relative_components(member, &["providers", ".exa-pool.lock"])
 }
 
 fn private_exa_archive_members(profile: &Path) -> Result<Vec<PathBuf>> {

@@ -18,6 +18,7 @@ const MAX_URLS: usize = 10;
 const MAX_RESPONSE_BYTES: usize = 8_388_608;
 const POOL_FILE: &str = "exa-pool.json";
 const LOCK_FILE: &str = ".exa-pool.lock";
+const PROFILE_SCOPE_PREFIX: &str = "mercury-exa-profile-v1:";
 const SEARCH_URL: &str = "https://api.exa.ai/search";
 const CONTENTS_URL: &str = "https://api.exa.ai/contents";
 
@@ -100,6 +101,31 @@ impl ExaStore {
         Ok(Self { directory: root.join("providers"), profile_root: root })
     }
 
+    fn profile_scope(&self) -> Result<String> {
+        let identity = crate::profile_home::identity(&self.profile_root)
+            .map_err(|_| anyhow!("The Exa profile identity is unavailable"))?;
+        if let Some(identity) = identity {
+            return Ok(identity);
+        }
+        ensure!(
+            !crate::profile_home::is_named_home(&self.profile_root),
+            "The Exa profile identity is unavailable"
+        );
+        #[cfg(test)]
+        if self.profile_root.join(".sealed-in-tests").exists() {
+            return Ok(format!("test:{}", self.profile_root.to_string_lossy()));
+        }
+        let default_root = crate::history::Store::application_dir()
+            .map_err(|_| anyhow!("The Exa profile identity is unavailable"))?
+            .canonicalize()
+            .map_err(|_| anyhow!("The Exa profile identity is unavailable"))?;
+        ensure!(
+            self.profile_root == default_root,
+            "The Exa profile identity is unavailable"
+        );
+        Ok("default".to_owned())
+    }
+
     fn ensure_directory(&self) -> Result<()> {
         fs::create_dir_all(&self.directory).context("Could not open the profile's Exa credential store")?;
         let metadata = fs::symlink_metadata(&self.directory).context("Could not inspect the profile's Exa credential store")?;
@@ -158,10 +184,13 @@ impl ExaStore {
     }
 
     fn unsealed_keys(&self, document: &PoolDocument) -> Result<Vec<String>> {
+        let expected_prefix = format!("{PROFILE_SCOPE_PREFIX}{}\0", self.profile_scope()?);
         document.keys.iter().map(|value| {
-            let key = crate::secret::unseal(value).map_err(|_| anyhow!("The saved Exa credentials are unavailable"))?;
-            ensure!(valid_key(&key), "The saved Exa credentials are invalid");
-            Ok(key)
+            let sealed = crate::secret::unseal(value).map_err(|_| anyhow!("The saved Exa credentials are unavailable"))?;
+            let key = sealed.strip_prefix(&expected_prefix)
+                .ok_or_else(|| anyhow!("The saved Exa credentials are unavailable"))?;
+            ensure!(valid_key(key), "The saved Exa credentials are invalid");
+            Ok(key.to_owned())
         }).collect()
     }
 
@@ -182,15 +211,26 @@ impl ExaStore {
     }
 
     fn replace(&self, keys: &[String]) -> Result<()> {
+        self.replace_with_crypto(keys, crate::secret::seal, crate::secret::unseal)
+    }
+
+    fn replace_with_crypto(
+        &self,
+        keys: &[String],
+        seal: impl Fn(&Path, &str) -> Result<String>,
+        unseal: impl Fn(&str) -> Result<String>,
+    ) -> Result<()> {
         ensure!(keys.len() <= MAX_KEYS && keys.iter().all(|key| valid_key(key)), "The Exa key pool is invalid");
         let _lock = self.lock()?;
+        let scope_prefix = format!("{PROFILE_SCOPE_PREFIX}{}\0", self.profile_scope()?);
         let sealed = keys.iter().map(|key| {
-            let value = crate::secret::seal(&self.profile_root, key)
+            let scoped = format!("{scope_prefix}{key}");
+            let value = seal(&self.profile_root, &scoped)
                 .map_err(|_| anyhow!("The system credential store could not seal Exa credentials"))?;
             ensure!(crate::secret::is_sealed(&value), "The system credential store is unavailable; no Exa keys were saved");
-            let restored = crate::secret::unseal(&value)
+            let restored = unseal(&value)
                 .map_err(|_| anyhow!("The system credential store could not verify sealed Exa credentials"))?;
-            ensure!(restored == *key, "The system credential store could not verify sealed Exa credentials");
+            ensure!(restored == scoped, "The system credential store could not verify sealed Exa credentials");
             Ok(value)
         }).collect::<Result<Vec<_>>>()?;
         self.write(&PoolDocument { version: 1, next: 0, keys: sealed })
@@ -351,6 +391,7 @@ impl<T: Transport> ExaProvider<T> {
             let response = self.transport.post(endpoint, key, payload)
                 .map_err(|_| anyhow!("Exa request could not be completed"))?;
             if (200..300).contains(&response.status) {
+                ensure!(response.body.is_object(), "Exa returned an invalid response");
                 let mut body = response.body;
                 redact_json(&mut body, &keys);
                 return Ok(body);
@@ -423,6 +464,10 @@ mod tests {
                 keys: Mutex::new(Vec::new()),
             }
         }
+
+        fn with_results(replies: impl IntoIterator<Item = std::result::Result<HttpReply, TransportFailure>>) -> Self {
+            Self { replies: Mutex::new(replies.into_iter().collect()), keys: Mutex::new(Vec::new()) }
+        }
     }
 
     impl Transport for FakeTransport {
@@ -443,6 +488,14 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         std::fs::write(profile.path().join(".sealed-in-tests"), []).unwrap();
         profile
+    }
+
+    fn named_profile(registry: &Path, name: &str) -> PathBuf {
+        let home = registry.join("profiles").join(name);
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(home.join(".sealed-in-tests"), []).unwrap();
+        crate::profile_home::write_identity(&home).unwrap();
+        home
     }
 
     fn search_args() -> SearchArgs {
@@ -475,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn importing_requires_sealing_and_profile_pools_are_isolated() {
+    fn unsupported_profile_storage_is_refused_and_profile_pools_are_isolated() {
         let unsealed_profile = tempfile::tempdir().unwrap();
         assert!(import_keys(unsealed_profile.path(), FIRST).is_err());
         assert!(!unsealed_profile.path().join("providers/exa-pool.json").exists());
@@ -498,6 +551,40 @@ mod tests {
     }
 
     #[test]
+    fn plaintext_from_an_unavailable_credential_store_never_replaces_the_pool() {
+        let profile = profile();
+        let store = ExaStore::open(profile.path()).unwrap();
+        store.ensure_directory().unwrap();
+        let existing = r#"{"version":1,"next":0,"keys":[]}"#;
+        let pool_path = profile.path().join("providers/exa-pool.json");
+        std::fs::write(&pool_path, existing).unwrap();
+        let error = store.replace_with_crypto(
+            &[FIRST.to_owned()],
+            |_, text| Ok(text.to_owned()),
+            |text| Ok(text.to_owned()),
+        ).unwrap_err().to_string();
+        assert!(error.contains("no Exa keys were saved"));
+        assert_eq!(std::fs::read_to_string(&pool_path).unwrap(), existing);
+        assert!(!std::fs::read_to_string(&pool_path).unwrap().contains(FIRST));
+    }
+
+    #[test]
+    fn sealed_keys_cannot_be_moved_between_named_profiles() {
+        let registry = tempfile::tempdir().unwrap();
+        let first = named_profile(registry.path(), "first");
+        let second = named_profile(registry.path(), "second");
+        import_keys(&first, FIRST).unwrap();
+        std::fs::create_dir_all(second.join("providers")).unwrap();
+        std::fs::copy(first.join("providers/exa-pool.json"), second.join("providers/exa-pool.json")).unwrap();
+
+        let fake = FakeTransport::new([200]);
+        let error = ExaProvider::new(&second, &fake).unwrap().search(&search_args()).unwrap_err().to_string();
+        assert!(error.contains("credentials are unavailable"));
+        assert!(fake.keys.lock().unwrap().is_empty(), "a copied ciphertext must be rejected before any request");
+        assert!(!error.contains(FIRST));
+    }
+
+    #[test]
     fn each_request_starts_at_the_next_round_robin_key() {
         let profile = profile();
         import_keys(profile.path(), &format!("{FIRST},{SECOND}")).unwrap();
@@ -517,6 +604,51 @@ mod tests {
         let error = provider.search(&search_args()).unwrap_err().to_string();
         assert_eq!(*fake.keys.lock().unwrap(), vec![FIRST.to_owned(), SECOND.to_owned(), THIRD.to_owned()]);
         assert!(![FIRST, SECOND, THIRD].iter().any(|key| error.contains(*key)));
+    }
+
+    #[test]
+    fn every_documented_key_failure_rotates_once_and_client_errors_veto_rotation() {
+        for status in [401, 402, 403, 408, 409, 425, 429, 500, 599] {
+            let profile = profile();
+            import_keys(profile.path(), &format!("{FIRST},{SECOND}")).unwrap();
+            let fake = FakeTransport::new([status, 200]);
+            let provider = ExaProvider::new(profile.path(), &fake).unwrap();
+            assert!(provider.search(&search_args()).is_ok(), "HTTP {status}");
+            assert_eq!(*fake.keys.lock().unwrap(), vec![FIRST.to_owned(), SECOND.to_owned()], "HTTP {status}");
+        }
+        for status in [400, 404, 422] {
+            let profile = profile();
+            import_keys(profile.path(), &format!("{FIRST},{SECOND}")).unwrap();
+            let fake = FakeTransport::new([status, 200]);
+            let provider = ExaProvider::new(profile.path(), &fake).unwrap();
+            assert!(provider.search(&search_args()).is_err(), "HTTP {status}");
+            assert_eq!(*fake.keys.lock().unwrap(), vec![FIRST.to_owned()], "HTTP {status}");
+        }
+    }
+
+    #[test]
+    fn transport_failure_does_not_rotate_to_another_key() {
+        let profile = profile();
+        import_keys(profile.path(), &format!("{FIRST},{SECOND}")).unwrap();
+        let fake = FakeTransport::with_results([
+            Err(TransportFailure),
+            Ok(HttpReply { status: 200, body: json!({"results": []}) }),
+        ]);
+        let provider = ExaProvider::new(profile.path(), &fake).unwrap();
+        assert!(provider.search(&search_args()).is_err());
+        assert_eq!(*fake.keys.lock().unwrap(), vec![FIRST.to_owned()]);
+    }
+
+    #[test]
+    fn a_malformed_success_body_is_not_returned_as_a_result() {
+        let profile = profile();
+        import_keys(profile.path(), FIRST).unwrap();
+        let fake = FakeTransport::with_replies([HttpReply { status: 200, body: Value::Null }]);
+        let provider = ExaProvider::new(profile.path(), &fake).unwrap();
+        let error = provider.search(&search_args()).unwrap_err().to_string();
+        assert!(error.contains("invalid response"));
+        assert_eq!(*fake.keys.lock().unwrap(), vec![FIRST.to_owned()]);
+        assert!(!error.contains(FIRST));
     }
 
     #[test]

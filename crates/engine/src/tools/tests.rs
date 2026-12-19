@@ -161,7 +161,6 @@ fn search_requires_an_explicit_root_and_reports_the_selected_scope() {
     std::fs::create_dir(directory.path().join("src")).unwrap();
     std::fs::write(directory.path().join("src/a.rs"), "needle\n").unwrap();
     for args in [
-        json!({"pattern":"needle"}),
         json!({"pattern":"needle","path":null}),
         json!({"pattern":"needle","path":""}),
         json!({"pattern":"needle","path":7}),
@@ -169,6 +168,9 @@ fn search_requires_an_explicit_root_and_reports_the_selected_scope() {
         assert!(validate("search_files", &args, &context).is_err());
         assert!(invoke("search_files", &args, &context).is_err());
     }
+    let legacy = invoke("search_files", &json!({"pattern":"needle"}), &context).unwrap();
+    assert_eq!(legacy["search_root"], ".", "old pinned prompts omitted path and historically searched the workspace root");
+    assert_eq!(legacy["matches"].as_array().unwrap().len(), 1);
     let result = invoke("search_files", &json!({"pattern":"needle","path":"src"}), &context).unwrap();
     assert_eq!(result["search_root"], "src");
     assert_eq!(result["matches"].as_array().unwrap().len(), 1);
