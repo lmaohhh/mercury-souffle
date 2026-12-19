@@ -1237,6 +1237,41 @@ mod tests {
         drop(dropped);
         assert!(lock(&client.inner.pending).is_empty());
     }
+
+    #[tokio::test]
+    async fn explicit_request_deadlines_do_not_change_the_ordinary_client_timeout() {
+        let (client, mut outgoing) = synthetic_connection();
+        assert_eq!(DEFAULT_REQUEST_TIMEOUT, Duration::from_secs(120));
+        assert_eq!(client.inner.options.request_timeout, DEFAULT_REQUEST_TIMEOUT);
+        let client = Arc::new(client);
+        let compression_client = client.clone();
+        let compression = tokio::spawn(async move {
+            compression_client.request_with_cancel(
+                "session.compress",
+                json!({"session_id":"synthetic-session"}),
+                Duration::from_millis(100),
+                None,
+            ).await
+        });
+        let ordinary_client = client.clone();
+        let ordinary = tokio::spawn(async move {
+            ordinary_client.request("runtime.describe", json!({})).await
+        });
+        let mut sent = Vec::new();
+        for _ in 0..2 {
+            sent.push(tokio::time::timeout(Duration::from_secs(1), outgoing.recv()).await.unwrap().unwrap());
+        }
+        assert!(sent.iter().any(|frame| frame["method"] == "session.compress"
+            && frame["params"] == json!({"session_id":"synthetic-session"})));
+        assert!(sent.iter().any(|frame| frame["method"] == "runtime.describe"));
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(matches!(compression.await.unwrap(), Err(ClientError::Timeout)));
+        assert!(!ordinary.is_finished(), "the explicit deadline must not shorten ordinary RPCs");
+        client.close();
+        assert!(matches!(ordinary.await.unwrap(), Err(ClientError::NotConnected)));
+        assert!(lock(&client.inner.pending).is_empty());
+    }
+
     #[tokio::test]
     async fn invalid_connection_errors_do_not_echo_credential_urls() {
         let client = GatewayClient::default();

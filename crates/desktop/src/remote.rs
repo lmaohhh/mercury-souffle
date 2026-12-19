@@ -464,7 +464,19 @@ impl Connection {
         };
         self.client.request_with_cancel(method, params, Duration::from_secs(10), Some(cancel)).await.ok()
     }
-    pub async fn request(&self, method: &str, mut params: Value) -> Result<Value, String> {
+    pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
+        self.request_with_deadline(method, params, None).await
+    }
+    /// Execute one RPC with an explicit per-call deadline without changing this connection's
+    /// ordinary timeout. In particular, callers can give manual compression room to finish.
+    pub async fn request_with_timeout(
+        &self, method: &str, params: Value, deadline: Duration,
+    ) -> Result<Value, String> {
+        self.request_with_deadline(method, params, Some(deadline)).await
+    }
+    async fn request_with_deadline(
+        &self, method: &str, mut params: Value, deadline: Option<Duration>,
+    ) -> Result<Value, String> {
         self.connect().await?;
         let stock = self.is_stock();
         let polling = self.legacy.load(Ordering::SeqCst);
@@ -475,9 +487,9 @@ impl Connection {
         if stock {
             self.prepare_stock_request_for(method, &mut params, polling).await?;
         }
-        let result = match self.send_shape(method, params.clone(), stock).await {
+        let result = match self.send_shape(method, params.clone(), stock, deadline).await {
             Err(error) if stock_refusal(&error) =>
-                self.replay_stock_shape(method, &params, polling, asked_limit).await.unwrap_or(Err(error)),
+                self.replay_stock_shape(method, &params, polling, asked_limit, deadline).await.unwrap_or(Err(error)),
             reply => reply,
         }.map_err(|e| describe_error(method, &e))?;
         let result = match (listing, asked_limit) {
@@ -554,10 +566,19 @@ impl Connection {
         listing["next_cursor"] = if cursor.is_string() { cursor } else { Value::Null };
         Ok(listing)
     }
+    /// Send through the ordinary gateway default unless the caller explicitly supplied a deadline.
+    async fn send_rpc(&self, method: &str, params: Value, deadline: Option<Duration>) -> Result<Value, ClientError> {
+        match deadline {
+            Some(deadline) => self.client.request_with_cancel(method, params, deadline, None).await,
+            None => self.client.request(method, params).await,
+        }
+    }
     /// Older stock gateways can create a chat without a key after explicitly rejecting the field.
-    async fn send_shape(&self, method: &str, mut params: Value, stock: bool) -> Result<Value, ClientError> {
+    async fn send_shape(
+        &self, method: &str, mut params: Value, stock: bool, deadline: Option<Duration>,
+    ) -> Result<Value, ClientError> {
         if stock && method == "session.create" && params.get("idempotency_key").is_some() {
-            match self.client.request(method, params.clone()).await {
+            match self.send_rpc(method, params.clone(), deadline).await {
                 Err(error @ ClientError::Rpc { code: Some(-32602), .. })
                     if error.to_string().contains("idempotency_key") =>
                 {
@@ -566,7 +587,7 @@ impl Connection {
                 reply => return reply,
             }
         }
-        self.client.request(method, params).await
+        self.send_rpc(method, params, deadline).await
     }
 
     /// A remote gateway that refuses a parameter contract is speaking the other stock dialect:
@@ -574,7 +595,7 @@ impl Connection {
     /// older polling one. Rebuild the payload for that dialect, replay the call once, and keep the
     /// winner for the rest of the connection. `None` when there is no other shape to try.
     async fn replay_stock_shape(
-        &self, method: &str, sent: &Value, polling: bool, asked_limit: Option<i64>,
+        &self, method: &str, sent: &Value, polling: bool, asked_limit: Option<i64>, deadline: Option<Duration>,
     ) -> Option<Result<Value, ClientError>> {
         if !can_replay(matches!(&self.route, Route::Remote { .. }), polling) { return None; }
         // Build the other dialect's payload without touching the connection: a probe that is not
@@ -590,7 +611,7 @@ impl Connection {
             input.insert("limit".into(), json!(limit.clamp(1, 1_000)));
         }
         if replay == *sent { return None; }
-        let reply = self.send_shape(method, replay, target_polling).await;
+        let reply = self.send_shape(method, replay, target_polling, deadline).await;
         if reply.is_ok() {
             self.stock.store(true, Ordering::SeqCst);
             if target_polling { self.legacy.store(true, Ordering::SeqCst); }

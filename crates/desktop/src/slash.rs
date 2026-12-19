@@ -82,6 +82,9 @@ const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/yolo", &[], "Toggle YOLO — auto-approve dangerous commands", false),
     ("/model", &[], "Switch the model for this session", false),
 ];
+/// The manual compressor's engine budget is 2,270 seconds; keep 30 seconds for the RPC envelope.
+const MANUAL_COMPRESSION_RPC_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2_300_000);
+
 /// Registry entries marked "terminal": they belong to the upstream CLI.
 const TERMINAL_ONLY: &[&str] = &["/busy", "/clear", "/copy", "/cron", "/exit", "/footer", "/gateway", "/image", "/indicator", "/paste", "/platforms", "/plugins", "/quit", "/redraw", "/reload", "/restart", "/rewind", "/sb", "/set-home", "/sethome", "/snap", "/snapshot", "/statusbar", "/toolsets", "/update", "/verbose", "/worktree"];
 
@@ -234,7 +237,7 @@ fn reference_items(app: &Mercury, line: &str) -> Option<Vec<Item>> {
 
 /// Keys the composer hands to the popup while it is open.
 #[derive(Clone)]
-pub(super) enum Action { Up, Down, Pick(usize), Accept, Dismiss, CatalogLoaded(String,Result<serde_json::Value,String>), PluginFinished(std::sync::Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), SkillFinished(Arc<super::remote::Connection>,String,u64,String,Result<serde_json::Value,String>) }
+pub(super) enum Action { Up, Down, Pick(usize), Accept, Dismiss, CatalogLoaded(String,Result<serde_json::Value,String>), PluginFinished(std::sync::Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), CompressionFinished(Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), SkillFinished(Arc<super::remote::Connection>,String,u64,String,Result<serde_json::Value,String>) }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let action = match action {
@@ -256,6 +259,15 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     },
     Action::PluginFinished(connection,session_id,epoch,result) => {
         if app.plugin_target_is_current(&connection,&session_id,epoch) {match result { Ok(value) => app.note(value["output"].as_str().unwrap_or_default().to_owned()), Err(error) => app.error(error) }}
+        return Task::none();
+    },
+    Action::CompressionFinished(connection,session_id,epoch,result) => {
+        if app.plugin_target_is_current(&connection,&session_id,epoch) {
+            match result {
+                Ok(value) => app.note(compression_result_text(&value)),
+                Err(error) => app.error(error),
+            }
+        }
         return Task::none();
     },
     Action::SkillFinished(connection,session_id,epoch,request_id,result) => {
@@ -327,9 +339,16 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             app.slash.index = 0;
             return iced::widget::operation::focus(super::COMPOSER_ID);
         }
-        Action::CatalogLoaded(..) | Action::PluginFinished(..) | Action::SkillFinished(..) => unreachable!(),
+        Action::CatalogLoaded(..) | Action::PluginFinished(..) | Action::CompressionFinished(..) | Action::SkillFinished(..) => unreachable!(),
     }
     Task::none()
+}
+
+fn compression_result_text(value: &serde_json::Value) -> String {
+    value["summary"]["headline"].as_str()
+        .or_else(|| value["status"].as_str())
+        .unwrap_or(tr("Compression finished"))
+        .to_owned()
 }
 
 fn skill_result_text(value: &serde_json::Value) -> String {
@@ -383,6 +402,94 @@ fn native_commands_show_the_installed_version_and_save_a_mercury_transcript() {
     assert!(!owner_goal_command("/plan") && !owner_goal_command("/btw"));
 }
 
+#[test]
+fn manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline() {
+    super::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+            use iced::futures::StreamExt;
+
+            let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+            let router = Router::new()
+                .route("/api/auth/ws-ticket", post(|| async {
+                    Json(serde_json::json!({"ticket":"fixture"}))
+                }))
+                .route("/api/ws", get(move |ws: WebSocketUpgrade| {
+                    let seen_tx = seen_tx.clone();
+                    async move {
+                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+                            while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                                let _ = seen_tx.send(request.clone());
+                                let reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],
+                                    "result":{"status":"noop","summary":{"headline":"Nothing to summarize"}}});
+                                if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                            }
+                        })
+                    }
+                }));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let base = format!("http://{}", listener.local_addr().unwrap());
+            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+            let (mut app, _boot) = Mercury::new();
+            app.current = None;
+            app.chat.sid = None;
+            app.chat.ready = false;
+            app.composer = text_editor::Content::with_text("/compress");
+            let task = run_with_origin(&mut app, "/compress", true).unwrap();
+            assert!(iced_runtime::task::into_stream(task).is_none());
+            let notice = app.banner.take().expect("the unavailable command needs a user-facing notice");
+            assert!(!notice.error && notice.text.starts_with("Open a conversation"), "{}", notice.text);
+
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            super::connections::save_test_token(&root, &base, "synthetic-token").unwrap();
+            app.connections.config.mode = super::connections::Mode::Remote;
+            app.connections.config.url = base.clone();
+            let route = super::remote::Route::selected(&root, &app.connections).unwrap();
+            let connection = super::remote::Connection::new(root, route, app.config.clone());
+            app.chat.connection = Some(connection.clone());
+            app.chat.sid = Some("synthetic-session".into());
+            app.chat.ready = true;
+
+            for command in ["/compress", "/compact"] {
+                let task = run_with_origin(&mut app, command, false).unwrap();
+                let mut stream = iced_runtime::task::into_stream(task).expect("the command dispatches an RPC task");
+                let message = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                    while let Some(action) = stream.next().await {
+                        if let iced_runtime::Action::Output(message) = action { return message; }
+                    }
+                    panic!("the compression request produced no result")
+                }).await.expect("the synthetic gateway did not answer");
+                let Message::Slash(Action::CompressionFinished(reply_connection, session_id, epoch, result)) = message else {
+                    panic!("the compression request returned the wrong Desktop action")
+                };
+                assert!(Arc::ptr_eq(&reply_connection, &connection));
+                assert_eq!(session_id, "synthetic-session");
+                assert_eq!(epoch, app.run_id);
+                let result = result.expect("the gateway compression operation should succeed");
+                assert_eq!(result["status"], "noop");
+                drop(app.update(Message::Slash(Action::CompressionFinished(
+                    reply_connection, session_id, epoch, Ok(result),
+                ))));
+                assert_eq!(app.banner.as_ref().unwrap().text, "Nothing to summarize");
+            }
+            let mut requests = Vec::new();
+            for _ in 0..2 {
+                requests.push(tokio::time::timeout(std::time::Duration::from_secs(1), seen_rx.recv())
+                    .await.unwrap().unwrap());
+            }
+            assert!(requests.iter().all(|request| request["method"] == "session.compress"
+                && request["params"] == serde_json::json!({"session_id":"synthetic-session"})));
+            assert_eq!(MANUAL_COMPRESSION_RPC_TIMEOUT, std::time::Duration::from_millis(2_300_000));
+            assert_eq!(mercury_gateway::client::DEFAULT_REQUEST_TIMEOUT, std::time::Duration::from_secs(120));
+
+            connection.close();
+            server.abort();
+        });
+    });
+}
+
 pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool) -> Option<Task<Message>> {
     let line = line.trim();
     if !line.starts_with('/') || line.starts_with("//") { return None; }
@@ -430,6 +537,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
                 move |result| Message::ArchiveResults(scope.clone(), result),
             )
         }
+        Some("/compress") => { clear(app); dispatch_manual_compression(app) }
         Some("/new") => { clear(app); app.update(Message::NewChat) }
         Some("/stop") => { clear(app); app.update(Message::Stop) }
         Some("/retry") => {
@@ -593,6 +701,34 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
         }
     };
     Some(task)
+}
+
+fn dispatch_manual_compression(app: &mut Mercury) -> Task<Message> {
+    let Some(session_id) = app.chat.sid.clone().filter(|_| app.chat.ready) else {
+        app.note(tr("Open a conversation before compressing its context."));
+        return Task::none();
+    };
+    let connection = match app.chat_connection() {
+        Ok(connection) => connection,
+        Err(error) => { app.error(error); return Task::none(); }
+    };
+    if !app.chat.ready || app.chat.sid.as_deref() != Some(session_id.as_str()) {
+        app.note(tr("Wait for the conversation to finish loading before compressing it."));
+        return Task::none();
+    }
+    let epoch = app.run_id;
+    let request_connection = connection.clone();
+    let request_session_id = session_id.clone();
+    Task::perform(
+        async move {
+            request_connection.request_with_timeout(
+                "session.compress",
+                serde_json::json!({"session_id":request_session_id}),
+                MANUAL_COMPRESSION_RPC_TIMEOUT,
+            ).await
+        },
+        move |result| Message::Slash(Action::CompressionFinished(connection, session_id, epoch, result)),
+    )
 }
 
 fn send_command_prompt(app: &mut Mercury, prompt: String, from_composer: bool, queued: bool) -> Task<Message> {
