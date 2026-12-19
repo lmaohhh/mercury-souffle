@@ -1,8 +1,6 @@
-name: Scheduled prerelease
+name: Manual prerelease publisher (opt-in)
 on:
-  schedule:
-    - cron: '15 9,21 * * *'
-      timezone: America/Vancouver
+  workflow_dispatch:
 
 permissions: {}
 concurrency:
