@@ -1,0 +1,32 @@
+name: Zen 4 Windows release artifact
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    name: Windows x64 Zen 4 release
+    runs-on: windows-2025
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install stable Rust target
+        shell: pwsh
+        run: |
+          rustup update stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup target add --toolchain stable x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows x64 release binary with Zen 4 codegen
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
+        shell: bash
+        run: cargo +stable build --locked --release --package mercury-desktop --bin mercury --target x86_64-pc-windows-msvc
+      - name: Upload Windows x64 release binary
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mercury-windows-x86_64-znver4-release
+          path: target/x86_64-pc-windows-msvc/release/mercury.exe
+          if-no-files-found: error

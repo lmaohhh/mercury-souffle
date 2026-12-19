@@ -40,7 +40,11 @@ opt-level = 2
 opt-level = 2
 
 [profile.release]
-strip = true
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "unwind"
 
 # Reliquary without its optional Lore project history, which Mercury does not use and which would
 # bring in a QUIC and telemetry stack.
