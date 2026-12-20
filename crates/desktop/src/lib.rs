@@ -470,9 +470,18 @@ impl Preferences {
         mercury_engine::environment::var_os("MERCURY_BASE_URL").is_some()
             || mercury_engine::environment::var_os("MERCURY_PROVIDER_KIND").is_some()
     }
+    /// An explicit `model.provider: cpa-*` selection is the file-based source of truth. A stale
+    /// desktop preference must not silently replace its endpoint or protocol on the next launch.
+    fn has_file_selected_route(config: &Config) -> bool {
+        config.kind == ProviderKind::CliProxyApi
+            && config.cliproxyapi.as_deref().is_some_and(|settings| {
+                settings.imported.as_ref().is_some_and(|profile| profile.selected.is_some())
+            })
+    }
     fn load() -> Config {
         let mut config = Config::from_env();
         let explicit_endpoint = Self::endpoint_overridden();
+        let file_selected_route = Self::has_file_selected_route(&config);
         let explicit = explicit_endpoint || mercury_engine::environment::var_os("MERCURY_API_KEY").is_some()
             || std::env::var_os("OPENROUTER_API_KEY").is_some()
             || config.cliproxyapi.as_deref().is_some_and(|settings| settings.imported.is_some());
@@ -484,11 +493,13 @@ impl Preferences {
         if let Ok(path) = Self::path()
             && let Ok(bytes) = std::fs::read(path)
             && let Ok(saved) = serde_json::from_slice::<Self>(&bytes) {
-            if !explicit_endpoint {
+            if !explicit_endpoint && !file_selected_route {
                 config.base_url = saved.base_url;
                 config.kind = saved.kind;
             }
-            if mercury_engine::environment::var_os("MERCURY_MODEL").is_none() { config.model = saved.model; }
+            if mercury_engine::environment::var_os("MERCURY_MODEL").is_none() && !file_selected_route {
+                config.model = saved.model;
+            }
             let env = Config::from_env();
             if config.base_url.trim_end_matches('/') != env.base_url.trim_end_matches('/')
                 || config.kind != env.kind
@@ -501,7 +512,7 @@ impl Preferences {
     }
     /// The saved endpoint the last session used, when its URL is still the one being loaded.
     fn endpoint() -> Option<String> {
-        if Self::endpoint_overridden() { return None; }
+        if Self::endpoint_overridden() || Self::has_file_selected_route(&Config::from_env()) { return None; }
         let saved: Self = serde_json::from_slice(&std::fs::read(Self::path().ok()?).ok()?).ok()?;
         saved.endpoint
     }

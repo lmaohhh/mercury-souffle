@@ -469,6 +469,11 @@ impl State {
     }
     pub fn load_options(&mut self, config: &Config) {
         let endpoint = self.option_endpoint(config);
+        let file_group = config.cliproxyapi.as_deref()
+            .and_then(|settings| settings.imported.as_ref())
+            .and_then(|profile| profile.selected.as_ref())
+            .filter(|selected| selected.model.as_deref().is_none_or(|id| id == config.model))
+            .and_then(|selected| selected.group.clone());
         self.options = scope_for(&config.base_url, config.kind)
             .ok()
             .and_then(|wanted| {
@@ -478,14 +483,12 @@ impl State {
                     .find(|entry| entry.scope == wanted && entry.model == config.model && entry.kind == config.kind && entry.endpoint == endpoint)
                     .map(|entry| entry.options.clone())
             })
-            .unwrap_or_else(|| {
-                let provider_group = config.cliproxyapi.as_deref()
-                    .and_then(|settings| settings.imported.as_ref())
-                    .and_then(|profile| profile.selected.as_ref())
-                    .filter(|selected| selected.model.as_deref().is_none_or(|id| id == config.model))
-                    .and_then(|selected| selected.group.clone());
-                GenerationOptions { provider_group, ..Default::default() }
-            });
+            .unwrap_or_default();
+        // An explicit model.provider/group in the file-based CLIProxyAPI profile is the active
+        // preset. A stale per-model UI option must not turn its Responses route back into Chat.
+        if file_group.is_some() {
+            self.options.provider_group = file_group;
+        }
         // The catalog is authoritative for a catalog-routed model's native protocol. Keep a
         // saved protocol when no catalog is loaded yet; clear a stale one once the list is known.
         if config.kind.uses_catalog_route() && !self.catalog.is_empty() {
@@ -1995,6 +1998,45 @@ const FOCUS_TARGETS: [&str; 11] = [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_selected_cliproxyapi_group_overrides_stale_saved_model_option() {
+        use mercury_engine::cliproxyapi::{CliproxyApiOptions, ImportedProfile, ImportedSelection, Wire};
+
+        let mut state = State::default();
+        state.selected_endpoint = Some("cpa-souffle-proxy-responses".into());
+        state.saved.entries.push(OptionEntry {
+            scope: "http://127.0.0.1:18799".into(),
+            model: "deepseek-souffle".into(),
+            kind: ProviderKind::CliProxyApi,
+            options: GenerationOptions {
+                provider_group: Some("default".into()),
+                ..Default::default()
+            },
+            endpoint: Some("cpa-souffle-proxy-responses".into()),
+        });
+        let mut settings = CliproxyApiOptions::default();
+        settings.imported = Some(ImportedProfile {
+            selected: Some(ImportedSelection {
+                model: Some("deepseek-souffle".into()),
+                group: Some("responses".into()),
+                wire: Some(Wire::CodexResponses),
+                base_url: Some("http://127.0.0.1:18799".into()),
+            }),
+            ..Default::default()
+        });
+        let config = Config {
+            base_url: "http://127.0.0.1:18799/v1".into(),
+            model: "deepseek-souffle".into(),
+            kind: ProviderKind::CliProxyApi,
+            cliproxyapi: Some(std::sync::Arc::new(settings)),
+            ..Default::default()
+        };
+
+        state.load_options(&config);
+
+        assert_eq!(state.options.provider_group.as_deref(), Some("responses"));
+    }
 
     #[test]
     fn picker_title_keeps_the_ui_font_when_emphasized() {
