@@ -1850,7 +1850,7 @@ async fn dispatch_code_rpc(
     let Some(spec) = live_specs.iter().find(|spec| spec["function"]["name"] == name) else {
         return unavailable_tool();
     };
-    let call = ToolCall { id: format!("execute-code-{index}-{name}"), name: name.clone(), arguments: args.to_string() };
+    let call = ToolCall { id:format!("execute-code-{index}-{}-{name}",rpc.id), name:name.clone(), arguments:args.to_string() };
     if let Some(message) = plugin_hooks::pre_tool_call(mcp, &call, None).await {
         return json!({"error":message});
     }

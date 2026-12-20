@@ -1,0 +1,98 @@
+name: Code execution focused checks
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/code-execution.yml
+      - crates/engine/src/code_execution.rs
+      - crates/engine/src/lib.rs
+      - crates/engine/src/settings.rs
+      - crates/engine/src/tools.rs
+      - crates/engine/tests/**
+      - crates/engine/Cargo.toml
+      - Cargo.toml
+      - Cargo.lock
+      - scripts/python-runtime.sh
+      - scripts/python-runtime.ps1
+  push:
+    paths:
+      - .github/workflows/code-execution.yml
+      - crates/engine/src/code_execution.rs
+      - crates/engine/src/lib.rs
+      - crates/engine/src/settings.rs
+      - crates/engine/src/tools.rs
+      - crates/engine/tests/**
+      - crates/engine/Cargo.toml
+      - Cargo.toml
+      - Cargo.lock
+      - scripts/python-runtime.sh
+      - scripts/python-runtime.ps1
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: code-execution-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  focused-checks:
+    name: Focused engine checks (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Update stable Rust
+        run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
+      - name: Apply owner-machine Windows target codegen
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-cpu=znver4" >> $env:GITHUB_ENV'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: code-execution-engine
+      - name: Install Linux engine libraries
+        if: runner.os == 'Linux'
+        run: >
+          scripts/ci-apt-install.sh
+          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
+          libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
+      - name: Install pinned CPython on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          python_env="$(scripts/python-runtime.sh)"
+          printf '%s\n' "$python_env" >> "$GITHUB_ENV"
+          python_path="$(printf '%s\n' "$python_env" | sed -n 's/^PYO3_PYTHON=//p')"
+          printf 'MERCURY_CODE_PYTHON=%s\n' "$python_path" >> "$GITHUB_ENV"
+      - name: Install pinned CPython on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $python = ./scripts/python-runtime.ps1
+          "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
+          "MERCURY_CODE_PYTHON=$python" >> $env:GITHUB_ENV
+          Split-Path $python >> $env:GITHUB_PATH
+      - name: Format the engine crate
+        run: cargo fmt -p mercury-engine -- --check
+      - name: Check the engine crate
+        run: cargo check --locked -p mercury-engine
+      - name: Test code-execution kernel and protocol
+        run: 'cargo test --locked -p mercury-engine code_execution::tests:: -- --nocapture'
+      - name: Test prompt-snapshot tool migration
+        run: 'cargo test --locked -p mercury-engine refresh_pinned_code_execution -- --nocapture'
