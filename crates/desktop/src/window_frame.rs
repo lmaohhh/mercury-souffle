@@ -17,13 +17,15 @@ pub(super) const INTEGRATED: bool = cfg!(any(target_os = "linux", target_os = "w
 /// The controls' corner: centred over the portal's developer rail, on the row of the shell's
 /// header, which is lower in the portal than in the classic shell.
 const CONTROLS_RIGHT: f32 = 6.0;
-const PORTAL_TOP: f32 = 18.0;
-const CLASSIC_TOP: f32 = 7.0;
-const CONTROL: f32 = 20.0;
+const PORTAL_TOP: f32 = 16.0;
+const CLASSIC_TOP: f32 = 5.0;
+/// Match the 24px titlebar hit target used by the reference desktop shell.
+const CONTROL: f32 = 24.0;
+const CONTROL_GLYPH: f32 = 14.0;
 /// Between a control and its label below it, so the pointer on the control leaves the label readable.
 const LABEL_GAP: f32 = 16.0;
 /// The room the classic shell's header leaves for the controls after its own.
-pub(super) const CLASSIC_HEADER_END: f32 = if INTEGRATED { 60.0 } else { 0.0 };
+pub(super) const CLASSIC_HEADER_END: f32 = if INTEGRATED { 72.0 } else { 0.0 };
 /// How far a grip reaches in from the window's edge, and along it at a corner.
 const GRIP: f32 = 5.0;
 const CORNER: f32 = 14.0;
@@ -168,7 +170,7 @@ impl Widget<Message, Theme, Renderer> for Fingers<'_> {
 }
 
 fn control<'a>(glyph: char, label: &'a str, message: Message, dark: bool) -> Element<'a, Message> {
-    let glyph = text(glyph.to_string()).font(Font::with_name("codicon")).size(12).color(roles::ink(dark, 0.4));
+    let glyph = text(glyph.to_string()).font(Font::with_name("codicon")).size(CONTROL_GLYPH).color(roles::ink(dark, 0.4));
     let face = button(container(glyph).center_x(Fill).center_y(Fill)).width(CONTROL).height(CONTROL).padding(0).on_press(message).style(quiet_button);
     tooltip(face, text(label).size(11), tooltip::Position::Bottom).gap(LABEL_GAP).into()
 }
@@ -350,13 +352,21 @@ mod tests {
         // From the window's right edge: Close, Maximize, Minimize, then the shell.
         let sent = |from_right, y, portal| press(frame.layer(true, portal), Point::new(WINDOW.width - from_right, y)).0;
         for (y, portal) in [(20.0, true), (36.0, true), (9.0, false), (25.0, false)] {
-            assert!(matches!(sent(16.0, y, portal).as_slice(), [Message::Close]));
-            assert!(matches!(sent(36.0, y, portal).as_slice(), [Message::WindowFrame(Action::ToggleMaximize)]));
-            assert!(matches!(sent(56.0, y, portal).as_slice(), [Message::WindowFrame(Action::Minimize)]));
-            assert!(sent(76.0, y, portal).is_empty(), "the shell under the frame keeps the rest of the window");
+            assert!(matches!(sent(18.0, y, portal).as_slice(), [Message::Close]));
+            assert!(matches!(sent(42.0, y, portal).as_slice(), [Message::WindowFrame(Action::ToggleMaximize)]));
+            assert!(matches!(sent(66.0, y, portal).as_slice(), [Message::WindowFrame(Action::Minimize)]));
+            assert!(sent(86.0, y, portal).is_empty(), "the shell under the frame keeps the rest of the window");
         }
-        assert!(sent(16.0, 9.0, true).is_empty() && sent(16.0, 36.0, false).is_empty(), "each shell has the controls on its own header's row");
+        assert!(sent(18.0, 9.0, true).is_empty() && sent(18.0, 36.0, false).is_empty(), "each shell has the controls on its own header's row");
         assert!(matches!(sent(3.0, 28.0, true).as_slice(), [Message::WindowFrame(Action::Resize(_))]), "the edge beside Close still resizes");
+    }
+
+    #[test]
+    fn controls_match_the_reference_titlebar_target_and_icon_sizes() {
+        assert_eq!(CONTROL, 24.0);
+        assert_eq!(CONTROL_GLYPH, 14.0);
+        assert_eq!(CLASSIC_TOP + CONTROL / 2.0, 17.0);
+        assert_eq!(PORTAL_TOP + CONTROL / 2.0, 28.0);
     }
 
     #[test]
@@ -412,7 +422,7 @@ mod tests {
         assert!(effect(frame.update(Some(main), Action::Maximized(true))).is_none());
         let (sent, shown) = press(frame.layer(true, true), Point::new(2.0, 400.0));
         assert!(sent.is_empty() && shown == mouse::Interaction::None);
-        assert!(matches!(press(frame.layer(true, true), Point::new(WINDOW.width - 36.0, 28.0)).0.as_slice(), [Message::WindowFrame(Action::ToggleMaximize)]));
+        assert!(matches!(press(frame.layer(true, true), Point::new(WINDOW.width - 42.0, 28.0)).0.as_slice(), [Message::WindowFrame(Action::ToggleMaximize)]));
         let _ = frame.update(Some(main), Action::Maximized(false));
         assert!(!press(frame.layer(true, true), Point::new(2.0, 400.0)).0.is_empty(), "restored, it can be resized again");
     }

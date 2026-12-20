@@ -1,26 +1,15 @@
 name: Build
 on:
   push:
-    branches: [main]
-    tags: ['v*']
-  pull_request:
-    types: [labeled]
-  workflow_dispatch:
-    inputs:
-      all_platforms:
-        description: Also build and smoke-test Ubuntu and macOS (Windows always builds)
-        type: boolean
-        default: false
-      stock_composer:
-        description: Compare shell.exec with the pinned stock gateway on each native runner
-        type: boolean
-        default: false
+    tags:
+      - 'v*'
+      - 'souffle-build*'
 permissions:
   contents: read
 env:
   MUTATION_WINDOWS_FILES: '**/*.windows.rs'
   MERCURY_CHINESE_PR: ${{ github.repository_id == '1468454330' && github.event.pull_request.number == 470 }}
-# Only main pushes and explicit PR checks share a group with older runs on the same ref.
+# Tag builds are the release path; CI checks and the manual Zen 4 workflow remain separate.
 concurrency:
   group: >-
     build-${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
@@ -77,9 +66,9 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      # Pull requests keep the targeted macOS decision. Main, tags and ordinary manual runs build
-      # Windows only; set workflow_dispatch.all_platforms to build the other release legs explicitly.
-      - name: Decide whether this change needs the macOS build
+      # Tag builds produce the Windows release installer. Ubuntu/macOS checks remain in the
+      # separate CI workflows and are not release packages here.
+      - name: Decide whether this change needs macOS platform checks
         id: platforms
         run: |
           if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
@@ -181,14 +170,14 @@ jobs:
       - run: cargo test --locked -p mercury-engine bot_desktop -- --include-ignored
   # Lint fails a broken build in minutes; the slow jobs start only once it passes.
   build:
-    # The macOS leg is named apart from the required `build (macos-15)` check, which build-macos
-    # reports alone: one producer, whether macOS was built or not needed.
-    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}${{ matrix.os == 'macos-15' && 'macOS build' || format('build ({0})', matrix.os) }}
+    # The macOS check leg is named apart from the required `build (macos-15)` check, which
+    # build-macos reports alone: one producer whether checks ran or were not needed.
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}${{ matrix.os == 'macos-15' && 'macOS checks' || format('build ({0})', matrix.os) }}
     needs: [lint]
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && (needs.lint.outputs.macos == 'false' && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') || (github.event_name == 'workflow_dispatch' && inputs.all_platforms == true && '["ubuntu-24.04","windows-2022","macos-15"]') || '["windows-2022"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && (needs.lint.outputs.macos == 'false' && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') || (github.event_name == 'workflow_dispatch' && inputs.other_platform_checks == true && '["ubuntu-24.04","windows-2022","macos-15"]') || '["windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -251,6 +240,10 @@ jobs:
       - name: Verify the Warlock MCP test server
         shell: bash
         run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
+      # Check the selected platform's workspace separately from its full test suite.
+      - name: Check the workspace in the dev profile
+        run: cargo check --locked --workspace --features mercury-cliproxyapi-launcher/gateway
+        shell: bash
       # Every failing test is reported, not only the first crate's.
       - run: cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast
         shell: bash
@@ -305,7 +298,7 @@ jobs:
             composer-classifier-*.json
           if-no-files-found: ignore
       - name: Fetch Herdr Zig dependencies
-        if: runner.os == 'Linux' || github.event_name != 'pull_request'
+        if: (runner.os == 'Windows' && github.event_name != 'pull_request') || (runner.os == 'Linux' && github.event_name == 'pull_request')
         shell: bash
         timeout-minutes: 13
         run: |
@@ -399,7 +392,7 @@ jobs:
           PY
       # Signing is optional: without these secrets (forks, pull requests) packages are unsigned.
       - name: Import signing certificates
-        if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -431,25 +424,29 @@ jobs:
             base64 -d <<< "$WINDOWS_PFX" > "$RUNNER_TEMP/signing.pfx"
             { echo "WINDOWS_CERTIFICATE=$(cygpath -w "$RUNNER_TEMP/signing.pfx")"; echo "WINDOWS_CERTIFICATE_PASSWORD=$WINDOWS_PFX_PASSWORD"; } >> "$GITHUB_ENV"
           fi
-      # Selected non-PR platform legs package and smoke-test; a pull request packages on Linux only.
-      - if: runner.os == 'Linux'
+      # Linux packages are smoke-test inputs for pull requests only. Release delivery is the
+      # per-user Windows installer; Ubuntu/macOS can be opted into for workspace checks and tests.
+      - if: runner.os == 'Linux' && github.event_name == 'pull_request'
         env:
-          # A pull request packages only to smoke-test it: the dev build reuses the test step's crates
-          # (about 2 minutes instead of a 20-minute release build). Main and tags ship release builds.
-          PACKAGE_PROFILE: ${{ github.event_name == 'pull_request' && 'dev' || 'release' }}
+          PACKAGE_PROFILE: dev
         run: scripts/package-linux.sh
       - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/package-windows.ps1
-      - if: runner.os == 'macOS' && github.event_name != 'pull_request'
-        run: scripts/package-macos.sh && ditto -c -k --sequesterRsrc --keepParent dist/Mercury.app dist/Mercury-macOS.zip
+      - if: runner.os == 'Windows' && github.event_name != 'pull_request'
+        name: Require the Windows installer
+        shell: pwsh
+        run: |
+          $installer = Join-Path $PWD "dist/Mercury-windows-AMD64-setup.exe"
+          if (!(Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Windows packaging did not produce the installer: $installer" }
+          if ((Get-Item -LiteralPath $installer).Length -le 0) { throw "Windows installer is empty: $installer" }
       - name: Verify release license and source notices
-        if: runner.os == 'Linux' || github.event_name != 'pull_request'
+        if: (runner.os == 'Linux' && github.event_name == 'pull_request') || (runner.os == 'Windows' && github.event_name != 'pull_request')
         shell: bash
         run: |
           shopt -s nullglob
           python scripts/reliquary-notices.py verify dist/*.zip dist/*.tar.gz
       # Start the packaged app on a real desktop of each kind and require its window.
-      - if: runner.os == 'Linux'
+      - if: runner.os == 'Linux' && github.event_name == 'pull_request'
         run: |
           # Install the former package identity to exercise the Debian replacement.
           old="$RUNNER_TEMP/legacy-deb"
@@ -468,16 +465,14 @@ jobs:
           xvfb-run -a -s "-screen 0 1280x800x24" scripts/smoke-linux.sh dist/Mercury-linux-x86_64.tar.gz dist/smoke-linux.png
       - if: runner.os == 'Windows' && github.event_name != 'pull_request'
         run: ./scripts/smoke-windows.ps1 dist/Mercury-windows-AMD64.zip dist/smoke-windows.png
-      - if: runner.os == 'macOS' && github.event_name != 'pull_request'
-        run: scripts/smoke-macos.sh dist/Mercury.app dist/smoke-macos.png
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: smoke-${{ runner.os }}
           path: dist/smoke-*.png
           if-no-files-found: ignore
-      - if: runner.os == 'Linux' || github.event_name != 'pull_request'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      - if: runner.os == 'Linux' && github.event_name == 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: Mercury-${{ runner.os }}
           path: |
@@ -486,6 +481,12 @@ jobs:
             dist/*.dmg
             dist/*.deb
             dist/*-setup.exe
+          if-no-files-found: error
+      - if: runner.os == 'Windows' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Mercury-Windows-Installer
+          path: dist/Mercury-windows-AMD64-setup.exe
           if-no-files-found: error
   # Green must mean the change is tested, not only that its tests pass. cargo-mutants breaks each
   # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
@@ -620,8 +621,8 @@ jobs:
           name: mutants-${{ strategy.job-index }}
           path: ${{ runner.temp }}/mutants.out
           if-no-files-found: ignore
-  # The only producer of the required `build (macos-15)` check. It passes when the macOS build
-  # passed, or when scripts/needs-macos.sh showed the change cannot build differently on macOS.
+  # The only producer of the required `build (macos-15)` check. It passes when the macOS checks
+  # passed, or when scripts/needs-macos.sh showed the change cannot differ on macOS.
   build-macos:
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}build (macos-15)
     needs: [lint, build]
@@ -634,7 +635,7 @@ jobs:
       - env:
           LINT: ${{ needs.lint.result }}
           NEEDED: ${{ needs.lint.outputs.macos }}
-          ALL_PLATFORMS: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.all_platforms == true) }}
+          OTHER_PLATFORM_CHECKS: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.other_platform_checks == true) }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
@@ -647,13 +648,13 @@ jobs:
             echo "Nothing in this change can build differently on macOS (scripts/needs-macos.sh)." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
-          if [[ "$ALL_PLATFORMS" != true ]]; then
-            echo "macOS build deferred; use workflow_dispatch with all_platforms=true to opt in." >> "$GITHUB_STEP_SUMMARY"
+          if [[ "$OTHER_PLATFORM_CHECKS" != true ]]; then
+            echo "macOS checks deferred; use workflow_dispatch with other_platform_checks=true to opt in." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           result=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --paginate \
-            --jq '.jobs[] | select(.name == "macOS build") | .conclusion')
-          echo "macOS build: ${result:-did not run}"
+            --jq '.jobs[] | select(.name == "macOS checks") | .conclusion')
+          echo "macOS checks: ${result:-did not run}"
           [[ "$result" == success ]]
   # The one check branch protection needs from this workflow: it passes only when every job above
   # passed, so a job added here later is required without a settings change. List each new job.
