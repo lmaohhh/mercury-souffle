@@ -1517,12 +1517,7 @@ impl Session {
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
                     });
-                let code_execution_result = self.handle_code_execution_tool(
-                    &call, available, allow_tools, interactive_native, index, events, &live, &provider, cancel, &mut mcp,
-                ).await?;
-                let (approved, result) = if let Some(result) = code_execution_result {
-                    result
-                } else if !available {
+                let (approved, result) = if !available {
                     (false, unavailable_tool().to_string())
                 } else if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
@@ -1651,26 +1646,26 @@ impl Session {
                         (true, value.to_string())
                     }
                 } else {
-                    let conversation = db::place(&self.directory).1;
-                    let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
-                    let contract = ToolContract {
-                        #[cfg(feature = "warlock")]
-                        warlock: warlock.as_ref(),
-                        spec: spec.context("Missing advertised tool definition")?,
-                        external_owner,
-                        plugin_request: plugin_request.as_ref(),
-                        notes_config: &self.notes_config,
-                        native_enrolled: self.native_enrolled,
-                        session_id,
-                        skill_read: &mut skill_read,
-                    };
-                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
-                    if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
-                        media_result = Some(output);
-                        (approved, String::new())
-                    } else {
-                        (approved, output.to_string())
-                    }
+                    self.dispatch_pinned_tool(
+                        &call,
+                        ToolDispatchContext {
+                            index,
+                            events,
+                            spec,
+                            external_owner,
+                            plugin_request: plugin_request.as_ref(),
+                            allow_tools,
+                            interactive_native,
+                            live: &live,
+                            provider: &provider,
+                            cancel,
+                            mcp: &mut mcp,
+                            media_result: &mut media_result,
+                            skill_read: &mut skill_read,
+                            #[cfg(feature = "warlock")]
+                            warlock: warlock.as_ref(),
+                        },
+                    ).await?
                 };
                 self.finish_tool(index, call, (approved, result, media_result, skill_read), &mut mcp,
                     allowed_skills, events, controls.defer_history()).await?;
@@ -1679,26 +1674,64 @@ impl Session {
         bail!("Tool round limit reached")
     }
 
-    async fn handle_code_execution_tool(
+    async fn dispatch_pinned_tool(
         &mut self,
         call: &ToolCall,
-        available: bool,
-        allow_tools: bool,
-        interactive_native: bool,
-        index: usize,
-        events: &Sender<Event>,
-        live: &history::PromptSnapshot,
-        provider: &Provider,
-        cancel: &CancellationToken,
-        mcp: &mut Vec<mcp::Mcp>,
-    ) -> Result<Option<(bool, String)>> {
-        if !available {
-            return Ok(None);
-        }
+        context: ToolDispatchContext<'_>,
+    ) -> Result<(bool, String)> {
+        let ToolDispatchContext {
+            index,
+            events,
+            spec,
+            external_owner,
+            plugin_request,
+            allow_tools,
+            interactive_native,
+            live,
+            provider,
+            cancel,
+            mcp,
+            media_result,
+            skill_read,
+            #[cfg(feature = "warlock")]
+            warlock,
+        } = context;
         match call.name.as_str() {
-            "code_output_read" => Ok(Some(self.read_code_output(call, events, allow_tools, interactive_native).await?)),
-            "execute_code" => Ok(Some(self.execute_code_tool(call, allow_tools, interactive_native, index, events, live, provider, cancel, mcp).await?)),
-            _ => Ok(None),
+            "code_output_read" => self.read_code_output(call, events, allow_tools, interactive_native).await,
+            "execute_code" => self.execute_code_tool(call, allow_tools, interactive_native, index, events, live, provider, cancel, mcp).await,
+            _ => {
+                let conversation = db::place(&self.directory).1;
+                let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
+                let contract = ToolContract {
+                    #[cfg(feature = "warlock")]
+                    warlock,
+                    spec: spec.context("Missing advertised tool definition")?,
+                    external_owner,
+                    plugin_request,
+                    notes_config: &self.notes_config,
+                    native_enrolled: self.native_enrolled,
+                    session_id,
+                    skill_read,
+                };
+                let (approved, output) = handle_tool(
+                    call,
+                    index,
+                    events,
+                    &self.tools,
+                    self.processes.as_mut(),
+                    self.memory.as_mut(),
+                    mcp,
+                    &self.settings,
+                    &self.profile_root,
+                    contract,
+                ).await?;
+                if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
+                    *media_result = Some(output);
+                    Ok((approved, String::new()))
+                } else {
+                    Ok((approved, output.to_string()))
+                }
+            }
         }
     }
 
@@ -1855,6 +1888,24 @@ impl Session {
         self.publish(events, controls.defer_history())?;
         Ok(true)
     }
+}
+
+struct ToolDispatchContext<'a> {
+    index: usize,
+    events: &'a Sender<Event>,
+    spec: Option<&'a Value>,
+    external_owner: Option<String>,
+    plugin_request: Option<&'a plugin_hooks::ToolRequest>,
+    allow_tools: bool,
+    interactive_native: bool,
+    live: &'a history::PromptSnapshot,
+    provider: &'a Provider,
+    cancel: &'a CancellationToken,
+    mcp: &'a mut Vec<mcp::Mcp>,
+    media_result: &'a mut Option<Value>,
+    skill_read: &'a mut Option<managed_skills::SkillUse>,
+    #[cfg(feature = "warlock")]
+    warlock: Option<&'a native_warlock::Turn>,
 }
 
 struct ToolContract<'a> {
