@@ -733,7 +733,10 @@ mod tests{
         let saved=registry.execute("rpc-owner","import hermes_tools\nold_authority=hermes_tools._authority.get()\nprint('saved')",false,enabled.clone(),&cancel,|_|json!(null)).await;
         assert_eq!(saved["output"],"saved\n");
         let denied=registry.execute("rpc-owner","import hermes_tools\nhermes_tools._authority.set(old_authority)\nprint(hermes_tools.read_file('x'))",false,enabled.clone(),&cancel,move |_|{denied_count.fetch_add(1,Ordering::SeqCst);json!("unexpected")}).await;
-        assert!(denied["output"].as_str().unwrap().contains("Unauthorized"));assert_eq!(calls.load(Ordering::SeqCst),0);
+        assert_eq!(denied["status"],"error");
+        assert_eq!(denied["tool_calls_made"],0);
+        assert!(!denied["output"].as_str().unwrap().contains("unexpected"));
+        assert_eq!(calls.load(Ordering::SeqCst),0);
         let stale=registry.execute("rpc-owner","import hermes_tools\nauthority=hermes_tools._authority.get()\nhermes_tools._authority.set((authority[0],authority[1],authority[2]-1))\nprint(hermes_tools.read_file('x'))",false,enabled.clone(),&cancel,|_|json!("unexpected")).await;
         assert!(stale["output"].as_str().unwrap().contains("stale"));
         let budget_count=calls.clone();
