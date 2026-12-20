@@ -667,7 +667,7 @@ mod tests{
         assert_eq!(output["stdout_bytes_total"],5_000_001);
         assert_eq!(output["stdout_truncated"],true);
         assert_eq!(output["runner_output_capped"],true);
-        assert!(output["error"].is_none());
+        assert!(output.get("error").is_none());
         assert!(output["output"].as_str().unwrap().contains("redaction exceeded its safety bound"));
         registry.shutdown().await;
     }
