@@ -1517,7 +1517,12 @@ impl Session {
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
                     });
-                let (approved, result) = if !available {
+                let code_execution_result = self.handle_code_execution_tool(
+                    &call, available, allow_tools, interactive_native, index, events, &live, &provider, cancel, &mut mcp,
+                ).await?;
+                let (approved, result) = if let Some(result) = code_execution_result {
+                    result
+                } else if !available {
                     (false, unavailable_tool().to_string())
                 } else if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
@@ -1645,60 +1650,6 @@ impl Session {
                         let value = bot_relay::send_dm(&sender_home, &mut self.dm_chain, &target, &message, &constraints, &expecting, expects_reply);
                         (true, value.to_string())
                     }
-                } else if call.name == "code_output_read" {
-                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                    if !allow_tools || !interactive_native {
-                        (false, unavailable_tool().to_string())
-                    } else if self.settings.needs_approval("code_output_read", false, false)
-                        && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
-                    {
-                        denied()
-                    } else if !tool_enabled_now(&self.profile_root, "code_output_read") {
-                        (false, unavailable_tool().to_string())
-                    } else {
-                        let result = args.get("handle").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("An artifact handle is required"))
-                            .and_then(|handle| self.code_execution.read_artifact(handle,
-                                args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-                                args.get("limit").and_then(Value::as_u64).unwrap_or(20_000) as usize));
-                        match result { Ok(value) => (true,value.to_string()), Err(error) => (false,json!({"error":format!("{error:#}")}).to_string()) }
-                    }
-                } else if call.name == "execute_code" {
-                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                    if let Some(code) = args.get("code").and_then(Value::as_str) {
-                    if !allow_tools || !interactive_native || self.processes.is_none() {
-                        (false, unavailable_tool().to_string())
-                    } else if self.settings.needs_approval("execute_code", true, false)
-                        && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
-                    {
-                        denied()
-                    } else if !tool_enabled_now(&self.profile_root, "execute_code") {
-                        (false, unavailable_tool().to_string())
-                    } else {
-                        let requested: std::collections::BTreeSet<String> = live.tools.iter().filter_map(|spec| {
-                            spec["function"]["name"].as_str().filter(|name| code_execution::NESTED_TOOL_NAMES.contains(name))
-                                .map(str::to_owned)
-                        }).collect();
-                        let enabled = code_execution::allowed_tools(Some(&requested));
-                        let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
-                        let owner = format!("{}::{}", self.profile_root.display(), self.directory.display());
-                        let nested_specs = live.tools.clone();
-                        let conversation = db::place(&self.directory).1;
-                        let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
-                        let mut kernels = std::mem::take(&mut self.code_execution);
-                        let protected:Vec<String> = provider.config().credential_values().map(str::to_owned).collect();
-                        let dispatcher = CodeRpcDispatcher {
-                            index, events, context: &self.tools, processes: self.processes.as_mut(),
-                            memory: self.memory.as_mut(), mcp: &mut mcp, settings: &self.settings,
-                            profile: &self.profile_root, notes_config: &self.notes_config,
-                            native_enrolled: self.native_enrolled, session_id, live_specs: &nested_specs,
-                        };
-                        let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, dispatcher).await;
-                        self.code_execution = kernels;
-                        (true, result.to_string())
-                    }
-                    } else {
-                        (false, json!({"error":"execute_code requires Python source in 'code'"}).to_string())
-                    }
                 } else {
                     let conversation = db::place(&self.directory).1;
                     let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
@@ -1726,6 +1677,119 @@ impl Session {
             }
         }
         bail!("Tool round limit reached")
+    }
+
+    async fn handle_code_execution_tool(
+        &mut self,
+        call: &ToolCall,
+        available: bool,
+        allow_tools: bool,
+        interactive_native: bool,
+        index: usize,
+        events: &Sender<Event>,
+        live: &history::PromptSnapshot,
+        provider: &Provider,
+        cancel: &CancellationToken,
+        mcp: &mut Vec<mcp::Mcp>,
+    ) -> Result<Option<(bool, String)>> {
+        if !available {
+            return Ok(None);
+        }
+        match call.name.as_str() {
+            "code_output_read" => Ok(Some(self.read_code_output(call, events, allow_tools, interactive_native).await?)),
+            "execute_code" => Ok(Some(self.execute_code_tool(call, allow_tools, interactive_native, index, events, live, provider, cancel, mcp).await?)),
+            _ => Ok(None),
+        }
+    }
+
+    async fn read_code_output(
+        &mut self,
+        call: &ToolCall,
+        events: &Sender<Event>,
+        allow_tools: bool,
+        interactive_native: bool,
+    ) -> Result<(bool, String)> {
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        if !allow_tools || !interactive_native {
+            return Ok((false, unavailable_tool().to_string()));
+        }
+        if self.settings.needs_approval("code_output_read", false, false)
+            && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
+        {
+            return Ok(denied());
+        }
+        if !tool_enabled_now(&self.profile_root, "code_output_read") {
+            return Ok((false, unavailable_tool().to_string()));
+        }
+        let result = args.get("handle").and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("An artifact handle is required"))
+            .and_then(|handle| self.code_execution.read_artifact(
+                handle,
+                args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                args.get("limit").and_then(Value::as_u64).unwrap_or(20_000) as usize,
+            ));
+        Ok(match result {
+            Ok(value) => (true, value.to_string()),
+            Err(error) => (false, json!({"error":format!("{error:#}")}).to_string()),
+        })
+    }
+
+    async fn execute_code_tool(
+        &mut self,
+        call: &ToolCall,
+        allow_tools: bool,
+        interactive_native: bool,
+        index: usize,
+        events: &Sender<Event>,
+        live: &history::PromptSnapshot,
+        provider: &Provider,
+        cancel: &CancellationToken,
+        mcp: &mut Vec<mcp::Mcp>,
+    ) -> Result<(bool, String)> {
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let Some(code) = args.get("code").and_then(Value::as_str) else {
+            return Ok((false, json!({"error":"execute_code requires Python source in 'code'"}).to_string()));
+        };
+        if !allow_tools || !interactive_native || self.processes.is_none() {
+            return Ok((false, unavailable_tool().to_string()));
+        }
+        if self.settings.needs_approval("execute_code", true, false)
+            && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
+        {
+            return Ok(denied());
+        }
+        if !tool_enabled_now(&self.profile_root, "execute_code") {
+            return Ok((false, unavailable_tool().to_string()));
+        }
+        let requested: std::collections::BTreeSet<String> = live.tools.iter().filter_map(|spec| {
+            spec["function"]["name"].as_str().filter(|name| code_execution::NESTED_TOOL_NAMES.contains(name))
+                .map(str::to_owned)
+        }).collect();
+        let enabled = code_execution::allowed_tools(Some(&requested));
+        let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+        let owner = format!("{}::{}", self.profile_root.display(), self.directory.display());
+        let nested_specs = live.tools.clone();
+        let conversation = db::place(&self.directory).1;
+        let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
+        let mut kernels = std::mem::take(&mut self.code_execution);
+        let protected: Vec<String> = provider.config().credential_values().map(str::to_owned).collect();
+        let dispatcher = CodeRpcDispatcher {
+            index,
+            events,
+            context: &self.tools,
+            processes: self.processes.as_mut(),
+            memory: self.memory.as_mut(),
+            mcp,
+            settings: &self.settings,
+            profile: &self.profile_root,
+            notes_config: &self.notes_config,
+            native_enrolled: self.native_enrolled,
+            session_id,
+            live_specs: &nested_specs,
+        };
+        let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, dispatcher).await;
+        self.code_execution = kernels;
+        Ok((true, result.to_string()))
     }
 
     async fn finish_tool(

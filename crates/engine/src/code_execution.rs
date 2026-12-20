@@ -367,7 +367,7 @@ impl Kernel {
         let mut bytes=encode_rpc_reply(id,response);
         bytes.push(b'\n');
         match write_rpc_until(&mut stream,&bytes,cancel,deadline).await {
-            CellWait::Ready(result)=>{result?;Ok(CellWait::Ready(()))},
+            CellWait::Ready(())=>Ok(CellWait::Ready(())),
             CellWait::Cancelled=>Ok(CellWait::Cancelled),
             CellWait::TimedOut=>Ok(CellWait::TimedOut),
         }
