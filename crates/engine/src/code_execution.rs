@@ -175,7 +175,7 @@ impl KernelRegistry {
                 let ended = payload["status"] == "exit";
                 let dead = status == "dead";
                 if let Some(kernel) = self.kernels.get_mut(&key) { kernel.execution_count = payload["execution_count"].as_u64().unwrap_or(kernel.execution_count+1); }
-                let result = self.finish_result(&key,&status,&mut payload,reused,state_reset,started.elapsed().as_secs_f64(),calls,cell_timeout,protected);
+                let result = self.finish_result(&status,&mut payload,reused,state_reset,started.elapsed().as_secs_f64(),calls,cell_timeout,protected);
                 if matches!(status.as_str(),"timeout"|"interrupted"|"dead") || ended {
                     if let Some(mut kernel) = self.kernels.remove(&key) { kernel.stop().await; }
                 }
@@ -189,7 +189,7 @@ impl KernelRegistry {
         }
     }
 
-    fn finish_result(&mut self,key:&KernelKey,status:&str,payload:&mut Value,reused:bool,state_reset:bool,duration:f64,calls:u64,cell_timeout:Duration,protected:&[String])->Value {
+    fn finish_result(&mut self,status:&str,payload:&mut Value,reused:bool,state_reset:bool,duration:f64,calls:u64,cell_timeout:Duration,protected:&[String])->Value {
         // The complete bounded stream arrives over the private pipe; redact it in memory before
         // either the inline response or an artifact is written to disk.
         let stdout=sanitize_with_protected(payload["stdout"].as_str().unwrap_or_default(),protected);
