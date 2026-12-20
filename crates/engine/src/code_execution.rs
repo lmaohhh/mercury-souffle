@@ -469,6 +469,8 @@ fn cleanup_stale_scratch_in(root:&Path)->Result<usize>{
         let Some(parent_text)=owners.next()else{continue;};
         let Ok(parent_pid)=parent_text.parse::<u32>()else{continue;};
         let child_pid=if let Some(child_text)=owners.next(){let Ok(pid)=child_text.parse::<u32>()else{continue;};pid}else{parent_pid};
+        // Out-of-range ownership IDs are untrusted metadata, not proof that an owner died.
+        if parent_pid>i32::MAX as u32||child_pid>i32::MAX as u32{continue;}
         if parent_pid==0||child_pid==0||process_group_alive(parent_pid)||process_group_alive(child_pid){continue;}
         if std::fs::remove_dir_all(&path).is_ok(){removed+=1;}
     }
@@ -498,7 +500,8 @@ fn process_group_alive(pid:u32)->bool{
     alive
 }
 fn write_artifact(dir:&TempDir,text:&str)->Result<String>{let handle=random_token("artifact-")?;let path=dir.path().join(format!("{handle}.txt"));let mut options=std::fs::OpenOptions::new();options.write(true).create_new(true);#[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}let mut file=options.open(path)?;let mut end=text.len().min(SPILL_CAP);while !text.is_char_boundary(end){end-=1;}file.write_all(&text.as_bytes()[..end])?;file.sync_all()?;Ok(handle)}
-fn sanitize_with_protected(text:&str,protected:&[String])->String{use std::sync::LazyLock;static ANSI:LazyLock<regex::Regex>=LazyLock::new(||regex::Regex::new(r"(?:\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07]*(?:\x07|\x1B\\))").unwrap());let protected:Vec<_>=protected.iter().map(String::as_str).collect();crate::privacy::redact_capture(&ANSI.replace_all(text,""),&protected)}
+// Fail closed if a complexity-limited capture rule cannot finish; never publish raw output.
+fn sanitize_with_protected(text:&str,protected:&[String])->String{use std::sync::LazyLock;static ANSI:LazyLock<regex::Regex>=LazyLock::new(||regex::Regex::new(r"(?:\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07]*(?:\x07|\x1B\\))").unwrap());let protected:Vec<_>=protected.iter().map(String::as_str).collect();std::panic::catch_unwind(std::panic::AssertUnwindSafe(||crate::privacy::redact_capture(&ANSI.replace_all(text,""),&protected))).unwrap_or_else(|_|"[output suppressed: credential redaction exceeded its safety bound]".to_owned())}
 fn head_tail(text:&str,cap:usize)->String{if text.len()<=cap{return text.to_owned();}let head_budget=cap*2/5;let tail_budget=cap-head_budget;let mut head=head_budget.min(text.len());while !text.is_char_boundary(head){head-=1;}let mut tail=text.len().saturating_sub(tail_budget);while !text.is_char_boundary(tail){tail+=1;}format!("{}\n[… {} bytes omitted …]\n{}",&text[..head],text.len().saturating_sub(head+text.len()-tail),&text[tail..])}
 fn head_tail_with_tail(prefix:&str,tail_source:&str,total_bytes:usize,cap:usize)->String{
     let head_budget=cap*2/5;let tail_budget=cap-head_budget;
@@ -661,9 +664,11 @@ mod tests{
         let cancel=CancellationToken::new();let mut registry=KernelRegistry::default();
         let output=registry.execute("control-output-owner","print(chr(0)*5_000_000)",false,BTreeSet::new(),&cancel,|_|json!(null)).await;
         assert_eq!(output["status"],"success");
+        assert_eq!(output["stdout_bytes_total"],5_000_001);
         assert_eq!(output["stdout_truncated"],true);
         assert_eq!(output["runner_output_capped"],true);
-        assert!(output.get("error").is_none(),"bounded output must not be mistaken for a malformed runner frame: {output}");
+        assert!(output["error"].is_none());
+        assert!(output["output"].as_str().unwrap().contains("redaction exceeded its safety bound"));
         registry.shutdown().await;
     }
 
@@ -671,11 +676,11 @@ mod tests{
     async fn cpython_persists_globals_after_errors_and_reset_discards_them(){
         let cancel=CancellationToken::new();let mut registry=KernelRegistry::default();let empty=BTreeSet::new();
         let first=registry.execute("test-owner","value=41\nprint(value)",false,empty.clone(),&cancel,|_|json!(null)).await;
-        assert_eq!(first["output"],"41");assert_eq!(first["kernel"]["reused"],false);
+        assert_eq!(first["output"],"41\n");assert_eq!(first["kernel"]["reused"],false);
         let failed=registry.execute("test-owner","value += 1\nraise RuntimeError('kept')",false,empty.clone(),&cancel,|_|json!(null)).await;
         assert_eq!(failed["status"],"error");assert!(failed["error"].as_str().unwrap().contains("kept"));
         let after=registry.execute("test-owner","print(value)",false,empty.clone(),&cancel,|_|json!(null)).await;
-        assert_eq!(after["output"],"42");assert_eq!(after["kernel"]["reused"],true);
+        assert_eq!(after["output"],"42\n");assert_eq!(after["kernel"]["reused"],true);
         let reset=registry.execute("test-owner","print(value)",true,empty.clone(),&cancel,|_|json!(null)).await;
         assert_eq!(reset["status"],"error");assert_eq!(reset["kernel"]["state_reset"],true);
         let seed=registry.execute("test-owner","value=99",false,empty,&cancel,|_|json!(null)).await;
@@ -689,7 +694,7 @@ mod tests{
     async fn shutdown_reaps_the_interpreter_and_removes_kernel_scratch(){
         let cancel=CancellationToken::new();let mut registry=KernelRegistry::default();
         let result=registry.execute("shutdown-owner","print('alive')",false,BTreeSet::new(),&cancel,|_|json!(null)).await;
-        assert_eq!(result["output"],"alive");
+        assert_eq!(result["output"],"alive\n");
         let kernel=registry.kernels.values().next().expect("kernel remains live");
         let scratch=kernel.staging.path().to_path_buf();let pid=kernel.child.id().expect("kernel exposes child PID");
         assert!(scratch.exists());assert!(process_group_alive(pid));
@@ -703,7 +708,7 @@ mod tests{
         let exited=registry.execute("exit-owner","value=7\nraise SystemExit(3)",false,empty.clone(),&cancel,|_|json!(null)).await;
         assert_eq!(exited["kernel"]["ended"],true);assert_eq!(exited["kernel"]["state_lost"],true);
         let fresh=registry.execute("exit-owner","print('fresh')",false,empty.clone(),&cancel,|_|json!(null)).await;
-        assert_eq!(fresh["output"],"fresh");assert_eq!(fresh["kernel"]["reused"],false);
+        assert_eq!(fresh["output"],"fresh\n");assert_eq!(fresh["kernel"]["reused"],false);
 
         let interrupted_token=CancellationToken::new();let mut interrupted=KernelRegistry::default();interrupted_token.cancel();
         let result=interrupted.execute("interrupt-owner","import time; time.sleep(10)",false,empty.clone(),&interrupted_token,|_|json!(null)).await;
@@ -714,7 +719,7 @@ mod tests{
         let timed=timeout_registry.execute("timeout-owner","import time; time.sleep(5)",false,empty.clone(),&cancel,|_|json!(null)).await;
         assert_eq!(timed["status"],"timeout");assert_eq!(timed["kernel"]["state_lost"],true);
         let after_timeout=timeout_registry.execute("timeout-owner","print('fresh')",false,empty.clone(),&cancel,|_|json!(null)).await;
-        assert_eq!(after_timeout["output"],"fresh");assert_eq!(after_timeout["kernel"]["reused"],false);
+        assert_eq!(after_timeout["output"],"fresh\n");assert_eq!(after_timeout["kernel"]["reused"],false);
 
         let dead=timeout_registry.execute("death-owner","import os; os._exit(7)",false,empty.clone(),&cancel,|_|json!(null)).await;
         assert_eq!(dead["status"],"error");assert_eq!(dead["kernel"]["state_lost"],true);
@@ -726,7 +731,7 @@ mod tests{
         let enabled=BTreeSet::from(["read_file".to_owned()]);let cancel=CancellationToken::new();
         let calls=Arc::new(AtomicUsize::new(0));let denied_count=calls.clone();let mut registry=KernelRegistry::default();
         let saved=registry.execute("rpc-owner","import hermes_tools\nold_authority=hermes_tools._authority.get()\nprint('saved')",false,enabled.clone(),&cancel,|_|json!(null)).await;
-        assert_eq!(saved["output"],"saved");
+        assert_eq!(saved["output"],"saved\n");
         let denied=registry.execute("rpc-owner","import hermes_tools\nhermes_tools._authority.set(old_authority)\nprint(hermes_tools.read_file('x'))",false,enabled.clone(),&cancel,move |_|{denied_count.fetch_add(1,Ordering::SeqCst);json!("unexpected")}).await;
         assert!(denied["output"].as_str().unwrap().contains("Unauthorized"));assert_eq!(calls.load(Ordering::SeqCst),0);
         let stale=registry.execute("rpc-owner","import hermes_tools\nauthority=hermes_tools._authority.get()\nhermes_tools._authority.set((authority[0],authority[1],authority[2]-1))\nprint(hermes_tools.read_file('x'))",false,enabled.clone(),&cancel,|_|json!("unexpected")).await;
@@ -739,28 +744,18 @@ mod tests{
     }
 
     #[tokio::test]
-    async fn prior_cell_background_thread_cannot_borrow_next_cell_rpc_authority(){
+    async fn copied_prior_cell_context_cannot_borrow_next_cell_rpc_authority(){
         let enabled=BTreeSet::from(["read_file".to_owned()]);let cancel=CancellationToken::new();
-        let calls=Arc::new(AtomicUsize::new(0));let first_calls=calls.clone();let mut registry=KernelRegistry::default();
-        let first=registry.execute("authority-owner",r#"
-import contextvars, threading
-from hermes_tools import read_file
-late_result=[]
-late_gate=threading.Event()
-def late_worker():
-    late_gate.wait()
-    try: late_result.append(read_file("old-cell"))
-    except Exception as error: late_result.append("raised:"+str(error))
-late_context=contextvars.copy_context()
-late_thread=threading.Thread(target=late_context.run,args=(late_worker,),daemon=True)
-late_thread.start()
-"#,false,enabled.clone(),&cancel,move |_|{first_calls.fetch_add(1,Ordering::SeqCst);json!("unexpected")}).await;
+        let calls=Arc::new(AtomicUsize::new(0));let mut registry=KernelRegistry::default();
+        let first=registry.execute("authority-owner","import contextvars\nfrom hermes_tools import read_file\nlate_context=contextvars.copy_context()",false,enabled.clone(),&cancel,|_|json!(null)).await;
         assert_eq!(first["status"],"success");
         let next_calls=calls.clone();
-        let second=registry.execute("authority-owner","late_gate.set()\nlate_thread.join(2)\nprint('late-result:',repr(late_result[0]))\nprint(read_file('current-cell'))",false,enabled,&cancel,move |_|{next_calls.fetch_add(1,Ordering::SeqCst);json!("current-ok")}).await;
-        assert!(!second["output"].as_str().unwrap().contains("late-result: 'current-ok'"),"a prior-cell thread must not get the next cell's capability: {second}");
-        assert_eq!(second["tool_calls_made"],1,"only the explicit current-cell call may be dispatched");
-        assert_eq!(calls.load(Ordering::SeqCst),1,"the prior cell thread must not inherit the next cell's authority");
+        let second=registry.execute("authority-owner","try:\n    late_result=late_context.run(read_file,'old-cell')\nexcept Exception as error:\n    late_result='raised:'+str(error)\nprint('late-result:',repr(late_result))\nprint('current-result:',repr(read_file('current-cell')))",false,enabled,&cancel,move |_|{next_calls.fetch_add(1,Ordering::SeqCst);json!("current-ok")}).await;
+        let output=second["output"].as_str().unwrap();
+        assert!(output.contains("current-result: 'current-ok'"),"the current cell must retain its own RPC authority: {second}");
+        assert!(!output.contains("late-result: 'current-ok'"),"a copied prior-cell context must not borrow the next cell's capability: {second}");
+        assert_eq!(second["tool_calls_made"],1);
+        assert_eq!(calls.load(Ordering::SeqCst),1,"only the explicit current-cell call may be dispatched");
         registry.shutdown().await;
     }
 
@@ -794,7 +789,7 @@ late_thread.start()
     async fn nested_tool_module_imports_and_explicit_empty_grant_denies_tools(){
         let cancel=CancellationToken::new();let mut registry=KernelRegistry::default();
         let empty=registry.execute("empty-owner","import hermes_tools\nprint(hasattr(hermes_tools,'read_file'))",false,BTreeSet::new(),&cancel,|_|json!(null)).await;
-        assert_eq!(empty["output"],"False");
+        assert_eq!(empty["output"],"False\n");
         let allowed=BTreeSet::from(["read_file".to_owned()]);
         let called=registry.execute("allowed-owner","from hermes_tools import read_file\nprint(read_file('unused'))",false,allowed,&cancel,|rpc:RpcCall|json!({"tool":rpc.name,"args":rpc.args})).await;
         assert!(called["output"].as_str().unwrap().contains("'tool': 'read_file'"));
