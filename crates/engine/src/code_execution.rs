@@ -13,7 +13,7 @@ const TIMEOUT: Duration = Duration::from_secs(300);
 const RPC_BUDGET: usize = 50;
 const MAX_RPC_LINE: usize = 64 * 1024;
 const MAX_RPC_REPLY: usize = 1024 * 1024;
-const MAX_FRAME: usize = 24 * 1024 * 1024;
+const MAX_FRAME: usize = 40 * 1024 * 1024; // Covers worst-case JSON escaping of all bounded runner text.
 const STDOUT_CAP: usize = 50_000;
 const STDERR_CAP: usize = 10_000;
 const SPILL_CAP: usize = 5_000_000;
@@ -405,7 +405,7 @@ async fn read_frames(mut stdout:ChildStdout,sentinel:String,sender:mpsc::Sender<
     loop{
         let line=match read_bounded_header(&mut reader).await{Ok(Some(line))=>line,Ok(None)=>{let _=sender.send(Err("CPython exited before a cell frame".into())).await;return;},Err(error)=>{let _=sender.send(Err(error.to_string())).await;return}};
         let text=String::from_utf8_lossy(&line);let Some(length)=text.strip_prefix(&sentinel).and_then(|value|value.trim().parse::<usize>().ok()) else {continue};
-        if length>MAX_FRAME{let _=sender.send(Err("CPython response exceeds 24 MiB".into())).await;return;}
+        if length>MAX_FRAME{let _=sender.send(Err(format!("CPython response exceeds the {MAX_FRAME}-byte frame limit"))).await;return;}
         let mut body=vec![0;length];if let Err(error)=reader.read_exact(&mut body).await{let _=sender.send(Err(error.to_string())).await;return;}
         match serde_json::from_slice(&body){Ok(value)=>if sender.send(Ok(value)).await.is_err(){return},Err(error)=>{let _=sender.send(Err(error.to_string())).await;return}}
     }
@@ -644,6 +644,17 @@ mod tests{
     }
 
     #[tokio::test]
+    async fn bounded_control_character_output_stays_within_its_json_frame(){
+        let cancel=CancellationToken::new();let mut registry=KernelRegistry::default();
+        let output=registry.execute("control-output-owner","print(chr(0)*5_000_000)",false,BTreeSet::new(),&cancel,|_|json!(null)).await;
+        assert_eq!(output["status"],"success");
+        assert_eq!(output["stdout_truncated"],true);
+        assert_eq!(output["runner_output_capped"],true);
+        assert!(output.get("error").is_none(),"bounded output must not be mistaken for a malformed runner frame: {output}");
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn cpython_persists_globals_after_errors_and_reset_discards_them(){
         let cancel=CancellationToken::new();let mut registry=KernelRegistry::default();let empty=BTreeSet::new();
         let first=registry.execute("test-owner","value=41\nprint(value)",false,empty.clone(),&cancel,|_|json!(null)).await;
@@ -728,12 +739,13 @@ def late_worker():
     try: late_result.append(read_file("old-cell"))
     except Exception as error: late_result.append("raised:"+str(error))
 late_context=contextvars.copy_context()
-threading.Thread(target=late_context.run,args=(late_worker,),daemon=True).start()
+late_thread=threading.Thread(target=late_context.run,args=(late_worker,),daemon=True)
+late_thread.start()
 "#,false,enabled.clone(),&cancel,move |_|{first_calls.fetch_add(1,Ordering::SeqCst);json!("unexpected")}).await;
         assert_eq!(first["status"],"success");
         let next_calls=calls.clone();
-        let second=registry.execute("authority-owner","late_gate.set()\nimport time\ntime.sleep(0.2)\nprint(late_result[0])\nprint(read_file('current-cell'))",false,enabled,&cancel,move |_|{next_calls.fetch_add(1,Ordering::SeqCst);json!("current-ok")}).await;
-        assert!(second["output"].as_str().unwrap().contains("Unauthorized or stale execute_code cell RPC"),"old cell thread must retain only its stale authority: {second}");
+        let second=registry.execute("authority-owner","late_gate.set()\nlate_thread.join(2)\nprint('late-result:',repr(late_result[0]))\nprint(read_file('current-cell'))",false,enabled,&cancel,move |_|{next_calls.fetch_add(1,Ordering::SeqCst);json!("current-ok")}).await;
+        assert!(!second["output"].as_str().unwrap().contains("late-result: 'current-ok'"),"a prior-cell thread must not get the next cell's capability: {second}");
         assert_eq!(second["tool_calls_made"],1,"only the explicit current-cell call may be dispatched");
         assert_eq!(calls.load(Ordering::SeqCst),1,"the prior cell thread must not inherit the next cell's authority");
         registry.shutdown().await;
@@ -771,7 +783,7 @@ threading.Thread(target=late_context.run,args=(late_worker,),daemon=True).start(
         let empty=registry.execute("empty-owner","import hermes_tools\nprint(hasattr(hermes_tools,'read_file'))",false,BTreeSet::new(),&cancel,|_|json!(null)).await;
         assert_eq!(empty["output"],"False");
         let allowed=BTreeSet::from(["read_file".to_owned()]);
-        let called=registry.execute("allowed-owner","from hermes_tools import read_file\nprint(read_file('unused'))",false,allowed,&cancel,|rpc|json!({"tool":rpc.name,"args":rpc.args})).await;
+        let called=registry.execute("allowed-owner","from hermes_tools import read_file\nprint(read_file('unused'))",false,allowed,&cancel,|rpc:RpcCall|json!({"tool":rpc.name,"args":rpc.args})).await;
         assert!(called["output"].as_str().unwrap().contains("'tool': 'read_file'"));
         registry.shutdown().await;
     }

@@ -9,6 +9,9 @@ on:
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
       - crates/engine/src/privacy.rs
+      - crates/engine/src/privacy/capture_specialized.rs
+      - crates/engine/src/provider.rs
+      - crates/engine/src/cliproxyapi.rs
       - crates/engine/src/native_root.rs
       - crates/engine/src/processes.rs
       - crates/engine/src/processes/group_unix.rs
@@ -29,6 +32,9 @@ on:
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
       - crates/engine/src/privacy.rs
+      - crates/engine/src/privacy/capture_specialized.rs
+      - crates/engine/src/provider.rs
+      - crates/engine/src/cliproxyapi.rs
       - crates/engine/src/native_root.rs
       - crates/engine/src/processes.rs
       - crates/engine/src/processes/group_unix.rs
@@ -106,6 +112,8 @@ jobs:
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           "MERCURY_CODE_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - name: Check engine formatting
+        run: cargo fmt -p mercury-engine -- --check
       - name: Check the engine crate
         run: cargo check --locked -p mercury-engine
       - name: Test code-execution kernel and protocol
