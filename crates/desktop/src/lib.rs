@@ -418,7 +418,7 @@ fn window_settings(ui_scale: f32) -> iced::window::Settings {
     let settings = iced::window::Settings { platform_specific: iced::window::settings::PlatformSpecific {
         application_id: "io.github.itsflownium.mercury".into(), ..Default::default()
     }, ..settings };
-    // On Linux the window draws its own frame (window_frame.rs).
+    // Linux and Windows draw their own frame (window_frame.rs).
     let settings = iced::window::Settings { decorations: !window_frame::INTEGRATED, ..settings };
     settings
 }
@@ -2866,8 +2866,11 @@ mod tests {
         assert!(entry.lines().any(|line| line == format!("StartupWMClass={id}")), "X11 matches the window to the entry by its class");
     }
     #[test]
-    fn only_linux_opens_the_main_window_without_the_desktops_title_bar() {
-        assert_eq!(window_settings(1.0).decorations, !cfg!(target_os = "linux"));
+    fn linux_and_windows_open_the_main_window_without_the_desktops_title_bar() {
+        assert_eq!(
+            window_settings(1.0).decorations,
+            !(cfg!(target_os = "linux") || cfg!(target_os = "windows")),
+        );
     }
     #[test]
     fn credential_messages_are_redacted() {

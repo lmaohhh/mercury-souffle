@@ -1,5 +1,5 @@
-//! The main window's own frame on Linux, where it opens without the desktop's title bar
-//! (`window_settings`): Minimize, Maximize and Close in its top right corner, and a grip along
+//! The main window's own frame on Linux and Windows, where it opens without the desktop's title
+//! bar (`window_settings`): Minimize, Maximize and Close in its top right corner, and a grip along
 //! each edge to resize by. The shell's header rows move the window, as they do on macOS, and
 //! stand in for the title bar: a double click on one maximizes the window (`drag_area`). A finger's
 //! pull on one, or its touch on a grip, brings the desktop's frame back, which is what a finger
@@ -13,7 +13,7 @@ use iced::{Element, Event, Fill, Font, Length, Padding, Point, Rectangle, Render
 use std::time::{Duration, Instant};
 
 /// Whether the window draws its own frame in place of the desktop's.
-pub(super) const INTEGRATED: bool = cfg!(target_os = "linux");
+pub(super) const INTEGRATED: bool = cfg!(any(target_os = "linux", target_os = "windows"));
 /// The controls' corner: centred over the portal's developer rail, on the row of the shell's
 /// header, which is lower in the portal than in the classic shell.
 const CONTROLS_RIGHT: f32 = 6.0;
