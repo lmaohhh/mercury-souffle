@@ -974,10 +974,12 @@ impl Session {
                         && (name != "skill_manage" || managed_skill_available)
                 })
             }).collect();
-            if interactive_native && self.processes.is_some() && self.settings.terminal_tools {
-                stock_specs.push(code_execution::spec());
-                stock_specs.push(code_execution::output_spec());
-            }
+            add_code_execution_specs(
+                &mut stock_specs,
+                interactive_native,
+                self.processes.is_some(),
+                self.settings.terminal_tools,
+            );
             prompt_snapshot::add_tools(&mut live, "stock", stock_specs);
             // A child turn runs as a native session, so it cannot carry a channel's approval,
             // skill and memory limits: only native turns delegate.
@@ -1801,6 +1803,18 @@ struct ToolContract<'a> {
     native_enrolled: bool,
     session_id: Option<String>,
     skill_read: &'a mut Option<managed_skills::SkillUse>,
+}
+
+fn add_code_execution_specs(
+    stock_specs: &mut Vec<Value>,
+    interactive_native: bool,
+    has_processes: bool,
+    terminal_tools: bool,
+) {
+    if interactive_native && has_processes && terminal_tools {
+        stock_specs.push(code_execution::spec());
+        stock_specs.push(code_execution::output_spec());
+    }
 }
 
 fn unavailable_tool() -> Value {
