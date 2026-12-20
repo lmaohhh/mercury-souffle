@@ -2759,6 +2759,33 @@ fn open_url(url: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_selected_cliproxyapi_route_is_not_a_stale_desktop_preference() {
+        use mercury_engine::cliproxyapi::{CliproxyApiOptions, ImportedProfile, ImportedSelection, Wire};
+
+        let mut settings = CliproxyApiOptions::default();
+        settings.imported = Some(ImportedProfile {
+            selected: Some(ImportedSelection {
+                model: Some("deepseek-souffle".into()),
+                group: Some("responses".into()),
+                wire: Some(Wire::CodexResponses),
+                base_url: Some("http://127.0.0.1:18799".into()),
+            }),
+            ..Default::default()
+        });
+        let config = Config {
+            base_url: "http://127.0.0.1:18799/v1".into(),
+            model: "deepseek-souffle".into(),
+            kind: ProviderKind::CliProxyApi,
+            cliproxyapi: Some(std::sync::Arc::new(settings)),
+            ..Default::default()
+        };
+
+        assert!(Preferences::has_file_selected_route(&config));
+        assert!(!Preferences::has_file_selected_route(&Config::default()));
+    }
+
     #[test]
     fn workspace_picker_requests_directories_and_forwards_the_result() {
         for result in [Ok(Some(PathBuf::from("work space"))), Ok(None), Err("unavailable".to_owned())] {
