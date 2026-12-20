@@ -8,6 +8,8 @@ on:
       - crates/engine/src/lib.rs
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
+      - crates/engine/src/tools/tests.rs
+      - crates/gateway/src/methods/tests/profile.rs
       - crates/engine/src/privacy.rs
       - crates/engine/src/privacy/capture_specialized.rs
       - crates/engine/src/provider.rs
@@ -31,6 +33,8 @@ on:
       - crates/engine/src/lib.rs
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
+      - crates/engine/src/tools/tests.rs
+      - crates/gateway/src/methods/tests/profile.rs
       - crates/engine/src/privacy.rs
       - crates/engine/src/privacy/capture_specialized.rs
       - crates/engine/src/provider.rs
@@ -114,6 +118,10 @@ jobs:
           Split-Path $python >> $env:GITHUB_PATH
       - name: Check the engine crate
         run: cargo check --locked -p mercury-engine
+      - name: Test the engine tool registry count and names
+        run: 'cargo test --locked -p mercury-engine tools::tests::registry_has_mercury_names_and_closed_json_schemas -- --exact'
+      - name: Test the gateway tool listing count and names
+        run: 'cargo test --locked -p mercury-gateway-core methods::tests::profile::tools_show_lists_registered_tools_with_their_settings_state -- --exact'
       - name: Test code-execution kernel and protocol
         run: 'cargo test --locked -p mercury-engine code_execution::tests:: -- --nocapture'
       - name: Test prompt-snapshot tool migration
