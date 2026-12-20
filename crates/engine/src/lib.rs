@@ -1683,7 +1683,8 @@ impl Session {
                         let conversation = db::place(&self.directory).1;
                         let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
                         let mut kernels = std::mem::take(&mut self.code_execution);
-                        let result = kernels.execute(&owner, code, reset, enabled, cancel, async |rpc| {
+                        let protected:Vec<String> = provider.config().credential_values().map(str::to_owned).collect();
+                        let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, async |rpc| {
                             dispatch_code_rpc(
                                 rpc, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(),
                                 &mut mcp, &self.settings, &self.profile_root, &self.notes_config,

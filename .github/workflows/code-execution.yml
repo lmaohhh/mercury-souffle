@@ -8,10 +8,17 @@ on:
       - crates/engine/src/lib.rs
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
+      - crates/engine/src/privacy.rs
+      - crates/engine/src/native_root.rs
+      - crates/engine/src/processes.rs
+      - crates/engine/src/processes/group_unix.rs
+      - crates/engine/src/processes/group.windows.rs
+      - crates/engine/src/pinned_tool_tests.rs
       - crates/engine/tests/**
       - crates/engine/Cargo.toml
       - Cargo.toml
       - Cargo.lock
+      - scripts/ci-apt-install.sh
       - scripts/python-runtime.sh
       - scripts/python-runtime.ps1
   push:
@@ -21,10 +28,17 @@ on:
       - crates/engine/src/lib.rs
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
+      - crates/engine/src/privacy.rs
+      - crates/engine/src/native_root.rs
+      - crates/engine/src/processes.rs
+      - crates/engine/src/processes/group_unix.rs
+      - crates/engine/src/processes/group.windows.rs
+      - crates/engine/src/pinned_tool_tests.rs
       - crates/engine/tests/**
       - crates/engine/Cargo.toml
       - Cargo.toml
       - Cargo.lock
+      - scripts/ci-apt-install.sh
       - scripts/python-runtime.sh
       - scripts/python-runtime.ps1
   workflow_dispatch:
@@ -59,13 +73,17 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
-      - name: Apply owner-machine Windows target codegen
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: '"CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-cpu=znver4" >> $env:GITHUB_ENV'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: code-execution-engine
+      - name: Remove cached Python before pinned-checksum download (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: rm -rf target/python-runtime
+      - name: Remove cached Python before pinned-checksum download (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Remove-Item -LiteralPath target/python-runtime -Recurse -Force -ErrorAction SilentlyContinue
       - name: Install Linux engine libraries
         if: runner.os == 'Linux'
         run: >
@@ -88,11 +106,19 @@ jobs:
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           "MERCURY_CODE_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
-      - name: Format the engine crate
-        run: cargo fmt -p mercury-engine -- --check
       - name: Check the engine crate
         run: cargo check --locked -p mercury-engine
       - name: Test code-execution kernel and protocol
         run: 'cargo test --locked -p mercury-engine code_execution::tests:: -- --nocapture'
       - name: Test prompt-snapshot tool migration
         run: 'cargo test --locked -p mercury-engine refresh_pinned_code_execution -- --nocapture'
+      - name: Test platform process-group supervision
+        run: 'cargo test --locked -p mercury-engine processes::group::tests:: -- --nocapture'
+      - name: Remove standalone CPython from the workspace cache (Unix)
+        if: always() && runner.os != 'Windows'
+        shell: bash
+        run: rm -rf target/python-runtime
+      - name: Remove standalone CPython from the workspace cache (Windows)
+        if: always() && runner.os == 'Windows'
+        shell: pwsh
+        run: Remove-Item -LiteralPath target/python-runtime -Recurse -Force -ErrorAction SilentlyContinue

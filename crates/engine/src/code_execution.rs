@@ -49,24 +49,26 @@ pub fn allowed_tools(enabled: Option<&BTreeSet<String>>) -> BTreeSet<String> {
 /// Generate stable Hermes-style Python signatures for exactly this cell's grant.
 pub fn generate_tools_module(enabled: &BTreeSet<String>) -> String {
     let mut out = String::from(r#"""Auto-generated Hermes-compatible Mercury tool stubs."""
-import json, shlex, socket, threading, time
-_endpoint = ""
-_token = ""
-_generation = 0
+import contextvars, json, shlex, socket, threading, time
+_authority = contextvars.ContextVar("mercury_execute_code_authority", default=None)
 _lock = threading.Lock()
 _sequence = 0
 
+# Authority is a ContextVar value set only in the kernel's cell thread. Each
+# background thread gets either no authority or the immutable value copied when
+# it was created; later cells cannot upgrade an older thread's capability.
 def _set_cell(endpoint, token, generation):
-    global _endpoint, _token, _generation
-    with _lock:
-        _endpoint, _token, _generation = endpoint, token, generation
+    _authority.set((endpoint, token, generation))
 
 def _call(tool, args):
     global _sequence
+    authority = _authority.get()
+    if authority is None:
+        raise RuntimeError("No execute_code cell authority is active in this thread")
+    endpoint, token, generation = authority
     with _lock:
         _sequence += 1
         request_id = _sequence
-        endpoint, token, generation = _endpoint, _token, _generation
     host, port = endpoint.rsplit(":", 1)
     request = json.dumps({"id":request_id,"tool":tool,"args":args,"token":token,"generation":generation}, ensure_ascii=False).encode("utf-8") + b"\n"
     if len(request) > 65536: raise ValueError("execute_code RPC request exceeds 64 KiB")
@@ -123,8 +125,15 @@ pub struct KernelRegistry { kernels: BTreeMap<KernelKey, Kernel>, artifacts: Opt
 struct KernelKey { owner: String, interpreter: String, tools: Vec<String> }
 
 impl KernelRegistry {
+    /// Compatibility wrapper for tests and callers with no provider credentials to protect.
+    pub async fn execute<F>(&mut self, owner: &str, code: &str, reset: bool, enabled: BTreeSet<String>, cancel: &CancellationToken, dispatch:F) -> Value
+    where F: std::ops::AsyncFnMut(RpcCall) -> Value {
+        self.execute_with_protected(owner,code,reset,enabled,&[],cancel,dispatch).await
+    }
+
     /// The callback is the owning turn's normal Mercury dispatcher, never a plugin-host shortcut.
-    pub async fn execute<F>(&mut self, owner: &str, code: &str, reset: bool, enabled: BTreeSet<String>, cancel: &CancellationToken, mut dispatch:F) -> Value
+    /// Exact active-provider credential values are passed only to the in-memory output redactor.
+    pub async fn execute_with_protected<F>(&mut self, owner: &str, code: &str, reset: bool, enabled: BTreeSet<String>, protected:&[String], cancel: &CancellationToken, mut dispatch:F) -> Value
     where F: std::ops::AsyncFnMut(RpcCall) -> Value {
         if code.trim().is_empty() { return json!({"status":"error","error":"No Python source was provided"}); }
         if code.len() > 1024 * 1024 { return json!({"status":"error","error":"Python source exceeds 1 MiB"}); }
@@ -163,7 +172,7 @@ impl KernelRegistry {
                 let ended = payload["status"] == "exit";
                 let dead = status == "dead";
                 if let Some(kernel) = self.kernels.get_mut(&key) { kernel.execution_count = payload["execution_count"].as_u64().unwrap_or(kernel.execution_count+1); }
-                let result = self.finish_result(&key,&status,&mut payload,reused,state_reset,started.elapsed().as_secs_f64(),calls,cell_timeout);
+                let result = self.finish_result(&key,&status,&mut payload,reused,state_reset,started.elapsed().as_secs_f64(),calls,cell_timeout,protected);
                 if matches!(status.as_str(),"timeout"|"interrupted"|"dead") || ended {
                     if let Some(mut kernel) = self.kernels.remove(&key) { kernel.stop().await; }
                 }
@@ -177,20 +186,16 @@ impl KernelRegistry {
         }
     }
 
-    fn finish_result(&mut self,key:&KernelKey,status:&str,payload:&mut Value,reused:bool,state_reset:bool,duration:f64,calls:u64,cell_timeout:Duration)->Value {
-        let mut stdout=payload["stdout"].as_str().unwrap_or_default().to_owned();let mut spill_read_failed=false;
-        if let Some(name)=payload["spill_name"].as_str().filter(|name|!name.is_empty()){
-            if let Some(kernel)=self.kernels.get(key){match read_cell_spill(&kernel.staging,name){Ok(full)=>stdout=full,Err(_)=>spill_read_failed=true}}
-            if let Some(kernel)=self.kernels.get(key){remove_cell_spill(&kernel.staging,name);}
-        }
-        stdout=sanitize(&stdout);
-        let tail=sanitize(payload["stdout_tail"].as_str().unwrap_or_default());
+    fn finish_result(&mut self,key:&KernelKey,status:&str,payload:&mut Value,reused:bool,state_reset:bool,duration:f64,calls:u64,cell_timeout:Duration,protected:&[String])->Value {
+        // The complete bounded stream arrives over the private pipe; redact it in memory before
+        // either the inline response or an artifact is written to disk.
+        let stdout=sanitize_with_protected(payload["stdout"].as_str().unwrap_or_default(),protected);
+        let tail=sanitize_with_protected(payload["stdout_tail"].as_str().unwrap_or_default(),protected);
         let stdout_total=payload["stdout_bytes_total"].as_u64().unwrap_or(stdout.len() as u64).min(usize::MAX as u64) as usize;
         let stdout_clipped=payload["stdout_clipped"]==true;
-        let stdout_transport_clipped=payload["stdout_transport_clipped"]==true;
-        let stderr=sanitize(payload["stderr"].as_str().unwrap_or_default());
+        let stderr=sanitize_with_protected(payload["stderr"].as_str().unwrap_or_default(),protected);
         let stderr_total=payload["stderr_bytes_total"].as_u64().unwrap_or(stderr.len() as u64).min(usize::MAX as u64) as usize;
-        let inline_stdout=if stdout_clipped||(spill_read_failed&&stdout_transport_clipped){head_tail_with_tail(&stdout,&tail,stdout_total,STDOUT_CAP)}else{head_tail(&stdout,STDOUT_CAP)};
+        let inline_stdout=if stdout_clipped{head_tail_with_tail(&stdout,&tail,stdout_total,STDOUT_CAP)}else{head_tail(&stdout,STDOUT_CAP)};
         let mut result=json!({"status":status,"output":inline_stdout,"stderr":head_tail(&stderr,STDERR_CAP),
             "stdout_bytes_total":stdout_total,"stdout_bytes_captured":stdout_total.min(STDOUT_CAP),
             "stdout_bytes_omitted":stdout_total.saturating_sub(STDOUT_CAP),"stdout_truncated":stdout_total>STDOUT_CAP,
@@ -198,9 +203,8 @@ impl KernelRegistry {
             "stderr_bytes_omitted":stderr_total.saturating_sub(STDERR_CAP),"stderr_truncated":stderr_total>STDERR_CAP,
             "tool_calls_made":calls,"duration_seconds":duration,
             "kernel":{"mode":"session","reused":reused,"execution_count":payload["execution_count"],"state_reset":state_reset}});
-        if spill_read_failed{result["warning"]=json!("The private CPython output spill could not be read; omitted output is unavailable.");}
         if !stderr.is_empty(){result["output"]=json!(format!("{}\n--- stderr ---\n{}",result["output"].as_str().unwrap_or_default(),head_tail(&stderr,STDERR_CAP)));}
-        if stdout.len()>STDOUT_CAP&&!spill_read_failed{
+        if stdout.len()>STDOUT_CAP{
             let artifact_size=stdout.len().min(SPILL_CAP);
             if artifact_size>SESSION_ARTIFACT_CAP.saturating_sub(self.artifact_bytes){
                 result["warning"]=json!("The session's private output-artifact budget is exhausted; this output was redacted and clipped inline, but omitted bytes were not retained.");
@@ -216,7 +220,7 @@ impl KernelRegistry {
         }
         if stdout_clipped{
             result["runner_output_capped"]=json!(true);
-            let notice="The CPython runner retained at most 5,000,000 UTF-8 bytes for the private spill; output beyond that cap is unavailable. Output was redacted before publication.";
+            let notice="The CPython runner retained at most 5,000,000 UTF-8 bytes in memory; output beyond that cap is unavailable. Output was redacted before publication.";
             let warning=result["warning"].as_str().map_or_else(||notice.to_owned(),|old|format!("{old} {notice}"));
             result["warning"]=json!(warning);
         }
@@ -226,7 +230,7 @@ impl KernelRegistry {
             result["error"]=json!(message);result["output"]=json!(format!("⏰ {message}"));result["kernel"]["state_lost"]=json!(true);
         }
         if status=="interrupted"{result["error"]=json!("Interrupted; the CPython kernel was terminated and state was lost.");result["output"]=json!("[execution interrupted]");result["kernel"]["state_lost"]=json!(true);}
-        if payload["status"]!="exit"{if let Some(trace)=payload["traceback"].as_str().filter(|text|!text.is_empty()){let trace=head_tail(&sanitize(trace),STDERR_CAP);result["error"]=json!(trace);result["status"]=json!("error");result["output"]=json!(format!("{}\n--- traceback ---\n{}",result["output"].as_str().unwrap_or_default(),trace));}}
+        if payload["status"]!="exit"{if let Some(trace)=payload["traceback"].as_str().filter(|text|!text.is_empty()){let trace=head_tail(&sanitize_with_protected(trace,protected),STDERR_CAP);result["error"]=json!(trace);result["status"]=json!("error");result["output"]=json!(format!("{}\n--- traceback ---\n{}",result["output"].as_str().unwrap_or_default(),trace));}}
         if payload["status"]=="exit"{result["kernel"]["ended"]=json!(true);result["kernel"]["state_lost"]=json!(true);}
         result
     }
@@ -271,7 +275,7 @@ impl Kernel {
         let mut command=CommandWrap::with_new(interpreter,|cmd|{
             cmd.arg(&runner_path).current_dir(staging.path()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).env_clear();
             for (key,value) in child_environment(){cmd.env(key,value);}
-            cmd.env("MERCURY_KERNEL_SENTINEL",&sentinel).env("MERCURY_KERNEL_SPILL_DIR",staging.path());
+            cmd.env("MERCURY_KERNEL_SENTINEL",&sentinel);
         });
         crate::processes::wrap_process_group(&mut command);
         let mut child=command.spawn().context("Could not spawn CPython")?;
@@ -287,10 +291,10 @@ impl Kernel {
     async fn run_cell<F>(&mut self,code:&str,allowed:&BTreeSet<String>,cancel:&CancellationToken,cell_timeout:Duration,dispatch:&mut F)->Result<(String,Value)>
     where F: std::ops::AsyncFnMut(RpcCall)->Value {
         let generation=self.execution_count.checked_add(1).context("Kernel generation exhausted")?;
-        let token=random_token("cell-")?;let spill_name=format!("cell-{generation}-{}.txt",random_token("")?);
+        let token=random_token("cell-")?;
         let listener=TcpListener::bind(("127.0.0.1",0)).await.context("Could not bind authenticated cell RPC")?;let addr=listener.local_addr()?;
         let request=json!({"id":generation,"generation":generation,"token":token,"code":code,
-            "rpc_endpoint":format!("{}:{}",addr.ip(),addr.port()),"spill_name":spill_name});
+            "rpc_endpoint":format!("{}:{}",addr.ip(),addr.port())});
         let bytes=serde_json::to_vec(&request)?;ensure!(bytes.len()<=MAX_FRAME,"Cell request exceeds protocol bound");
         let deadline=tokio::time::Instant::now()+cell_timeout;
         tokio::select!{biased;
@@ -480,23 +484,8 @@ fn process_group_alive(pid:u32)->bool{
     let _=unsafe{CloseHandle(handle)};
     alive
 }
-fn read_cell_spill(staging:&TempDir,name:&str)->Result<String>{
-    ensure!(!name.is_empty()&&Path::new(name).file_name().is_some_and(|leaf|leaf==name),"Invalid spill name");
-    let path=staging.path().join(name);let metadata=std::fs::symlink_metadata(&path)?;
-    ensure!(metadata.is_file()&&!metadata.file_type().is_symlink()&&metadata.len()<=SPILL_CAP as u64,"Cell spill is not a bounded regular file");
-    #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(metadata.file_attributes()&0x400==0,"Cell spill is a Windows reparse point");}
-    let mut options=std::fs::OpenOptions::new();options.read(true);
-    #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW);}
-    #[cfg(windows)]{use std::os::windows::fs::OpenOptionsExt;options.custom_flags(0x0020_0000);}
-    let file=options.open(path)?;let opened=file.metadata()?;
-    ensure!(opened.is_file()&&opened.len()<=SPILL_CAP as u64,"Cell spill changed during secure open");
-    #[cfg(windows)]{use std::os::windows::fs::MetadataExt;ensure!(opened.file_attributes()&0x400==0,"Cell spill is a Windows reparse point");}
-    let mut bytes=Vec::new();file.take(SPILL_CAP as u64+1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len()<=SPILL_CAP,"Cell spill exceeds byte cap");Ok(String::from_utf8_lossy(&bytes).into_owned())
-}
-fn remove_cell_spill(staging:&TempDir,name:&str){if Path::new(name).file_name().is_some_and(|leaf|leaf==name){let _=std::fs::remove_file(staging.path().join(name));}}
 fn write_artifact(dir:&TempDir,text:&str)->Result<String>{let handle=random_token("artifact-")?;let path=dir.path().join(format!("{handle}.txt"));let mut options=std::fs::OpenOptions::new();options.write(true).create_new(true);#[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}let mut file=options.open(path)?;let mut end=text.len().min(SPILL_CAP);while !text.is_char_boundary(end){end-=1;}file.write_all(&text.as_bytes()[..end])?;file.sync_all()?;Ok(handle)}
-fn sanitize(text:&str)->String{use std::sync::LazyLock;static ANSI:LazyLock<regex::Regex>=LazyLock::new(||regex::Regex::new(r"(?:\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07]*(?:\x07|\x1B\\))").unwrap());crate::privacy::redact_capture(&ANSI.replace_all(text,""),&[])}
+fn sanitize_with_protected(text:&str,protected:&[String])->String{use std::sync::LazyLock;static ANSI:LazyLock<regex::Regex>=LazyLock::new(||regex::Regex::new(r"(?:\x1B\[[0-?]*[ -/]*[@-~]|\x1B\][^\x07]*(?:\x07|\x1B\\))").unwrap());let protected:Vec<_>=protected.iter().map(String::as_str).collect();crate::privacy::redact_capture(&ANSI.replace_all(text,""),&protected)}
 fn head_tail(text:&str,cap:usize)->String{if text.len()<=cap{return text.to_owned();}let head_budget=cap*2/5;let tail_budget=cap-head_budget;let mut head=head_budget.min(text.len());while !text.is_char_boundary(head){head-=1;}let mut tail=text.len().saturating_sub(tail_budget);while !text.is_char_boundary(tail){tail+=1;}format!("{}\n[… {} bytes omitted …]\n{}",&text[..head],text.len().saturating_sub(head+text.len()-tail),&text[tail..])}
 fn head_tail_with_tail(prefix:&str,tail_source:&str,total_bytes:usize,cap:usize)->String{
     let head_budget=cap*2/5;let tail_budget=cap-head_budget;
@@ -508,7 +497,6 @@ fn head_tail_with_tail(prefix:&str,tail_source:&str,total_bytes:usize,cap:usize)
 
 const RUNNER:&str=r#"import contextlib, importlib, io, json, os, sys, traceback
 _SENTINEL=os.environ["MERCURY_KERNEL_SENTINEL"]
-_SPILL_DIR=os.environ["MERCURY_KERNEL_SPILL_DIR"]
 _PROTOCOL_STDIN=sys.stdin
 _CAP=5000000
 _TAIL_CHARS=12500
@@ -528,11 +516,6 @@ class _Capture:
         return len(text)
     def flush(self): pass
     def getvalue(self): return self.parts.getvalue()
-def _spill(text,name):
-    path=os.path.join(_SPILL_DIR,name)
-    fd=os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|getattr(os,"O_NOFOLLOW",0),0o600)
-    with os.fdopen(fd,"w",encoding="utf-8",errors="replace") as stream: stream.write(text)
-    return path
 def _bounded_trace(text):
     data=text.encode("utf-8",errors="replace")
     if len(data)<=1000000: return text
@@ -552,19 +535,8 @@ for line in _PROTOCOL_STDIN.buffer:
                 finally: sys.stdin,sys.__stdin__=old_stdin,old_dunder_stdin
         except SystemExit as error: status,trace="exit",_bounded_trace("SystemExit: "+repr(error.code))
         except BaseException: status,trace="error",_bounded_trace(traceback.format_exc())
-        stdout,stderr=out.getvalue(),err.getvalue();spill=""
-        if stdout:
-            try: spill=_spill(stdout,request["spill_name"])
-            except OSError: pass
-        stdout_limit = 50000
-        if out.total_bytes > stdout_limit:
-            head = out.getvalue()[:stdout_limit * 2 // 5]
-            tail = out.tail[-(stdout_limit - stdout_limit * 2 // 5):]
-            frame_stdout = head + "\n[… " + str(out.total_bytes - len(head.encode()) - len(tail.encode())) + " bytes omitted …]\n" + tail
-        else:
-            frame_stdout = out.getvalue()
-        transport_clipped = len(frame_stdout.encode("utf-8")) < out.total_bytes
-        _reply({"id":request["id"],"status":status,"stdout":frame_stdout,"stdout_tail":out.tail if out.total_bytes>stdout_limit else "","stdout_bytes_total":out.total_bytes,"stderr":stderr,"stderr_bytes_total":err.total_bytes,"stderr_clipped":err.clipped,"traceback":trace,"spill_name":request["spill_name"] if spill else "","stdout_clipped":out.clipped,"stdout_transport_clipped":transport_clipped,"execution_count":request["generation"],"tool_calls_made":0})
+        stdout,stderr=out.getvalue(),err.getvalue()
+        _reply({"id":request["id"],"status":status,"stdout":stdout,"stdout_tail":out.tail if out.total_bytes>50000 else "","stdout_bytes_total":out.total_bytes,"stderr":stderr,"stderr_bytes_total":err.total_bytes,"stderr_clipped":err.clipped,"traceback":trace,"stdout_clipped":out.clipped,"execution_count":request["generation"],"tool_calls_made":0})
         if status=="exit": break
     except BaseException: _reply({"id":request.get("id",0),"status":"error","stdout":"","stdout_bytes_total":0,"stderr":"","stderr_bytes_total":0,"traceback":_bounded_trace(traceback.format_exc()),"execution_count":request.get("generation",0),"tool_calls_made":0})
 "#;
@@ -730,13 +702,42 @@ mod tests{
     }
 
     #[tokio::test]
+    async fn prior_cell_background_thread_cannot_borrow_next_cell_rpc_authority(){
+        let enabled=BTreeSet::from(["read_file".to_owned()]);let cancel=CancellationToken::new();
+        let calls=Arc::new(AtomicUsize::new(0));let first_calls=calls.clone();let mut registry=KernelRegistry::default();
+        let first=registry.execute("authority-owner",r#"
+import contextvars, threading
+from hermes_tools import read_file
+late_result=[]
+late_gate=threading.Event()
+def late_worker():
+    late_gate.wait()
+    try: late_result.append(read_file("old-cell"))
+    except Exception as error: late_result.append("raised:"+str(error))
+late_context=contextvars.copy_context()
+threading.Thread(target=late_context.run,args=(late_worker,),daemon=True).start()
+"#,false,enabled.clone(),&cancel,async move |_|{first_calls.fetch_add(1,Ordering::SeqCst);json!("unexpected")}).await;
+        assert_eq!(first["status"],"success");
+        let next_calls=calls.clone();
+        let second=registry.execute("authority-owner","late_gate.set()\nimport time\ntime.sleep(0.2)\nprint(late_result[0])\nprint(read_file('current-cell'))",false,enabled,&cancel,async move |_|{next_calls.fetch_add(1,Ordering::SeqCst);json!("current-ok")}).await;
+        assert!(second["output"].as_str().unwrap().contains("Unauthorized or stale execute_code cell RPC"),"old cell thread must retain only its stale authority: {second}");
+        assert_eq!(second["tool_calls_made"],1,"only the explicit current-cell call may be dispatched");
+        assert_eq!(calls.load(Ordering::SeqCst),1,"the prior cell thread must not inherit the next cell's authority");
+        registry.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn output_is_redacted_bounded_and_paged_as_private_artifact()->Result<()>{
         let cancel=CancellationToken::new();let mut registry=KernelRegistry::default();
-        let output=registry.execute("output-owner","print('Authorization: Bearer not-a-real-secret-token')\nprint('x'*60000)",false,BTreeSet::new(),&cancel,async |_|json!(null)).await;
+        let protected=vec!["owner_custom_credential_value_without_a_known_token_prefix_2026".to_owned()];
+        let code=format!("print({:?})\nprint('x'*60000)",protected[0]);
+        let output=registry.execute_with_protected("output-owner",&code,false,BTreeSet::new(),&protected,&cancel,async |_|json!(null)).await;
         assert_eq!(output["stdout_truncated"],true);assert!(output["output"].as_str().unwrap().contains("bytes omitted"));
-        assert!(!output.to_string().contains("not-a-real-secret-token"));
+        assert!(!output.to_string().contains(&protected[0]));
+        let kernel=registry.kernels.values().next().expect("kernel remains live");
+        assert!(!std::fs::read_dir(kernel.staging.path())?.filter_map(std::result::Result::ok).any(|entry|entry.file_name().to_string_lossy().starts_with("cell-")),"raw cell-output spills must not be written to kernel staging");
         let handle=output["stdout_spill_handle"].as_str().expect("large output should spill");
-        let page=registry.read_artifact(handle,0,128).unwrap();assert!(!page["content"].as_str().unwrap().contains("not-a-real-secret-token"));
+        let page=registry.read_artifact(handle,0,128).unwrap();assert!(!page["content"].as_str().unwrap().contains(&protected[0]));
         assert!(registry.read_artifact("../escape",0,10).is_err());
         registry.artifact_bytes=SESSION_ARTIFACT_CAP;
         let exhausted=registry.execute("output-owner","print('z'*60000)",false,BTreeSet::new(),&cancel,async |_|json!(null)).await;
