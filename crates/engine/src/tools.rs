@@ -289,6 +289,8 @@ pub fn tool_specs() -> Vec<Value> {
         ),
     ];
     specs.push(crate::managed_skill_tool::spec());
+    specs.push(crate::code_execution::spec());
+    specs.push(crate::code_execution::output_spec());
     specs
 }
 

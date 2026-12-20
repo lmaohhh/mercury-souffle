@@ -54,3 +54,30 @@ fn a_tool_with_a_pinned_schema_requires_its_live_owner_and_supported_definition(
     assert!(pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), Some(&updated)));
     assert!(!pinned_tool_is_current(Some("delegate"), Some(&pinned), Some("delegate"), None));
 }
+
+#[test]
+fn refresh_pinned_code_execution_adds_removes_and_respects_foreign_owners(){
+    let execute=crate::code_execution::spec();let paging=crate::code_execution::output_spec();
+    let snapshot=|tools:Vec<Value>,owners:std::collections::BTreeMap<String,String>|history::PromptSnapshot{
+        system:String::new(),host_system:None,plugin_prompt:String::new(),plugin_references:Vec::new(),tools,owners
+    };
+    let empty=snapshot(Vec::new(),std::collections::BTreeMap::new());
+    let mut live_owners=std::collections::BTreeMap::new();live_owners.insert("execute_code".into(),"stock".into());live_owners.insert("code_output_read".into(),"stock".into());
+    let live=snapshot(vec![execute.clone(),paging.clone()],live_owners);
+    let refreshed=refresh_pinned_code_execution(empty,&live);
+    assert!(refreshed.tools.contains(&execute));assert!(refreshed.tools.contains(&paging));
+
+    let disabled=snapshot(Vec::new(),std::collections::BTreeMap::new());
+    let removed=refresh_pinned_code_execution(refreshed,&disabled);
+    assert!(removed.tools.is_empty());assert!(!removed.owners.contains_key("execute_code"));
+
+    let mut foreign_owners=std::collections::BTreeMap::new();foreign_owners.insert("execute_code".into(),"plugin".into());
+    let foreign=snapshot(vec![json!({"plugin":"owned"})],foreign_owners);
+    let unchanged=refresh_pinned_code_execution(foreign.clone(),&live);
+    assert_eq!(unchanged.tools,foreign.tools);assert_eq!(unchanged.owners,foreign.owners);
+
+    let mut foreign_paging_owners=std::collections::BTreeMap::new();foreign_paging_owners.insert("code_output_read".into(),"plugin".into());
+    let foreign_paging=snapshot(vec![json!({"plugin":"paging-owned"})],foreign_paging_owners);
+    let unchanged_paging=refresh_pinned_code_execution(foreign_paging.clone(),&live);
+    assert_eq!(unchanged_paging.tools,foreign_paging.tools);assert_eq!(unchanged_paging.owners,foreign_paging.owners);
+}

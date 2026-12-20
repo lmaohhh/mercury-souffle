@@ -483,7 +483,7 @@ impl ProfileSettings {
     pub fn tool_enabled(&self,name:&str)->bool {
         match name {
             "get_current_time"=>self.clock_tools,
-            "terminal"|"process_manage"=>self.terminal_tools,
+            "terminal"|"process_manage"|"execute_code"|"code_output_read"=>self.terminal_tools,
             "web_search"|"web_extract"=>self.web_tools,
             "list_directory"|"read_file"|"write_file"|"patch"|"search_files"|crate::channel_attachments::TOOL=>self.file_tools,
             "skills_list"|"skill_view"|"skill_manage"=>self.skill_tools,

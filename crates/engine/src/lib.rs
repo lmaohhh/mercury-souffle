@@ -62,6 +62,7 @@ pub use context::{
 pub mod settings;
 mod privacy;
 mod processes;
+mod code_execution;
 pub use processes::{ProcessCompletion, ProcessControls};
 pub mod tools;
 pub mod shell;
@@ -204,7 +205,7 @@ enum SessionInput {
     TextOnly,
 }
 
-pub struct Session { processes: Option<processes::Registry>, child: bool, profile_root:PathBuf, scheduled:bool, input:SessionInput, settings:settings::ProfileSettings, directory: PathBuf, store: Arc<Store>, history: History, tools: tools::Context, memory: Option<memory::MemoryStore>,
+pub struct Session { processes: Option<processes::Registry>, code_execution: code_execution::KernelRegistry, child: bool, profile_root:PathBuf, scheduled:bool, input:SessionInput, settings:settings::ProfileSettings, directory: PathBuf, store: Arc<Store>, history: History, tools: tools::Context, memory: Option<memory::MemoryStore>,
     #[cfg(feature = "warlock")]
     warlock: Option<Arc<native_warlock::Binding>>,
     notes_config: memory::MemoryConfig, native_enrolled: bool, native_query: Option<Arc<dyn native_memory::MemoryQuery>>,
@@ -383,7 +384,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, code_execution:Default::default(), child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -395,7 +396,7 @@ impl Session {
         let mut tools = tools::Context::new(self.tools.workspace_root())?
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
+        let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, code_execution:Default::default(), child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
             settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None,
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
@@ -967,11 +968,17 @@ impl Session {
             plugin_references: Vec::new(), tools: Vec::new(), owners: Default::default(),
         };
         if allow_tools {
-            prompt_snapshot::add_tools(&mut live, "stock", tools::tool_specs().into_iter().filter(|spec| {
+            let mut stock_specs: Vec<Value> = tools::tool_specs().into_iter().filter(|spec| {
                 spec["function"]["name"].as_str().is_some_and(|name| {
-                    self.settings.tool_enabled(name) && (name != "skill_manage" || managed_skill_available)
+                    name != "execute_code" && name != "code_output_read" && self.settings.tool_enabled(name)
+                        && (name != "skill_manage" || managed_skill_available)
                 })
-            }));
+            }).collect();
+            if interactive_native && self.processes.is_some() && self.settings.terminal_tools {
+                stock_specs.push(code_execution::spec());
+                stock_specs.push(code_execution::output_spec());
+            }
+            prompt_snapshot::add_tools(&mut live, "stock", stock_specs);
             // A child turn runs as a native session, so it cannot carry a channel's approval,
             // skill and memory limits: only native turns delegate.
             if self.delegates() {
@@ -1111,6 +1118,7 @@ impl Session {
         #[cfg(feature = "warlock")]
         let snapshot = native_warlock::refresh_catalog(snapshot, &live, &provider.failed_credentials());
         let snapshot = refresh_pinned_terminal(snapshot, &live);
+        let snapshot = refresh_pinned_code_execution(snapshot, &live);
         let snapshot = prompt_snapshot::refresh_skill_access(
             snapshot, &live, memory_spec.as_ref(), &provider.failed_credentials(),
         );
@@ -1635,6 +1643,60 @@ impl Session {
                         let value = bot_relay::send_dm(&sender_home, &mut self.dm_chain, &target, &message, &constraints, &expecting, expects_reply);
                         (true, value.to_string())
                     }
+                } else if call.name == "code_output_read" {
+                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                    if !allow_tools || !interactive_native {
+                        (false, unavailable_tool().to_string())
+                    } else if self.settings.needs_approval("code_output_read", false, false)
+                        && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
+                    {
+                        denied()
+                    } else if !tool_enabled_now(&self.profile_root, "code_output_read") {
+                        (false, unavailable_tool().to_string())
+                    } else {
+                        let result = args.get("handle").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("An artifact handle is required"))
+                            .and_then(|handle| self.code_execution.read_artifact(handle,
+                                args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                                args.get("limit").and_then(Value::as_u64).unwrap_or(20_000) as usize));
+                        match result { Ok(value) => (true,value.to_string()), Err(error) => (false,json!({"error":format!("{error:#}")}).to_string()) }
+                    }
+                } else if call.name == "execute_code" {
+                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+                    if let Some(code) = args.get("code").and_then(Value::as_str) {
+                    if !allow_tools || !interactive_native || self.processes.is_none() {
+                        (false, unavailable_tool().to_string())
+                    } else if self.settings.needs_approval("execute_code", true, false)
+                        && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
+                    {
+                        denied()
+                    } else if !tool_enabled_now(&self.profile_root, "execute_code") {
+                        (false, unavailable_tool().to_string())
+                    } else {
+                        let requested: std::collections::BTreeSet<String> = live.tools.iter().filter_map(|spec| {
+                            spec["function"]["name"].as_str().filter(|name| code_execution::NESTED_TOOL_NAMES.contains(name))
+                                .map(str::to_owned)
+                        }).collect();
+                        let enabled = code_execution::allowed_tools(Some(&requested));
+                        let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+                        let owner = format!("{}::{}", self.profile_root.display(), self.directory.display());
+                        let nested_specs = live.tools.clone();
+                        let conversation = db::place(&self.directory).1;
+                        let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
+                        let mut kernels = std::mem::take(&mut self.code_execution);
+                        let protected:Vec<String> = provider.config().credential_values().map(str::to_owned).collect();
+                        let dispatcher = CodeRpcDispatcher {
+                            index, events, context: &self.tools, processes: self.processes.as_mut(),
+                            memory: self.memory.as_mut(), mcp: &mut mcp, settings: &self.settings,
+                            profile: &self.profile_root, notes_config: &self.notes_config,
+                            native_enrolled: self.native_enrolled, session_id, live_specs: &nested_specs,
+                        };
+                        let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, dispatcher).await;
+                        self.code_execution = kernels;
+                        (true, result.to_string())
+                    }
+                    } else {
+                        (false, json!({"error":"execute_code requires Python source in 'code'"}).to_string())
+                    }
                 } else {
                     let conversation = db::place(&self.directory).1;
                     let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
@@ -1745,6 +1807,102 @@ fn unavailable_tool() -> Value {
     json!({"error":"Tool is unavailable for this turn"})
 }
 
+struct CodeRpcDispatcher<'a> {
+    index: usize,
+    events: &'a Sender<Event>,
+    context: &'a tools::Context,
+    processes: Option<&'a mut processes::Registry>,
+    memory: Option<&'a mut memory::MemoryStore>,
+    mcp: &'a mut Vec<mcp::Mcp>,
+    settings: &'a settings::ProfileSettings,
+    profile: &'a Path,
+    notes_config: &'a memory::MemoryConfig,
+    native_enrolled: bool,
+    session_id: Option<String>,
+    live_specs: &'a [Value],
+}
+
+impl code_execution::RpcDispatcher for CodeRpcDispatcher<'_> {
+    fn dispatch<'a>(&'a mut self, rpc: code_execution::RpcCall) -> impl std::future::Future<Output = Value> + Send + 'a {
+        dispatch_code_rpc(
+            rpc, self.index, self.events, self.context,
+            self.processes.as_deref_mut(), self.memory.as_deref_mut(), self.mcp.as_mut_slice(),
+            self.settings, self.profile, self.notes_config, self.native_enrolled,
+            self.session_id.clone(), self.live_specs,
+        )
+    }
+}
+
+async fn dispatch_code_rpc(
+    rpc: code_execution::RpcCall, index: usize, events: &Sender<Event>, context: &tools::Context,
+    processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>,
+    mcp: &mut [mcp::Mcp], settings: &settings::ProfileSettings, profile: &Path,
+    notes_config: &memory::MemoryConfig, native_enrolled: bool, session_id: Option<String>,
+    live_specs: &[Value],
+) -> Value {
+    let name = rpc.name;
+    let mut args = rpc.args;
+    if !code_execution::NESTED_TOOL_NAMES.contains(&name.as_str()) || !tool_enabled_now(profile, &name) {
+        return unavailable_tool();
+    }
+    match name.as_str() {
+        "web_search" => {
+            if let Some(limit) = args.as_object_mut().and_then(|fields| fields.remove("limit")) {
+                args["num_results"] = limit;
+            }
+        }
+        "web_extract" => { if let Some(fields) = args.as_object_mut() { fields.remove("char_limit"); } }
+        "write_file" => {
+            if args["cross_profile"].as_bool().unwrap_or(false) {
+                return json!({"error":"Cross-profile writes are not available from execute_code"});
+            }
+            if let Some(fields) = args.as_object_mut() { fields.remove("cross_profile"); }
+        }
+        "search_files" => {
+            if let Some(fields) = args.as_object_mut() {
+                fields.remove("output_mode"); fields.remove("context"); fields.remove("order");
+                if fields.get("path").is_none_or(Value::is_null) { fields.insert("path".into(), json!(".")); }
+            }
+        }
+        "patch" => {
+            return json!({"error":"Mercury's approved patch API uses line-numbered hunks and does not accept Hermes old_string/new_string or V4A arguments; call the native patch tool directly."});
+        }
+        "terminal" => {
+            if args.as_object().is_none_or(|fields| fields.keys().any(|key| !["command","timeout","workdir"].contains(&key.as_str()))) {
+                return json!({"error":"Nested terminal accepts command, timeout, and workdir only; background and PTY execution are unavailable."});
+            }
+        }
+        _ => {}
+    }
+    let Some(spec) = live_specs.iter().find(|spec| spec["function"]["name"] == name) else {
+        return unavailable_tool();
+    };
+    let call = ToolCall { id:format!("execute-code-{index}-{}-{name}",rpc.id), name:name.clone(), arguments:args.to_string() };
+    if let Some(message) = plugin_hooks::pre_tool_call(mcp, &call, None).await {
+        return json!({"error":message});
+    }
+    let mut skill_read = None;
+    let contract = ToolContract {
+        #[cfg(feature = "warlock")]
+        warlock: None,
+        spec,
+        external_owner: None,
+        plugin_request: None,
+        notes_config,
+        native_enrolled,
+        session_id,
+        skill_read: &mut skill_read,
+    };
+    match handle_tool(&call,index,events,context,processes,memory,mcp,settings,profile,contract).await {
+        Ok((true,value)) => {
+            let transformed = plugin_hooks::after_tool_call(mcp,&call,value.to_string()).await;
+            serde_json::from_str(&transformed).unwrap_or_else(|_| Value::String(transformed))
+        }
+        Ok((false,value)) => value,
+        Err(error) => json!({"error":format!("{error:#}")}),
+    }
+}
+
 fn tool_enabled_now(profile: &Path, name: &str) -> bool {
     settings::ProfileSettings::load(profile).is_ok_and(|current| current.tool_enabled(name))
 }
@@ -1774,6 +1932,35 @@ fn refresh_pinned_terminal(
         && processes::is_recognized_terminal_spec(pinned)
     {
         *pinned = live_spec.clone();
+    }
+    snapshot
+}
+
+fn refresh_pinned_code_execution(
+    mut snapshot: history::PromptSnapshot,
+    live: &history::PromptSnapshot,
+) -> history::PromptSnapshot {
+    let names=["execute_code","code_output_read"];
+    if names.iter().any(|name|{
+        snapshot.owners.get(*name).is_some_and(|owner|owner!="stock")
+            || live.owners.get(*name).is_some_and(|owner|owner!="stock")
+    }){
+        return snapshot;
+    }
+    for name in names {
+        let current = live.tools.iter().find(|spec| spec["function"]["name"] == name)
+            .filter(|_| live.owners.get(name).map(String::as_str) == Some("stock"));
+        if let Some(current) = current {
+            if let Some(pinned) = snapshot.tools.iter_mut().find(|spec| spec["function"]["name"] == name) {
+                *pinned = current.clone();
+            } else {
+                snapshot.tools.push(current.clone());
+            }
+            snapshot.owners.insert(name.to_owned(), "stock".to_owned());
+        } else {
+            snapshot.tools.retain(|spec| spec["function"]["name"] != name);
+            snapshot.owners.remove(name);
+        }
     }
     snapshot
 }
