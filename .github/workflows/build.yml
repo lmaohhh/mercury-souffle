@@ -7,6 +7,10 @@ on:
     types: [labeled]
   workflow_dispatch:
     inputs:
+      all_platforms:
+        description: Also build and smoke-test Ubuntu and macOS (Windows always builds)
+        type: boolean
+        default: false
       stock_composer:
         description: Compare shell.exec with the pinned stock gateway on each native runner
         type: boolean
@@ -73,8 +77,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      # A pull request builds on macOS only when it touches something macOS builds differently
-      # (scripts/needs-macos.sh). Main and tags always do, so every release is built on macOS.
+      # Pull requests keep the targeted macOS decision. Main, tags and ordinary manual runs build
+      # Windows only; set workflow_dispatch.all_platforms to build the other release legs explicitly.
       - name: Decide whether this change needs the macOS build
         id: platforms
         run: |
@@ -184,7 +188,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(needs.lint.outputs.macos == 'false' && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && (needs.lint.outputs.macos == 'false' && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') || (github.event_name == 'workflow_dispatch' && inputs.all_platforms == true && '["ubuntu-24.04","windows-2022","macos-15"]') || '["windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -427,7 +431,7 @@ jobs:
             base64 -d <<< "$WINDOWS_PFX" > "$RUNNER_TEMP/signing.pfx"
             { echo "WINDOWS_CERTIFICATE=$(cygpath -w "$RUNNER_TEMP/signing.pfx")"; echo "WINDOWS_CERTIFICATE_PASSWORD=$WINDOWS_PFX_PASSWORD"; } >> "$GITHUB_ENV"
           fi
-      # macOS and Windows package and smoke-test on main and tags; a pull request packages on Linux only.
+      # Selected non-PR platform legs package and smoke-test; a pull request packages on Linux only.
       - if: runner.os == 'Linux'
         env:
           # A pull request packages only to smoke-test it: the dev build reuses the test step's crates
@@ -630,6 +634,7 @@ jobs:
       - env:
           LINT: ${{ needs.lint.result }}
           NEEDED: ${{ needs.lint.outputs.macos }}
+          ALL_PLATFORMS: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.all_platforms == true) }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           RUN_ID: ${{ github.run_id }}
@@ -640,6 +645,10 @@ jobs:
           fi
           if [[ "$NEEDED" == false ]]; then
             echo "Nothing in this change can build differently on macOS (scripts/needs-macos.sh)." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          if [[ "$ALL_PLATFORMS" != true ]]; then
+            echo "macOS build deferred; use workflow_dispatch with all_platforms=true to opt in." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           result=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --paginate \
