@@ -75,4 +75,9 @@ fn refresh_pinned_code_execution_adds_removes_and_respects_foreign_owners(){
     let foreign=snapshot(vec![json!({"plugin":"owned"})],foreign_owners);
     let unchanged=refresh_pinned_code_execution(foreign.clone(),&live);
     assert_eq!(unchanged.tools,foreign.tools);assert_eq!(unchanged.owners,foreign.owners);
+
+    let mut foreign_paging_owners=std::collections::BTreeMap::new();foreign_paging_owners.insert("code_output_read".into(),"plugin".into());
+    let foreign_paging=snapshot(vec![json!({"plugin":"paging-owned"})],foreign_paging_owners);
+    let unchanged_paging=refresh_pinned_code_execution(foreign_paging.clone(),&live);
+    assert_eq!(unchanged_paging.tools,foreign_paging.tools);assert_eq!(unchanged_paging.owners,foreign_paging.owners);
 }

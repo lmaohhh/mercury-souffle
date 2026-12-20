@@ -1940,9 +1940,14 @@ fn refresh_pinned_code_execution(
     mut snapshot: history::PromptSnapshot,
     live: &history::PromptSnapshot,
 ) -> history::PromptSnapshot {
-    for name in ["execute_code", "code_output_read"] {
-        if snapshot.owners.get(name).is_some_and(|owner| owner != "stock")
-            || live.owners.get(name).is_some_and(|owner| owner != "stock") { continue; }
+    let names=["execute_code","code_output_read"];
+    if names.iter().any(|name|{
+        snapshot.owners.get(*name).is_some_and(|owner|owner!="stock")
+            || live.owners.get(*name).is_some_and(|owner|owner!="stock")
+    }){
+        return snapshot;
+    }
+    for name in names {
         let current = live.tools.iter().find(|spec| spec["function"]["name"] == name)
             .filter(|_| live.owners.get(name).map(String::as_str) == Some("stock"));
         if let Some(current) = current {
