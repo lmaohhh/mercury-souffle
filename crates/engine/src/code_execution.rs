@@ -31,7 +31,7 @@ where
     F: FnMut(RpcCall) -> Value + Send,
 {
     fn dispatch<'a>(&'a mut self, call: RpcCall) -> impl std::future::Future<Output = Value> + Send + 'a {
-        std::future::ready(self(call))
+        async move { self(call) }
     }
 }
 
@@ -61,7 +61,7 @@ pub fn allowed_tools(enabled: Option<&BTreeSet<String>>) -> BTreeSet<String> {
 
 /// Generate stable Hermes-style Python signatures for exactly this cell's grant.
 pub fn generate_tools_module(enabled: &BTreeSet<String>) -> String {
-    let mut out = String::from(r#"""Auto-generated Hermes-compatible Mercury tool stubs."""
+    let mut out = String::from(r##""""Auto-generated Hermes-compatible Mercury tool stubs."""
 import contextvars, json, shlex, socket, threading, time
 _authority = contextvars.ContextVar("mercury_execute_code_authority", default=None)
 _lock = threading.Lock()
@@ -116,7 +116,7 @@ def retry(fn, max_attempts=3, delay=2):
             if attempt + 1 < max_attempts: time.sleep(delay * (2 ** attempt))
     raise last_error
 
-"#);
+"##);
     let stubs = [
         ("web_search", "query: str, limit: int = 5", "Search the web; returns a dict.", "{'query':query,'limit':limit}"),
         ("web_extract", "urls: list, char_limit: int = None", "Extract text from URLs; returns a dict.", "{'urls':urls,'char_limit':char_limit}"),
@@ -588,6 +588,19 @@ mod tests{
         assert!(reply.len()<MAX_RPC_REPLY);
         let decoded:Value=serde_json::from_slice(&reply).unwrap();
         assert_eq!(decoded["result"]["error"],"Nested tool result exceeds 1 MiB");
+    }
+
+    #[tokio::test]
+    async fn synchronous_rpc_dispatch_is_deferred_until_after_cancellation_selection(){
+        let calls=Arc::new(AtomicUsize::new(0));let observed=calls.clone();
+        let mut dispatcher=move |_|{observed.fetch_add(1,Ordering::SeqCst);json!(null)};
+        let cancel=CancellationToken::new();cancel.cancel();
+        let dispatched=tokio::select!{biased;
+            _=cancel.cancelled()=>false,
+            _=dispatcher.dispatch(RpcCall{id:1,name:"read_file".into(),args:json!({})})=>true,
+        };
+        assert!(!dispatched);
+        assert_eq!(calls.load(Ordering::SeqCst),0,"a canceled call must not invoke the synchronous dispatcher");
     }
 
     #[tokio::test]
