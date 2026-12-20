@@ -1779,6 +1779,17 @@ fn response_turn_limit_matches_only_exact_http_400_messages() {
 }
 
 #[test]
+fn response_turn_limit_accepts_the_full_observed_105_turn_variant() {
+    let message = format!(
+        "{} Run /compact to continue with a summarized context, or /new to start a new session.",
+        source_turn_limit_message(105)
+    );
+    for message in [message.clone(), format!("HTTP 400: {message}")] {
+        assert!(is_turn_limit_response(StatusCode::BAD_REQUEST, &json!({"error":{"message":message}})));
+    }
+}
+
+#[test]
 fn turn_limit_recovery_is_responses_only_and_precommit() {
     let mut provider = Provider::new(config("http://127.0.0.1:1/v1")).unwrap();
     let error = ProviderFailure {

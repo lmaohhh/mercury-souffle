@@ -51,12 +51,12 @@ jobs:
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
         shell: bash
-        run: cargo +stable build --locked --release --package mercury-desktop --bin mercury --target x86_64-pc-windows-msvc
+        run: cargo +stable build --locked --release --package mercury-cliproxyapi-launcher --features desktop --bin mercury-cliproxyapi-desktop --target x86_64-pc-windows-msvc
       - name: Package Zen 4 binary with provenance
         shell: pwsh
         run: |
           $bundle = Join-Path $env:RUNNER_TEMP "mercury-zen4-bundle"
-          $binary = Join-Path $env:GITHUB_WORKSPACE "target/x86_64-pc-windows-msvc/release/mercury.exe"
+          $binary = Join-Path $env:GITHUB_WORKSPACE "target/x86_64-pc-windows-msvc/release/mercury-cliproxyapi-desktop.exe"
           New-Item -ItemType Directory -Path $bundle -Force | Out-Null
           Copy-Item -LiteralPath $binary -Destination (Join-Path $bundle "mercury.exe")
           $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $bundle "mercury.exe")).Hash.ToLowerInvariant()

@@ -1201,11 +1201,21 @@ fn source_turn_limit_message(turns: u16) -> String {
     )
 }
 
+// Keep the provider's full 105-turn response as an appended exact variant. The
+// established 100/105 forms above remain unchanged and arbitrary prose stays rejected.
+fn source_turn_limit_message_with_compact_suffix(turns: u16) -> String {
+    format!(
+        "{} Run /compact to continue with a summarized context, or /new to start a new session.",
+        source_turn_limit_message(turns)
+    )
+}
+
 fn is_turn_limit_message(message: &str) -> bool {
     let message = message.trim();
     let message = message.strip_prefix("HTTP 400: ").unwrap_or(message);
     message == TURN_LIMIT_MESSAGE
         || [100, 105].into_iter().any(|turns| message == source_turn_limit_message(turns))
+        || message == source_turn_limit_message_with_compact_suffix(105)
 }
 
 fn is_turn_limit_response(status: reqwest::StatusCode, value: &Value) -> bool {
