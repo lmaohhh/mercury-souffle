@@ -181,9 +181,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
-      # The scheduled prerelease uses this build's run number in its tag. The app compares
-      # that number with the one compiled into the installed build.
-      MERCURY_BUILD: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' && github.run_number || '0' }}
+      # Tag builds use the explicit Git tag as release identity; no scheduled prerelease counter is used.
+      MERCURY_BUILD: '0'
+      # The owner is the release customer/machine; use Zen 4 until another target is requested.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
     steps:
       - name: Configure Google sign-in when a desktop registration is available
         if: vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID != ''
