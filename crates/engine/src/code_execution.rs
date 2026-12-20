@@ -740,7 +740,7 @@ mod tests{
         let stale=registry.execute("rpc-owner","import hermes_tools\nauthority=hermes_tools._authority.get()\nhermes_tools._authority.set((authority[0],authority[1],authority[2]-1))\nprint(hermes_tools.read_file('x'))",false,enabled.clone(),&cancel,|_|json!("unexpected")).await;
         assert!(stale["output"].as_str().unwrap().contains("stale"));
         let budget_count=calls.clone();
-        let many=registry.execute("rpc-owner","from hermes_tools import read_file\nfor i in range(51): read_file('x')",false,enabled,&cancel,move |_|{budget_count.fetch_add(1,Ordering::SeqCst);json!("ok")}).await;
+        let many=registry.execute("rpc-owner","from hermes_tools import read_file\nfor i in range(50): read_file('x')\nprint(read_file('x'))",false,enabled,&cancel,move |_|{budget_count.fetch_add(1,Ordering::SeqCst);json!("ok")}).await;
         assert!(many["output"].as_str().unwrap().contains("Tool call limit reached (50)"));
         assert_eq!(many["tool_calls_made"],50);assert_eq!(calls.load(Ordering::SeqCst),50);
         registry.shutdown().await;
