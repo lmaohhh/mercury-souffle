@@ -461,5 +461,7 @@
   {"path": "scripts/verify_stock_ink_composer.mjs", "literal": "HERMES_TUI_GATEWAY_URL", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
   {"path": "scripts/verify_stock_ink_composer.mjs", "literal": "HERMES_TUI_SIDECAR_URL", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
   {"path": "scripts/verify_stock_node_gateway.mjs", "literal": "hermes-gateway-ticket.", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
-  {"path": "scripts/verify_stock_node_gateway.mjs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"}
+  {"path": "scripts/verify_stock_node_gateway.mjs", "literal": "hermes-gateway-v1", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
+  {"path": "crates/engine/src/code_execution.rs", "literal": "hermes_tools", "count": 14, "reason": "Reference-compatible Python module name exposed to code cells and its regression fixtures", "remove_when": "No supported code-execution cell imports the compatibility module"},
+  {"path": "crates/engine/src/code_execution.rs", "literal": "\\nhermes_tools", "count": 2, "reason": "Escaped line-feed prefix before the compatibility module in Rust cell-code fixtures", "remove_when": "Fixtures stop embedding Python source with escaped Rust strings"}
 ]

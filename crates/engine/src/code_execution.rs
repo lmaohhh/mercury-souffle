@@ -59,9 +59,9 @@ pub fn allowed_tools(enabled: Option<&BTreeSet<String>>) -> BTreeSet<String> {
     }
 }
 
-/// Generate stable Hermes-style Python signatures for exactly this cell's grant.
+/// Generate stable Mercury tool signatures for exactly this cell's grant.
 pub fn generate_tools_module(enabled: &BTreeSet<String>) -> String {
-    let mut out = String::from(r##""""Auto-generated Hermes-compatible Mercury tool stubs."""
+    let mut out = String::from(r##""""Auto-generated Mercury-compatible tool stubs."""
 import contextvars, json, shlex, socket, threading, time
 _authority = contextvars.ContextVar("mercury_execute_code_authority", default=None)
 _lock = threading.Lock()
@@ -279,6 +279,9 @@ impl KernelRegistry {
     }
 }
 
+enum CellWait<T>{Ready(T),Cancelled,TimedOut}
+enum CellEvent{Cancelled,TimedOut,Frame(Option<Result<Value,String>>),Rpc(std::io::Result<TcpStream>)}
+
 struct Kernel { child:Box<dyn ChildWrapper>, stdin:ChildStdin, frames:mpsc::Receiver<Result<Value,String>>, reader:tokio::task::JoinHandle<()>, staging:TempDir, execution_count:u64, last_used:Instant }
 impl Kernel {
     async fn spawn(interpreter:&str,enabled:&BTreeSet<String>)->Result<Self>{
@@ -305,63 +308,127 @@ impl Kernel {
     async fn run_cell<D:RpcDispatcher>(&mut self,code:&str,allowed:&BTreeSet<String>,cancel:&CancellationToken,cell_timeout:Duration,dispatch:&mut D)->Result<(String,Value)> {
         let generation=self.execution_count.checked_add(1).context("Kernel generation exhausted")?;
         let token=random_token("cell-")?;
-        let listener=TcpListener::bind(("127.0.0.1",0)).await.context("Could not bind authenticated cell RPC")?;let addr=listener.local_addr()?;
+        let listener=TcpListener::bind(("127.0.0.1",0)).await.context("Could not bind authenticated cell RPC")?;
+        let addr=listener.local_addr()?;
         let request=json!({"id":generation,"generation":generation,"token":token,"code":code,
             "rpc_endpoint":format!("{}:{}",addr.ip(),addr.port())});
-        let bytes=serde_json::to_vec(&request)?;ensure!(bytes.len()<=MAX_FRAME,"Cell request exceeds protocol bound");
+        let bytes=serde_json::to_vec(&request)?;
+        ensure!(bytes.len()<=MAX_FRAME,"Cell request exceeds protocol bound");
         let deadline=tokio::time::Instant::now()+cell_timeout;
-        tokio::select!{biased;
-            _=cancel.cancelled()=>return Ok(("interrupted".into(),json!({"status":"interrupted","execution_count":generation,"tool_calls_made":0}))),
-            _=tokio::time::sleep_until(deadline)=>return Ok(("timeout".into(),json!({"status":"timeout","execution_count":generation,"tool_calls_made":0}))),
-            result=async {self.stdin.write_all(&bytes).await?;self.stdin.write_all(b"\n").await?;self.stdin.flush().await}=>result?,
+        match self.write_cell_request(&bytes,cancel,deadline).await? {
+            CellWait::Ready(())=>{},
+            CellWait::Cancelled=>return Ok(cell_status("interrupted",generation,0)),
+            CellWait::TimedOut=>return Ok(cell_status("timeout",generation,0)),
         }
         let mut calls=0usize;
-        loop { tokio::select!{biased;
-            _=cancel.cancelled()=>return Ok(("interrupted".into(),json!({"status":"interrupted","execution_count":generation,"tool_calls_made":calls}))),
-            _=tokio::time::sleep_until(deadline)=>return Ok(("timeout".into(),json!({"status":"timeout","execution_count":generation,"tool_calls_made":calls}))),
-            frame=self.frames.recv()=>match frame {
-                Some(Ok(mut payload)) if payload["id"].as_u64()==Some(generation)=>{
-                    payload["tool_calls_made"]=json!(calls);
-                    let status=match payload["status"].as_str().unwrap_or("error"){"ok"|"exit"=>"success","error"=>"error",_=>"error"}.to_owned();return Ok((status,payload));
-                },
-                Some(Ok(_))=>return Err(anyhow!("Mismatched CPython response generation")),
-                Some(Err(error))=>return Ok(("dead".into(),json!({"status":"dead","error":error,"execution_count":generation,"tool_calls_made":calls}))),
-                None=>return Ok(("dead".into(),json!({"status":"dead","execution_count":generation,"tool_calls_made":calls}))),
-            },
-            accepted=listener.accept()=>{
-                let(mut stream,_)=accepted.context("RPC listener failed")?;
-                let request=tokio::select!{biased;
-                    _=cancel.cancelled()=>return Ok(("interrupted".into(),json!({"status":"interrupted","execution_count":generation,"tool_calls_made":calls}))),
-                    _=tokio::time::sleep_until(deadline)=>return Ok(("timeout".into(),json!({"status":"timeout","execution_count":generation,"tool_calls_made":calls}))),
-                    result=read_rpc(&mut stream)=>result
-                };
-                let id=request.as_ref().ok().and_then(|value|value["id"].as_u64()).unwrap_or(0);
-                let response=match request {
-                    Ok(request)=>{
-                        let authentic=request["token"].as_str().is_some_and(|s|constant_time::verify_slices_are_equal(s.as_bytes(),token.as_bytes()).is_ok());
-                        let current=request["generation"].as_u64()==Some(generation);let name=request["tool"].as_str().unwrap_or_default();
-                        if !authentic||!current {json!({"error":"Unauthorized or stale execute_code cell RPC"})}
-                        else if !allowed.contains(name){json!({"error":format!("Tool '{name}' is not enabled for this cell")})}
-                        else if calls>=RPC_BUDGET {json!({"error":format!("Tool call limit reached ({RPC_BUDGET})")})}
-                        else if !request["args"].is_object(){json!({"error":"Tool arguments must be an object"})}
-                        else {calls+=1;tokio::select!{biased;
-                            _=cancel.cancelled()=>return Ok(("interrupted".into(),json!({"status":"interrupted","execution_count":generation,"tool_calls_made":calls}))),
-                            _=tokio::time::sleep_until(deadline)=>return Ok(("timeout".into(),json!({"status":"timeout","execution_count":generation,"tool_calls_made":calls}))),
-                            value=dispatch.dispatch(RpcCall{id:request["id"].as_u64().unwrap_or_default(),name:name.to_owned(),args:request["args"].clone()})=>value,
-                        }}
-                    },Err(error)=>json!({"error":format!("Invalid RPC request: {error:#}")})
-                };
-                let mut bytes=encode_rpc_reply(id,response);bytes.push(b'\n');
-                tokio::select!{biased;
-                    _=cancel.cancelled()=>return Ok(("interrupted".into(),json!({"status":"interrupted","execution_count":generation,"tool_calls_made":calls}))),
-                    _=tokio::time::sleep_until(deadline)=>return Ok(("timeout".into(),json!({"status":"timeout","execution_count":generation,"tool_calls_made":calls}))),
-                    _=stream.write_all(&bytes)=>{}
+        loop {
+            match self.wait_for_cell_event(&listener,cancel,deadline).await {
+                CellEvent::Cancelled=>return Ok(cell_status("interrupted",generation,calls)),
+                CellEvent::TimedOut=>return Ok(cell_status("timeout",generation,calls)),
+                CellEvent::Frame(frame)=>return finish_cell_frame(frame,generation,calls),
+                CellEvent::Rpc(accepted)=>{
+                    let stream=accepted.context("RPC listener failed")?;
+                    match self.handle_cell_rpc(stream,generation,&token,allowed,&mut calls,cancel,deadline,dispatch).await? {
+                        CellWait::Ready(())=>{},
+                        CellWait::Cancelled=>return Ok(cell_status("interrupted",generation,calls)),
+                        CellWait::TimedOut=>return Ok(cell_status("timeout",generation,calls)),
+                    }
                 }
             }
-        }}
+        }
+    }
+    async fn write_cell_request(&mut self,bytes:&[u8],cancel:&CancellationToken,deadline:tokio::time::Instant)->Result<CellWait<()>> {
+        let result=tokio::select!{biased;
+            _=cancel.cancelled()=>CellWait::Cancelled,
+            _=tokio::time::sleep_until(deadline)=>CellWait::TimedOut,
+            result=async {self.stdin.write_all(bytes).await?;self.stdin.write_all(b"\n").await?;self.stdin.flush().await}=>{result?;CellWait::Ready(())},
+        };
+        Ok(result)
+    }
+    async fn wait_for_cell_event(&mut self,listener:&TcpListener,cancel:&CancellationToken,deadline:tokio::time::Instant)->CellEvent {
+        tokio::select!{biased;
+            _=cancel.cancelled()=>CellEvent::Cancelled,
+            _=tokio::time::sleep_until(deadline)=>CellEvent::TimedOut,
+            frame=self.frames.recv()=>CellEvent::Frame(frame),
+            accepted=listener.accept()=>CellEvent::Rpc(accepted.map(|(stream,_)|stream)),
+        }
+    }
+    async fn handle_cell_rpc<D:RpcDispatcher>(&mut self,mut stream:TcpStream,generation:u64,token:&str,allowed:&BTreeSet<String>,calls:&mut usize,cancel:&CancellationToken,deadline:tokio::time::Instant,dispatch:&mut D)->Result<CellWait<()>> {
+        let request=match read_rpc_until(&mut stream,cancel,deadline).await {
+            CellWait::Ready(request)=>request,
+            CellWait::Cancelled=>return Ok(CellWait::Cancelled),
+            CellWait::TimedOut=>return Ok(CellWait::TimedOut),
+        };
+        let (id,response)=match rpc_response(request,generation,token,allowed,calls,cancel,deadline,dispatch).await {
+            CellWait::Ready(reply)=>reply,
+            CellWait::Cancelled=>return Ok(CellWait::Cancelled),
+            CellWait::TimedOut=>return Ok(CellWait::TimedOut),
+        };
+        let mut bytes=encode_rpc_reply(id,response);
+        bytes.push(b'\n');
+        match write_rpc_until(&mut stream,&bytes,cancel,deadline).await {
+            CellWait::Ready(())=>Ok(CellWait::Ready(())),
+            CellWait::Cancelled=>Ok(CellWait::Cancelled),
+            CellWait::TimedOut=>Ok(CellWait::TimedOut),
+        }
     }
     async fn stop(&mut self){let _=self.child.start_kill();let _=timeout(Duration::from_secs(5),self.child.wait()).await;self.reader.abort();}
 }
+fn cell_status(status:&str,generation:u64,calls:usize)->(String,Value){
+    (status.to_owned(),json!({"status":status,"execution_count":generation,"tool_calls_made":calls}))
+}
+fn finish_cell_frame(frame:Option<Result<Value,String>>,generation:u64,calls:usize)->Result<(String,Value)>{
+    match frame {
+        Some(Ok(mut payload)) if payload["id"].as_u64()==Some(generation)=>{
+            payload["tool_calls_made"]=json!(calls);
+            let status=match payload["status"].as_str().unwrap_or("error"){"ok"|"exit"=>"success","error"=>"error",_=>"error"}.to_owned();
+            Ok((status,payload))
+        }
+        Some(Ok(_))=>Err(anyhow!("Mismatched CPython response generation")),
+        Some(Err(error))=>Ok(("dead".into(),json!({"status":"dead","error":error,"execution_count":generation,"tool_calls_made":calls}))),
+        None=>Ok(cell_status("dead",generation,calls)),
+    }
+}
+async fn read_rpc_until(stream:&mut TcpStream,cancel:&CancellationToken,deadline:tokio::time::Instant)->CellWait<Result<Value>>{
+    tokio::select!{biased;
+        _=cancel.cancelled()=>CellWait::Cancelled,
+        _=tokio::time::sleep_until(deadline)=>CellWait::TimedOut,
+        result=read_rpc(stream)=>CellWait::Ready(result),
+    }
+}
+async fn write_rpc_until(stream:&mut TcpStream,bytes:&[u8],cancel:&CancellationToken,deadline:tokio::time::Instant)->CellWait<()>{
+    tokio::select!{biased;
+        _=cancel.cancelled()=>CellWait::Cancelled,
+        _=tokio::time::sleep_until(deadline)=>CellWait::TimedOut,
+        _=stream.write_all(bytes)=>CellWait::Ready(()),
+    }
+}
+async fn rpc_response<D:RpcDispatcher>(request:Result<Value>,generation:u64,token:&str,allowed:&BTreeSet<String>,calls:&mut usize,cancel:&CancellationToken,deadline:tokio::time::Instant,dispatch:&mut D)->CellWait<(u64,Value)>{
+    let id=request.as_ref().ok().and_then(|value|value["id"].as_u64()).unwrap_or(0);
+    let response=match request {
+        Ok(request)=>{
+            let authentic=request["token"].as_str().is_some_and(|value|constant_time::verify_slices_are_equal(value.as_bytes(),token.as_bytes()).is_ok());
+            let current=request["generation"].as_u64()==Some(generation);
+            let name=request["tool"].as_str().unwrap_or_default();
+            if !authentic||!current {json!({"error":"Unauthorized or stale execute_code cell RPC"})}
+            else if !allowed.contains(name){json!({"error":format!("Tool '{name}' is not enabled for this cell")})}
+            else if *calls>=RPC_BUDGET {json!({"error":format!("Tool call limit reached ({RPC_BUDGET})")})}
+            else if !request["args"].is_object(){json!({"error":"Tool arguments must be an object"})}
+            else {
+                *calls+=1;
+                let call=RpcCall{id:request["id"].as_u64().unwrap_or_default(),name:name.to_owned(),args:request["args"].clone()};
+                tokio::select!{biased;
+                    _=cancel.cancelled()=>return CellWait::Cancelled,
+                    _=tokio::time::sleep_until(deadline)=>return CellWait::TimedOut,
+                    value=dispatch.dispatch(call)=>value,
+                }
+            }
+        }
+        Err(error)=>json!({"error":format!("Invalid RPC request: {error:#}")}),
+    };
+    CellWait::Ready((id,response))
+}
+
 impl Drop for Kernel { fn drop(&mut self){let _=self.child.start_kill();self.reader.abort();} }
 
 struct RpcReplyWriter<'a>{bytes:&'a mut Vec<u8>,limit:usize}

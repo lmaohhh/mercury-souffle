@@ -974,10 +974,12 @@ impl Session {
                         && (name != "skill_manage" || managed_skill_available)
                 })
             }).collect();
-            if interactive_native && self.processes.is_some() && self.settings.terminal_tools {
-                stock_specs.push(code_execution::spec());
-                stock_specs.push(code_execution::output_spec());
-            }
+            add_code_execution_specs(
+                &mut stock_specs,
+                interactive_native,
+                self.processes.is_some(),
+                self.settings.terminal_tools,
+            );
             prompt_snapshot::add_tools(&mut live, "stock", stock_specs);
             // A child turn runs as a native session, so it cannot carry a channel's approval,
             // skill and memory limits: only native turns delegate.
@@ -1643,87 +1645,184 @@ impl Session {
                         let value = bot_relay::send_dm(&sender_home, &mut self.dm_chain, &target, &message, &constraints, &expecting, expects_reply);
                         (true, value.to_string())
                     }
-                } else if call.name == "code_output_read" {
-                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                    if !allow_tools || !interactive_native {
-                        (false, unavailable_tool().to_string())
-                    } else if self.settings.needs_approval("code_output_read", false, false)
-                        && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
-                    {
-                        denied()
-                    } else if !tool_enabled_now(&self.profile_root, "code_output_read") {
-                        (false, unavailable_tool().to_string())
-                    } else {
-                        let result = args.get("handle").and_then(Value::as_str).ok_or_else(|| anyhow::anyhow!("An artifact handle is required"))
-                            .and_then(|handle| self.code_execution.read_artifact(handle,
-                                args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
-                                args.get("limit").and_then(Value::as_u64).unwrap_or(20_000) as usize));
-                        match result { Ok(value) => (true,value.to_string()), Err(error) => (false,json!({"error":format!("{error:#}")}).to_string()) }
-                    }
-                } else if call.name == "execute_code" {
-                    let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
-                    if let Some(code) = args.get("code").and_then(Value::as_str) {
-                    if !allow_tools || !interactive_native || self.processes.is_none() {
-                        (false, unavailable_tool().to_string())
-                    } else if self.settings.needs_approval("execute_code", true, false)
-                        && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
-                    {
-                        denied()
-                    } else if !tool_enabled_now(&self.profile_root, "execute_code") {
-                        (false, unavailable_tool().to_string())
-                    } else {
-                        let requested: std::collections::BTreeSet<String> = live.tools.iter().filter_map(|spec| {
-                            spec["function"]["name"].as_str().filter(|name| code_execution::NESTED_TOOL_NAMES.contains(name))
-                                .map(str::to_owned)
-                        }).collect();
-                        let enabled = code_execution::allowed_tools(Some(&requested));
-                        let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
-                        let owner = format!("{}::{}", self.profile_root.display(), self.directory.display());
-                        let nested_specs = live.tools.clone();
-                        let conversation = db::place(&self.directory).1;
-                        let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
-                        let mut kernels = std::mem::take(&mut self.code_execution);
-                        let protected:Vec<String> = provider.config().credential_values().map(str::to_owned).collect();
-                        let dispatcher = CodeRpcDispatcher {
-                            index, events, context: &self.tools, processes: self.processes.as_mut(),
-                            memory: self.memory.as_mut(), mcp: &mut mcp, settings: &self.settings,
-                            profile: &self.profile_root, notes_config: &self.notes_config,
-                            native_enrolled: self.native_enrolled, session_id, live_specs: &nested_specs,
-                        };
-                        let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, dispatcher).await;
-                        self.code_execution = kernels;
-                        (true, result.to_string())
-                    }
-                    } else {
-                        (false, json!({"error":"execute_code requires Python source in 'code'"}).to_string())
-                    }
                 } else {
-                    let conversation = db::place(&self.directory).1;
-                    let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
-                    let contract = ToolContract {
-                        #[cfg(feature = "warlock")]
-                        warlock: warlock.as_ref(),
-                        spec: spec.context("Missing advertised tool definition")?,
-                        external_owner,
-                        plugin_request: plugin_request.as_ref(),
-                        notes_config: &self.notes_config,
-                        native_enrolled: self.native_enrolled,
-                        session_id,
-                        skill_read: &mut skill_read,
-                    };
-                    let (approved, output) = handle_tool(&call, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(), &mut mcp, &self.settings, &self.profile_root, contract).await?;
-                    if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
-                        media_result = Some(output);
-                        (approved, String::new())
-                    } else {
-                        (approved, output.to_string())
-                    }
+                    self.dispatch_pinned_tool(
+                        &call,
+                        ToolDispatchContext {
+                            index,
+                            events,
+                            spec,
+                            external_owner,
+                            plugin_request: plugin_request.as_ref(),
+                            allow_tools,
+                            interactive_native,
+                            live: &live,
+                            provider: &provider,
+                            cancel,
+                            mcp: &mut mcp,
+                            media_result: &mut media_result,
+                            skill_read: &mut skill_read,
+                            #[cfg(feature = "warlock")]
+                            warlock: warlock.as_ref(),
+                        },
+                    ).await?
                 };
                 self.finish_tool(index, call, (approved, result, media_result, skill_read), &mut mcp,
                     allowed_skills, events, controls.defer_history()).await?;
             }
         }
         bail!("Tool round limit reached")
+    }
+
+    async fn dispatch_pinned_tool(
+        &mut self,
+        call: &ToolCall,
+        context: ToolDispatchContext<'_>,
+    ) -> Result<(bool, String)> {
+        let ToolDispatchContext {
+            index,
+            events,
+            spec,
+            external_owner,
+            plugin_request,
+            allow_tools,
+            interactive_native,
+            live,
+            provider,
+            cancel,
+            mcp,
+            media_result,
+            skill_read,
+            #[cfg(feature = "warlock")]
+            warlock,
+        } = context;
+        match call.name.as_str() {
+            "code_output_read" => self.read_code_output(call, events, allow_tools, interactive_native).await,
+            "execute_code" => self.execute_code_tool(call, allow_tools, interactive_native, index, events, live, provider, cancel, mcp).await,
+            _ => {
+                let conversation = db::place(&self.directory).1;
+                let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
+                let contract = ToolContract {
+                    #[cfg(feature = "warlock")]
+                    warlock,
+                    spec: spec.context("Missing advertised tool definition")?,
+                    external_owner,
+                    plugin_request,
+                    notes_config: &self.notes_config,
+                    native_enrolled: self.native_enrolled,
+                    session_id,
+                    skill_read,
+                };
+                let (approved, output) = handle_tool(
+                    call,
+                    index,
+                    events,
+                    &self.tools,
+                    self.processes.as_mut(),
+                    self.memory.as_mut(),
+                    mcp,
+                    &self.settings,
+                    &self.profile_root,
+                    contract,
+                ).await?;
+                if approved && tool_media::has_media(&output) && mcp.iter().any(|server| server.contains(&call.name)) {
+                    *media_result = Some(output);
+                    Ok((approved, String::new()))
+                } else {
+                    Ok((approved, output.to_string()))
+                }
+            }
+        }
+    }
+
+    async fn read_code_output(
+        &mut self,
+        call: &ToolCall,
+        events: &Sender<Event>,
+        allow_tools: bool,
+        interactive_native: bool,
+    ) -> Result<(bool, String)> {
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        if !allow_tools || !interactive_native {
+            return Ok((false, unavailable_tool().to_string()));
+        }
+        if self.settings.needs_approval("code_output_read", false, false)
+            && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
+        {
+            return Ok(denied());
+        }
+        if !tool_enabled_now(&self.profile_root, "code_output_read") {
+            return Ok((false, unavailable_tool().to_string()));
+        }
+        let result = args.get("handle").and_then(Value::as_str)
+            .ok_or_else(|| anyhow::anyhow!("An artifact handle is required"))
+            .and_then(|handle| self.code_execution.read_artifact(
+                handle,
+                args.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize,
+                args.get("limit").and_then(Value::as_u64).unwrap_or(20_000) as usize,
+            ));
+        Ok(match result {
+            Ok(value) => (true, value.to_string()),
+            Err(error) => (false, json!({"error":format!("{error:#}")}).to_string()),
+        })
+    }
+
+    async fn execute_code_tool(
+        &mut self,
+        call: &ToolCall,
+        allow_tools: bool,
+        interactive_native: bool,
+        index: usize,
+        events: &Sender<Event>,
+        live: &history::PromptSnapshot,
+        provider: &Provider,
+        cancel: &CancellationToken,
+        mcp: &mut Vec<mcp::Mcp>,
+    ) -> Result<(bool, String)> {
+        let args: Value = serde_json::from_str(&call.arguments).unwrap_or(Value::Null);
+        let Some(code) = args.get("code").and_then(Value::as_str) else {
+            return Ok((false, json!({"error":"execute_code requires Python source in 'code'"}).to_string()));
+        };
+        if !allow_tools || !interactive_native || self.processes.is_none() {
+            return Ok((false, unavailable_tool().to_string()));
+        }
+        if self.settings.needs_approval("execute_code", true, false)
+            && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
+        {
+            return Ok(denied());
+        }
+        if !tool_enabled_now(&self.profile_root, "execute_code") {
+            return Ok((false, unavailable_tool().to_string()));
+        }
+        let requested: std::collections::BTreeSet<String> = live.tools.iter().filter_map(|spec| {
+            spec["function"]["name"].as_str().filter(|name| code_execution::NESTED_TOOL_NAMES.contains(name))
+                .map(str::to_owned)
+        }).collect();
+        let enabled = code_execution::allowed_tools(Some(&requested));
+        let reset = args.get("reset").and_then(Value::as_bool).unwrap_or(false);
+        let owner = format!("{}::{}", self.profile_root.display(), self.directory.display());
+        let nested_specs = live.tools.clone();
+        let conversation = db::place(&self.directory).1;
+        let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
+        let mut kernels = std::mem::take(&mut self.code_execution);
+        let protected: Vec<String> = provider.config().credential_values().map(str::to_owned).collect();
+        let dispatcher = CodeRpcDispatcher {
+            index,
+            events,
+            context: &self.tools,
+            processes: self.processes.as_mut(),
+            memory: self.memory.as_mut(),
+            mcp,
+            settings: &self.settings,
+            profile: &self.profile_root,
+            notes_config: &self.notes_config,
+            native_enrolled: self.native_enrolled,
+            session_id,
+            live_specs: &nested_specs,
+        };
+        let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, dispatcher).await;
+        self.code_execution = kernels;
+        Ok((true, result.to_string()))
     }
 
     async fn finish_tool(
@@ -1791,6 +1890,24 @@ impl Session {
     }
 }
 
+struct ToolDispatchContext<'a> {
+    index: usize,
+    events: &'a Sender<Event>,
+    spec: Option<&'a Value>,
+    external_owner: Option<String>,
+    plugin_request: Option<&'a plugin_hooks::ToolRequest>,
+    allow_tools: bool,
+    interactive_native: bool,
+    live: &'a history::PromptSnapshot,
+    provider: &'a Provider,
+    cancel: &'a CancellationToken,
+    mcp: &'a mut Vec<mcp::Mcp>,
+    media_result: &'a mut Option<Value>,
+    skill_read: &'a mut Option<managed_skills::SkillUse>,
+    #[cfg(feature = "warlock")]
+    warlock: Option<&'a native_warlock::Turn>,
+}
+
 struct ToolContract<'a> {
     #[cfg(feature = "warlock")]
     warlock: Option<&'a native_warlock::Turn>,
@@ -1801,6 +1918,18 @@ struct ToolContract<'a> {
     native_enrolled: bool,
     session_id: Option<String>,
     skill_read: &'a mut Option<managed_skills::SkillUse>,
+}
+
+fn add_code_execution_specs(
+    stock_specs: &mut Vec<Value>,
+    interactive_native: bool,
+    has_processes: bool,
+    terminal_tools: bool,
+) {
+    if interactive_native && has_processes && terminal_tools {
+        stock_specs.push(code_execution::spec());
+        stock_specs.push(code_execution::output_spec());
+    }
 }
 
 fn unavailable_tool() -> Value {
@@ -1865,7 +1994,7 @@ async fn dispatch_code_rpc(
             }
         }
         "patch" => {
-            return json!({"error":"Mercury's approved patch API uses line-numbered hunks and does not accept Hermes old_string/new_string or V4A arguments; call the native patch tool directly."});
+            return json!({"error":"Mercury's approved patch API uses line-numbered hunks and does not accept old_string/new_string or V4A arguments; call the native patch tool directly."});
         }
         "terminal" => {
             if args.as_object().is_none_or(|fields| fields.keys().any(|key| !["command","timeout","workdir"].contains(&key.as_str()))) {
