@@ -1684,13 +1684,13 @@ impl Session {
                         let session_id = conversation.strip_prefix("sessions/").map(str::to_owned);
                         let mut kernels = std::mem::take(&mut self.code_execution);
                         let protected:Vec<String> = provider.config().credential_values().map(str::to_owned).collect();
-                        let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, async |rpc| {
-                            dispatch_code_rpc(
-                                rpc, index, events, &self.tools, self.processes.as_mut(), self.memory.as_mut(),
-                                &mut mcp, &self.settings, &self.profile_root, &self.notes_config,
-                                self.native_enrolled, session_id.clone(), &nested_specs,
-                            ).await
-                        }).await;
+                        let dispatcher = CodeRpcDispatcher {
+                            index, events, context: &self.tools, processes: self.processes.as_mut(),
+                            memory: self.memory.as_mut(), mcp: &mut mcp, settings: &self.settings,
+                            profile: &self.profile_root, notes_config: &self.notes_config,
+                            native_enrolled: self.native_enrolled, session_id, live_specs: &nested_specs,
+                        };
+                        let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, dispatcher).await;
                         self.code_execution = kernels;
                         (true, result.to_string())
                     }
@@ -1805,6 +1805,32 @@ struct ToolContract<'a> {
 
 fn unavailable_tool() -> Value {
     json!({"error":"Tool is unavailable for this turn"})
+}
+
+struct CodeRpcDispatcher<'a> {
+    index: usize,
+    events: &'a Sender<Event>,
+    context: &'a tools::Context,
+    processes: Option<&'a mut processes::Registry>,
+    memory: Option<&'a mut memory::MemoryStore>,
+    mcp: &'a mut Vec<mcp::Mcp>,
+    settings: &'a settings::ProfileSettings,
+    profile: &'a Path,
+    notes_config: &'a memory::MemoryConfig,
+    native_enrolled: bool,
+    session_id: Option<String>,
+    live_specs: &'a [Value],
+}
+
+impl code_execution::RpcDispatcher for CodeRpcDispatcher<'_> {
+    fn dispatch<'a>(&'a mut self, rpc: code_execution::RpcCall) -> impl std::future::Future<Output = Value> + Send + 'a {
+        dispatch_code_rpc(
+            rpc, self.index, self.events, self.context,
+            self.processes.as_deref_mut(), self.memory.as_deref_mut(), self.mcp.as_mut_slice(),
+            self.settings, self.profile, self.notes_config, self.native_enrolled,
+            self.session_id.clone(), self.live_specs,
+        )
+    }
 }
 
 async fn dispatch_code_rpc(
