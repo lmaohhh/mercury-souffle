@@ -59,9 +59,9 @@ pub fn allowed_tools(enabled: Option<&BTreeSet<String>>) -> BTreeSet<String> {
     }
 }
 
-/// Generate stable Hermes-style Python signatures for exactly this cell's grant.
+/// Generate stable Mercury tool signatures for exactly this cell's grant.
 pub fn generate_tools_module(enabled: &BTreeSet<String>) -> String {
-    let mut out = String::from(r##""""Auto-generated Hermes-compatible Mercury tool stubs."""
+    let mut out = String::from(r##""""Auto-generated Mercury-compatible tool stubs."""
 import contextvars, json, shlex, socket, threading, time
 _authority = contextvars.ContextVar("mercury_execute_code_authority", default=None)
 _lock = threading.Lock()

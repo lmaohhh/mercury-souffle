@@ -1865,7 +1865,7 @@ async fn dispatch_code_rpc(
             }
         }
         "patch" => {
-            return json!({"error":"Mercury's approved patch API uses line-numbered hunks and does not accept Hermes old_string/new_string or V4A arguments; call the native patch tool directly."});
+            return json!({"error":"Mercury's approved patch API uses line-numbered hunks and does not accept old_string/new_string or V4A arguments; call the native patch tool directly."});
         }
         "terminal" => {
             if args.as_object().is_none_or(|fields| fields.keys().any(|key| !["command","timeout","workdir"].contains(&key.as_str()))) {
