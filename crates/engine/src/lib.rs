@@ -1672,7 +1672,7 @@ impl Session {
                     } else if !tool_enabled_now(&self.profile_root, "execute_code") {
                         (false, unavailable_tool().to_string())
                     } else {
-                        let requested: BTreeSet<String> = live.tools.iter().filter_map(|spec| {
+                        let requested: std::collections::BTreeSet<String> = live.tools.iter().filter_map(|spec| {
                             spec["function"]["name"].as_str().filter(|name| code_execution::NESTED_TOOL_NAMES.contains(name))
                                 .map(str::to_owned)
                         }).collect();

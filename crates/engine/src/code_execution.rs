@@ -146,7 +146,10 @@ impl KernelRegistry {
         for retired in changed_grants{if let Some(mut old)=self.kernels.remove(&retired){old.stop().await;}}
         let state_reset=grant_changed||reset;
         if reset{if let Some(mut old)=self.kernels.remove(&key){old.stop().await;}}
+        #[cfg(test)]
         let cell_timeout = self.timeout_override.unwrap_or(TIMEOUT);
+        #[cfg(not(test))]
+        let cell_timeout = TIMEOUT;
         if !self.kernels.contains_key(&key) {
             if self.kernels.len() >= 4 {
                 if let Some(oldest)=self.kernels.iter().min_by_key(|(_,kernel)|kernel.last_used).map(|(key,_)|key.clone()) {
