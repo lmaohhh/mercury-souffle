@@ -102,20 +102,23 @@ try {
     $null = New-Item -ItemType Directory -Path "$root/Notices" -Force
     $null = New-Item -ItemType Directory -Path $Destination -Force
     # mercury-python-host embeds this exact CPython; it ships in python\ with its DLLs beside the host.
+    # An explicit target keeps Zen 4 flags on the shipped binaries while Cargo leaves build scripts
+    # and proc-macros at the runner-safe host target.
+    $target = "x86_64-pc-windows-msvc"
     if (!$env:PYO3_PYTHON) { $env:PYO3_PYTHON = & (Join-Path $PSScriptRoot "python-runtime.ps1") }
-    cargo build --locked --release -p mercury-cliproxyapi-launcher --features embedded-herdr --bin mercury-cliproxyapi-desktop
+    cargo build --locked --release --target $target -p mercury-cliproxyapi-launcher --features embedded-herdr --bin mercury-cliproxyapi-desktop
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)" }
-    cargo build --locked --release -p mercury-python-host
+    cargo build --locked --release --target $target -p mercury-python-host
     if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)" }
     $meta = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
     if ($LASTEXITCODE -ne 0) { throw "Cargo metadata failed" }
-    Copy-Item "$($meta.target_directory)/release/mercury-cliproxyapi-desktop.exe" "$root/Mercury.exe"
+    Copy-Item "$($meta.target_directory)/$target/release/mercury-cliproxyapi-desktop.exe" "$root/Mercury.exe"
     $fixture = & (Join-Path $PSScriptRoot "prepare-herdr.ps1")
     $fixtureDir = Split-Path -Parent $fixture
     Copy-Item (Join-Path $fixtureDir "conpty") $root -Recurse
     Copy-Item (Join-Path $fixtureDir "THIRD-PARTY-NOTICES") "$root/Notices/Herdr-THIRD-PARTY-NOTICES" -Recurse
     Copy-Item (Join-Path $fixtureDir "LICENSE") "$root/Notices/Herdr-LICENSE"
-    Copy-Item "$($meta.target_directory)/release/mercury-python-host.exe" $root
+    Copy-Item "$($meta.target_directory)/$target/release/mercury-python-host.exe" $root
     $prefix = & $env:PYO3_PYTHON -c "import sys; print(sys.base_prefix)"
     # Everything plugins can use; not tests, IDLE, Tk, headers, import libraries or the interpreter executables.
     robocopy $prefix (Join-Path $root "python") /E /NFL /NDL /NJH /NJS /NP /XD (Join-Path $prefix "Lib/test") (Join-Path $prefix "Lib/idlelib") (Join-Path $prefix "Lib/tkinter") (Join-Path $prefix "Lib/turtledemo") (Join-Path $prefix "tcl") (Join-Path $prefix "include") (Join-Path $prefix "libs") (Join-Path $prefix "Scripts") /XF python.exe pythonw.exe _tkinter.pyd tcl*.dll tk*.dll
