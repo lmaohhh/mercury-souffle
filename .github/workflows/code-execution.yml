@@ -9,7 +9,11 @@ on:
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
       - crates/engine/src/tools/tests.rs
+      - crates/gateway/src/authority.rs
+      - crates/gateway/src/authority/batch_tests.rs
+      - crates/gateway/src/cua.rs
       - crates/gateway/src/lib.rs
+      - crates/gateway/core/Cargo.toml
       - crates/gateway/src/methods/tests/profile.rs
       - crates/gateway/tests/provider.rs
       - crates/desktop/src/chat_view/thinking_tests.rs
@@ -19,6 +23,8 @@ on:
       - crates/engine/src/provider.rs
       - crates/engine/src/cliproxyapi.rs
       - crates/engine/src/native_root.rs
+      - crates/engine/src/environment.rs
+      - crates/engine/src/mcp.rs
       - crates/engine/src/processes.rs
       - crates/engine/src/processes/group_unix.rs
       - crates/engine/src/processes/group.windows.rs
@@ -27,6 +33,7 @@ on:
       - crates/engine/Cargo.toml
       - Cargo.toml
       - Cargo.lock
+      - docs/computer-use.md
       - scripts/ci-apt-install.sh
       - scripts/python-runtime.sh
       - scripts/python-runtime.ps1
@@ -38,7 +45,11 @@ on:
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
       - crates/engine/src/tools/tests.rs
+      - crates/gateway/src/authority.rs
+      - crates/gateway/src/authority/batch_tests.rs
+      - crates/gateway/src/cua.rs
       - crates/gateway/src/lib.rs
+      - crates/gateway/core/Cargo.toml
       - crates/gateway/src/methods/tests/profile.rs
       - crates/gateway/tests/provider.rs
       - crates/desktop/src/chat_view/thinking_tests.rs
@@ -48,6 +59,8 @@ on:
       - crates/engine/src/provider.rs
       - crates/engine/src/cliproxyapi.rs
       - crates/engine/src/native_root.rs
+      - crates/engine/src/environment.rs
+      - crates/engine/src/mcp.rs
       - crates/engine/src/processes.rs
       - crates/engine/src/processes/group_unix.rs
       - crates/engine/src/processes/group.windows.rs
@@ -56,6 +69,7 @@ on:
       - crates/engine/Cargo.toml
       - Cargo.toml
       - Cargo.lock
+      - docs/computer-use.md
       - scripts/ci-apt-install.sh
       - scripts/python-runtime.sh
       - scripts/python-runtime.ps1
@@ -126,6 +140,12 @@ jobs:
           Split-Path $python >> $env:GITHUB_PATH
       - name: Check the engine crate
         run: cargo check --locked -p mercury-engine
+      - name: Test the explicit CUA child environment fence
+        run: 'cargo test --locked -p mercury-engine environment::tests::an_explicit_environment_starts_empty_before_configured_values -- --exact'
+      - name: Test the trusted stdio admission fence
+        run: 'cargo test --locked -p mercury-engine mcp::tests::uninstalled_stdio_is_denied_before_spawn -- --exact'
+      - name: Test the gateway CUA semantic and authority contract
+        run: 'cargo test --locked -p mercury-gateway-core --lib cua::tests'
       - name: Test the engine tool registry count and names
         run: 'cargo test --locked -p mercury-engine tools::tests::registry_has_mercury_names_and_closed_json_schemas -- --exact'
       - name: Test the gateway tool listing count and names

@@ -10,6 +10,7 @@
 - [Build, test, and ship](development.md) to see what CI checks and how to run the relevant parts.
 
 - [Use local voice](native-voice.md) with local Rust transcription and a custom wake phrase.
+- [Computer use foundation](computer-use.md) for the pinned, fail-closed CUA adapter and its authority boundaries.
 
 - [Use Warlock](warlock.md) to index a project, trace a refactor, and review architecture policy.
 
