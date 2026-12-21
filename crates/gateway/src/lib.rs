@@ -4434,6 +4434,10 @@ impl Shared {
             if let Event::Approval { answer, .. } = event {
                 let _ = answer.try_send(false);
             }
+        } else if let Event::ReasoningSummary(text) = event {
+            self.emit(session, "reasoning.available", json!({
+                "text":text,"turn_id":stream.id,"segment":stream.segment
+            }));
         } else {
             self.handle_event(session, event, stream, cancel);
         }
@@ -4479,9 +4483,6 @@ impl Shared {
                 stream.offset = 0;
             }
             Event::Text(text) => self.stream_text(session, stream, text),
-            Event::ReasoningSummary(text) => self.emit(session, "reasoning.available", json!({
-                "text":text,"turn_id":stream.id,"segment":stream.segment
-            })),
             Event::Snapshot(history) => {
                 if let Some(turn) = history.turns.last() {
                     for (index, entry) in turn.entries.iter().enumerate() {
