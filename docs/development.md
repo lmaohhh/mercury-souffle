@@ -26,6 +26,8 @@ Run the validator tests with `rustc --edition=2021 --test scripts/port-publisher
 
 ## What CI runs
 
+The [Code execution focused checks](../.github/workflows/code-execution.yml) workflow runs selected Rust regressions on Ubuntu, Windows and macOS when covered source or test paths change (and on manual dispatch). It now checks that a Responses API reasoning summary reaches the subscribed chat and the desktop fold renderer; this focused workflow is not the full workspace test suite.
+
 The [PR activity workflow](../.github/workflows/pr-activity.yml) signals PR opens, reopens, draft changes, pushes and CI requests. It has no token permissions and checks out no code. [PR triage](../.github/workflows/pr-triage.yml) runs on the default branch and verifies the source repository, branch and commit through the API before updating one comment with the change size and review prompts. Only the [trusted script](../scripts/pr_triage.py) can write the comment or clear the request label.
 
 To refresh a missing summary, run `gh workflow run pr-triage.yml --ref main -f pr=NUMBER`. This works even when a merge conflict or pending fork approval prevents the activity workflow from running. Refreshing triage does not start CI.
