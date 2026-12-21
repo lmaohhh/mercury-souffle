@@ -10,8 +10,12 @@ behavior covered by focused checks.
 ## Overview
 
 Mercury's current slice is a gateway-owned, fail-closed adapter for the pinned
-`cua-driver` `0.76.3` MCP server. It stays disabled unless the gateway is
-started with explicit installation metadata:
+`cua-driver` `0.76.3` MCP server. The Windows package carries the exact x64
+payload, its pinned archive digest, a release receipt, and the runtime helpers.
+A packaged launch discovers the adjacent owned payload, verifies every recorded
+runtime file before enabling the tools, and makes computer use available by
+default in eligible attended local chats. A source/developer launch may provide
+explicit metadata when no owned package receipt is present:
 
 ```text
 MERCURY_CUA_DRIVER_PATH=C:/path/to/cua-driver.exe
@@ -19,11 +23,11 @@ MERCURY_CUA_DRIVER_PACKAGE=cua-driver
 MERCURY_CUA_DRIVER_VERSION=0.76.3
 ```
 
-Mercury does not install the driver, search for another executable, or fall back
-to another driver version, desktop seat, foreground mode, or target. The stdio
-child receives a cleared environment and only explicit non-secret values. The
-fixed invocation is the MCP `mcp` verb. The gateway refreshes and validates the
-live tool schema before it advertises computer use.
+Mercury does not search PATH, accept a different version, or silently switch
+away from an owned packaged driver. The stdio child receives a cleared
+environment and only explicit non-secret values. The fixed invocation is the
+MCP `mcp` verb. The gateway refreshes and validates the live tool schema before
+it dispatches computer use.
 
 ## Authority and actions
 

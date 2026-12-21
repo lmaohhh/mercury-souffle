@@ -45,6 +45,8 @@ Type: files; Name: "{autoprograms}\Hermes (Rust).lnk"
 Type: files; Name: "{autodesktop}\Hermes (Rust).lnk"
 ; The bundled runtime of an earlier version. User data is elsewhere.
 Type: filesandordirs; Name: "{app}\python"
+; Mercury owns this exact packaged driver tree and replaces it atomically on upgrade.
+Type: filesandordirs; Name: "{app}\cua-driver"
 [Files]
 Source: "{#SourceDir}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 [Tasks]

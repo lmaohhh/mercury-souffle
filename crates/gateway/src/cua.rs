@@ -9,11 +9,13 @@ use mercury_engine::{
     CancellationToken, Event, ExternalTool, ExternalToolHandler, ToolCall, TrustedStdioSession,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, BTreeSet},
     env, fmt,
-    path::PathBuf,
+    fs::{self, File},
+    io::Read,
+    path::{Component, Path, PathBuf},
     sync::Arc,
     time::Duration,
 };
@@ -112,6 +114,17 @@ impl DriverConfig {
     }
 
     fn from_environment() -> CuaResult<Option<Self>> {
+        // A packaged Mercury owns the adjacent, hash-verified payload. It wins over inherited
+        // environment variables so a normal launch cannot silently switch to an arbitrary binary.
+        if let Ok(executable) = env::current_exe()
+            && let Some(binary) = bundled_driver_from_executable(&executable)?
+        {
+            return Ok(Some(Self::metadata(
+                binary,
+                DRIVER_PACKAGE,
+                DRIVER_VERSION,
+            )?));
+        }
         let Some(binary) = env::var_os("MERCURY_CUA_DRIVER_PATH") else {
             return Ok(None);
         };
@@ -171,6 +184,144 @@ impl DriverConfig {
             mcp_args: vec!["mcp".into()],
         }
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BundledDriverReceipt {
+    package: String,
+    version: String,
+    binary: String,
+    archive_sha256: String,
+    release_commit: String,
+    files: BTreeMap<String, String>,
+}
+
+fn bundled_driver_from_executable(executable: &Path) -> CuaResult<Option<PathBuf>> {
+    let Some(parent) = executable.parent() else {
+        return Ok(None);
+    };
+    let root = parent.join("cua-driver");
+    let receipt_path = root.join("mercury-cua-driver.json");
+    if !receipt_path.is_file() {
+        return Ok(None);
+    }
+    let receipt: BundledDriverReceipt =
+        serde_json::from_slice(&fs::read(&receipt_path).map_err(|_| {
+            CuaDiagnostic::new(
+                "driver_receipt_unreadable",
+                "The bundled CUA driver receipt cannot be read",
+            )
+        })?)
+        .map_err(|_| {
+            CuaDiagnostic::new(
+                "driver_receipt_invalid",
+                "The bundled CUA driver receipt is invalid",
+            )
+        })?;
+    if receipt.package != DRIVER_PACKAGE || receipt.version != DRIVER_VERSION {
+        return Err(CuaDiagnostic::new(
+            "driver_receipt_mismatch",
+            "The bundled CUA driver receipt does not name the pinned package and version",
+        ));
+    }
+    if receipt.binary != "cua-driver.exe"
+        || !is_sha256(&receipt.archive_sha256)
+        || receipt.release_commit.len() != 40
+        || !receipt
+            .release_commit
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err(CuaDiagnostic::new(
+            "driver_receipt_invalid",
+            "The bundled CUA driver receipt has invalid provenance fields",
+        ));
+    }
+    let binary = root.join(&receipt.binary);
+    if !binary.is_file() {
+        return Err(CuaDiagnostic::new(
+            "driver_path_unavailable",
+            "The pinned bundled cua-driver executable is missing",
+        ));
+    }
+    let mut verified_binary = false;
+    for (relative, expected) in &receipt.files {
+        let relative_path = Path::new(relative);
+        if relative.is_empty()
+            || relative_path.is_absolute()
+            || relative_path
+                .components()
+                .any(|component| !matches!(component, Component::Normal(_)))
+            || !is_sha256(expected)
+        {
+            return Err(CuaDiagnostic::new(
+                "driver_receipt_invalid",
+                "The bundled CUA driver receipt contains an invalid file entry",
+            ));
+        }
+        let path = root.join(relative_path);
+        if !path.is_file() {
+            return Err(CuaDiagnostic::new(
+                "driver_payload_incomplete",
+                "A file named by the bundled CUA driver receipt is missing",
+            )
+            .with_details(json!({"file":relative})));
+        }
+        if sha256_file(&path)? != expected.to_ascii_lowercase() {
+            return Err(CuaDiagnostic::new(
+                "driver_payload_tampered",
+                "A bundled cua-driver file failed its recorded SHA-256 check",
+            )
+            .with_details(json!({"file":relative})));
+        }
+        if relative.replace('\\', "/") == receipt.binary {
+            verified_binary = true;
+        }
+    }
+    if !verified_binary {
+        return Err(CuaDiagnostic::new(
+            "driver_receipt_invalid",
+            "The bundled CUA driver receipt does not hash its executable",
+        ));
+    }
+    Ok(Some(binary))
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value.bytes().all(|byte| {
+            byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) || (b'A'..=b'F').contains(&byte)
+        })
+}
+
+fn sha256_file(path: &Path) -> CuaResult<String> {
+    let mut file = File::open(path).map_err(|_| {
+        CuaDiagnostic::new(
+            "driver_payload_unreadable",
+            "A bundled cua-driver file cannot be opened",
+        )
+    })?;
+    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        let count = file.read(&mut buffer).map_err(|_| {
+            CuaDiagnostic::new(
+                "driver_payload_unreadable",
+                "A bundled cua-driver file cannot be read",
+            )
+        })?;
+        if count == 0 {
+            break;
+        }
+        context.update(&buffer[..count]);
+    }
+    Ok(context
+        .finish()
+        .as_ref()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -1785,6 +1936,44 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn packaged_receipt_selects_and_verifies_the_owned_driver_tree() {
+        let root = std::env::temp_dir().join(format!("mercury-cua-receipt-{}", std::process::id()));
+        let driver_dir = root.join("cua-driver");
+        fs::create_dir_all(&driver_dir).unwrap();
+        let executable = root.join("Mercury.exe");
+        let binary = driver_dir.join("cua-driver.exe");
+        fs::write(&executable, b"launcher").unwrap();
+        fs::write(&binary, b"pinned driver fixture").unwrap();
+        let binary_hash = sha256_file(&binary).unwrap();
+        let receipt = json!({
+            "package": DRIVER_PACKAGE,
+            "version": DRIVER_VERSION,
+            "binary": "cua-driver.exe",
+            "archive_sha256": "b".repeat(64),
+            "release_commit": "a".repeat(40),
+            "files": {"cua-driver.exe": binary_hash},
+        });
+        fs::write(
+            driver_dir.join("mercury-cua-driver.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            bundled_driver_from_executable(&executable).unwrap(),
+            Some(binary.clone())
+        );
+        fs::write(&binary, b"tampered driver fixture").unwrap();
+        assert_eq!(
+            bundled_driver_from_executable(&executable)
+                .unwrap_err()
+                .code,
+            "driver_payload_tampered"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn pinned_metadata_rejects_wrong_version_and_arbitrary_invocation() {
         let path = std::env::temp_dir().join("cua-driver-fixture.exe");
         fs::write(&path, b"fixture").unwrap();
@@ -1812,16 +2001,20 @@ mod tests {
         assert!(
             ActionRequest::parse(&json!({"action":"click","pid":7,"window_id":11}), false).is_err()
         );
-        assert!(ActionRequest::parse(
-            &json!({"action":"click","pid":7,"window_id":11,"element_token":"som_x"}),
-            false
-        )
-        .is_ok());
-        assert!(ActionRequest::parse(
-            &json!({"action":"type","pid":7,"window_id":11,"text":"x"}),
-            false
-        )
-        .is_ok());
+        assert!(
+            ActionRequest::parse(
+                &json!({"action":"click","pid":7,"window_id":11,"element_token":"som_x"}),
+                false
+            )
+            .is_ok()
+        );
+        assert!(
+            ActionRequest::parse(
+                &json!({"action":"type","pid":7,"window_id":11,"text":"x"}),
+                false
+            )
+            .is_ok()
+        );
     }
 
     #[test]
