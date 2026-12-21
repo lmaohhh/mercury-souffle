@@ -117,7 +117,7 @@ fn approved_file_writes_keep_a_restorable_checkpoint() {
 #[test]
 fn registry_has_mercury_names_and_closed_json_schemas() {
     let specs = tool_specs();
-    assert_eq!(specs.len(), 11);
+    assert_eq!(specs.len(), 13);
     for spec in &specs {
         assert_eq!(spec["type"], "function");
         assert_eq!(spec["function"]["parameters"]["type"], "object");
@@ -137,6 +137,8 @@ fn registry_has_mercury_names_and_closed_json_schemas() {
         "skill_manage",
         "web_search",
         "web_extract",
+        "execute_code",
+        "code_output_read",
     ] {
         assert!(specs.iter().any(|spec| spec["function"]["name"] == name));
     }
