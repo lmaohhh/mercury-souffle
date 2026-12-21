@@ -572,9 +572,14 @@ impl Mcp {
 
     pub async fn close(&mut self) {
         if let Some(task) = self.close_http() { let _ = task.await; }
-        match &mut self.transport {
-            Transport::Stdio { child, .. } => { let _ = child.kill().await; }
-            _ => {}
+        if let Transport::Stdio { child, stdin, .. } = &mut self.transport {
+            // EOF is the protocol-level shutdown request. Reap this exact child; a server that
+            // ignores EOF is killed only after the bounded grace period.
+            let _ = stdin.shutdown().await;
+            if tokio::time::timeout(Duration::from_secs(2), child.wait()).await.is_err() {
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+            }
         }
     }
 
@@ -607,6 +612,94 @@ impl Drop for Mcp {
 }
 
 pub(crate) use http::ParallelCall;
+
+/// Gateway-facing handle for one trusted, explicitly selected stdio MCP session. The model
+/// never receives this handle or its raw tool surface; the owner translates semantic actions.
+pub struct TrustedStdioSession {
+    inner: Option<Mcp>,
+}
+
+impl TrustedStdioSession {
+    /// Start only the explicitly selected binary with the fixed stdio MCP verb. The process
+    /// inherits no parent variables; callers must add only non-secret explicit values.
+    pub async fn connect(binary: &Path) -> Result<Self> {
+        ensure!(binary.is_absolute() && binary.is_file(), "Configured stdio MCP path is unavailable");
+        let parent = binary.parent().context("Configured CUA driver has no parent directory")?;
+        let spec = Stdio {
+            command: binary.to_string_lossy().into_owned(),
+            args: vec!["mcp".into()],
+            env: vec![],
+            cwd: parent.to_owned(),
+            inherit: crate::environment::Inherit::None,
+        };
+        let inner = tokio::time::timeout(Duration::from_secs(10), Mcp::open_stdio(spec, "trusted", None))
+            .await
+            .context("Configured stdio MCP server did not complete bounded initialization")??;
+        Ok(Self { inner: Some(inner) })
+    }
+
+    /// Current model-safe MCP specs from the live server. The gateway validates its required
+    /// semantic backing tools before it advertises any CUA action.
+    pub fn specs(&self) -> Vec<Value> {
+        self.inner.as_ref().map_or_else(Vec::new, Mcp::specs)
+    }
+
+    /// Refresh the real server schema before a tool is advertised or dispatched.
+    pub async fn refresh(&mut self) -> Result<Vec<Value>> {
+        // Move the process-owning client into this future. If the caller cancels/drops it,
+        // `Child::kill_on_drop` retires that exact process and `self` remains unusable.
+        let mut inner = self.inner.take().context("CUA driver session is retired")?;
+        match tokio::time::timeout(Duration::from_secs(10), inner.refresh_tools()).await {
+            Ok(Ok(())) => {
+                let specs = inner.specs();
+                self.inner = Some(inner);
+                Ok(specs)
+            }
+            Ok(Err(error)) => {
+                inner.close().await;
+                Err(error.context("CUA tools/list refresh failed; session retired"))
+            }
+            Err(_) => {
+                inner.close().await;
+                bail!("CUA tools/list refresh timed out; session retired")
+            }
+        }
+    }
+
+    /// Call exactly one internally named CUA driver tool. Errors and timeouts retire the
+    /// transport; callers must not replay an input after a lost acknowledgement.
+    pub async fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
+        let key = format!("cua__{name}");
+        ensure!(
+            self.inner.as_ref().is_some_and(|inner| inner.contains(&key)),
+            "CUA driver tool is not in the live schema"
+        );
+        // Keep ownership in this future so cancellation cannot leave an MCP request pending
+        // on a stream that a subsequent action might accidentally reuse.
+        let mut inner = self.inner.take().context("CUA driver session is retired")?;
+        match tokio::time::timeout(Duration::from_secs(30), inner.call(&key, args)).await {
+            Ok(Ok(value)) => {
+                self.inner = Some(inner);
+                Ok(value)
+            }
+            Ok(Err(error)) => {
+                inner.close().await;
+                Err(error.context("CUA driver call failed; session retired"))
+            }
+            Err(_) => {
+                inner.close().await;
+                bail!("CUA driver call timed out; effect may be unknown and was not replayed")
+            }
+        }
+    }
+
+    /// Close stdin, wait for the owned child, and kill/reap it only if it ignores EOF.
+    pub async fn close(&mut self) {
+        if let Some(mut inner) = self.inner.take() {
+            inner.close().await;
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

@@ -31,6 +31,7 @@ pub mod db;
 mod file_lock;
 mod migration_files;
 mod mcp;
+pub use mcp::TrustedStdioSession;
 mod mcp_batch;
 mod tool_media;
 pub use tool_media::ToolContent;
@@ -103,7 +104,7 @@ use provider::Provider;
 use anyhow::{Context, Result, bail, ensure};
 use async_channel::Sender;
 use serde_json::{Value, json};
-use std::{path::{Path, PathBuf}, time::{Duration, Instant}};
+use std::{future::Future, path::{Path, PathBuf}, pin::Pin, time::{Duration, Instant}};
 pub use tokio_util::sync::CancellationToken;
 
 #[derive(Debug, Clone)]
@@ -130,6 +131,18 @@ pub enum TurnCorrection {
     Redirect(String),
 }
 
+/// A caller-owned tool surface. The engine advertises the supplied schema and invokes the
+/// owner callback without knowing whether it is a gateway, channel, or another transport.
+pub type ExternalToolFuture = Pin<Box<dyn Future<Output = Result<(bool, Value)>> + Send>>;
+pub type ExternalToolHandler = Arc<dyn Fn(ToolCall, Sender<Event>, CancellationToken) -> ExternalToolFuture + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ExternalTool {
+    pub owner: String,
+    pub spec: Value,
+    pub handler: ExternalToolHandler,
+}
+
 #[derive(Default)]
 pub struct TurnControls {
     pub corrections: Option<async_channel::Receiver<TurnCorrection>>,
@@ -149,6 +162,8 @@ pub struct TurnControls {
     pub restricted: bool,
     pub model_route_pinned: bool,
     pub delegate_wire: Option<crate::cliproxyapi::Wire>,
+    /// Tools owned by the caller. Empty keeps the engine's built-in surface unchanged.
+    pub external_tools: Vec<ExternalTool>,
 }
 
 impl TurnControls {
@@ -1011,6 +1026,9 @@ impl Session {
                 self.settings.terminal_tools,
             );
             prompt_snapshot::add_tools(&mut live, "stock", stock_specs);
+            for tool in &controls.external_tools {
+                prompt_snapshot::add_tools(&mut live, &tool.owner, [tool.spec.clone()]);
+            }
             // A child turn runs as a native session, so it cannot carry a channel's approval,
             // skill and memory limits: only native turns delegate.
             if self.delegates() {
@@ -1504,6 +1522,12 @@ impl Session {
                     server.owner() == Some(owner.as_str()) && server.contains(&call.name)
                 }));
                 let external_owner = external.and_then(mcp::Mcp::owner).map(str::to_owned);
+                let external_tool = owner.and_then(|owner| {
+                    controls
+                        .external_tools
+                        .iter()
+                        .find(|tool| tool.owner == *owner && tool.spec["function"]["name"] == call.name)
+                }).cloned();
                 let mut plugin_request = external.filter(|server| server.is_embedded_tool(&call.name))
                     .map(|_| plugin_hooks::ToolRequest::new()).transpose()?;
                 let python_tool = python.as_ref().filter(|memory| memory.owns_tool(&call.name));
@@ -1512,9 +1536,12 @@ impl Session {
                 } else {
                     false
                 };
-                let available = pinned_tool_is_current(
-                    owner.map(String::as_str), spec, live.owners.get(&call.name).map(String::as_str), live_spec,
-                )
+                let available = if external_tool.is_some() {
+                    external_tool.as_ref().is_some_and(|tool| live_spec == Some(&tool.spec))
+                } else {
+                    pinned_tool_is_current(
+                        owner.map(String::as_str), spec, live.owners.get(&call.name).map(String::as_str), live_spec,
+                    )
                     && settings::ProfileSettings::load(&self.profile_root).is_ok_and(|current| {
                         if let Some(memory) = python_tool {
                             return memory_eligible && current_python && current.memory_tool
@@ -1536,7 +1563,8 @@ impl Session {
                             Some("bot-dm") => bot_dm,
                             _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
                         }
-                    });
+                    })
+                };
                 let (approved, result) = if !available {
                     (false, unavailable_tool().to_string())
                 } else if call.name == "clarify" && clarify {
@@ -1665,6 +1693,9 @@ impl Session {
                         let value = bot_relay::send_dm(&sender_home, &mut self.dm_chain, &target, &message, &constraints, &expecting, expects_reply);
                         (true, value.to_string())
                     }
+                } else if let Some(tool) = external_tool {
+                    let (approved, value) = (tool.handler)(call.clone(), events.clone(), cancel.clone()).await?;
+                    (approved, value.to_string())
                 } else {
                     self.dispatch_pinned_tool(
                         &call,

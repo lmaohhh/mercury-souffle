@@ -78,6 +78,8 @@ pub(crate) enum Inherit {
     /// Python plugin code. The stock agent runs it inside its own process, so a tool's
     /// `requires_env` names resolve there: everything but the app's own provider credential.
     Plugin,
+    /// Do not inherit any parent environment names; use only explicitly configured values.
+    None,
 }
 
 /// Parent variables a stdio MCP server keeps, as the stock agent gives its own.
@@ -100,6 +102,9 @@ fn plugin_inherits(key: &str) -> bool {
     PLUGIN_INHERITED.contains(&key) || key.starts_with("XDG_") || PLUGIN_INHERITED_WINDOWS.contains(&upper.as_str())
 }
 
+/// A native desktop driver needs the current seat/session pointers, but never the general
+/// `XDG_*` namespace or arbitrary shell environment. Keep this list explicit and secret-free.
+
 /// The app's own provider credential and settings, which no plugin process receives.
 fn app_owned(key: &str) -> bool {
     ["MERCURY_API_KEY", crate::cliproxyapi::SETTINGS_ENV].into_iter().flat_map(|name| [Some(name), legacy(name)]).flatten()
@@ -116,6 +121,7 @@ pub(crate) fn plugin_process(
     let inherited = parent.into_iter().filter(|(key, _)| match inherit {
         Inherit::Listed => key.to_str().is_some_and(plugin_inherits),
         Inherit::Plugin => true,
+        Inherit::None => false,
     });
     let configured = configured.iter().map(|(key, value)| (key.into(), value.into()));
     inherited.chain(configured).filter(|(key, _)| !key.to_str().is_some_and(app_owned)).collect()
@@ -209,6 +215,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn an_explicit_environment_starts_empty_before_configured_values() {
+        let parent = [
+            ("PATH", "/trusted/bin"),
+            ("DISPLAY", ":7"),
+            ("MERCURY_API_KEY", "provider-key"),
+        ]
+        .map(|(key, value)| (OsString::from(key), OsString::from(value)));
+        let configured = [("DRIVER_MODE".to_owned(), "mcp".to_owned())];
+        let env = plugin_process(parent, &configured, Inherit::None);
+        assert_eq!(env, [(OsString::from("DRIVER_MODE"), OsString::from("mcp"))]);
     }
 
     #[test]
