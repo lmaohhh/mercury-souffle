@@ -19,6 +19,7 @@ use tempfile::TempDir;
 const DEPLOYMENT: &str = "remote-provider-integration-token-0123456789";
 const KEY: &str = "sk-remote-provider-integration-secret";
 
+
 fn http() -> reqwest::Client {
     reqwest::Client::builder().no_proxy().build().unwrap()
 }
@@ -760,6 +761,81 @@ async fn commandcode_remote_turn_sends_zdr_bearer_and_route() {
 
     gateway_client.close();
     gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn responses_reasoning_summary_reaches_chat_as_a_fold_event() {
+    use axum::{
+        Json, Router,
+        extract::State,
+        response::{IntoResponse, Response, Sse, sse::Event as SseEvent},
+        routing::post,
+    };
+    use futures_util::stream;
+    use mercury_gateway::client::ClientMessage;
+    use std::{convert::Infallible, sync::{Arc, Mutex}};
+
+    const SUMMARY: &str = "Tracing route continuation\nReviewing reasoning event flow";
+    async fn model(
+        State(requests): State<Arc<Mutex<Vec<Value>>>>,
+        Json(request): Json<Value>,
+    ) -> Response {
+        requests.lock().unwrap().push(request);
+        let events = [
+            json!({"type":"response.reasoning_summary_text.delta","delta":"Tracing route continuation"}).to_string(),
+            json!({"type":"response.reasoning_summary_text.delta","output_index":0,"delta":"\nReviewing reasoning event flow"}).to_string(),
+            json!({"type":"response.output_text.delta","output_index":1,"content_index":0,"delta":"The route resumes correctly."}).to_string(),
+            json!({"type":"response.completed","response":{"output":[
+                {"type":"reasoning","id":"rs_fixture","summary":[{"type":"summary_text","text":"Tracing route continuation\\nReviewing reasoning event flow"}],
+                    "encrypted_content":"synthetic-opaque-test-payload"},
+                {"type":"message","role":"assistant","content":[{"type":"output_text","text":"The route resumes correctly."}]}
+            ]}}).to_string(),
+        ];
+        Sse::new(stream::iter(events.into_iter().map(|data| {
+            Ok::<_, Infallible>(SseEvent::default().data(data))
+        }))).into_response()
+    }
+
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server_requests = requests.clone();
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/provider/v1/responses", post(model)).with_state(server_requests)).await.unwrap();
+    });
+    let dir = TempDir::new().unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), provider_config())).await.unwrap();
+    let gateway_client = client();
+    gateway_client.connect_native(&gateway.http_url(), gateway.token()).await.unwrap();
+    gateway_client.request("provider.set", json!({
+        "base_url":format!("http://{address}/provider/v1"),"model":"gpt-6-luna",
+        "api_key":"synthetic-reasoning-fixture-key","kind":"commandcode","protocol":"responses","zdr":false
+    })).await.unwrap();
+
+    let mut events = gateway_client.subscribe();
+    let sid = gateway_client.request("session.create", json!({"source":"gui"})).await.unwrap()["session_id"]
+        .as_str().unwrap().to_owned();
+    gateway_client.request("prompt.submit", json!({
+        "session_id":sid,"submission_id":"responses-reasoning-fold","text":"Continue the route"
+    })).await.unwrap();
+    let summary = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut summary = None;
+        loop {
+            let Ok(ClientMessage::Event(event)) = events.recv().await else { continue };
+            let event = event.get("params").unwrap_or(&event);
+            if event["type"] == "reasoning.available" {
+                summary = event["payload"]["text"].as_str().map(str::to_owned);
+            }
+            if event["type"] == "message.complete" { break summary; }
+        }
+    }).await.unwrap();
+    assert_eq!(summary.as_deref(), Some(SUMMARY), "the fold must receive the readable Responses summary before the reply completes");
+    assert!(!summary.unwrap().contains("synthetic-opaque-test-payload"), "opaque continuation data must not be exposed to the UI");
+    assert_eq!(requests.lock().unwrap()[0]["include"], json!(["reasoning.encrypted_content"]));
+
+    gateway_client.close();
+    gateway.shutdown().await.unwrap();
+    server.abort();
 }
 
 #[tokio::test]

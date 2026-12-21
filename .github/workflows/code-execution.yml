@@ -9,7 +9,11 @@ on:
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
       - crates/engine/src/tools/tests.rs
+      - crates/gateway/src/lib.rs
       - crates/gateway/src/methods/tests/profile.rs
+      - crates/gateway/tests/provider.rs
+      - crates/desktop/src/chat_view/thinking_tests.rs
+      - crates/desktop/src/ui.rs
       - crates/engine/src/privacy.rs
       - crates/engine/src/privacy/capture_specialized.rs
       - crates/engine/src/provider.rs
@@ -34,7 +38,11 @@ on:
       - crates/engine/src/settings.rs
       - crates/engine/src/tools.rs
       - crates/engine/src/tools/tests.rs
+      - crates/gateway/src/lib.rs
       - crates/gateway/src/methods/tests/profile.rs
+      - crates/gateway/tests/provider.rs
+      - crates/desktop/src/chat_view/thinking_tests.rs
+      - crates/desktop/src/ui.rs
       - crates/engine/src/privacy.rs
       - crates/engine/src/privacy/capture_specialized.rs
       - crates/engine/src/provider.rs
@@ -128,6 +136,10 @@ jobs:
         run: 'cargo test --locked -p mercury-engine refresh_pinned_code_execution -- --nocapture'
       - name: Test platform process-group supervision
         run: 'cargo test --locked -p mercury-engine processes::group::tests:: -- --nocapture'
+      - name: Test Responses reasoning reaches the subscribed chat
+        run: 'cargo test --locked -p mercury-gateway --test provider responses_reasoning_summary_reaches_chat_as_a_fold_event -- --exact'
+      - name: Test the desktop fold displays a completed reasoning block
+        run: 'cargo test --locked -p mercury-desktop --lib chat_view::thinking_tests::a_completed_reasoning_block_still_shows_when_no_text_streams -- --exact'
       - name: Remove standalone CPython from the workspace cache (Unix)
         if: always() && runner.os != 'Windows'
         shell: bash
