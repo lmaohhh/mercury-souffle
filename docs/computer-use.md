@@ -41,16 +41,23 @@ is validated and retained only inside the gateway binding; it is never exposed
 to the model. A stale, foreign, malformed, or post-input token is refused; a
 fresh capture is required. The semantic surface has no raw arbitrary MCP
 `call_tool` passthrough. The adapter sends the pinned 0.76.3 action names and
-shapes: `type_text`/`press_key`, coordinate-based `drag`, `direction`-based
-`scroll`, and `pid`+`window_id` for `get_window_state`; unsupported `wait` and
-`focus_app` actions are not advertised.
+shapes: click variants use `click` with `button`/`modifier`, `double_click` and
+`drag` use the pinned singular `modifier` field, `drag` uses from/to
+coordinates, `press_key` uses `key`/`modifiers`, and `scroll` uses
+`direction`/`amount`/`by`. `type_text`, `set_value`, and `get_window_state`
+retain their pinned text/value and target/capture fields; unsupported `wait`
+and `focus_app` actions are not advertised.
 
 Input is background-first. Foreground delivery and `bring_to_front` are explicit
 request fields and require the existing once/deny approval path. The approval
-preview contains the exact target, action, text/value or keys, delivery mode, and
-authority. A denial or `approval_mode: off` produces a structured refusal. A driver
-MCP result with `isError: true` or a structured refusal remains a refusal with
-its `effect`, `verified`, error/refusal, and structured fields preserved; a
+preview contains the exact target, coordinates or drag endpoints, button, scroll
+direction/amount/granularity, key/modifiers, text/value, delivery mode, and
+authority. It contains only Mercury's public authority token, never the driver's
+raw token. A denial or `approval_mode: off` produces a structured refusal.
+A driver MCP result with `isError: true` and an explicit refusal preserves its
+exact `effect`, `verified`, refusal/error, and structured fields. An MCP error
+without an explicit refusal/effect is `unknown_effect`, never `applied`; an
+`isError: false` result with `effect: unverifiable` is not confirmation. A
 failed batch stops at that action. A transport timeout or disconnect after
 input is an `unknown_effect`; Mercury retires the session, clears token state,
 and never replays the input.

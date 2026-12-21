@@ -528,22 +528,15 @@ impl ProfileCua {
                         "capture requires exact pid and window_id",
                     )
                 })?;
+                invalidate_capture_state(&mut state);
                 let value = call_read(
                     &mut state,
                     "get_window_state",
                     json!({"pid":target.pid,"window_id":target.window_id,"capture_mode":request.mode}),
                 )
                 .await?;
-                state.capture_serial = state.capture_serial.saturating_add(1).max(1);
-                state.target = Some(target.clone());
-                state.tokens.clear();
-                let snapshot = snapshot_value(
-                    &value,
-                    &authority,
-                    &target,
-                    state.capture_serial,
-                    &mut state.tokens,
-                )?;
+                let serial = state.capture_serial;
+                let snapshot = install_snapshot(&mut state, &value, &authority, &target, serial)?;
                 Ok((true, snapshot))
             }
             "state" => {
@@ -551,22 +544,16 @@ impl ProfileCua {
                     CuaDiagnostic::new("target_required", "state requires exact pid and window_id")
                 })?;
                 ensure_target(&state, &authority, &target)?;
+                invalidate_capture_state(&mut state);
                 let value = call_read(
                     &mut state,
                     "get_window_state",
                     json!({"pid":target.pid,"window_id":target.window_id,"capture_mode":request.mode}),
                 )
                 .await?;
-                state.capture_serial = state.capture_serial.saturating_add(1).max(1);
-                state.target = Some(target.clone());
-                state.tokens.clear();
-                let mut snapshot = snapshot_value(
-                    &value,
-                    &authority,
-                    &target,
-                    state.capture_serial,
-                    &mut state.tokens,
-                )?;
+                let serial = state.capture_serial;
+                let mut snapshot =
+                    install_snapshot(&mut state, &value, &authority, &target, serial)?;
                 snapshot["status"] = "state".into();
                 Ok((true, snapshot))
             }
@@ -638,13 +625,24 @@ fn input_outcome(
     value: Value,
 ) -> (bool, Value) {
     let structured = value["structuredContent"].clone();
+    let is_tool_error = value["isError"].as_bool() == Some(true);
     let structured_effect = structured["effect"].as_str();
-    let tool_error = value["isError"].as_bool() == Some(true)
-        || structured["status"] == "refused"
-        || structured["effect"] == "refused"
+    let explicit_refusal = structured["status"] == "refused"
+        || structured_effect == Some("refused")
         || structured["refusal"].is_object();
-    let effect = structured_effect.unwrap_or(if tool_error {
+    let status = if is_tool_error {
+        if explicit_refusal {
+            "refused"
+        } else {
+            "unknown_effect"
+        }
+    } else if explicit_refusal {
         "refused"
+    } else {
+        "applied"
+    };
+    let effect = structured_effect.unwrap_or(if is_tool_error || explicit_refusal {
+        "unknown"
     } else {
         "acknowledged"
     });
@@ -654,7 +652,7 @@ fn input_outcome(
         .or_else(|| value.get("verified").cloned())
         .unwrap_or(Value::Null);
     let mut outcome = json!({
-        "status": if tool_error { "refused" } else { "applied" },
+        "status": status,
         "effect": effect,
         "verified": verified,
         "target": target,
@@ -663,7 +661,7 @@ fn input_outcome(
         "structuredContent": structured,
         "call_id": call_id,
     });
-    if !tool_error {
+    if status != "refused" {
         outcome["verdict"] = json!({"next_step":"fresh_capture","effect":effect});
     }
     if let Some(fields) = outcome["structuredContent"].as_object().cloned() {
@@ -676,7 +674,7 @@ fn input_outcome(
             }
         }
     }
-    (!tool_error, outcome)
+    (!is_tool_error && !explicit_refusal, outcome)
 }
 
 fn validate_live_schema(specs: &[Value]) -> CuaResult<BTreeSet<String>> {
@@ -717,31 +715,75 @@ fn validate_live_schema(specs: &[Value]) -> CuaResult<BTreeSet<String>> {
     Ok(names)
 }
 
+fn invalidate_capture_state(state: &mut CuaState) {
+    state.capture_serial = state.capture_serial.saturating_add(1).max(1);
+    state.target = None;
+    state.tokens.clear();
+}
+
+fn checked_read_value(state: &mut CuaState, name: &str, value: &Value) -> CuaResult<Value> {
+    if value["isError"].as_bool() == Some(true) {
+        invalidate_capture_state(state);
+        return Err(CuaDiagnostic::new(
+            "driver_read_failed",
+            "The CUA read returned an MCP tool error; no capture state was retained",
+        )
+        .with_details(json!({"operation":name,"mcp_tool_error":true})));
+    }
+    Ok(value.clone())
+}
+
+fn install_snapshot(
+    state: &mut CuaState,
+    value: &Value,
+    authority: &CuaAuthority,
+    target: &CuaTarget,
+    serial: u64,
+) -> CuaResult<Value> {
+    let mut tokens = BTreeMap::new();
+    let snapshot = match snapshot_value(value, authority, target, serial, &mut tokens) {
+        Ok(snapshot) => snapshot,
+        Err(error) => {
+            invalidate_capture_state(state);
+            return Err(error);
+        }
+    };
+    state.capture_serial = serial;
+    state.target = Some(target.clone());
+    state.tokens = tokens;
+    Ok(snapshot)
+}
+
 async fn call_read(state: &mut CuaState, name: &str, args: Value) -> CuaResult<Value> {
-    let mut session = state.session.take().ok_or_else(|| {
-        CuaDiagnostic::new(
+    let Some(mut session) = state.session.take() else {
+        invalidate_capture_state(state);
+        return Err(CuaDiagnostic::new(
             "driver_retired",
             "The CUA driver session is retired; reconnect and capture fresh state",
-        )
-    })?;
+        ));
+    };
     match session.call(name, &args).await {
         Ok(value) => {
-            state.session = Some(session);
             if value.to_string().len() > MAX_DRIVER_RESULT_BYTES {
                 state.session = None;
+                invalidate_capture_state(state);
                 Err(CuaDiagnostic::new(
                     "result_bounds",
                     "The CUA driver result exceeds the bounded response size",
                 ))
             } else {
-                Ok(value)
+                state.session = Some(session);
+                checked_read_value(state, name, &value)
             }
         }
-        Err(_error) => Err(CuaDiagnostic::new(
-            "driver_read_failed",
-            "The CUA read failed; no read was replayed",
-        )
-        .with_details(json!({"operation":name}))),
+        Err(_error) => {
+            invalidate_capture_state(state);
+            Err(CuaDiagnostic::new(
+                "driver_read_failed",
+                "The CUA read failed; no read was replayed",
+            )
+            .with_details(json!({"operation":name})))
+        }
     }
 }
 
@@ -825,6 +867,12 @@ fn snapshot_value(
     serial: u64,
     tokens: &mut BTreeMap<String, ElementBinding>,
 ) -> CuaResult<Value> {
+    if value["isError"].as_bool() == Some(true) {
+        return Err(CuaDiagnostic::new(
+            "driver_read_failed",
+            "The CUA capture is an MCP tool error; no element tokens were minted",
+        ));
+    }
     if value.to_string().len() > MAX_DRIVER_RESULT_BYTES {
         return Err(CuaDiagnostic::new(
             "capture_bounds",
@@ -1101,13 +1149,51 @@ impl ActionRequest {
                 )
             }
         };
+        let default_button = match action.as_str() {
+            "right_click" => "right",
+            "middle_click" => "middle",
+            _ => "left",
+        };
         let button = object
             .get("button")
-            .and_then(Value::as_str)
-            .unwrap_or("left")
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    CuaDiagnostic::new("invalid_arguments", "button must be a string")
+                })
+            })
+            .transpose()?
+            .unwrap_or(default_button)
             .to_owned();
         if !["left", "right", "middle"].contains(&button.as_str()) {
             return Err(CuaDiagnostic::new("invalid_arguments", "button is invalid"));
+        }
+        if object.contains_key("button")
+            && !matches!(
+                action.as_str(),
+                "click" | "right_click" | "middle_click" | "drag"
+            )
+        {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "button is valid only for click and drag actions",
+            ));
+        }
+        if matches!(action.as_str(), "right_click" | "middle_click") && button != default_button {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "button conflicts with the selected click action",
+            ));
+        }
+        if modifiers.is_some()
+            && !matches!(
+                action.as_str(),
+                "click" | "right_click" | "middle_click" | "double_click" | "drag" | "key"
+            )
+        {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "modifiers are valid only for click, double_click, drag, and key actions",
+            ));
         }
         let direction = object
             .get("direction")
@@ -1344,6 +1430,18 @@ impl ActionRequest {
             "key":self.key,
             "modifiers":self.modifiers,
             "value":self.value,
+            "button":self.button,
+            "direction":self.direction,
+            "amount":self.amount,
+            "by":self.by,
+            "duration_ms":self.duration_ms,
+            "steps":self.steps,
+            "x":self.x,
+            "y":self.y,
+            "from_x":self.from_x,
+            "from_y":self.from_y,
+            "to_x":self.to_x,
+            "to_y":self.to_y,
             "delivery_mode":self.delivery_mode,
             "bring_to_front":self.bring_to_front,
             "authority":context,
@@ -1403,9 +1501,15 @@ impl ActionRequest {
                 }
                 .into();
                 args["delivery_mode"] = self.delivery_mode.clone().into();
+                if let Some(modifiers) = &self.modifiers {
+                    args["modifier"] = modifiers.clone().into();
+                }
             }
             "double_click" => {
                 add_element_or_coordinates(&mut args);
+                if let Some(modifiers) = &self.modifiers {
+                    args["modifier"] = modifiers.clone().into();
+                }
                 args["delivery_mode"] = self.delivery_mode.clone().into();
             }
             "drag" => {
@@ -1719,12 +1823,12 @@ mod tests {
             actor: "other-actor".into(),
             ..authority.clone()
         };
-        assert!(ensure_tokens(&state, &foreign, &target).is_err());
+        assert!(ensure_tokens(&state, &foreign, &target, &request).is_err());
         let stale_connection = CuaAuthority {
             connection_generation: 6,
             ..authority.clone()
         };
-        assert!(ensure_tokens(&state, &stale_connection, &target).is_err());
+        assert!(ensure_tokens(&state, &stale_connection, &target, &request).is_err());
         let other_target = CuaTarget {
             window_id: 12,
             ..target.clone()
@@ -1736,116 +1840,11 @@ mod tests {
             tokens: malformed_tokens,
             ..state
         };
-        assert!(ensure_tokens(&malformed_state, &authority, &target).is_err());
+        assert!(ensure_tokens(&malformed_state, &authority, &target, &request).is_err());
     }
 
     #[test]
-    fn pinned_action_names_and_argument_shapes_are_forwarded_exactly() {
-        let target = CuaTarget {
-            pid: 7,
-            window_id: 11,
-        };
-        let driver_token = "s0000002a:7";
-        let public_token = "som_authority";
-        let bindings = BTreeMap::from([(
-            public_token.into(),
-            ElementBinding {
-                authority: CuaAuthority {
-                    profile_id: "profile".into(),
-                    session_id: "session".into(),
-                    actor: "actor".into(),
-                    execution_generation: 3,
-                    route_generation: 4,
-                    connection_generation: 5,
-                },
-                target: target.clone(),
-                capture_serial: 9,
-                index: 7,
-                driver_token: driver_token.into(),
-            },
-        )]);
-
-        let click = ActionRequest::parse(
-            &json!({"action":"click","pid":7,"window_id":11,"element_token":public_token}),
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            click.driver_call(&target, &bindings).unwrap(),
-            (
-                "click",
-                json!({"pid":7,"window_id":11,"element_token":driver_token,"button":"left","delivery_mode":"background"})
-            )
-        );
-        let double_click = ActionRequest::parse(
-            &json!({"action":"double_click","pid":7,"window_id":11,"element_token":public_token}),
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            double_click.driver_call(&target, &bindings).unwrap(),
-            (
-                "double_click",
-                json!({"pid":7,"window_id":11,"element_token":driver_token,"delivery_mode":"background"})
-            )
-        );
-        let typed = ActionRequest::parse(&json!({"action":"type","pid":7,"window_id":11,"element_token":public_token,"text":"abc"}), false).unwrap();
-        assert_eq!(
-            typed.driver_call(&target, &bindings).unwrap(),
-            (
-                "type_text",
-                json!({"pid":7,"window_id":11,"element_token":driver_token,"text":"abc","delivery_mode":"background"})
-            )
-        );
-        let key = ActionRequest::parse(&json!({"action":"key","pid":7,"window_id":11,"element_token":public_token,"key":"Enter"}), false).unwrap();
-        assert_eq!(
-            key.driver_call(&target, &bindings).unwrap(),
-            (
-                "press_key",
-                json!({"pid":7,"window_id":11,"element_token":driver_token,"key":"Enter","delivery_mode":"background"})
-            )
-        );
-        let drag = ActionRequest::parse(&json!({"action":"drag","pid":7,"window_id":11,"from_x":1,"from_y":2,"to_x":3,"to_y":4}), false).unwrap();
-        let (_, drag_args) = drag.driver_call(&target, &bindings).unwrap();
-        assert_eq!(drag_args["from_x"], 1.0);
-        assert_eq!(drag_args["to_y"], 4.0);
-        assert!(drag_args.get("element_token").is_none());
-        let capture = ActionRequest::parse(
-            &json!({"action":"capture","pid":7,"window_id":11,"mode":"vision"}),
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            capture.driver_call(&target, &bindings).unwrap(),
-            (
-                "get_window_state",
-                json!({"pid":7,"window_id":11,"capture_mode":"vision"})
-            )
-        );
-        let scroll = ActionRequest::parse(
-            &json!({"action":"scroll","pid":7,"window_id":11,"direction":"down","amount":2}),
-            false,
-        )
-        .unwrap();
-        assert_eq!(
-            scroll.driver_call(&target, &bindings).unwrap(),
-            (
-                "scroll",
-                json!({"pid":7,"window_id":11,"direction":"down","amount":2,"by":"line","delivery_mode":"background"})
-            )
-        );
-        let set_value = ActionRequest::parse(&json!({"action":"set_value","pid":7,"window_id":11,"element_token":public_token,"value":"done"}), false).unwrap();
-        assert_eq!(
-            set_value.driver_call(&target, &bindings).unwrap(),
-            (
-                "set_value",
-                json!({"pid":7,"window_id":11,"element_token":driver_token,"value":"done","delivery_mode":"background"})
-            )
-        );
-    }
-
-    #[test]
-    fn tool_level_errors_are_refusals_and_stop_the_batch_without_replay() {
+    fn explicit_tool_refusal_stops_the_batch_and_unverifiable_is_not_confirmed() {
         let request = ActionRequest::parse(
             &json!({"action":"click","pid":7,"window_id":11,"x":1,"y":2}),
             false,
@@ -1886,5 +1885,11 @@ mod tests {
         assert_eq!(unverifiable["effect"], "unverifiable");
         assert_eq!(unverifiable["verified"], false);
         assert_eq!(unverifiable["detail"], "read-back unavailable");
+        assert_ne!(unverifiable["status"], "confirmed");
+        assert_eq!(unverifiable["verdict"]["effect"], "unverifiable");
     }
 }
+
+#[cfg(test)]
+#[path = "cua/followup_tests.rs"]
+mod followup_tests;
