@@ -4434,13 +4434,13 @@ impl Shared {
             if let Event::Approval { answer, .. } = event {
                 let _ = answer.try_send(false);
             }
-        } else if let Event::ReasoningSummary(text) = event {
-            self.emit(session, "reasoning.available", json!({
-                "text":text,"turn_id":stream.id,"segment":stream.segment
-            }));
         } else {
             self.handle_event(session, event, stream, cancel);
         }
+    }
+
+    fn should_publish_interim(stream: &mut TurnStream, index: usize, has_calls: bool, has_text: bool) -> bool {
+        !stream.hold.holding() && has_calls && has_text && stream.sealed.insert(index)
     }
 
     fn handle_event(
@@ -4483,16 +4483,16 @@ impl Shared {
                 stream.offset = 0;
             }
             Event::Text(text) => self.stream_text(session, stream, text),
+            Event::ReasoningSummary(text) => self.emit(session, "reasoning.available", json!({
+                "text":text,"turn_id":stream.id,"segment":stream.segment
+            })),
             Event::Snapshot(history) => {
                 if let Some(turn) = history.turns.last() {
                     for (index, entry) in turn.entries.iter().enumerate() {
                         match entry {
                             Entry::User { .. } => {}
                             Entry::Assistant { text, calls, .. } => {
-                                if !stream.hold.holding()
-                                    && !calls.is_empty()
-                                    && !text.is_empty()
-                                    && stream.sealed.insert(index)
+                                if Self::should_publish_interim(stream, index, !calls.is_empty(), !text.is_empty())
                                 {
                                     self.emit(session,"message.interim",json!({"text":text,"already_streamed":true,"turn_id":stream.id,"segment":stream.segment}));
                                     stream.segment += 1;
