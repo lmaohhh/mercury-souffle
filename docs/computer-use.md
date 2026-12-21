@@ -34,17 +34,26 @@ generation. Channel, cron, delegated, restricted, and unattended turns do not
 receive the surface.
 
 Every desktop operation identifies an exact positive `pid` and `window_id`.
-Capture results issue opaque element tokens bound to the profile, session, actor,
-route and execution generations, MCP connection generation, target, and capture
-serial. A stale, foreign, or post-input token is refused; a fresh capture is
-required. The semantic surface has no raw arbitrary MCP `call_tool` passthrough.
+Capture results expose only Mercury `som_...` authority tokens bound to the
+profile, session, actor, route and execution generations, MCP connection
+generation, target, and capture serial. The driver-issued `s00000000:N` token
+is validated and retained only inside the gateway binding; it is never exposed
+to the model. A stale, foreign, malformed, or post-input token is refused; a
+fresh capture is required. The semantic surface has no raw arbitrary MCP
+`call_tool` passthrough. The adapter sends the pinned 0.76.3 action names and
+shapes: `type_text`/`press_key`, coordinate-based `drag`, `direction`-based
+`scroll`, and `pid`+`window_id` for `get_window_state`; unsupported `wait` and
+`focus_app` actions are not advertised.
 
 Input is background-first. Foreground delivery and `bring_to_front` are explicit
 request fields and require the existing once/deny approval path. The approval
 preview contains the exact target, action, text/value or keys, delivery mode, and
-authority. A denial or `approval_mode: off` produces a structured refusal. A
-transport timeout or disconnect after input is an `unknown_effect`; Mercury
-retires the session, clears token state, and never replays the input.
+authority. A denial or `approval_mode: off` produces a structured refusal. A driver
+MCP result with `isError: true` or a structured refusal remains a refusal with
+its `effect`, `verified`, error/refusal, and structured fields preserved; a
+failed batch stops at that action. A transport timeout or disconnect after
+input is an `unknown_effect`; Mercury retires the session, clears token state,
+and never replays the input.
 
 The profile gateway owns the driver lifetime. A desktop window closing invalidates
 its target and tokens without closing the profile gateway's CUA transport. Gateway
