@@ -12,6 +12,7 @@ on:
       - crates/gateway/src/authority.rs
       - crates/gateway/src/authority/batch_tests.rs
       - crates/gateway/src/cua.rs
+      - crates/gateway/src/cua/followup_tests.rs
       - crates/gateway/src/lib.rs
       - crates/gateway/core/Cargo.toml
       - crates/gateway/src/methods/tests/profile.rs
@@ -48,6 +49,7 @@ on:
       - crates/gateway/src/authority.rs
       - crates/gateway/src/authority/batch_tests.rs
       - crates/gateway/src/cua.rs
+      - crates/gateway/src/cua/followup_tests.rs
       - crates/gateway/src/lib.rs
       - crates/gateway/core/Cargo.toml
       - crates/gateway/src/methods/tests/profile.rs
@@ -145,7 +147,7 @@ jobs:
       - name: Test the trusted stdio admission fence
         run: 'cargo test --locked -p mercury-engine mcp::tests::uninstalled_stdio_is_denied_before_spawn -- --exact'
       - name: Test the gateway CUA semantic and authority contract
-        run: 'cargo test --locked -p mercury-gateway-core --lib cua::tests'
+        run: 'cargo test --locked -p mercury-gateway-core --lib cua::'
       - name: Test the engine tool registry count and names
         run: 'cargo test --locked -p mercury-engine tools::tests::registry_has_mercury_names_and_closed_json_schemas -- --exact'
       - name: Test the gateway tool listing count and names

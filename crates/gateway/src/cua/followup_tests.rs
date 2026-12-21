@@ -163,7 +163,7 @@ fn approval_preview_contains_requested_input_without_driver_tokens() {
         approval_mode: "once".into(),
     };
     let click = ActionRequest::parse(
-        &json!({"action":"click","pid":7,"window_id":11,"x":12.5,"y":24.25,"button":"right","delivery_mode":"foreground","bring_to_front":true}),
+        &json!({"action":"click","pid":7,"window_id":11,"x":12.5,"y":24.25,"button":"right","delivery_mode":"foreground"}),
         false,
     )
     .unwrap();
@@ -173,7 +173,6 @@ fn approval_preview_contains_requested_input_without_driver_tokens() {
     assert_eq!(click_preview["y"], 24.25);
     assert_eq!(click_preview["button"], "right");
     assert_eq!(click_preview["delivery_mode"], "foreground");
-    assert_eq!(click_preview["bring_to_front"], true);
 
     let right_click = ActionRequest::parse(
         &json!({"action":"right_click","pid":7,"window_id":11,"x":12,"y":13}),
@@ -407,4 +406,40 @@ fn unsupported_action_fields_are_refused_instead_of_silently_ignored() {
         false,
     )
     .is_err());
+    assert!(ActionRequest::parse(
+        &json!({"action":"click","pid":7,"window_id":11,"element_token":"som_x","x":1,"y":2}),
+        false,
+    )
+    .is_err());
+    assert!(ActionRequest::parse(
+        &json!({"action":"click","pid":7,"window_id":11,"element_token":"som_x","direction":"down"}),
+        false,
+    )
+    .is_err());
+    assert!(ActionRequest::parse(
+        &json!({"action":"set_value","pid":7,"window_id":11,"element_token":"som_x","value":"x","x":1,"y":2}),
+        false,
+    )
+    .is_err());
+    assert!(ActionRequest::parse(
+        &json!({"action":"click","pid":7,"window_id":11,"x":1,"y":2,"delivery_mode":"foreground","bring_to_front":true}),
+        false,
+    )
+    .is_err());
+    assert!(ActionRequest::parse(
+        &json!({"action":"capture","pid":7,"window_id":11,"mode":42}),
+        false,
+    )
+    .is_err());
+    assert!(ActionRequest::parse(
+        &json!({"action":"click","pid":7,"window_id":11,"x":1,"y":2,"delivery_mode":42}),
+        false,
+    )
+    .is_err());
+    assert!(ActionRequest::parse(
+        &json!({"action":"scroll","pid":7,"window_id":11,"direction":"down","amount":"3"}),
+        false,
+    )
+    .is_err());
+    assert!(ActionRequest::parse(&json!({"action":"list_windows","pid":7}), false,).is_err());
 }

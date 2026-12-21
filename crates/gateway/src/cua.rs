@@ -1013,7 +1013,6 @@ struct ActionRequest {
     duration_ms: Option<i64>,
     steps: Option<i64>,
     delivery_mode: String,
-    bring_to_front: bool,
     x: Option<f64>,
     y: Option<f64>,
     from_x: Option<f64>,
@@ -1083,6 +1082,96 @@ impl ActionRequest {
                 "The requested action is outside the fixed CUA semantic surface",
             ));
         }
+        let action_fields: &[&str] = match action.as_str() {
+            "list_windows" => &["action"],
+            "capture" | "state" => &["action", "pid", "window_id", "mode"],
+            "click" | "right_click" | "middle_click" => &[
+                "action",
+                "pid",
+                "window_id",
+                "element_token",
+                "x",
+                "y",
+                "button",
+                "modifiers",
+                "delivery_mode",
+            ],
+            "double_click" => &[
+                "action",
+                "pid",
+                "window_id",
+                "element_token",
+                "x",
+                "y",
+                "modifiers",
+                "delivery_mode",
+            ],
+            "drag" => &[
+                "action",
+                "pid",
+                "window_id",
+                "from_x",
+                "from_y",
+                "to_x",
+                "to_y",
+                "duration_ms",
+                "steps",
+                "button",
+                "modifiers",
+                "delivery_mode",
+            ],
+            "scroll" => &[
+                "action",
+                "pid",
+                "window_id",
+                "element_token",
+                "direction",
+                "by",
+                "amount",
+                "x",
+                "y",
+                "delivery_mode",
+            ],
+            "type" => &[
+                "action",
+                "pid",
+                "window_id",
+                "element_token",
+                "text",
+                "x",
+                "y",
+                "delivery_mode",
+            ],
+            "key" => &[
+                "action",
+                "pid",
+                "window_id",
+                "element_token",
+                "key",
+                "modifiers",
+                "x",
+                "y",
+                "delivery_mode",
+            ],
+            "set_value" => &[
+                "action",
+                "pid",
+                "window_id",
+                "element_token",
+                "value",
+                "delivery_mode",
+            ],
+            _ => &[],
+        };
+        if let Some(field) = object
+            .keys()
+            .find(|field| !action_fields.contains(&field.as_str()))
+        {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                format!("{field} is not supported for the {action} action"),
+            ));
+        }
         let target = match (object.get("pid"), object.get("window_id")) {
             (None, None) => None,
             (Some(pid), Some(window_id)) => Some(CuaTarget {
@@ -1098,7 +1187,12 @@ impl ActionRequest {
         };
         let mode = object
             .get("mode")
-            .and_then(Value::as_str)
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| CuaDiagnostic::new("invalid_arguments", "mode must be a string"))
+            })
+            .transpose()?
             .unwrap_or("vision")
             .to_owned();
         if !["vision", "ax"].contains(&mode.as_str()) {
@@ -1109,7 +1203,12 @@ impl ActionRequest {
         }
         let delivery_mode = object
             .get("delivery_mode")
-            .and_then(Value::as_str)
+            .map(|value| {
+                value.as_str().ok_or_else(|| {
+                    CuaDiagnostic::new("invalid_arguments", "delivery_mode must be a string")
+                })
+            })
+            .transpose()?
             .unwrap_or("background")
             .to_owned();
         if !["background", "foreground"].contains(&delivery_mode.as_str()) {
@@ -1210,7 +1309,12 @@ impl ActionRequest {
         }
         let by = object
             .get("by")
-            .and_then(Value::as_str)
+            .map(|value| {
+                value
+                    .as_str()
+                    .ok_or_else(|| CuaDiagnostic::new("invalid_arguments", "by must be a string"))
+            })
+            .transpose()?
             .unwrap_or("line")
             .to_owned();
         if !["line", "page"].contains(&by.as_str()) {
@@ -1219,7 +1323,15 @@ impl ActionRequest {
                 "by must be line or page",
             ));
         }
-        let amount = object.get("amount").and_then(Value::as_i64).unwrap_or(3);
+        let amount = object
+            .get("amount")
+            .map(|value| {
+                value.as_i64().ok_or_else(|| {
+                    CuaDiagnostic::new("invalid_arguments", "amount must be an integer")
+                })
+            })
+            .transpose()?
+            .unwrap_or(3);
         if !(1..=50).contains(&amount) {
             return Err(CuaDiagnostic::new("bounds", "scroll amount must be 1-50"));
         }
@@ -1245,10 +1357,6 @@ impl ActionRequest {
         if steps.is_some_and(|value| !(1..=200).contains(&value)) {
             return Err(CuaDiagnostic::new("bounds", "steps must be 1-200"));
         }
-        let bring_to_front = object
-            .get("bring_to_front")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let coordinate = |name: &str| {
             object
                 .get(name)
@@ -1285,6 +1393,18 @@ impl ActionRequest {
                 "x and y must be supplied together",
             ));
         }
+        if element_token.is_some()
+            && x.is_some()
+            && matches!(
+                action.as_str(),
+                "click" | "double_click" | "right_click" | "middle_click" | "type" | "key"
+            )
+        {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "provide either element_token or x and y, not both",
+            ));
+        }
         if [from_x, from_y, to_x, to_y].iter().any(Option::is_some)
             && [from_x, from_y, to_x, to_y].iter().any(Option::is_none)
         {
@@ -1310,23 +1430,17 @@ impl ActionRequest {
                 | "type"
                 | "key"
                 | "set_value"
-        ) && (delivery_mode != "background" || bring_to_front)
+        ) && delivery_mode != "background"
         {
             return Err(CuaDiagnostic::new(
                 "invalid_arguments",
-                "delivery fields are valid only for desktop input",
+                "delivery_mode is valid only for desktop input",
             ));
         }
         if action == "capture" && element_token.is_some() {
             return Err(CuaDiagnostic::new(
                 "invalid_arguments",
                 "capture accepts no input-only fields",
-            ));
-        }
-        if bring_to_front && delivery_mode != "foreground" {
-            return Err(CuaDiagnostic::new(
-                "foreground_required",
-                "bring_to_front requires explicit foreground delivery",
             ));
         }
         if action == "drag" {
@@ -1391,7 +1505,6 @@ impl ActionRequest {
             duration_ms,
             steps,
             delivery_mode,
-            bring_to_front,
             x,
             y,
             from_x,
@@ -1443,7 +1556,6 @@ impl ActionRequest {
             "to_x":self.to_x,
             "to_y":self.to_y,
             "delivery_mode":self.delivery_mode,
-            "bring_to_front":self.bring_to_front,
             "authority":context,
         })
     }
@@ -1572,7 +1684,7 @@ impl ActionRequest {
                 return Err(CuaDiagnostic::new(
                     "unsupported_action",
                     "The requested action is outside the fixed CUA semantic surface",
-                ))
+                ));
             }
         }
         Ok((tool, args))
@@ -1642,7 +1754,6 @@ fn tool_spec() -> Value {
                     "duration_ms":{"type":"integer","minimum":0,"maximum":10000},
                     "steps":{"type":"integer","minimum":1,"maximum":200},
                     "delivery_mode":{"type":"string","enum":["background","foreground"],"default":"background"},
-                    "bring_to_front":{"type":"boolean","default":false},
                     "x":{"type":"number"},"y":{"type":"number"},
                     "from_x":{"type":"number"},"from_y":{"type":"number"},
                     "to_x":{"type":"number"},"to_y":{"type":"number"}

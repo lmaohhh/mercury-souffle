@@ -46,10 +46,12 @@ shapes: click variants use `click` with `button`/`modifier`, `double_click` and
 coordinates, `press_key` uses `key`/`modifiers`, and `scroll` uses
 `direction`/`amount`/`by`. `type_text`, `set_value`, and `get_window_state`
 retain their pinned text/value and target/capture fields; unsupported `wait`
-and `focus_app` actions are not advertised.
+and `focus_app` actions are not advertised. Arguments outside an action's pinned
+input shape are rejected instead of silently ignored.
 
-Input is background-first. Foreground delivery and `bring_to_front` are explicit
-request fields and require the existing once/deny approval path. The approval
+Input is background-first. Foreground delivery is an explicit request field and
+requires the existing once/deny approval path. Mercury does not expose persistent
+`bring_to_front` control yet; it rejects that unsupported field. The approval
 preview contains the exact target, coordinates or drag endpoints, button, scroll
 direction/amount/granularity, key/modifiers, text/value, delivery mode, and
 authority. It contains only Mercury's public authority token, never the driver's
