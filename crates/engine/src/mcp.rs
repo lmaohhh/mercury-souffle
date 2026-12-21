@@ -617,6 +617,7 @@ pub(crate) use http::ParallelCall;
 /// never receives this handle or its raw tool surface; the owner translates semantic actions.
 pub struct TrustedStdioSession {
     inner: Option<Mcp>,
+    prefix: String,
 }
 
 impl TrustedStdioSession {
@@ -635,7 +636,7 @@ impl TrustedStdioSession {
         let inner = tokio::time::timeout(Duration::from_secs(10), Mcp::open_stdio(spec, "trusted", None))
             .await
             .context("Configured stdio MCP server did not complete bounded initialization")??;
-        Ok(Self { inner: Some(inner) })
+        Ok(Self { inner: Some(inner), prefix: "trusted".into() })
     }
 
     /// Current model-safe MCP specs from the live server. The owner validates its required
@@ -669,10 +670,10 @@ impl TrustedStdioSession {
     /// Call exactly one internally named CUA driver tool. Errors and timeouts retire the
     /// transport; callers must not replay an input after a lost acknowledgement.
     pub async fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
-        let key = format!("cua__{name}");
+        let key = format!("{}__{name}", self.prefix);
         ensure!(
             self.inner.as_ref().is_some_and(|inner| inner.contains(&key)),
-            "CUA driver tool is not in the live schema"
+            "Trusted stdio tool is not in the live schema"
         );
         // Keep ownership in this future so cancellation cannot leave an MCP request pending
         // on a stream that a subsequent action might accidentally reuse.
