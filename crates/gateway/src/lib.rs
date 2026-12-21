@@ -4439,6 +4439,10 @@ impl Shared {
         }
     }
 
+    fn should_publish_interim(stream: &mut TurnStream, index: usize, has_calls: bool, has_text: bool) -> bool {
+        !stream.hold.holding() && has_calls && has_text && stream.sealed.insert(index)
+    }
+
     fn handle_event(
         self: &Arc<Self>,
         session: &Arc<LiveSession>,
@@ -4488,10 +4492,7 @@ impl Shared {
                         match entry {
                             Entry::User { .. } => {}
                             Entry::Assistant { text, calls, .. } => {
-                                if !stream.hold.holding()
-                                    && !calls.is_empty()
-                                    && !text.is_empty()
-                                    && stream.sealed.insert(index)
+                                if Self::should_publish_interim(stream, index, !calls.is_empty(), !text.is_empty())
                                 {
                                     self.emit(session,"message.interim",json!({"text":text,"already_streamed":true,"turn_id":stream.id,"segment":stream.segment}));
                                     stream.segment += 1;
