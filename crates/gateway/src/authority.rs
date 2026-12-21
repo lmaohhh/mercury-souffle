@@ -89,6 +89,10 @@ pub(super) struct Receipt {
     pub(super) memory_retention: Option<mercury_engine::memory_capture::MemoryRetentionBinding>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(super) ordinary_chat: bool,
+    /// True only for the canonical local control-socket caller. Remote/login and background
+    /// submissions must never receive the desktop tool surface.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) local_native: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) group: Option<GroupMember>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -398,6 +402,7 @@ impl Authority {
                 model_route_pinned: None,
                 channel: None,
                 ordinary_chat: false,
+                local_native: false,
                 member_turn: None,
                 verified_login: None,
                 governed_memory: None,
@@ -1101,6 +1106,7 @@ impl Shared {
             capture: None, memory_retention: None, ordinary_chat: false, legacy_turn_hint: None, group: None, member_turn: None, verified_login: None, governed_memory: None,
             actor: Some(producer),
             workspace,
+            local_native: false,
             submitter: None,
         });
         authority.persist(&session.writer, Some(&history))?;
@@ -1164,6 +1170,7 @@ impl Shared {
             _ => (None, None),
         };
         let actor = origin.actor();
+        let local_native = origin.local_native();
         let governed_memory = accepts_profile_memory.then(|| {
             self.prepare_governed_memory(&session, &summary, verified_login.as_ref())
         }).flatten();
@@ -1221,6 +1228,7 @@ impl Shared {
             channel: None,
             // Freeze native memory admission at submission. REL access also checks the binding.
             ordinary_chat,
+            local_native,
             capture: None,
             memory_retention: None,
             group: None,

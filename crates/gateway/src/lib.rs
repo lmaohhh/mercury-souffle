@@ -21,6 +21,7 @@ mod cpa_status;
 mod ego_commands;
 mod methods;
 mod permissions;
+mod cua;
 mod peer_routes;
 pub use permissions::{SessionGrant, SessionOperation};
 pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
@@ -616,6 +617,7 @@ impl Gateway {
             None => telegram_host::Host::new(library.root(), shutdown.clone()),
         };
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
+        let cua = Arc::new(cua::ProfileCua::from_environment(&profile_id)?);
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
             config: provider_config.clone(),
             route: provider_route,
@@ -657,6 +659,7 @@ impl Gateway {
             tickets: auth::Tickets::default(),
             auth,
             terminal: terminal::Host::new(),
+            cua,
             telegram,
             messaging,
             creates: Mutex::new(HashMap::new()),
@@ -900,6 +903,9 @@ struct Shared {
     tickets: auth::Tickets,
     auth: auth::Auth,
     terminal: terminal::Host,
+    /// One profile-owned CUA transport. Desktop/window state is disposable inside this object;
+    /// the gateway session survives a desktop window closing.
+    cua: Arc<cua::ProfileCua>,
     telegram: Arc<telegram_host::Host>,
     messaging: messaging::Host,
     creates: Mutex<HashMap<String, catalog::CreationReceipt>>,
@@ -1474,6 +1480,7 @@ impl Shared {
         let _ = await_shutdown_phase("telegram", self.telegram.shutdown()).await;
         let _ = await_shutdown_phase("messaging", self.messaging.shutdown()).await;
         self.stop_turns().await;
+        let _ = await_shutdown_phase("cua", self.cua.close()).await;
         self.gateway_tasks.close();
         let _ = await_shutdown_phase("gateway_tasks", self.gateway_tasks.wait()).await;
         self.admitted_operations.close();
@@ -3962,7 +3969,7 @@ impl Shared {
                 }
             });
         }
-        let controls = mercury_engine::TurnControls {
+        let mut controls = mercury_engine::TurnControls {
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
@@ -3976,6 +3983,7 @@ impl Shared {
                     && lock(&session.settings).source == "scheduled"
             }) || admission.channel.as_ref().is_some_and(|channel| channel.model_route_pinned),
             delegate_wire: None,
+            external_tools: Vec::new(),
             channel_policy: admission.channel.as_ref().map(|channel| channel.policy.clone()).unwrap_or_default(),
             on_approval_mode: Some(Box::new({
                 let shared = self.clone();
@@ -3992,6 +4000,25 @@ impl Shared {
                 }
             })),
         };
+        if admission.local_native
+            && !restricted
+            && !admission.unattended
+            && admission.channel.is_none()
+            && self.cua.enabled()
+        {
+            let actor = serde_json::to_string(
+                &admission.actor.clone().unwrap_or_else(|| EffectActor::producer("recovered")),
+            )
+            .unwrap_or_else(|_| "operator".into());
+            let approval_mode = session.configured_approval_mode();
+            controls.external_tools = self.cua.external_tools(
+                &id,
+                &actor,
+                admission.generation,
+                admission.route_generation,
+                &approval_mode,
+            );
+        }
         let feedback_stop = cancel.child_token();
         let _feedback_lifetime = feedback_stop.clone().drop_guard();
         let unattended = admission.unattended
