@@ -26,6 +26,10 @@ Run the validator tests with `rustc --edition=2021 --test scripts/port-publisher
 
 ## What CI runs
 
+### Owner-agent Rust validation rule
+
+For agent work on the owner's machine, Rust compilation and executable tests run in GitHub Actions, not locally. This includes `cargo check`, `cargo test`, `cargo build`, `cargo clippy`, `cargo run`, `cargo bench`, and release builds. Keep the Actions jobs and test selectors focused in workflow YAML; do not locally compile the broad ~3,000-test suite. If a hosted run would require a push or PR that has not been authorized, report validation as blocked instead of substituting a local Cargo run. Local formatting and other non-compiling static/documentation checks are allowed. Run `cargo clean` only when the owner explicitly asks to reclaim storage; do not rebuild the cleaned target directory locally.
+
 The [Code execution focused checks](../.github/workflows/code-execution.yml) workflow runs selected Rust regressions on Ubuntu, Windows and macOS when covered source or test paths change (and on manual dispatch). It now checks that a Responses API reasoning summary reaches the subscribed chat and the desktop fold renderer; this focused workflow is not the full workspace test suite.
 
 The [PR activity workflow](../.github/workflows/pr-activity.yml) signals PR opens, reopens, draft changes, pushes and CI requests. It has no token permissions and checks out no code. [PR triage](../.github/workflows/pr-triage.yml) runs on the default branch and verifies the source repository, branch and commit through the API before updating one comment with the change size and review prompts. Only the [trusted script](../scripts/pr_triage.py) can write the comment or clear the request label.

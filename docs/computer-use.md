@@ -2,8 +2,15 @@
 
 [Mercury documentation](INDEX.md)
 
-Mercury's first computer-use slice is a gateway-owned, fail-closed adapter for the
-pinned `cua-driver` `0.76.3` MCP server. It is disabled unless the gateway is
+## Purpose
+
+Document Mercury's pinned computer-use driver, authority boundaries, and the
+behavior covered by focused checks.
+
+## Overview
+
+Mercury's current slice is a gateway-owned, fail-closed adapter for the pinned
+`cua-driver` `0.76.3` MCP server. It stays disabled unless the gateway is
 started with explicit installation metadata:
 
 ```text
@@ -48,3 +55,14 @@ This foundation does not include Hermes's notebook, live-refresh, or desktop
 program runtime. It also has no live-desktop acceptance test in this repository;
 focused tests cover the parser, pin and capability fences, authority/token
 semantics, environment boundary, and existing MCP/process seams.
+
+## Related docs
+
+- [Build, test, and ship](development.md)
+- [Architecture](architecture.md#dependency-direction)
+- [Documentation policy](documentation-policy.md)
+
+## Notes
+
+Focused tests exercise the in-process adapter and transport boundaries; no live
+driver installation or desktop action has been tested.
