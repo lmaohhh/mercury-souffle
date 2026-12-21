@@ -110,6 +110,8 @@ pub use tokio_util::sync::CancellationToken;
 pub enum Event {
     Snapshot(History),
     Text(String),
+    /// A provider-supplied readable reasoning summary; never the opaque replay payload.
+    ReasoningSummary(String),
     Warning(String),
     Approval { call: ToolCall, answer: Sender<bool> },
     Clarification { question: String, choices: Vec<String>, answer: Sender<String> },
@@ -839,6 +841,34 @@ impl Session {
         ).await
     }
 
+    fn publish_reasoning_summary(
+        &mut self,
+        index: usize,
+        provider: &Provider,
+        selected: &settings::MemoryProvider,
+        summary: &str,
+        events: &Sender<Event>,
+    ) -> Result<()> {
+        if summary.trim().is_empty() {
+            return Ok(());
+        }
+        let protected: Vec<_> = provider.config().credential_values().collect();
+        let mut text = privacy::redact_capture(summary, &protected);
+        text.truncate(text.floor_char_boundary(text.len().min(8192)));
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        events.try_send(Event::ReasoningSummary(text.clone()))
+            .context("Conversation window closed")?;
+        if selected == &settings::MemoryProvider::Reliquary && self.native_enrolled {
+            self.reasoning_summaries.push(memory_capture::CapturedReasoningSummary {
+                entry_index: self.history.turns[index].entries.len() - 1,
+                text,
+            });
+        }
+        Ok(())
+    }
+
     async fn run_model(
         &mut self, index: usize, mut provider: Provider, mut fallbacks: fallback::Chain,
         mut tried: std::collections::HashSet<[u8; 32]>,
@@ -1427,17 +1457,7 @@ impl Session {
                 *continuation = output.continuation;
             }
             let calls = output.calls;
-            if selected == settings::MemoryProvider::Reliquary && self.native_enrolled
-                && !output.reasoning_summary.trim().is_empty()
-            {
-                let protected: Vec<_> = provider.config().credential_values().collect();
-                let mut text = privacy::redact_capture(&output.reasoning_summary, &protected);
-                text.truncate(text.floor_char_boundary(text.len().min(8192)));
-                self.reasoning_summaries.push(memory_capture::CapturedReasoningSummary {
-                    entry_index: self.history.turns[index].entries.len() - 1,
-                    text,
-                });
-            }
+            self.publish_reasoning_summary(index, &provider, &selected, &output.reasoning_summary, events)?;
             if calls.is_empty() {
                 if self.apply_corrections(index, controls, &mut pending, events)? {
                     continue;

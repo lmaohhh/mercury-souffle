@@ -4479,6 +4479,9 @@ impl Shared {
                 stream.offset = 0;
             }
             Event::Text(text) => self.stream_text(session, stream, text),
+            Event::ReasoningSummary(text) => self.emit(session, "reasoning.available", json!({
+                "text":text,"turn_id":stream.id,"segment":stream.segment
+            })),
             Event::Snapshot(history) => {
                 if let Some(turn) = history.turns.last() {
                     for (index, entry) in turn.entries.iter().enumerate() {
