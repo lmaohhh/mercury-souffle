@@ -624,7 +624,7 @@ impl TrustedStdioSession {
     /// inherits no parent variables; callers must add only non-secret explicit values.
     pub async fn connect(binary: &Path) -> Result<Self> {
         ensure!(binary.is_absolute() && binary.is_file(), "Configured stdio MCP path is unavailable");
-        let parent = binary.parent().context("Configured CUA driver has no parent directory")?;
+        let parent = binary.parent().context("Configured stdio MCP server has no parent directory")?;
         let spec = Stdio {
             command: binary.to_string_lossy().into_owned(),
             args: vec!["mcp".into()],
@@ -638,8 +638,8 @@ impl TrustedStdioSession {
         Ok(Self { inner: Some(inner) })
     }
 
-    /// Current model-safe MCP specs from the live server. The gateway validates its required
-    /// semantic backing tools before it advertises any CUA action.
+    /// Current model-safe MCP specs from the live server. The owner validates its required
+    /// semantic backing tools before it advertises an action.
     pub fn specs(&self) -> Vec<Value> {
         self.inner.as_ref().map_or_else(Vec::new, Mcp::specs)
     }

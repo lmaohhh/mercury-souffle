@@ -102,8 +102,6 @@ fn plugin_inherits(key: &str) -> bool {
     PLUGIN_INHERITED.contains(&key) || key.starts_with("XDG_") || PLUGIN_INHERITED_WINDOWS.contains(&upper.as_str())
 }
 
-/// A native desktop driver needs the current seat/session pointers, but never the general
-/// `XDG_*` namespace or arbitrary shell environment. Keep this list explicit and secret-free.
 
 /// The app's own provider credential and settings, which no plugin process receives.
 fn app_owned(key: &str) -> bool {
