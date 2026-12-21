@@ -491,7 +491,6 @@ impl ProfileCua {
                 "driver_schema_failed",
                 "The cua-driver tools/list refresh failed; the session was retired",
             )
-            .with_details(json!({"cause": error.to_string()}))
         })?;
         state.schema = validate_live_schema(&specs)?;
         state.connection_generation = state.connection_generation.saturating_add(1).max(1);
@@ -677,7 +676,7 @@ async fn call_read(state: &mut CuaState, name: &str, args: Value) -> CuaResult<V
                 Ok(value)
             }
         }
-        Err(error) => Err(CuaDiagnostic::new(
+        Err(_error) => Err(CuaDiagnostic::new(
             "driver_read_failed",
             "The CUA read failed; no read was replayed",
         )
