@@ -3,6 +3,20 @@ param([string]$Archive, [string]$Picture)
 $ErrorActionPreference = "Stop"
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 Expand-Archive $Archive $work
+$driverRoot = Join-Path $work "Mercury/cua-driver"
+$receiptPath = Join-Path $driverRoot "mercury-cua-driver.json"
+if (!(Test-Path -LiteralPath $receiptPath)) { throw "Missing packaged CUA driver receipt" }
+$receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
+if ($receipt.package -ne "cua-driver" -or $receipt.version -ne "0.76.3") { throw "Wrong packaged CUA driver pin" }
+foreach ($entry in $receipt.files.PSObject.Properties) {
+    $file = Join-Path $driverRoot $entry.Name
+    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing packaged CUA file: $($entry.Name)" }
+    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.Value) {
+        throw "Packaged CUA file checksum mismatch: $($entry.Name)"
+    }
+}
+$driverProbe = Start-Process (Join-Path $driverRoot "cua-driver.exe") -ArgumentList "--version" -WindowStyle Hidden -PassThru -Wait
+if ($driverProbe.ExitCode -ne 0) { throw "Packaged cua-driver --version probe failed" }
 $env:MERCURY_DATA_DIR = Join-Path $work "data"
 $env:ICED_BACKEND = "tiny-skia"
 Expand-Archive (Join-Path (Split-Path $Archive) "Hermes-windows-AMD64.zip") "$work/legacy"
@@ -41,7 +55,7 @@ try {
     if ($registration.InstallLocation.TrimEnd('\') -ne $target) { throw "Installer changed the upgrade identity or install path" }
     if (Test-Path "$target/Hermes.exe") { throw "Previous launcher was left behind" }
     if ((Get-Item 'HKCU:\Software\Classes\mercury\shell\open\command').GetValue('') -ne """$target\Mercury.exe"" ""%1""") { throw "Wrong Mercury protocol handler" }
-    foreach ($file in "Mercury.exe", "mercury-python-host.exe", "python/Lib/os.py") { if (!(Test-Path (Join-Path $target $file))) { throw "The installer left out $file" } }
+    foreach ($file in "Mercury.exe", "mercury-python-host.exe", "python/Lib/os.py", "cua-driver/cua-driver.exe", "cua-driver/mercury-cua-driver.json") { if (!(Test-Path (Join-Path $target $file))) { throw "The installer left out $file" } }
     $run = Start-Process (Join-Path $target "unins000.exe") "/VERYSILENT /NORESTART" -PassThru -Wait
     if ($run.ExitCode -ne 0 -or (Test-Path "$target/Mercury.exe")) { throw "Uninstall failed" }
     Write-Host "installed and uninstalled"

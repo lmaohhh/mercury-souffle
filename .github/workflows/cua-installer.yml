@@ -1,0 +1,122 @@
+name: CUA Windows installer
+
+on:
+  push:
+    branches:
+      - feat/mercury-cua-driver
+    paths:
+      - .github/workflows/cua-installer.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/gateway/src/cua.rs
+      - crates/gateway/src/cua/followup_tests.rs
+      - scripts/package-windows.ps1
+      - scripts/prepare-herdr.ps1
+      - scripts/python-runtime.ps1
+      - scripts/reliquary-notices.py
+      - scripts/stage-whatsapp-bridge.py
+      - scripts/smoke-windows.ps1
+      - packaging/windows/mercury.iss
+      - docs/computer-use.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  windows-cua-installer:
+    name: Windows CUA installer and smoke
+    runs-on: windows-2022
+    timeout-minutes: 120
+    env:
+      # The owner is the release customer/machine; keep the requested Zen 4 release target.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Update stable Rust
+        run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
+      - name: Configure the pinned CPython host
+        shell: pwsh
+        run: |
+          $python = ./scripts/python-runtime.ps1
+          "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
+          Split-Path $python >> $env:GITHUB_PATH
+      - name: Fetch pinned Herdr Zig dependencies
+        shell: bash
+        timeout-minutes: 15
+        run: |
+          rust_host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          ghostty_dir=$(
+            cargo metadata --locked --format-version 1 --filter-platform "$rust_host" \
+              --features mercury-cliproxyapi-launcher/embedded-herdr |
+            python -c '
+          import json
+          from pathlib import Path
+          import sys
+          (crate,) = (package for package in json.load(sys.stdin)["packages"] if package["name"] == "ghostty-vt")
+          print((Path(crate["manifest_path"]).parents[2] / "vendor" / "ghostty").as_posix(), end="")
+          '
+          )
+          cd "$ghostty_dir"
+          for attempt in 1 2 3 4 5; do
+            if zig build --fetch=needed; then
+              exit 0
+            fi
+            sleep $((10 * 2 ** (attempt - 1)))
+          done
+          echo '::error::Herdr Zig dependency fetch failed after five attempts.'
+          exit 1
+      - name: Require Inno Setup 6
+        shell: pwsh
+        run: |
+          $paths = @(
+            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
+          )
+          if (!(($paths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count)) {
+            throw 'Inno Setup 6 ISCC.exe is not available on the runner'
+          }
+      - name: Build the pinned CUA installer payload
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - name: Require the CUA installer and packaged driver receipt
+        shell: pwsh
+        run: |
+          $installer = Join-Path $PWD 'dist/Mercury-windows-AMD64-setup.exe'
+          $archive = Join-Path $PWD 'dist/Mercury-windows-AMD64.zip'
+          if (!(Test-Path -LiteralPath $installer -PathType Leaf)) { throw "Missing Windows installer: $installer" }
+          if (!(Test-Path -LiteralPath $archive -PathType Leaf)) { throw "Missing Windows portable archive: $archive" }
+          if ((Get-Item -LiteralPath $installer).Length -le 0) { throw 'Windows installer is empty' }
+          $expanded = Join-Path $env:RUNNER_TEMP 'mercury-cua-package-check'
+          if (Test-Path -LiteralPath $expanded) { Remove-Item -LiteralPath $expanded -Recurse -Force }
+          Expand-Archive -LiteralPath $archive -DestinationPath $expanded
+          $receipt = Join-Path $expanded 'Mercury/cua-driver/mercury-cua-driver.json'
+          if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) { throw 'Portable package has no CUA driver receipt' }
+          $value = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
+          if ($value.package -ne 'cua-driver' -or $value.version -ne '0.76.3') { throw 'Portable package has the wrong CUA pin' }
+      - name: Smoke the portable app, installer, and CUA payload
+        shell: pwsh
+        run: ./scripts/smoke-windows.ps1 dist/Mercury-windows-AMD64.zip dist/smoke-windows.png
+      - name: Upload the finished CUA installer
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Mercury-CUA-Windows-Installer
+          path: |
+            dist/Mercury-windows-AMD64-setup.exe
+            dist/Mercury-windows-AMD64.zip
+            dist/Hermes-windows-AMD64.zip
+            dist/smoke-windows.png
+          if-no-files-found: error

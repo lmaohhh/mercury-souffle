@@ -39,6 +39,7 @@ mod tests {
             model_route_pinned: None,
             channel: None,
             ordinary_chat: false,
+            local_native: false,
             member_turn: None,
             verified_login: None,
             governed_memory: None,
