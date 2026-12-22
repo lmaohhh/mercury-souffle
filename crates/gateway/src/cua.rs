@@ -1711,13 +1711,11 @@ impl ActionRequest {
         })
     }
 
-    fn driver_call(
+    fn bound_driver_element(
         &self,
-        target: &CuaTarget,
         bindings: &BTreeMap<String, ElementBinding>,
-    ) -> CuaResult<(&str, Value)> {
-        let driver_element = self
-            .element_token
+    ) -> CuaResult<Option<String>> {
+        self.element_token
             .as_deref()
             .map(|public| {
                 let binding = bindings.get(public).ok_or_else(|| {
@@ -1734,64 +1732,83 @@ impl ActionRequest {
                 }
                 Ok(binding.driver_token.clone())
             })
-            .transpose()?;
-        let tool = match self.action.as_str() {
+            .transpose()
+    }
+
+    fn driver_tool(&self) -> &str {
+        match self.action.as_str() {
             "right_click" | "middle_click" => "click",
             "type" => "type_text",
             "key" => "press_key",
             "capture" | "state" => "get_window_state",
             action => action,
-        };
+        }
+    }
+
+    fn add_driver_pointer_args(&self, args: &mut Value, driver_element: Option<&str>) {
+        if let Some(token) = driver_element {
+            args["element_token"] = token.into();
+        } else if let (Some(x), Some(y)) = (self.x, self.y) {
+            args["x"] = x.into();
+            args["y"] = y.into();
+        }
+    }
+
+    fn add_driver_click_args(&self, args: &mut Value, driver_element: Option<&str>) {
+        self.add_driver_pointer_args(args, driver_element);
+        args["button"] = match self.action.as_str() {
+            "right_click" => "right",
+            "middle_click" => "middle",
+            _ => self.button.as_str(),
+        }
+        .into();
+        args["delivery_mode"] = self.delivery_mode.clone().into();
+        if let Some(modifiers) = &self.modifiers {
+            args["modifier"] = modifiers.clone().into();
+        }
+    }
+
+    fn add_driver_drag_args(&self, args: &mut Value) {
+        args["from_x"] = self.from_x.unwrap().into();
+        args["from_y"] = self.from_y.unwrap().into();
+        args["to_x"] = self.to_x.unwrap().into();
+        args["to_y"] = self.to_y.unwrap().into();
+        if let Some(duration_ms) = self.duration_ms {
+            args["duration_ms"] = duration_ms.into();
+        }
+        if let Some(steps) = self.steps {
+            args["steps"] = steps.into();
+        }
+        if let Some(modifiers) = &self.modifiers {
+            args["modifier"] = modifiers.clone().into();
+        }
+        args["button"] = self.button.clone().into();
+        args["delivery_mode"] = self.delivery_mode.clone().into();
+    }
+
+    fn driver_call(
+        &self,
+        target: &CuaTarget,
+        bindings: &BTreeMap<String, ElementBinding>,
+    ) -> CuaResult<(&str, Value)> {
+        let driver_element = self.bound_driver_element(bindings)?;
+        let tool = self.driver_tool();
         let mut args = json!({"pid":target.pid,"window_id":target.window_id});
-        let add_element_or_coordinates = |args: &mut Value| {
-            if let Some(token) = &driver_element {
-                args["element_token"] = token.clone().into();
-            } else if let (Some(x), Some(y)) = (self.x, self.y) {
-                args["x"] = x.into();
-                args["y"] = y.into();
-            }
-        };
         match self.action.as_str() {
             "capture" | "state" => {
                 args["capture_mode"] = self.mode.clone().into();
             }
             "click" | "right_click" | "middle_click" => {
-                add_element_or_coordinates(&mut args);
-                args["button"] = match self.action.as_str() {
-                    "right_click" => "right",
-                    "middle_click" => "middle",
-                    _ => self.button.as_str(),
-                }
-                .into();
-                args["delivery_mode"] = self.delivery_mode.clone().into();
-                if let Some(modifiers) = &self.modifiers {
-                    args["modifier"] = modifiers.clone().into();
-                }
+                self.add_driver_click_args(&mut args, driver_element.as_deref());
             }
             "double_click" => {
-                add_element_or_coordinates(&mut args);
+                self.add_driver_pointer_args(&mut args, driver_element.as_deref());
                 if let Some(modifiers) = &self.modifiers {
                     args["modifier"] = modifiers.clone().into();
                 }
                 args["delivery_mode"] = self.delivery_mode.clone().into();
             }
-            "drag" => {
-                args["from_x"] = self.from_x.unwrap().into();
-                args["from_y"] = self.from_y.unwrap().into();
-                args["to_x"] = self.to_x.unwrap().into();
-                args["to_y"] = self.to_y.unwrap().into();
-                if let Some(duration_ms) = self.duration_ms {
-                    args["duration_ms"] = duration_ms.into();
-                }
-                if let Some(steps) = self.steps {
-                    args["steps"] = steps.into();
-                }
-                if let Some(modifiers) = &self.modifiers {
-                    args["modifier"] = modifiers.clone().into();
-                }
-                args["button"] = self.button.clone().into();
-                args["delivery_mode"] = self.delivery_mode.clone().into();
-            }
+            "drag" => self.add_driver_drag_args(&mut args),
             "scroll" => {
                 if let Some(token) = &driver_element {
                     args["element_token"] = token.clone().into();
@@ -1806,12 +1823,12 @@ impl ActionRequest {
                 args["delivery_mode"] = self.delivery_mode.clone().into();
             }
             "type" => {
-                add_element_or_coordinates(&mut args);
+                self.add_driver_pointer_args(&mut args, driver_element.as_deref());
                 args["text"] = self.text.as_deref().unwrap().into();
                 args["delivery_mode"] = self.delivery_mode.clone().into();
             }
             "key" => {
-                add_element_or_coordinates(&mut args);
+                self.add_driver_pointer_args(&mut args, driver_element.as_deref());
                 args["key"] = self.key.as_deref().unwrap().into();
                 if let Some(modifiers) = &self.modifiers {
                     args["modifiers"] = modifiers.clone().into();
