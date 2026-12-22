@@ -385,6 +385,97 @@ fn pinned_action_names_and_argument_shapes_are_forwarded_exactly() {
 }
 
 #[test]
+fn driver_call_rejects_missing_malformed_and_mismatched_bindings() {
+    let target = target();
+    let request = ActionRequest::parse(
+        &json!({"action":"type","pid":7,"window_id":11,"element_token":"som_public","text":"abc"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        request
+            .driver_call(&target, &BTreeMap::new())
+            .unwrap_err()
+            .code,
+        "stale_token"
+    );
+    let mut state = state_with_token(authority(), target.clone());
+    state.tokens.get_mut("som_public").unwrap().driver_token = "not-a-driver-token".into();
+    assert_eq!(
+        request
+            .driver_call(&target, &state.tokens)
+            .unwrap_err()
+            .code,
+        "stale_token"
+    );
+    state.tokens.get_mut("som_public").unwrap().driver_token = "s0000002a:8".into();
+    assert_eq!(
+        request
+            .driver_call(&target, &state.tokens)
+            .unwrap_err()
+            .code,
+        "stale_token"
+    );
+    state.tokens.get_mut("som_public").unwrap().driver_token = "s0000002a:7".into();
+    assert_eq!(
+        request.driver_call(&target, &state.tokens).unwrap(),
+        (
+            "type_text",
+            json!({"pid":7,"window_id":11,"element_token":"s0000002a:7","text":"abc","delivery_mode":"background"})
+        )
+    );
+}
+
+#[test]
+fn driver_drag_keeps_optional_fields_and_the_singular_modifier() {
+    let request = ActionRequest::parse(
+        &json!({"action":"drag","pid":7,"window_id":11,"from_x":1,"from_y":2,"to_x":3,"to_y":4,
+            "duration_ms":0,"steps":1,"modifiers":["alt"],"button":"middle","delivery_mode":"foreground"}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        request.driver_call(&target(), &BTreeMap::new()).unwrap(),
+        (
+            "drag",
+            json!({"pid":7,"window_id":11,"from_x":1.0,"from_y":2.0,"to_x":3.0,"to_y":4.0,
+                "duration_ms":0,"steps":1,"modifier":["alt"],"button":"middle","delivery_mode":"foreground"})
+        )
+    );
+}
+
+#[test]
+fn driver_pointer_arguments_keep_optional_addressing_action_specific() {
+    let target = target();
+    let key = ActionRequest::parse(
+        &json!({"action":"key","pid":7,"window_id":11,"key":"Enter","modifiers":["ctrl"]}),
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        key.driver_call(&target, &BTreeMap::new()).unwrap(),
+        (
+            "press_key",
+            json!({"pid":7,"window_id":11,"key":"Enter","modifiers":["ctrl"],"delivery_mode":"background"})
+        )
+    );
+    let scroll = ActionRequest::parse(
+        &json!({"action":"scroll","pid":7,"window_id":11,"element_token":"som_public","x":10,"y":20,"direction":"up"}),
+        false,
+    )
+    .unwrap();
+    let state = state_with_token(authority(), target.clone());
+    assert_eq!(
+        scroll.driver_call(&target, &state.tokens).unwrap(),
+        (
+            "scroll",
+            json!({"pid":7,"window_id":11,"element_token":"s0000002a:7","x":10.0,"y":20.0,
+                "direction":"up","amount":3,"by":"line","delivery_mode":"background"})
+        )
+    );
+}
+
+#[test]
 fn unsupported_action_fields_are_refused_instead_of_silently_ignored() {
     assert!(ActionRequest::parse(
         &json!({"action":"double_click","pid":7,"window_id":11,"element_token":"som_x","button":"right"}),
