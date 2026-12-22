@@ -75,6 +75,8 @@ class Triage(unittest.TestCase):
         self.assertEqual(writes[0][:3], ("repos/org/repo/issues/7/comments", "--method", "POST"))
         for text in ("Core", "lockfile", "run-ci", "aaaaaaaaaa"):
             self.assertIn(text, writes[0][-1])
+        self.assertIn("Standards and Security checks", writes[0][-1])
+        self.assertIn("Build is tag-only and is not started by this label.", writes[0][-1])
 
     def test_refreshes_one_bot_comment_and_leaves_unchanged_summary_alone(self):
         writes = self.exercise([[], [self.comment]], self.pr)
