@@ -1,4 +1,5 @@
 use super::*;
+use crate::interaction_tests::isolated_ui_test;
 use iced::futures::StreamExt;
 
 fn remote_app(origin: &str) -> Mercury {
