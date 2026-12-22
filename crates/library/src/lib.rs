@@ -14,7 +14,14 @@ mod import;
 mod lifecycle;
 mod native_backup;
 mod storage;
+mod capability;
 
+pub use capability::{
+    BoundedReader, ByteLimit, EntryLimit, ProfileStorageCapability, RunId, RunStorage, SessionId,
+    SessionStorage, StorageMetadata, StorageName, StorageNameError, SubagentId, SubagentStorage,
+    DEFAULT_MAX_ENTRIES, DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_WRITE_BYTES,
+    MAX_STORAGE_COMPONENT_BYTES,
+};
 pub use import::{
     Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
     ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
@@ -890,6 +897,8 @@ impl Library {
     }
 
     fn checked_directory(&self, id: &str) -> Result<PathBuf> {
+        #[cfg(test)]
+        catalog_metrics::record(|metrics| metrics.directory_checks += 1);
         ensure!(safe_id(id), "Invalid native conversation identifier");
         let directory = self.root.join("sessions").join(id);
         ensure!(
@@ -930,6 +939,8 @@ impl Library {
     pub(crate) fn holding_catalog<T>(&self, f: impl FnOnce() -> Result<T>) -> Result<T> {
         let lock = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(self.root.join("library.lock"))?;
         lock.lock_exclusive().context("Could not lock the native conversation catalog")?;
+        #[cfg(test)]
+        let _hold = catalog_metrics::HoldTimer::start();
         f()
     }
 
@@ -949,7 +960,7 @@ impl Library {
     /// Caller holds `library.lock` through `holding_catalog`.
     fn locked_catalog<T>(&self, save: bool, f: impl FnOnce(&mut Catalog) -> Result<T>) -> Result<T> {
         #[cfg(test)]
-        catalog_snapshot::CATALOG_READS.set(catalog_snapshot::CATALOG_READS.get() + 1);
+        catalog_metrics::record(|metrics| metrics.reads += 1);
         let mut db = db::open(&self.root)?;
         let saved = db::read_document(&mut db, CATALOG)?;
         // The catalog was this file before the database.
@@ -984,7 +995,7 @@ impl Library {
             }
             migrate_project_folders(&mut catalog);
             validate_catalog(&catalog)?;
-            db::write_document(&mut db, CATALOG, saved.as_ref(), &catalog.to_document()?)
+            db::write_document(&mut db, CATALOG, saved.as_ref(), &catalog.into_document()?)
                 .context("Could not save the native conversation catalog")?;
             if saved.is_none() {
                 db::retire(&legacy);
@@ -1024,25 +1035,57 @@ impl Catalog {
         for (field, kind) in [("projects", "project"), ("sessions", "session")] {
             let records = document.records.iter().filter(|(of, ..)| of == kind)
                 .map(|(.., body)| serde_json::from_str(body)).collect::<serde_json::Result<Vec<serde_json::Value>>>().context(DAMAGED)?;
+            #[cfg(test)]
+            catalog_metrics::record(|metrics| metrics.row_json_parses += records.len());
             head.insert(field.into(), records.into());
         }
-        serde_json::from_value(head.into()).context(DAMAGED)
+        let catalog: Self = serde_json::from_value(head.into()).context(DAMAGED)?;
+        #[cfg(test)]
+        catalog_metrics::record(|metrics| {
+            metrics.row_materializations += catalog.projects.len() + catalog.sessions.len();
+        });
+        Ok(catalog)
     }
 
     /// Projects and chats as records, and the rest as one small document.
-    fn to_document(&self) -> Result<db::Document> {
+    fn into_document(mut self) -> Result<db::Document> {
+        // The save owns this catalog after validation. Move out the rows so we
+        // encode each body once instead of also building two discarded JSON arrays of rows.
+        let projects = std::mem::take(&mut self.projects);
+        let sessions = std::mem::take(&mut self.sessions);
+        let mut records = Vec::with_capacity(projects.len() + sessions.len());
+        for project in projects {
+            let body = serde_json::to_string(&project)?;
+            records.push(("project".to_owned(), project.id, body));
+        }
+        for session in sessions {
+            let body = serde_json::to_string(&session)?;
+            records.push(("session".to_owned(), session.id, body));
+        }
+
+        // Keep the old header encoder and key removal order, including for no-op saves.
         let mut head = serde_json::to_value(self)?;
         let fields = head.as_object_mut().context("Invalid catalog")?;
+        #[cfg(test)]
+        catalog_metrics::record(|metrics| {
+            metrics.discarded_head_records += ["projects", "sessions"]
+                .into_iter()
+                .filter_map(|field| fields.get(field)?.as_array().map(Vec::len))
+                .sum::<usize>();
+        });
         fields.remove("projects");
         fields.remove("sessions");
-        let mut records = Vec::new();
-        for project in &self.projects {
-            records.push(("project".to_owned(), project.id.clone(), serde_json::to_string(project)?));
-        }
-        for session in &self.sessions {
-            records.push(("session".to_owned(), session.id.clone(), serde_json::to_string(session)?));
-        }
-        Ok(db::Document { body: head.to_string(), records })
+        let document = db::Document {
+            body: head.to_string(),
+            records,
+        };
+        #[cfg(test)]
+        catalog_metrics::record(|metrics| {
+            metrics.serialized_records += document.records.len();
+            metrics.serialized_bytes += document.body.len()
+                + document.records.iter().map(|(_, _, body)| body.len()).sum::<usize>();
+        });
+        Ok(document)
     }
 }
 
@@ -1280,5 +1323,9 @@ pub(crate) fn atomic_json(path: &Path, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+#[cfg(test)]
+mod catalog_hotpath_tests;
+#[cfg(test)]
+mod catalog_metrics;
 #[cfg(test)]
 mod tests;
