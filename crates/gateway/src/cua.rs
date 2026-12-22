@@ -21,18 +21,19 @@ use std::{
 };
 use tokio::sync::Mutex;
 
+mod contract;
+use contract::{
+    ACTION_FIELDS, BATCH_FIELDS, MAX_ACTIONS, MAX_KEY_BYTES, MAX_TEXT_BYTES, MAX_VALUE_BYTES,
+    action_fields, batch_spec, tool_spec,
+};
+pub(crate) use contract::{COMPUTER_USE_BATCH_TOOL, COMPUTER_USE_TOOL};
+
 pub(crate) const DRIVER_PACKAGE: &str = "cua-driver";
 pub(crate) const DRIVER_VERSION: &str = "0.76.3";
-pub(crate) const COMPUTER_USE_TOOL: &str = "computer_use";
-pub(crate) const COMPUTER_USE_BATCH_TOOL: &str = "computer_use_batch";
 pub(crate) const COMPUTER_USE_OWNER: &str = "gateway-cua";
 const DRIVER_PREFIX: &str = "trusted__";
 const MAX_SCHEMA_TOOLS: usize = 64;
 const MAX_ELEMENTS: usize = 4096;
-const MAX_ACTIONS: usize = 8;
-const MAX_TEXT_BYTES: usize = 16 * 1024;
-const MAX_KEY_BYTES: usize = 256;
-const MAX_VALUE_BYTES: usize = 4096;
 const MAX_DRIVER_RESULT_BYTES: usize = 8 * 1024 * 1024;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -349,9 +350,36 @@ struct ElementBinding {
     driver_token: String,
 }
 
+#[cfg(test)]
+type ScriptedCall = dyn FnMut(&str, &Value) -> Result<Value> + Send;
+
+enum CuaSession {
+    Trusted(TrustedStdioSession),
+    #[cfg(test)]
+    Scripted(Box<ScriptedCall>),
+}
+
+impl CuaSession {
+    async fn call(&mut self, name: &str, arguments: &Value) -> Result<Value> {
+        match self {
+            Self::Trusted(session) => session.call(name, arguments).await,
+            #[cfg(test)]
+            Self::Scripted(call) => call(name, arguments),
+        }
+    }
+
+    async fn close(&mut self) {
+        match self {
+            Self::Trusted(session) => session.close().await,
+            #[cfg(test)]
+            Self::Scripted(_) => {}
+        }
+    }
+}
+
 #[derive(Default)]
 struct CuaState {
-    session: Option<TrustedStdioSession>,
+    session: Option<CuaSession>,
     schema: BTreeSet<String>,
     connection_generation: u64,
     target: Option<CuaTarget>,
@@ -520,14 +548,23 @@ impl ProfileCua {
         cancel: CancellationToken,
     ) -> CuaResult<(bool, Value)> {
         context.validate(&self.profile_id)?;
-        let arguments: Value = serde_json::from_str(&call.arguments).map_err(|_| {
-            CuaDiagnostic::new("invalid_arguments", "CUA arguments must be a JSON object")
-        })?;
+        let allowed = if tool_name == COMPUTER_USE_BATCH_TOOL {
+            BATCH_FIELDS
+        } else {
+            ACTION_FIELDS
+        };
+        let not_an_object = || {
+            with_argument_details(
+                CuaDiagnostic::new("invalid_arguments", "CUA arguments must be a JSON object"),
+                None,
+                allowed,
+                None,
+            )
+        };
+        let arguments: Value =
+            serde_json::from_str(&call.arguments).map_err(|_| not_an_object())?;
         if !arguments.is_object() {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "CUA arguments must be a JSON object",
-            ));
+            return Err(not_an_object());
         }
         if tool_name == COMPUTER_USE_BATCH_TOOL {
             self.invoke_batch(&arguments, context, call, events, cancel)
@@ -552,19 +589,7 @@ impl ProfileCua {
         events: async_channel::Sender<Event>,
         cancel: CancellationToken,
     ) -> CuaResult<(bool, Value)> {
-        let actions = arguments["actions"].as_array().ok_or_else(|| {
-            CuaDiagnostic::new("invalid_arguments", "computer_use_batch requires actions")
-        })?;
-        if actions.is_empty() || actions.len() > MAX_ACTIONS {
-            return Err(CuaDiagnostic::new(
-                "batch_bounds",
-                "computer_use_batch accepts 1-8 actions",
-            ));
-        }
-        let mut requests = Vec::with_capacity(actions.len());
-        for action in actions {
-            requests.push(ActionRequest::parse(action, true)?);
-        }
+        let (actions, requests) = parse_batch(arguments)?;
         if requests.iter().any(ActionRequest::mutates) && context.approval_mode == "off" {
             return Err(CuaDiagnostic::new(
                 "approval_required",
@@ -651,7 +676,7 @@ impl ProfileCua {
         })?;
         state.schema = validate_live_schema(&specs)?;
         state.connection_generation = state.connection_generation.saturating_add(1).max(1);
-        state.session = Some(session);
+        state.session = Some(CuaSession::Trusted(session));
         Ok(())
     }
 
@@ -1172,6 +1197,90 @@ struct ActionRequest {
     to_y: Option<f64>,
 }
 
+// Attach these details only during preflight, before any driver dispatch.
+fn with_argument_details(
+    error: CuaDiagnostic,
+    action: Option<&str>,
+    allowed_fields: &[&str],
+    arguments: Option<&Value>,
+) -> CuaDiagnostic {
+    let received_fields: BTreeSet<_> = arguments
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|fields| fields.keys())
+        .collect();
+    error.with_details(json!({
+        "action": action,
+        "allowed_fields": allowed_fields,
+        "received_fields": received_fields,
+        "retryable": false,
+        "driver_called": false,
+    }))
+}
+
+fn enrich_action_diagnostic(error: CuaDiagnostic, value: &Value) -> CuaDiagnostic {
+    let action = value.get("action").and_then(Value::as_str);
+    let fields = action.and_then(action_fields);
+    // Do not reflect an arbitrary string supplied as an action name.
+    with_argument_details(
+        error,
+        action.filter(|_| fields.is_some()),
+        fields.unwrap_or(ACTION_FIELDS),
+        Some(value),
+    )
+}
+
+fn parse_batch(arguments: &Value) -> CuaResult<(&[Value], Vec<ActionRequest>)> {
+    let refuse = |code, message| {
+        with_argument_details(
+            CuaDiagnostic::new(code, message),
+            None,
+            BATCH_FIELDS,
+            Some(arguments),
+        )
+    };
+    let object = arguments.as_object().ok_or_else(|| {
+        refuse(
+            "invalid_arguments",
+            "computer_use_batch arguments must be an object",
+        )
+    })?;
+    if object
+        .keys()
+        .any(|field| !BATCH_FIELDS.contains(&field.as_str()))
+    {
+        return Err(refuse(
+            "invalid_arguments",
+            "computer_use_batch accepts only the actions field",
+        ));
+    }
+    let actions = object
+        .get("actions")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            refuse(
+                "invalid_arguments",
+                "computer_use_batch requires an actions array",
+            )
+        })?;
+    if actions.is_empty() || actions.len() > MAX_ACTIONS {
+        return Err(refuse(
+            "batch_bounds",
+            "computer_use_batch accepts 1-8 actions",
+        ));
+    }
+
+    let mut requests = Vec::with_capacity(actions.len());
+    for (action_index, action) in actions.iter().enumerate() {
+        let request = ActionRequest::parse(action, true).map_err(|mut error| {
+            error.details["action_index"] = json!(action_index);
+            error
+        })?;
+        requests.push(request);
+    }
+    Ok((actions, requests))
+}
+
 struct CuaMotionFields {
     direction: Option<String>,
     by: String,
@@ -1295,155 +1404,39 @@ fn parse_motion_fields(object: &serde_json::Map<String, Value>) -> CuaResult<Cua
     })
 }
 
-fn validate_global_fields(object: &serde_json::Map<String, Value>) -> CuaResult<()> {
-    let allowed = [
-        "action",
-        "pid",
-        "window_id",
-        "mode",
-        "element_token",
-        "text",
-        "key",
-        "modifiers",
-        "value",
-        "button",
-        "direction",
-        "by",
-        "amount",
-        "duration_ms",
-        "steps",
-        "delivery_mode",
-        "bring_to_front",
-        "x",
-        "y",
-        "from_x",
-        "from_y",
-        "to_x",
-        "to_y",
-    ];
-    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-        return Err(CuaDiagnostic::new(
-            "invalid_arguments",
-            format!("Unknown CUA argument {key}"),
-        ));
-    }
-    Ok(())
-}
-
-fn action_fields(action: &str) -> Option<&'static [&'static str]> {
-    match action {
-        "list_windows" => Some(&["action"]),
-        "capture" | "state" => Some(&["action", "pid", "window_id", "mode"]),
-        "click" | "right_click" | "middle_click" => Some(&[
-            "action",
-            "pid",
-            "window_id",
-            "element_token",
-            "x",
-            "y",
-            "button",
-            "modifiers",
-            "delivery_mode",
-        ]),
-        "double_click" => Some(&[
-            "action",
-            "pid",
-            "window_id",
-            "element_token",
-            "x",
-            "y",
-            "modifiers",
-            "delivery_mode",
-        ]),
-        "drag" => Some(&[
-            "action",
-            "pid",
-            "window_id",
-            "from_x",
-            "from_y",
-            "to_x",
-            "to_y",
-            "duration_ms",
-            "steps",
-            "button",
-            "modifiers",
-            "delivery_mode",
-        ]),
-        "scroll" => Some(&[
-            "action",
-            "pid",
-            "window_id",
-            "element_token",
-            "direction",
-            "by",
-            "amount",
-            "x",
-            "y",
-            "delivery_mode",
-        ]),
-        "type" => Some(&[
-            "action",
-            "pid",
-            "window_id",
-            "element_token",
-            "text",
-            "x",
-            "y",
-            "delivery_mode",
-        ]),
-        "key" => Some(&[
-            "action",
-            "pid",
-            "window_id",
-            "element_token",
-            "key",
-            "modifiers",
-            "x",
-            "y",
-            "delivery_mode",
-        ]),
-        "set_value" => Some(&[
-            "action",
-            "pid",
-            "window_id",
-            "element_token",
-            "value",
-            "delivery_mode",
-        ]),
-        _ => None,
-    }
-}
-
 impl ActionRequest {
     fn parse(value: &Value, nested: bool) -> CuaResult<Self> {
+        Self::parse_inner(value, nested).map_err(|error| enrich_action_diagnostic(error, value))
+    }
+
+    fn parse_inner(value: &Value, nested: bool) -> CuaResult<Self> {
         let object = value.as_object().ok_or_else(|| {
             CuaDiagnostic::new("invalid_arguments", "Each CUA action must be an object")
         })?;
-        validate_global_fields(object)?;
         let action = object
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| CuaDiagnostic::new("invalid_arguments", "CUA action is required"))?
             .to_owned();
-        let action_fields = action_fields(&action).ok_or_else(|| {
+        if nested && action == COMPUTER_USE_BATCH_TOOL {
+            return Err(CuaDiagnostic::new(
+                "unsupported_action",
+                "CUA batches cannot be nested",
+            ));
+        }
+        let allowed = action_fields(&action).ok_or_else(|| {
             CuaDiagnostic::new(
                 "unsupported_action",
                 "The requested action is outside the fixed CUA semantic surface",
             )
         })?;
-        if nested && action == "computer_use_batch" {
-            return Err(CuaDiagnostic::new(
-                "unsupported_action",
-                "The requested action is outside the fixed CUA semantic surface",
-            ));
-        }
-        if let Some(field) = object
+        if object
             .keys()
-            .find(|field| !action_fields.contains(&field.as_str()))
+            .any(|field| !allowed.contains(&field.as_str()))
         {
             return Err(CuaDiagnostic::new(
                 "invalid_arguments",
-                format!("{field} is not supported for the {action} action"),
+                format!("One or more fields are not supported for the {action} action"),
             ));
         }
         Self::parse_fields(object, action)
@@ -1924,6 +1917,63 @@ impl ActionRequest {
     }
 }
 
+fn parse_modifiers(value: Option<&Value>) -> CuaResult<Option<Vec<String>>> {
+    Ok(match value {
+        None => None,
+        Some(value) => {
+            let values = value.as_array().ok_or_else(|| {
+                CuaDiagnostic::new("invalid_arguments", "modifiers must be an array of strings")
+            })?;
+            if values.len() > 8 {
+                return Err(CuaDiagnostic::new(
+                    "bounds",
+                    "modifiers exceeds its bounded size",
+                ));
+            }
+            Some(
+                values
+                    .iter()
+                    .map(|value| {
+                        value.as_str().map(str::to_owned).ok_or_else(|| {
+                            CuaDiagnostic::new(
+                                "invalid_arguments",
+                                "modifiers must be an array of strings",
+                            )
+                        })
+                    })
+                    .collect::<CuaResult<Vec<_>>>()?,
+            )
+        }
+    })
+}
+
+fn parse_button(value: Option<&Value>, action: &str) -> CuaResult<String> {
+    let default_button = match action {
+        "right_click" => "right",
+        "middle_click" => "middle",
+        _ => "left",
+    };
+    let button = value
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| CuaDiagnostic::new("invalid_arguments", "button must be a string"))
+        })
+        .transpose()?
+        .unwrap_or(default_button)
+        .to_owned();
+    if !["left", "right", "middle"].contains(&button.as_str()) {
+        return Err(CuaDiagnostic::new("invalid_arguments", "button is invalid"));
+    }
+    if matches!(action, "right_click" | "middle_click") && button != default_button {
+        return Err(CuaDiagnostic::new(
+            "invalid_arguments",
+            "button conflicts with the selected click action",
+        ));
+    }
+    Ok(button)
+}
+
 fn positive_u32(value: &Value, name: &str) -> CuaResult<u32> {
     value
         .as_u64()
@@ -1960,56 +2010,6 @@ fn bounded_optional(value: Option<&Value>, max: usize, name: &str) -> CuaResult<
         ));
     }
     Ok(Some(value.to_owned()))
-}
-
-fn tool_spec() -> Value {
-    json!({
-        "type":"function",
-        "function":{
-            "name":COMPUTER_USE_TOOL,
-            "description":"Use the pinned cua-driver through the gateway. Capture an exact pid+window_id first; input is background-first, foreground requires a separate approval, and element tokens expire after capture or input.",
-            "parameters":{
-                "type":"object",
-                "properties":{
-                    "action":{"type":"string","enum":["capture","list_windows","state","click","double_click","right_click","middle_click","drag","scroll","type","key","set_value"]},
-                    "pid":{"type":"integer","minimum":1},
-                    "window_id":{"type":"integer","minimum":1},
-                    "mode":{"type":"string","enum":["vision","ax"],"default":"vision"},
-                    "element_token":{"type":"string","pattern":"^som_[0-9a-f]+$"},
-                    "text":{"type":"string","maxLength":MAX_TEXT_BYTES},
-                    "key":{"type":"string","maxLength":MAX_KEY_BYTES},
-                    "modifiers":{"type":"array","items":{"type":"string"},"maxItems":8},
-                    "value":{"type":"string","maxLength":MAX_VALUE_BYTES},
-                    "button":{"type":"string","enum":["left","right","middle"]},
-                    "direction":{"type":"string","enum":["up","down","left","right"]},
-                    "by":{"type":"string","enum":["line","page"],"default":"line"},
-                    "amount":{"type":"integer","minimum":1,"maximum":50},
-                    "duration_ms":{"type":"integer","minimum":0,"maximum":10000},
-                    "steps":{"type":"integer","minimum":1,"maximum":200},
-                    "delivery_mode":{"type":"string","enum":["background","foreground"],"default":"background"},
-                    "x":{"type":"number"},"y":{"type":"number"},
-                    "from_x":{"type":"number"},"from_y":{"type":"number"},
-                    "to_x":{"type":"number"},"to_y":{"type":"number"}
-                },
-                "required":["action"]
-            }
-        }
-    })
-}
-
-fn batch_spec() -> Value {
-    json!({
-        "type":"function",
-        "function":{
-            "name":COMPUTER_USE_BATCH_TOOL,
-            "description":"Run at most eight fixed semantic computer-use actions as one approved batch. A failed or unknown action stops the batch; the gateway never replays it.",
-            "parameters":{
-                "type":"object",
-                "properties":{"actions":{"type":"array","minItems":1,"maxItems":MAX_ACTIONS,"items":tool_spec()["function"]["parameters"].clone()}},
-                "required":["actions"]
-            }
-        }
-    })
 }
 
 #[cfg(test)]
@@ -2279,3 +2279,7 @@ mod tests {
 #[cfg(test)]
 #[path = "cua/followup_tests.rs"]
 mod followup_tests;
+
+#[cfg(test)]
+#[path = "cua/contract_tests.rs"]
+mod contract_tests;

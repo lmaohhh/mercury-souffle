@@ -12,6 +12,8 @@ on:
       - crates/gateway/src/authority.rs
       - crates/gateway/src/authority/batch_tests.rs
       - crates/gateway/src/cua.rs
+      - crates/gateway/src/cua/contract.rs
+      - crates/gateway/src/cua/contract_tests.rs
       - crates/gateway/src/cua/followup_tests.rs
       - crates/gateway/src/lib.rs
       - crates/gateway/core/Cargo.toml
@@ -49,6 +51,8 @@ on:
       - crates/gateway/src/authority.rs
       - crates/gateway/src/authority/batch_tests.rs
       - crates/gateway/src/cua.rs
+      - crates/gateway/src/cua/contract.rs
+      - crates/gateway/src/cua/contract_tests.rs
       - crates/gateway/src/cua/followup_tests.rs
       - crates/gateway/src/lib.rs
       - crates/gateway/core/Cargo.toml
