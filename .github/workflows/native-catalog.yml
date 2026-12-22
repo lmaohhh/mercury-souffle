@@ -1,0 +1,55 @@
+name: Native catalog focused checks
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/native-catalog.yml
+      - crates/library/src/lib.rs
+      - crates/library/src/capability.rs
+      - crates/library/src/capability/tests.rs
+      - crates/library/src/lifecycle.rs
+      - crates/library/src/catalog_hotpath_tests.rs
+      - crates/library/src/catalog_metrics.rs
+      - crates/library/src/catalog_snapshot.rs
+      - crates/library/src/catalog_snapshot/tests.rs
+      - crates/library/src/tests.rs
+      - crates/library/Cargo.toml
+      - crates/engine/src/db.rs
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-catalog-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  catalog:
+    name: Native catalog (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update stable Rust
+        run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
+      - name: Check catalog work, revision freshness, and writer isolation
+        run: 'cargo +stable test --locked -p mercury-library --lib catalog_hotpath_tests:: -- --nocapture'
+      - name: Check opaque storage capabilities
+        run: 'cargo +stable test --locked -p mercury-library --lib capability::tests::'
+      - name: Check catalog snapshots
+        run: 'cargo +stable test --locked -p mercury-library --lib catalog_snapshot::tests::'
+      - name: Check legacy catalog migration
+        run: 'cargo +stable test --locked -p mercury-library --lib tests::a_catalog_file_moves_into_the_database_once -- --exact'

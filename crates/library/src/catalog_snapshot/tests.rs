@@ -177,7 +177,7 @@ fn startup_queries_share_one_catalog_read_for_a_large_profile() {
         Ok(())
     })
     .unwrap();
-    CATALOG_READS.set(0);
+    crate::catalog_metrics::take();
     let view = lib.catalog_snapshot().unwrap();
     let mut scoped = SessionQuery {
         hide_empty: true,
@@ -193,7 +193,12 @@ fn startup_queries_share_one_catalog_read_for_a_large_profile() {
     assert_eq!(view.list_sessions(&scoped).unwrap().len(), 256);
     scoped.archive = ArchiveFilter::Archived;
     assert_eq!(view.list_sessions(&scoped).unwrap().len(), 64);
-    assert_eq!(CATALOG_READS.replace(0), 1, "startup reopened the catalog");
+    let metrics = crate::catalog_metrics::take();
+    assert_eq!(metrics.reads, 1, "startup reopened the catalog");
+    assert_eq!(metrics.row_json_parses, 257);
+    assert_eq!(metrics.row_materializations, 257);
+    assert_eq!(metrics.directory_checks, 256);
+    assert_eq!(metrics.lock_holds, 1);
 }
 
 #[test]
