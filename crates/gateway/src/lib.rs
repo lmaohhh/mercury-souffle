@@ -3942,7 +3942,7 @@ impl Shared {
         stream: &mut TurnStream,
         restricted: bool,
         hosted: bool,
-        #[cfg(feature = "reliquary")] governed_revision: Option<u64>,
+        #[cfg(feature = "reliquary")] governed_revision: Option<reliquary_governance::PolicyRevision>,
     ) -> Result<()> {
         let future = target.run_controlled_turn(
             config,
