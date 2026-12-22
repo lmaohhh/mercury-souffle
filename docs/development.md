@@ -32,7 +32,7 @@ For agent work on the owner's machine, Rust compilation and executable tests run
 
 The [Code execution focused checks](../.github/workflows/code-execution.yml) workflow runs selected Rust regressions on Ubuntu, Windows and macOS when covered source or test paths change (and on manual dispatch). It now checks that a Responses API reasoning summary reaches the subscribed chat and the desktop fold renderer; this focused workflow is not the full workspace test suite.
 
-The [Desktop local chat search](../.github/workflows/desktop-local-search.yml) workflow runs only the local search coalescing and semantic regressions on Ubuntu, Windows and macOS when their source, tests or catalog dependencies change.
+The [Desktop local chat search](../.github/workflows/desktop-local-search.yml) workflow runs only the local search coalescing and semantic regressions on Ubuntu 24.04 and Windows 2022 when their source, tests or catalog dependencies change.
 
 The [CUA Windows installer](../.github/workflows/cua-installer.yml) workflow is the focused product path for the pinned computer-use payload. A push to `feat/mercury-cua-driver` or a manual run builds the existing per-user Mercury installer with the exact x64 `cua-driver` `0.76.3` archive, verifies its archive digest and signed runtime files, writes the owned receipt, runs the Windows package smoke (including the driver's version probe), and uploads the installer plus portable archives. It is deliberately separate from the broad workspace Build suite.
 
