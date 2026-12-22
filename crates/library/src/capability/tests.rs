@@ -17,6 +17,17 @@ fn storage_name(value: &str) -> StorageName {
 }
 
 #[test]
+fn capability_debug_output_redacts_directory_authority() {
+    let (root, profile) = fixture();
+    let debug = format!("{profile:?}");
+    assert_eq!(
+        debug,
+        "ProfileStorageCapability { directory: StorageDirectory { .. } }"
+    );
+    assert!(!debug.contains(root.path().to_str().unwrap()));
+}
+
+#[test]
 fn storage_components_and_typed_selectors_reject_unsafe_values() {
     let too_long = "a".repeat(MAX_STORAGE_COMPONENT_BYTES + 1);
     for value in ["", ".", "..", "nested/file", r"nested\file", "C:drive", "nul\0byte"] {

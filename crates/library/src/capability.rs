@@ -251,9 +251,15 @@ impl Read for BoundedReader {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct StorageDirectory {
     dir: Arc<Dir>,
+}
+
+impl fmt::Debug for StorageDirectory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("StorageDirectory").finish_non_exhaustive()
+    }
 }
 
 impl StorageDirectory {
