@@ -41,6 +41,10 @@ jobs:
           persist-credentials: false
       - name: Update stable Rust
         run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       - name: Check catalog work, revision freshness, and writer isolation
         run: 'cargo +stable test --locked -p mercury-library --lib catalog_hotpath_tests:: -- --nocapture'
       - name: Check opaque storage capabilities
