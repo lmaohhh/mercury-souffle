@@ -5,6 +5,8 @@ on:
     paths:
       - .github/workflows/native-catalog.yml
       - crates/library/src/lib.rs
+      - crates/library/src/capability.rs
+      - crates/library/src/capability/tests.rs
       - crates/library/src/lifecycle.rs
       - crates/library/src/catalog_hotpath_tests.rs
       - crates/library/src/catalog_metrics.rs
@@ -41,6 +43,8 @@ jobs:
         run: rustup update stable
       - name: Check catalog work, revision freshness, and writer isolation
         run: 'cargo +stable test --locked -p mercury-library --lib catalog_hotpath_tests:: -- --nocapture'
+      - name: Check opaque storage capabilities
+        run: 'cargo +stable test --locked -p mercury-library --lib capability::tests::'
       - name: Check catalog snapshots
         run: 'cargo +stable test --locked -p mercury-library --lib catalog_snapshot::tests::'
       - name: Check legacy catalog migration

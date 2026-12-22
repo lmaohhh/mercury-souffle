@@ -51,7 +51,15 @@ fn scoped_ordinary_file_operations_and_typed_child_handles_work() {
     assert!(!metadata.is_dir());
     assert!(!metadata.is_symlink());
     assert_eq!(metadata.len(), 5);
-    assert_eq!(profile.list(EntryLimit::new(1)).unwrap(), vec![name.clone()]);
+    assert_eq!(
+        profile.list(EntryLimit::new(4)).unwrap(),
+        vec![
+            name.clone(),
+            storage_name("runs"),
+            storage_name("sessions"),
+            storage_name("subagents"),
+        ]
+    );
 
     profile.rename(&name, &renamed).unwrap();
     assert!(!profile.exists(&name).unwrap());
@@ -93,7 +101,15 @@ fn create_new_refuses_replacement_and_atomic_replace_publishes_new_bytes() {
         .atomic_replace(&name, b"after", ByteLimit::new(64))
         .unwrap();
     assert_eq!(profile.read(&name, ByteLimit::new(64)).unwrap(), b"after");
-    assert_eq!(profile.list(EntryLimit::new(2)).unwrap(), vec![name]);
+    assert_eq!(
+        profile.list(EntryLimit::new(4)).unwrap(),
+        vec![
+            storage_name("runs"),
+            storage_name("sessions"),
+            name,
+            storage_name("subagents"),
+        ]
+    );
 }
 
 #[test]

@@ -321,22 +321,38 @@ impl StorageDirectory {
         contents: &[u8],
         limit: ByteLimit,
     ) -> io::Result<()> {
+        if contents.len() > limit.bytes() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("storage write exceeds the {}-byte limit", limit.bytes()),
+            ));
+        }
+
         let mut options = OpenOptions::new();
         options.write(true).create_new(true);
         let mut file = self.dir.open_with(name.as_path(), &options)?;
-        let result = if contents.len() > limit.bytes() {
-            Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("storage write exceeds the {}-byte limit", limit.bytes()),
-            ))
-        } else {
-            file.write_all(contents).and_then(|()| file.sync_all())
-        };
-        drop(file);
-        if result.is_err() {
-            let _ = self.dir.remove_file(name.as_path());
+        if let Err(error) = file.write_all(contents).and_then(|()| file.sync_all()) {
+            drop(file);
+            return Err(self.cleanup_after_failure(name, "create-new storage write", error));
         }
-        result
+        Ok(())
+    }
+
+    fn cleanup_after_failure(
+        &self,
+        name: &StorageName,
+        operation: &str,
+        error: io::Error,
+    ) -> io::Error {
+        let original_kind = error.kind();
+        match self.dir.remove_file(name.as_path()) {
+            Ok(()) => error,
+            Err(cleanup_error) if cleanup_error.kind() == io::ErrorKind::NotFound => error,
+            Err(cleanup_error) => io::Error::new(
+                original_kind,
+                format!("{operation} failed: {error}; cleanup also failed: {cleanup_error}"),
+            ),
+        }
     }
 
     fn atomic_replace(
@@ -355,8 +371,11 @@ impl StorageDirectory {
                         name.as_path(),
                     );
                     if let Err(error) = result {
-                        let _ = self.dir.remove_file(temporary.as_path());
-                        return Err(error);
+                        return Err(self.cleanup_after_failure(
+                            &temporary,
+                            "atomic replace publication",
+                            error,
+                        ));
                     }
                     // The replacement is published after the temporary file is synced.
                     // Directory sync remains an explicit operation because its platform
