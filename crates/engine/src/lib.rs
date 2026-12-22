@@ -1536,35 +1536,26 @@ impl Session {
                 } else {
                     false
                 };
-                let available = if external_tool.is_some() {
-                    external_tool.as_ref().is_some_and(|tool| live_spec == Some(&tool.spec))
-                } else {
-                    pinned_tool_is_current(
-                        owner.map(String::as_str), spec, live.owners.get(&call.name).map(String::as_str), live_spec,
-                    )
-                    && settings::ProfileSettings::load(&self.profile_root).is_ok_and(|current| {
-                        if let Some(memory) = python_tool {
-                            return memory_eligible && current_python && current.memory_tool
-                                && spec.is_some_and(|spec| memory.matches_spec(spec));
-                        }
-                        current.tool_enabled(&call.name) && match owner.map(String::as_str) {
-                            Some("clarification") => clarify,
-                            Some("notes") => self.notes_config == current.memory_config(
-                                self.scheduled || self.input != SessionInput::Native, self.native_enrolled),
-                            Some("channel-attachment") => attachment_tool,
-                            Some("retention") => retention.is_some() && current.memory_provider.resolve(self.native_enrolled) == settings::MemoryProvider::Reliquary,
-                            Some("ego") => ego.is_some() && native_ego::enabled(&current),
-                            Some("native-memory") => current.memory_provider.resolve(self.native_enrolled) == settings::MemoryProvider::Reliquary
-                                && current.memory_context_enabled == self.settings.memory_context_enabled
-                                && native_memory::MemoryTool::from_name(&call.name).is_some_and(|tool| native_tools.contains(&tool)),
-                            #[cfg(feature = "warlock")]
-                            Some("native-warlock") => warlock.as_ref().is_some_and(|turn| turn.allowed(&current)),
-                            Some("stock" | "delegate" | "processes") => true,
-                            Some("bot-dm") => bot_dm,
-                            _ => external.is_some_and(|server| server.current(&self.profile_root, &current)),
-                        }
-                    })
-                };
+                let available = self.model_tool_available(ModelToolAvailability {
+                    call: &call,
+                    owner,
+                    spec,
+                    live: &live,
+                    live_spec,
+                    external,
+                    external_tool: external_tool.as_ref(),
+                    python_tool,
+                    current_python,
+                    memory_eligible,
+                    clarify,
+                    attachment_tool,
+                    retention: retention.as_ref(),
+                    ego: ego.as_ref(),
+                    native_tools: &native_tools,
+                    bot_dm,
+                    #[cfg(feature = "warlock")]
+                    warlock: warlock.as_ref(),
+                });
                 let (approved, result) = if !available {
                     (false, unavailable_tool().to_string())
                 } else if call.name == "clarify" && clarify {
@@ -1723,6 +1714,59 @@ impl Session {
             }
         }
         bail!("Tool round limit reached")
+    }
+
+    fn model_tool_available(&self, context: ModelToolAvailability<'_>) -> bool {
+        if let Some(tool) = context.external_tool {
+            return context.live_spec == Some(&tool.spec);
+        }
+        pinned_tool_is_current(
+            context.owner.map(String::as_str),
+            context.spec,
+            context.live.owners.get(&context.call.name).map(String::as_str),
+            context.live_spec,
+        ) && settings::ProfileSettings::load(&self.profile_root).is_ok_and(|current| {
+            if let Some(memory) = context.python_tool {
+                return context.memory_eligible
+                    && context.current_python
+                    && current.memory_tool
+                    && context.spec.is_some_and(|spec| memory.matches_spec(spec));
+            }
+            current.tool_enabled(&context.call.name)
+                && match context.owner.map(String::as_str) {
+                    Some("clarification") => context.clarify,
+                    Some("notes") => {
+                        self.notes_config
+                            == current.memory_config(
+                                self.scheduled || self.input != SessionInput::Native,
+                                self.native_enrolled,
+                            )
+                    }
+                    Some("channel-attachment") => context.attachment_tool,
+                    Some("retention") => {
+                        context.retention.is_some()
+                            && current.memory_provider.resolve(self.native_enrolled)
+                                == settings::MemoryProvider::Reliquary
+                    }
+                    Some("ego") => context.ego.is_some() && native_ego::enabled(&current),
+                    Some("native-memory") => {
+                        current.memory_provider.resolve(self.native_enrolled)
+                            == settings::MemoryProvider::Reliquary
+                            && current.memory_context_enabled == self.settings.memory_context_enabled
+                            && native_memory::MemoryTool::from_name(&context.call.name)
+                                .is_some_and(|tool| context.native_tools.contains(&tool))
+                    }
+                    #[cfg(feature = "warlock")]
+                    Some("native-warlock") => context
+                        .warlock
+                        .is_some_and(|turn| turn.allowed(&current)),
+                    Some("stock" | "delegate" | "processes") => true,
+                    Some("bot-dm") => context.bot_dm,
+                    _ => context
+                        .external
+                        .is_some_and(|server| server.current(&self.profile_root, &current)),
+                }
+        })
     }
 
     async fn dispatch_pinned_tool(
@@ -1939,6 +1983,27 @@ impl Session {
         self.publish(events, controls.defer_history())?;
         Ok(true)
     }
+}
+
+struct ModelToolAvailability<'a> {
+    call: &'a ToolCall,
+    owner: Option<&'a String>,
+    spec: Option<&'a Value>,
+    live: &'a PromptSnapshot,
+    live_spec: Option<&'a Value>,
+    external: Option<&'a mcp::Mcp>,
+    external_tool: Option<&'a ExternalTool>,
+    python_tool: Option<&'a python_memory::TurnMemory>,
+    current_python: bool,
+    memory_eligible: bool,
+    clarify: bool,
+    attachment_tool: bool,
+    retention: Option<&'a Arc<dyn Fn() -> Result<String> + Send + Sync>>,
+    ego: Option<&'a Arc<dyn native_ego::EgoAccess>>,
+    native_tools: &'a [native_memory::MemoryTool],
+    bot_dm: bool,
+    #[cfg(feature = "warlock")]
+    warlock: Option<&'a native_warlock::Turn>,
 }
 
 struct ToolDispatchContext<'a> {

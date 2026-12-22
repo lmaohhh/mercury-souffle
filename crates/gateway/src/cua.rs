@@ -1172,148 +1172,271 @@ struct ActionRequest {
     to_y: Option<f64>,
 }
 
+struct CuaMotionFields {
+    direction: Option<String>,
+    by: String,
+    amount: i64,
+    duration_ms: Option<i64>,
+    steps: Option<i64>,
+    x: Option<f64>,
+    y: Option<f64>,
+    from_x: Option<f64>,
+    from_y: Option<f64>,
+    to_x: Option<f64>,
+    to_y: Option<f64>,
+}
+
+fn parse_motion_fields(object: &serde_json::Map<String, Value>) -> CuaResult<CuaMotionFields> {
+    let direction = object
+        .get("direction")
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    if direction
+        .as_deref()
+        .is_some_and(|direction| !["up", "down", "left", "right"].contains(&direction))
+    {
+        return Err(CuaDiagnostic::new(
+            "invalid_arguments",
+            "direction is invalid",
+        ));
+    }
+    let by = object
+        .get("by")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| CuaDiagnostic::new("invalid_arguments", "by must be a string"))
+        })
+        .transpose()?
+        .unwrap_or("line")
+        .to_owned();
+    if !["line", "page"].contains(&by.as_str()) {
+        return Err(CuaDiagnostic::new(
+            "invalid_arguments",
+            "by must be line or page",
+        ));
+    }
+    let amount = object
+        .get("amount")
+        .map(|value| {
+            value.as_i64().ok_or_else(|| {
+                CuaDiagnostic::new("invalid_arguments", "amount must be an integer")
+            })
+        })
+        .transpose()?
+        .unwrap_or(3);
+    if !(1..=50).contains(&amount) {
+        return Err(CuaDiagnostic::new("bounds", "scroll amount must be 1-50"));
+    }
+    let duration_ms = object
+        .get("duration_ms")
+        .map(|value| {
+            value.as_i64().ok_or_else(|| {
+                CuaDiagnostic::new("invalid_arguments", "duration_ms must be an integer")
+            })
+        })
+        .transpose()?;
+    if duration_ms.is_some_and(|value| !(0..=10_000).contains(&value)) {
+        return Err(CuaDiagnostic::new("bounds", "duration_ms must be 0-10000"));
+    }
+    let steps = object
+        .get("steps")
+        .map(|value| {
+            value.as_i64().ok_or_else(|| {
+                CuaDiagnostic::new("invalid_arguments", "steps must be an integer")
+            })
+        })
+        .transpose()?;
+    if steps.is_some_and(|value| !(1..=200).contains(&value)) {
+        return Err(CuaDiagnostic::new("bounds", "steps must be 1-200"));
+    }
+    let coordinate = |name: &str| {
+        object
+            .get(name)
+            .map(|value| {
+                value
+                    .as_f64()
+                    .filter(|value| value.is_finite())
+                    .ok_or_else(|| {
+                        CuaDiagnostic::new(
+                            "invalid_arguments",
+                            format!("{name} must be a finite number"),
+                        )
+                    })
+            })
+            .transpose()
+    };
+    let x = coordinate("x")?;
+    let y = coordinate("y")?;
+    let from_x = coordinate("from_x")?;
+    let from_y = coordinate("from_y")?;
+    let to_x = coordinate("to_x")?;
+    let to_y = coordinate("to_y")?;
+    for value in [x, y, from_x, from_y, to_x, to_y].into_iter().flatten() {
+        if !(-100_000.0..=100_000.0).contains(&value) {
+            return Err(CuaDiagnostic::new(
+                "bounds",
+                "coordinates exceed the bounded range",
+            ));
+        }
+    }
+    Ok(CuaMotionFields {
+        direction,
+        by,
+        amount,
+        duration_ms,
+        steps,
+        x,
+        y,
+        from_x,
+        from_y,
+        to_x,
+        to_y,
+    })
+}
+
+fn validate_global_fields(object: &serde_json::Map<String, Value>) -> CuaResult<()> {
+    let allowed = [
+        "action",
+        "pid",
+        "window_id",
+        "mode",
+        "element_token",
+        "text",
+        "key",
+        "modifiers",
+        "value",
+        "button",
+        "direction",
+        "by",
+        "amount",
+        "duration_ms",
+        "steps",
+        "delivery_mode",
+        "bring_to_front",
+        "x",
+        "y",
+        "from_x",
+        "from_y",
+        "to_x",
+        "to_y",
+    ];
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(CuaDiagnostic::new(
+            "invalid_arguments",
+            format!("Unknown CUA argument {key}"),
+        ));
+    }
+    Ok(())
+}
+
+fn action_fields(action: &str) -> Option<&'static [&'static str]> {
+    match action {
+        "list_windows" => Some(&["action"]),
+        "capture" | "state" => Some(&["action", "pid", "window_id", "mode"]),
+        "click" | "right_click" | "middle_click" => Some(&[
+            "action",
+            "pid",
+            "window_id",
+            "element_token",
+            "x",
+            "y",
+            "button",
+            "modifiers",
+            "delivery_mode",
+        ]),
+        "double_click" => Some(&[
+            "action",
+            "pid",
+            "window_id",
+            "element_token",
+            "x",
+            "y",
+            "modifiers",
+            "delivery_mode",
+        ]),
+        "drag" => Some(&[
+            "action",
+            "pid",
+            "window_id",
+            "from_x",
+            "from_y",
+            "to_x",
+            "to_y",
+            "duration_ms",
+            "steps",
+            "button",
+            "modifiers",
+            "delivery_mode",
+        ]),
+        "scroll" => Some(&[
+            "action",
+            "pid",
+            "window_id",
+            "element_token",
+            "direction",
+            "by",
+            "amount",
+            "x",
+            "y",
+            "delivery_mode",
+        ]),
+        "type" => Some(&[
+            "action",
+            "pid",
+            "window_id",
+            "element_token",
+            "text",
+            "x",
+            "y",
+            "delivery_mode",
+        ]),
+        "key" => Some(&[
+            "action",
+            "pid",
+            "window_id",
+            "element_token",
+            "key",
+            "modifiers",
+            "x",
+            "y",
+            "delivery_mode",
+        ]),
+        "set_value" => Some(&[
+            "action",
+            "pid",
+            "window_id",
+            "element_token",
+            "value",
+            "delivery_mode",
+        ]),
+        _ => None,
+    }
+}
+
 impl ActionRequest {
     fn parse(value: &Value, nested: bool) -> CuaResult<Self> {
         let object = value.as_object().ok_or_else(|| {
             CuaDiagnostic::new("invalid_arguments", "Each CUA action must be an object")
         })?;
-        let allowed = [
-            "action",
-            "pid",
-            "window_id",
-            "mode",
-            "element_token",
-            "text",
-            "key",
-            "modifiers",
-            "value",
-            "button",
-            "direction",
-            "by",
-            "amount",
-            "duration_ms",
-            "steps",
-            "delivery_mode",
-            "bring_to_front",
-            "x",
-            "y",
-            "from_x",
-            "from_y",
-            "to_x",
-            "to_y",
-        ];
-        if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                format!("Unknown CUA argument {key}"),
-            ));
-        }
+        validate_global_fields(object)?;
         let action = object
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| CuaDiagnostic::new("invalid_arguments", "CUA action is required"))?
             .to_owned();
-        let actions = [
-            "capture",
-            "list_windows",
-            "state",
-            "click",
-            "double_click",
-            "right_click",
-            "middle_click",
-            "drag",
-            "scroll",
-            "type",
-            "key",
-            "set_value",
-        ];
-        if !actions.contains(&action.as_str()) || (nested && action == "computer_use_batch") {
+        let action_fields = action_fields(&action).ok_or_else(|| {
+            CuaDiagnostic::new(
+                "unsupported_action",
+                "The requested action is outside the fixed CUA semantic surface",
+            )
+        })?;
+        if nested && action == "computer_use_batch" {
             return Err(CuaDiagnostic::new(
                 "unsupported_action",
                 "The requested action is outside the fixed CUA semantic surface",
             ));
         }
-        let action_fields: &[&str] = match action.as_str() {
-            "list_windows" => &["action"],
-            "capture" | "state" => &["action", "pid", "window_id", "mode"],
-            "click" | "right_click" | "middle_click" => &[
-                "action",
-                "pid",
-                "window_id",
-                "element_token",
-                "x",
-                "y",
-                "button",
-                "modifiers",
-                "delivery_mode",
-            ],
-            "double_click" => &[
-                "action",
-                "pid",
-                "window_id",
-                "element_token",
-                "x",
-                "y",
-                "modifiers",
-                "delivery_mode",
-            ],
-            "drag" => &[
-                "action",
-                "pid",
-                "window_id",
-                "from_x",
-                "from_y",
-                "to_x",
-                "to_y",
-                "duration_ms",
-                "steps",
-                "button",
-                "modifiers",
-                "delivery_mode",
-            ],
-            "scroll" => &[
-                "action",
-                "pid",
-                "window_id",
-                "element_token",
-                "direction",
-                "by",
-                "amount",
-                "x",
-                "y",
-                "delivery_mode",
-            ],
-            "type" => &[
-                "action",
-                "pid",
-                "window_id",
-                "element_token",
-                "text",
-                "x",
-                "y",
-                "delivery_mode",
-            ],
-            "key" => &[
-                "action",
-                "pid",
-                "window_id",
-                "element_token",
-                "key",
-                "modifiers",
-                "x",
-                "y",
-                "delivery_mode",
-            ],
-            "set_value" => &[
-                "action",
-                "pid",
-                "window_id",
-                "element_token",
-                "value",
-                "delivery_mode",
-            ],
-            _ => &[],
-        };
         if let Some(field) = object
             .keys()
             .find(|field| !action_fields.contains(&field.as_str()))
@@ -1323,6 +1446,10 @@ impl ActionRequest {
                 format!("{field} is not supported for the {action} action"),
             ));
         }
+        Self::parse_fields(object, action)
+    }
+
+    fn parse_fields(object: &serde_json::Map<String, Value>, action: String) -> CuaResult<Self> {
         let target = match (object.get("pid"), object.get("window_id")) {
             (None, None) => None,
             (Some(pid), Some(window_id)) => Some(CuaTarget {
@@ -1445,202 +1572,19 @@ impl ActionRequest {
                 "modifiers are valid only for click, double_click, drag, and key actions",
             ));
         }
-        let direction = object
-            .get("direction")
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if direction
-            .as_deref()
-            .is_some_and(|direction| !["up", "down", "left", "right"].contains(&direction))
-        {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "direction is invalid",
-            ));
-        }
-        let by = object
-            .get("by")
-            .map(|value| {
-                value
-                    .as_str()
-                    .ok_or_else(|| CuaDiagnostic::new("invalid_arguments", "by must be a string"))
-            })
-            .transpose()?
-            .unwrap_or("line")
-            .to_owned();
-        if !["line", "page"].contains(&by.as_str()) {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "by must be line or page",
-            ));
-        }
-        let amount = object
-            .get("amount")
-            .map(|value| {
-                value.as_i64().ok_or_else(|| {
-                    CuaDiagnostic::new("invalid_arguments", "amount must be an integer")
-                })
-            })
-            .transpose()?
-            .unwrap_or(3);
-        if !(1..=50).contains(&amount) {
-            return Err(CuaDiagnostic::new("bounds", "scroll amount must be 1-50"));
-        }
-        let duration_ms = object
-            .get("duration_ms")
-            .map(|value| {
-                value.as_i64().ok_or_else(|| {
-                    CuaDiagnostic::new("invalid_arguments", "duration_ms must be an integer")
-                })
-            })
-            .transpose()?;
-        if duration_ms.is_some_and(|value| !(0..=10_000).contains(&value)) {
-            return Err(CuaDiagnostic::new("bounds", "duration_ms must be 0-10000"));
-        }
-        let steps = object
-            .get("steps")
-            .map(|value| {
-                value.as_i64().ok_or_else(|| {
-                    CuaDiagnostic::new("invalid_arguments", "steps must be an integer")
-                })
-            })
-            .transpose()?;
-        if steps.is_some_and(|value| !(1..=200).contains(&value)) {
-            return Err(CuaDiagnostic::new("bounds", "steps must be 1-200"));
-        }
-        let coordinate = |name: &str| {
-            object
-                .get(name)
-                .map(|value| {
-                    value
-                        .as_f64()
-                        .filter(|value| value.is_finite())
-                        .ok_or_else(|| {
-                            CuaDiagnostic::new(
-                                "invalid_arguments",
-                                format!("{name} must be a finite number"),
-                            )
-                        })
-                })
-                .transpose()
-        };
-        let x = coordinate("x")?;
-        let y = coordinate("y")?;
-        let from_x = coordinate("from_x")?;
-        let from_y = coordinate("from_y")?;
-        let to_x = coordinate("to_x")?;
-        let to_y = coordinate("to_y")?;
-        for value in [x, y, from_x, from_y, to_x, to_y].into_iter().flatten() {
-            if !(-100_000.0..=100_000.0).contains(&value) {
-                return Err(CuaDiagnostic::new(
-                    "bounds",
-                    "coordinates exceed the bounded range",
-                ));
-            }
-        }
-        if x.is_some() != y.is_some() {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "x and y must be supplied together",
-            ));
-        }
-        if element_token.is_some()
-            && x.is_some()
-            && matches!(
-                action.as_str(),
-                "click" | "double_click" | "right_click" | "middle_click" | "type" | "key"
-            )
-        {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "provide either element_token or x and y, not both",
-            ));
-        }
-        if [from_x, from_y, to_x, to_y].iter().any(Option::is_some)
-            && [from_x, from_y, to_x, to_y].iter().any(Option::is_none)
-        {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "drag coordinates must be supplied as from_x, from_y, to_x, and to_y",
-            ));
-        }
-        if action != "list_windows" && target.is_none() {
-            return Err(CuaDiagnostic::new(
-                "target_required",
-                "Every desktop action requires exact pid and window_id",
-            ));
-        }
-        if !matches!(
-            action.as_str(),
-            "click"
-                | "double_click"
-                | "right_click"
-                | "middle_click"
-                | "drag"
-                | "scroll"
-                | "type"
-                | "key"
-                | "set_value"
-        ) && delivery_mode != "background"
-        {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "delivery_mode is valid only for desktop input",
-            ));
-        }
-        if action == "capture" && element_token.is_some() {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "capture accepts no input-only fields",
-            ));
-        }
-        if action == "drag" {
-            if [from_x, from_y, to_x, to_y].iter().any(Option::is_none) {
-                return Err(CuaDiagnostic::new(
-                    "invalid_arguments",
-                    "drag requires from_x, from_y, to_x, and to_y",
-                ));
-            }
-            if element_token.is_some() {
-                return Err(CuaDiagnostic::new(
-                    "invalid_arguments",
-                    "drag uses the pinned coordinate arguments, not element_token",
-                ));
-            }
-        }
-        if action == "scroll" && direction.is_none() {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "scroll requires direction",
-            ));
-        }
-        if action == "type" && text.is_none() {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "type requires text",
-            ));
-        }
-        if action == "key" && key.is_none() {
-            return Err(CuaDiagnostic::new("invalid_arguments", "key requires key"));
-        }
-        if action == "set_value" && (value_arg.is_none() || element_token.is_none()) {
-            return Err(CuaDiagnostic::new(
-                "target_required",
-                "set_value requires element_token and value",
-            ));
-        }
-        if matches!(
-            action.as_str(),
-            "click" | "double_click" | "right_click" | "middle_click"
-        ) && element_token.is_none()
-            && x.is_none()
-        {
-            return Err(CuaDiagnostic::new(
-                "target_required",
-                "pointer input requires an opaque element_token or explicit coordinates",
-            ));
-        }
-        Ok(Self {
+        let motion = parse_motion_fields(object)?;
+        let direction = motion.direction;
+        let by = motion.by;
+        let amount = motion.amount;
+        let duration_ms = motion.duration_ms;
+        let steps = motion.steps;
+        let x = motion.x;
+        let y = motion.y;
+        let from_x = motion.from_x;
+        let from_y = motion.from_y;
+        let to_x = motion.to_x;
+        let to_y = motion.to_y;
+        let request = Self {
             action,
             target,
             mode,
@@ -1662,7 +1606,128 @@ impl ActionRequest {
             from_y,
             to_x,
             to_y,
-        })
+        };
+        request.validate_requirements()?;
+        Ok(request)
+    }
+
+    fn validate_requirements(&self) -> CuaResult<()> {
+        let action = self.action.as_str();
+        let coordinates = [self.from_x, self.from_y, self.to_x, self.to_y];
+        self.validate_geometry(action, coordinates)?;
+        self.validate_action_requirements(action, coordinates)
+    }
+
+    fn validate_geometry(&self, action: &str, coordinates: [Option<f64>; 4]) -> CuaResult<()> {
+        if self.x.is_some() != self.y.is_some() {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "x and y must be supplied together",
+            ));
+        }
+        if self.element_token.is_some()
+            && self.x.is_some()
+            && matches!(
+                action,
+                "click" | "double_click" | "right_click" | "middle_click" | "type" | "key"
+            )
+        {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "provide either element_token or x and y, not both",
+            ));
+        }
+        if coordinates.iter().any(Option::is_some) && coordinates.iter().any(Option::is_none) {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "drag coordinates must be supplied as from_x, from_y, to_x, and to_y",
+            ));
+        }
+        if action != "list_windows" && self.target.is_none() {
+            return Err(CuaDiagnostic::new(
+                "target_required",
+                "Every desktop action requires exact pid and window_id",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_action_requirements(
+        &self,
+        action: &str,
+        coordinates: [Option<f64>; 4],
+    ) -> CuaResult<()> {
+        if !matches!(
+            action,
+            "click"
+                | "double_click"
+                | "right_click"
+                | "middle_click"
+                | "drag"
+                | "scroll"
+                | "type"
+                | "key"
+                | "set_value"
+        ) && self.delivery_mode != "background"
+        {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "delivery_mode is valid only for desktop input",
+            ));
+        }
+        if action == "capture" && self.element_token.is_some() {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "capture accepts no input-only fields",
+            ));
+        }
+        if action == "drag" {
+            if coordinates.iter().any(Option::is_none) {
+                return Err(CuaDiagnostic::new(
+                    "invalid_arguments",
+                    "drag requires from_x, from_y, to_x, and to_y",
+                ));
+            }
+            if self.element_token.is_some() {
+                return Err(CuaDiagnostic::new(
+                    "invalid_arguments",
+                    "drag uses the pinned coordinate arguments, not element_token",
+                ));
+            }
+        }
+        if action == "scroll" && self.direction.is_none() {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "scroll requires direction",
+            ));
+        }
+        if action == "type" && self.text.is_none() {
+            return Err(CuaDiagnostic::new(
+                "invalid_arguments",
+                "type requires text",
+            ));
+        }
+        if action == "key" && self.key.is_none() {
+            return Err(CuaDiagnostic::new("invalid_arguments", "key requires key"));
+        }
+        if action == "set_value" && (self.value.is_none() || self.element_token.is_none()) {
+            return Err(CuaDiagnostic::new(
+                "target_required",
+                "set_value requires element_token and value",
+            ));
+        }
+        if matches!(
+            action,
+            "click" | "double_click" | "right_click" | "middle_click"
+        ) && self.element_token.is_none()
+            && self.x.is_none()
+        {
+            return Err(CuaDiagnostic::new(
+                "target_required",
+                "pointer input requires an opaque element_token or explicit coordinates",
+            ));
+        }
+        Ok(())
     }
 
     fn mutates(&self) -> bool {
@@ -1711,13 +1776,11 @@ impl ActionRequest {
         })
     }
 
-    fn driver_call(
+    fn bound_driver_element(
         &self,
-        target: &CuaTarget,
         bindings: &BTreeMap<String, ElementBinding>,
-    ) -> CuaResult<(&str, Value)> {
-        let driver_element = self
-            .element_token
+    ) -> CuaResult<Option<String>> {
+        self.element_token
             .as_deref()
             .map(|public| {
                 let binding = bindings.get(public).ok_or_else(|| {
@@ -1734,64 +1797,83 @@ impl ActionRequest {
                 }
                 Ok(binding.driver_token.clone())
             })
-            .transpose()?;
-        let tool = match self.action.as_str() {
+            .transpose()
+    }
+
+    fn driver_tool(&self) -> &str {
+        match self.action.as_str() {
             "right_click" | "middle_click" => "click",
             "type" => "type_text",
             "key" => "press_key",
             "capture" | "state" => "get_window_state",
             action => action,
-        };
+        }
+    }
+
+    fn add_driver_pointer_args(&self, args: &mut Value, driver_element: Option<&str>) {
+        if let Some(token) = driver_element {
+            args["element_token"] = token.into();
+        } else if let (Some(x), Some(y)) = (self.x, self.y) {
+            args["x"] = x.into();
+            args["y"] = y.into();
+        }
+    }
+
+    fn add_driver_click_args(&self, args: &mut Value, driver_element: Option<&str>) {
+        self.add_driver_pointer_args(args, driver_element);
+        args["button"] = match self.action.as_str() {
+            "right_click" => "right",
+            "middle_click" => "middle",
+            _ => self.button.as_str(),
+        }
+        .into();
+        args["delivery_mode"] = self.delivery_mode.clone().into();
+        if let Some(modifiers) = &self.modifiers {
+            args["modifier"] = modifiers.clone().into();
+        }
+    }
+
+    fn add_driver_drag_args(&self, args: &mut Value) {
+        args["from_x"] = self.from_x.unwrap().into();
+        args["from_y"] = self.from_y.unwrap().into();
+        args["to_x"] = self.to_x.unwrap().into();
+        args["to_y"] = self.to_y.unwrap().into();
+        if let Some(duration_ms) = self.duration_ms {
+            args["duration_ms"] = duration_ms.into();
+        }
+        if let Some(steps) = self.steps {
+            args["steps"] = steps.into();
+        }
+        if let Some(modifiers) = &self.modifiers {
+            args["modifier"] = modifiers.clone().into();
+        }
+        args["button"] = self.button.clone().into();
+        args["delivery_mode"] = self.delivery_mode.clone().into();
+    }
+
+    fn driver_call(
+        &self,
+        target: &CuaTarget,
+        bindings: &BTreeMap<String, ElementBinding>,
+    ) -> CuaResult<(&str, Value)> {
+        let driver_element = self.bound_driver_element(bindings)?;
+        let tool = self.driver_tool();
         let mut args = json!({"pid":target.pid,"window_id":target.window_id});
-        let add_element_or_coordinates = |args: &mut Value| {
-            if let Some(token) = &driver_element {
-                args["element_token"] = token.clone().into();
-            } else if let (Some(x), Some(y)) = (self.x, self.y) {
-                args["x"] = x.into();
-                args["y"] = y.into();
-            }
-        };
         match self.action.as_str() {
             "capture" | "state" => {
                 args["capture_mode"] = self.mode.clone().into();
             }
             "click" | "right_click" | "middle_click" => {
-                add_element_or_coordinates(&mut args);
-                args["button"] = match self.action.as_str() {
-                    "right_click" => "right",
-                    "middle_click" => "middle",
-                    _ => self.button.as_str(),
-                }
-                .into();
-                args["delivery_mode"] = self.delivery_mode.clone().into();
-                if let Some(modifiers) = &self.modifiers {
-                    args["modifier"] = modifiers.clone().into();
-                }
+                self.add_driver_click_args(&mut args, driver_element.as_deref());
             }
             "double_click" => {
-                add_element_or_coordinates(&mut args);
+                self.add_driver_pointer_args(&mut args, driver_element.as_deref());
                 if let Some(modifiers) = &self.modifiers {
                     args["modifier"] = modifiers.clone().into();
                 }
                 args["delivery_mode"] = self.delivery_mode.clone().into();
             }
-            "drag" => {
-                args["from_x"] = self.from_x.unwrap().into();
-                args["from_y"] = self.from_y.unwrap().into();
-                args["to_x"] = self.to_x.unwrap().into();
-                args["to_y"] = self.to_y.unwrap().into();
-                if let Some(duration_ms) = self.duration_ms {
-                    args["duration_ms"] = duration_ms.into();
-                }
-                if let Some(steps) = self.steps {
-                    args["steps"] = steps.into();
-                }
-                if let Some(modifiers) = &self.modifiers {
-                    args["modifier"] = modifiers.clone().into();
-                }
-                args["button"] = self.button.clone().into();
-                args["delivery_mode"] = self.delivery_mode.clone().into();
-            }
+            "drag" => self.add_driver_drag_args(&mut args),
             "scroll" => {
                 if let Some(token) = &driver_element {
                     args["element_token"] = token.clone().into();
@@ -1806,12 +1888,12 @@ impl ActionRequest {
                 args["delivery_mode"] = self.delivery_mode.clone().into();
             }
             "type" => {
-                add_element_or_coordinates(&mut args);
+                self.add_driver_pointer_args(&mut args, driver_element.as_deref());
                 args["text"] = self.text.as_deref().unwrap().into();
                 args["delivery_mode"] = self.delivery_mode.clone().into();
             }
             "key" => {
-                add_element_or_coordinates(&mut args);
+                self.add_driver_pointer_args(&mut args, driver_element.as_deref());
                 args["key"] = self.key.as_deref().unwrap().into();
                 if let Some(modifiers) = &self.modifiers {
                     args["modifiers"] = modifiers.clone().into();
