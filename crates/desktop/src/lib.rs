@@ -599,18 +599,27 @@ enum Message {
     Captured(iced::window::Screenshot),
 }
 
+impl Message {
+    fn search_debug_label(&self) -> &'static str {
+        match self {
+            Self::Search(_) => "Search",
+            Self::LocalSearchFinished(..) => "LocalSearchFinished",
+            _ => unreachable!("search_debug_label called for non-search message"),
+        }
+    }
+}
+
 // API-key messages must not be exposed by widget diagnostics or debug logs.
 impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
             Self::GatewayListing(_) => "GatewayListing",
-            Self::LocalSearchFinished(..) => "LocalSearchFinished",
             Self::MachineChats(_) => "MachineChats",
             Self::ApprovalResult(_) => "ApprovalResult",
             Self::Goal(_) => "Goal",
             Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
-            Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) => "Search", Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
+            Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) | Self::LocalSearchFinished(..) => return f.write_str(self.search_debug_label()), Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
             Self::Model(_) => "Model", Self::SaveProvider => "SaveProvider", Self::PortalStart => "PortalStart",
             Self::Models(_) => "ProviderAction",
@@ -1546,6 +1555,14 @@ impl Mercury {
         if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() }
     }
 
+    fn update_search_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Search(value) => self.search_chats(value),
+            Message::LocalSearchFinished(request, result) => self.finish_local_search(request, result),
+            _ => unreachable!("update_search_message called for non-search message"),
+        }
+    }
+
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
@@ -1600,9 +1617,6 @@ impl Mercury {
             Message::Send => return self.send(),
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
             Message::GatewayListing(event) => return self.update_listing(event),
-            Message::LocalSearchFinished(request, result) => {
-                return self.finish_local_search(request, result);
-            }
             Message::MachineChats(event) => return self.machine_event(event),
             Message::ApprovalResult(reply) => return self.finish_approval(reply),
             Message::Goal(action) => return self.update_goal(action),
@@ -1650,7 +1664,7 @@ impl Mercury {
                 return widget::operation::snap_to_end(SCROLL_ID);
             }
             Message::NewChat => {},
-            Message::Search(value) => return self.search_chats(value),
+            message @ (Message::Search(_) | Message::LocalSearchFinished(..)) => return self.update_search_message(message),
             Message::CommandSearch(value) => self.command_search = value,
             Message::CommandSource(source) => self.command_source = source,
             Message::CommandRefresh => self.refresh_command_center(),
