@@ -1,5 +1,20 @@
 use super::*;
 use crate::interaction_tests::isolated_ui_test;
+use iced::futures::StreamExt;
+
+async fn settle_search(app: &mut Mercury, task: iced::Task<Message>) {
+    let mut pending = vec![task];
+    while let Some(task) = pending.pop() {
+        let Some(mut stream) = iced_runtime::task::into_stream(task) else {
+            continue;
+        };
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                pending.push(app.update(message));
+            }
+        }
+    }
+}
 
 fn saved(lib: &Library, project: Option<&str>, title: &str) -> SessionSummary {
     let row = lib.create_session(project, Some(title)).unwrap();
@@ -227,4 +242,196 @@ fn remote_startup_never_opens_a_same_id_local_window() {
         assert!(app.startup_catalog(Some(&chat.id)).is_none());
         assert!(app.tabs.entries.is_empty() && app.sessions.is_empty());
     });
+}
+
+#[tokio::test]
+async fn local_search_coalesces_bursts_and_preserves_order_hints_and_clear() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let library = Library::open_default().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let project = library.add_project(workspace.path()).unwrap();
+    library.select_project(Some(&project.id)).unwrap();
+    let missing = saved(&library, Some(&project.id), "Missing directory");
+    let small = saved(&library, Some(&project.id), "Small record");
+    let large: Vec<_> = (0..64)
+        .map(|index| {
+            saved(
+                &library,
+                Some(&project.id),
+                &format!("Large catalog {index}"),
+            )
+        })
+        .collect();
+    let archived = saved(&library, Some(&project.id), "Archived marker");
+    library.set_archived(&archived.id, true).unwrap();
+    let small = library.set_pinned(&small.id, true).unwrap();
+    library.set_pinned(&large[1].id, true).unwrap();
+    library.move_pinned(&large[1].id, Some(&small.id)).unwrap();
+
+    let (mut app, _) = Mercury::new();
+    app.chat.tasks.clear();
+    std::fs::remove_dir_all(&missing.directory).unwrap();
+    let edits = (0..80).map(|index| {
+        let query = if index == 79 {
+            "Large catalog 63 ".to_owned()
+        } else {
+            format!("Large catalog {index}")
+        };
+        app.update(Message::Search(query))
+    });
+    let burst = iced::Task::batch(edits);
+    settle_search(&mut app, burst).await;
+    assert_eq!(
+        app.local_search
+            .scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2,
+        "a burst runs the in-flight query and only its newest pending replacement"
+    );
+    assert_eq!(
+        app.sessions
+            .iter()
+            .map(|row| row.id.as_str())
+            .collect::<Vec<_>>(),
+        [large[63].id.as_str()]
+    );
+
+    let task = app.update(Message::Search("Small record".into()));
+    settle_search(&mut app, task).await;
+    assert_eq!(app.sessions, [small.clone()]);
+    assert!(app.sessions[0].pinned);
+    assert_eq!(
+        app.local_search
+            .scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        3
+    );
+
+    let task = app.update(Message::Search("Archived marker".into()));
+    settle_search(&mut app, task).await;
+    assert!(app.sessions.is_empty());
+    assert!(
+        app.has_archived_sessions,
+        "an active-filter miss still advertises matching archived chats"
+    );
+    assert_eq!(
+        app.local_search
+            .scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        4
+    );
+
+    let task = app.update(Message::Search(String::new()));
+    settle_search(&mut app, task).await;
+    assert_eq!(
+        app.sessions.len(),
+        65,
+        "clearing returns all valid, active, non-empty project rows"
+    );
+    assert!(!app.sessions.iter().any(|row| row.id == missing.id));
+    let pins: Vec<_> = app
+        .sessions
+        .iter()
+        .filter(|row| row.pinned)
+        .map(|row| row.id.as_str())
+        .collect();
+    assert_eq!(pins, [large[1].id.as_str(), small.id.as_str()]);
+    assert!(
+        !app.has_archived_sessions,
+        "visible active rows suppress the archive-only hint"
+    );
+    assert_eq!(
+        app.local_search
+            .scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        5
+    );
+}
+
+#[tokio::test]
+async fn local_search_rechecks_concurrent_rename_and_archive_before_publishing() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let library = Library::open_default().unwrap();
+    let row = saved(&library, None, "Concurrent original");
+    let (mut app, _) = Mercury::new();
+    app.chat.tasks.clear();
+
+    let mut pending =
+        iced_runtime::task::into_stream(app.update(Message::Search("Concurrent".into())))
+            .expect("local search starts a worker");
+    let first_reply = match pending.next().await.unwrap() {
+        iced_runtime::Action::Output(message) => message,
+        _ => panic!("unexpected task action"),
+    };
+    library
+        .rename_session(&row.id, "Concurrent renamed")
+        .unwrap();
+    let follow = app.update(first_reply);
+    settle_search(&mut app, follow).await;
+    assert_eq!(app.sessions[0].title, "Concurrent renamed");
+    assert_eq!(
+        app.local_search
+            .scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
+
+    let mut pending =
+        iced_runtime::task::into_stream(app.update(Message::Search("Concurrent ".into())))
+            .expect("spaced edit starts a fresh worker");
+    let second_reply = match pending.next().await.unwrap() {
+        iced_runtime::Action::Output(message) => message,
+        _ => panic!("unexpected task action"),
+    };
+    library.set_archived(&row.id, true).unwrap();
+    let follow = app.update(second_reply);
+    settle_search(&mut app, follow).await;
+    assert!(app.sessions.is_empty());
+    assert!(app.has_archived_sessions);
+    assert_eq!(
+        app.local_search
+            .scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        4
+    );
+}
+
+#[tokio::test]
+async fn local_search_rejects_a_pending_profile_query_reply() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let old_library = Library::open_default().unwrap();
+    saved(&old_library, None, "Old profile marker");
+    let (mut app, _) = Mercury::new();
+    app.chat.tasks.clear();
+    let mut pending =
+        iced_runtime::task::into_stream(app.update(Message::Search("Old profile".into())))
+            .expect("first query starts a worker");
+    let old_reply = match pending.next().await.unwrap() {
+        iced_runtime::Action::Output(message) => message,
+        _ => panic!("unexpected task action"),
+    };
+
+    let replacement_root = tempfile::tempdir().unwrap();
+    let replacement = Library::open(replacement_root.path()).unwrap();
+    let current = saved(&replacement, None, "Replacement profile marker");
+    app.library = Some(replacement);
+    app.run_id = app.run_id.wrapping_add(1);
+    app.screen = Screen::CommandCenter;
+    let no_worker_yet = app.update(Message::Search("Replacement profile".into()));
+    let next = app.update(old_reply);
+    settle_search(&mut app, iced::Task::batch([no_worker_yet, next])).await;
+    assert_eq!(app.sessions, [current.clone()]);
+    assert_eq!(app.command_sessions, [current]);
+    assert_eq!(
+        app.local_search
+            .scans
+            .load(std::sync::atomic::Ordering::Relaxed),
+        2
+    );
 }

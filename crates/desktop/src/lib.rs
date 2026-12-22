@@ -547,6 +547,7 @@ enum Message {
     Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
     Edit(text_editor::Action), Send, Stop,
     GatewayListing(chat_view::listing::Event),
+    LocalSearchFinished(session_catalog::LocalSearchRequest, Result<session_catalog::LocalSearchResult, String>),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
     Goal(chat_view::approval_mode::goal::Action),
@@ -598,6 +599,16 @@ enum Message {
     Captured(iced::window::Screenshot),
 }
 
+impl Message {
+    fn search_debug_label(&self) -> &'static str {
+        match self {
+            Self::Search(_) => "Search",
+            Self::LocalSearchFinished(..) => "LocalSearchFinished",
+            _ => unreachable!("search_debug_label called for non-search message"),
+        }
+    }
+}
+
 // API-key messages must not be exposed by widget diagnostics or debug logs.
 impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -608,7 +619,7 @@ impl fmt::Debug for Message {
             Self::ApprovalResult(_) => "ApprovalResult",
             Self::Goal(_) => "Goal",
             Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
-            Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) => "Search", Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
+            Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) | Self::LocalSearchFinished(..) => return f.write_str(self.search_debug_label()), Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
             Self::Model(_) => "Model", Self::SaveProvider => "SaveProvider", Self::PortalStart => "PortalStart",
             Self::Models(_) => "ProviderAction",
@@ -666,7 +677,7 @@ struct Mercury {
     /// Identifies the composer draft. It advances whenever the draft is replaced or ended, so a
     /// delayed clipboard read or attachment capture can tell it no longer belongs here.
     draft_epoch:u64,
-    library: Option<Library>, sessions: Vec<SessionSummary>, current: Option<SessionSummary>,
+    library: Option<Library>, local_search: session_catalog::LocalSearch, sessions: Vec<SessionSummary>, current: Option<SessionSummary>,
     project: Option<Project>, projects: Vec<Project>,
     session: Option<Arc<tokio::sync::Mutex<Session>>>, history: History,
     mounted_turns: Range<usize>,
@@ -736,7 +747,7 @@ impl Mercury {
         free_tier::reserve_on_first_launch();
         let mut app = Self {
             intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
-            library: None, sessions: vec![], current: None, project: None, projects: vec![],
+            library: None, local_search: session_catalog::LocalSearch::default(), sessions: vec![], current: None, project: None, projects: vec![],
             session: None, history: History::default(), mounted_turns: 0..0, rendered: vec![], composer: text_editor::Content::new(),
             config: Preferences::load(), screen: Screen::Chat, search: String::new(), workspace_path: String::new(),
             workspace_rename: None,
@@ -1544,6 +1555,18 @@ impl Mercury {
         if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() }
     }
 
+    fn local_search_route(&self) -> Option<remote::Route> {
+        self.chat.connection().map(|connection| connection.route.clone())
+    }
+
+    fn update_search_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Search(value) => self.search_chats(value),
+            Message::LocalSearchFinished(request, result) => self.finish_local_search(request, result),
+            _ => unreachable!("update_search_message called for non-search message"),
+        }
+    }
+
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
@@ -1645,7 +1668,7 @@ impl Mercury {
                 return widget::operation::snap_to_end(SCROLL_ID);
             }
             Message::NewChat => {},
-            Message::Search(value) => self.search_chats(value),
+            message @ (Message::Search(_) | Message::LocalSearchFinished(..)) => return self.update_search_message(message),
             Message::CommandSearch(value) => self.command_search = value,
             Message::CommandSource(source) => self.command_source = source,
             Message::CommandRefresh => self.refresh_command_center(),
