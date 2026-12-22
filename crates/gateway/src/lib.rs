@@ -3866,6 +3866,47 @@ impl Shared {
             })
     }
 
+    fn park_unrunnable_turn(
+        &self,
+        session: &LiveSession,
+        id: &str,
+        admission: &Receipt,
+        member_ids: &[String],
+    ) {
+        let mut view = lock(&session.view);
+        let mut authority = view.authority.clone();
+        let members = authority.member_indices(member_ids);
+        if !members.is_empty() {
+            authority.park_members(&members);
+            if let Some(group) = &admission.group {
+                authority.cancel_group(&group.round);
+            }
+            match authority.persist(&session.writer, None) {
+                Ok(()) => {
+                    view.authority = authority;
+                    view.revision += 1;
+                }
+                Err(error) => {
+                    eprintln!("Could not park turn {}: {error:#}", admission.id);
+                    self.emit_locked(
+                        session,
+                        id,
+                        &mut view,
+                        "error",
+                        json!({"message":"Could not save parked turn"}),
+                    );
+                }
+            }
+        }
+        view.running = false;
+        view.current_admission = None;
+        view.cancel = None;
+        view.started = None;
+        view.corrections = None;
+        drop(view);
+        self.emit(session, "session.info", self.info(session));
+    }
+
     async fn prepare_member(
         &self, session: &LiveSession, summary: &SessionSummary, engine: &Session,
         members: &mut HashMap<String, Session>, admission: &Receipt,
@@ -3900,33 +3941,7 @@ impl Shared {
         let summary = lock(&session.summary).clone();
         let id = summary.id.clone();
         if !self.can_run_member(&admission, &summary) {
-            let mut view = lock(&session.view);
-            let mut authority = view.authority.clone();
-            let members = authority.member_indices(&member_ids);
-            if !members.is_empty() {
-                authority.park_members(&members);
-                if let Some(group) = &admission.group {
-                    authority.cancel_group(&group.round);
-                }
-                match authority.persist(&session.writer, None) {
-                    Ok(()) => {
-                        view.authority = authority;
-                        view.revision += 1;
-                    }
-                    Err(error) => {
-                        eprintln!("Could not park turn {}: {error:#}", admission.id);
-                        self.emit_locked(&session, &id, &mut view, "error",
-                            json!({"message":"Could not save parked turn"}));
-                    }
-                }
-            }
-            view.running = false;
-            view.current_admission = None;
-            view.cancel = None;
-            view.started = None;
-            view.corrections = None;
-            drop(view);
-            self.emit(&session, "session.info", self.info(&session));
+            self.park_unrunnable_turn(&session, &id, &admission, &member_ids);
             return false;
         }
         config.model.clone_from(&admission.model);
