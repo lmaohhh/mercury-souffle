@@ -14,6 +14,9 @@ on:
       - crates/desktop/src/session_catalog/**
       - crates/library/src/**
       - crates/engine/src/db.rs
+      - scripts/ci-apt-install.sh
+      - scripts/python-runtime.sh
+      - scripts/python-runtime.ps1
   push:
     paths:
       - .github/workflows/desktop-local-search.yml
@@ -27,6 +30,9 @@ on:
       - crates/desktop/src/session_catalog/**
       - crates/library/src/**
       - crates/engine/src/db.rs
+      - scripts/ci-apt-install.sh
+      - scripts/python-runtime.sh
+      - scripts/python-runtime.ps1
   workflow_dispatch:
 
 permissions:
@@ -79,3 +85,5 @@ jobs:
         run: cargo test --locked -p mercury-desktop --lib session_catalog::tests::local_search_ -- --nocapture
       - name: Keep closing search behavior
         run: cargo test --locked -p mercury-desktop --lib chat_view::listing::tests::closing_local_search_restores_the_catalog_without_gateway_tasks -- --exact
+      - name: Keep remote search debounce and stale reply behavior
+        run: cargo test --locked -p mercury-desktop --lib chat_view::listing::tests::rapid_edits_send_one_query_and_late_results_cannot_replace_the_newer_list -- --exact

@@ -266,7 +266,7 @@ async fn local_search_coalesces_bursts_and_preserves_order_hints_and_clear() {
         .collect();
     let archived = saved(&library, Some(&project.id), "Archived marker");
     library.set_archived(&archived.id, true).unwrap();
-    library.set_pinned(&small.id, true).unwrap();
+    let small = library.set_pinned(&small.id, true).unwrap();
     library.set_pinned(&large[1].id, true).unwrap();
     library.move_pinned(&large[1].id, Some(&small.id)).unwrap();
 
