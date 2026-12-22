@@ -111,7 +111,7 @@ The Rust-only, file size and documentation impact checks compare commits through
 
 ## Read your PR's checks
 
-[PR triage](.github/workflows/pr-triage.yml) summarizes the current commit and suggests areas to review. Opening a PR or pushing changes starts triage only. After reviewing the latest commit, a maintainer applies the `run-ci` label once to run Build, Standards and Security. Every new push needs a fresh review and label. See [how to start PR checks](docs/development.md#what-ci-runs).
+[PR triage](.github/workflows/pr-triage.yml) summarizes the current commit and suggests areas to review. Opening a PR or pushing changes starts triage only. After reviewing the latest commit, a maintainer applies the `run-ci` label once to run the label-gated Standards and Security checks. Build is tag-only and is not started by this label. Every new push needs a fresh review and label. See [how to start PR checks](docs/development.md#what-ci-runs).
 
 The CI review bot updates a separate comment when a check fails or gets cancelled. For each failed job it quotes the failing tests, compiler or Clippy errors, and untested code, with a link to the log. Start there before opening the logs yourself.
 
