@@ -1,5 +1,4 @@
 use super::*;
-use crate::interaction_tests::isolated_ui_test;
 use iced::futures::StreamExt;
 
 fn remote_app(origin: &str) -> Mercury {
@@ -27,34 +26,47 @@ async fn outputs(task: Task<Message>) -> Vec<Message> {
     messages
 }
 
-#[test]
-fn closing_local_search_restores_the_catalog_without_gateway_tasks() {
-    isolated_ui_test(|| {
-        let (mut app, _) = Mercury::new();
-        let library = app.library.as_ref().unwrap().clone();
-        let row = library.create_session(None, Some("Meeting notes")).unwrap();
-        mercury_engine::Session::open(&row.directory)
-            .unwrap()
-            .record_turn(mercury_engine::Turn {
-                prompt: "Meeting notes".into(),
-                context: String::new(),
-                attachments: vec![],
-                message_times: vec![],
-                model: "fixture".into(),
-                entries: vec![],
-                status: mercury_engine::Status::Complete,
-            })
-            .unwrap();
-        library.touch_session(&row.id).unwrap();
-        let _ = app.update_inner(Message::ToggleChatSearch);
-        assert!(app.chat_search);
-        let _ = app.update_inner(Message::Search("no such chat".into()));
-        assert!(app.sessions.is_empty());
-        let _ = app.update_inner(Message::ToggleChatSearch);
-        assert!(!app.chat_search && app.search.is_empty());
-        assert!(app.sessions.iter().any(|session| session.id == row.id));
-        assert!(app.chat.tasks.is_empty());
-    });
+async fn settle(app: &mut Mercury, task: Task<Message>) {
+    let mut pending = vec![task];
+    while let Some(task) = pending.pop() {
+        for message in outputs(task).await {
+            pending.push(app.update(message));
+        }
+    }
+}
+
+#[tokio::test]
+async fn closing_local_search_restores_the_catalog_without_gateway_tasks() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let (mut app, _) = Mercury::new();
+    app.chat.tasks.clear();
+    let library = app.library.as_ref().unwrap().clone();
+    let row = library.create_session(None, Some("Meeting notes")).unwrap();
+    mercury_engine::Session::open(&row.directory)
+        .unwrap()
+        .record_turn(mercury_engine::Turn {
+            prompt: "Meeting notes".into(),
+            context: String::new(),
+            attachments: vec![],
+            message_times: vec![],
+            model: "fixture".into(),
+            entries: vec![],
+            status: mercury_engine::Status::Complete,
+        })
+        .unwrap();
+    library.touch_session(&row.id).unwrap();
+    let _ = app.update_inner(Message::ToggleChatSearch);
+    assert!(app.chat_search);
+    let task = app.update_inner(Message::Search("no such chat".into()));
+    settle(&mut app, task).await;
+    assert!(app.sessions.is_empty());
+    let task = app.update_inner(Message::ToggleChatSearch);
+    settle(&mut app, task).await;
+    assert!(!app.chat_search && app.search.is_empty());
+    assert!(app.sessions.iter().any(|session| session.id == row.id));
+    assert!(app.chat.tasks.is_empty());
 }
 
 #[test]

@@ -40,18 +40,21 @@ impl Mercury {
         if self.chat_search {
             return widget::operation::focus("mercury-session-search");
         }
-        self.search_chats(String::new());
-        Task::none()
+        self.search_chats(String::new())
     }
 
-    pub(crate) fn search_chats(&mut self, value: String) {
+    pub(crate) fn search_chats(&mut self, value: String) -> Task<Message> {
         if value == self.search {
-            return;
+            return Task::none();
         }
         self.search = value;
-        if self.connections.config.mode == connections::Mode::Local || self.search.is_empty() {
+        if self.connections.config.mode == connections::Mode::Local {
+            self.has_archived_sessions = false;
+            return self.schedule_local_search();
+        }
+        if self.search.is_empty() {
             self.refresh_sessions();
-            return;
+            return Task::none();
         }
         // Invalidate old replies as soon as the text changes, including during the delay.
         self.has_archived_sessions = false;
@@ -61,6 +64,7 @@ impl Mercury {
                 move |()| Message::GatewayListing(Event::SearchReady(request.clone())),
             ));
         }
+        Task::none()
     }
 
     fn next_listing(&mut self) -> Option<Request> {
