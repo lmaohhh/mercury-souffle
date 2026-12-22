@@ -9,6 +9,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/gateway/src/cua.rs
+      - crates/gateway/src/cua/contract.rs
+      - crates/gateway/src/cua/contract_tests.rs
       - crates/gateway/src/cua/followup_tests.rs
       - scripts/package-windows.ps1
       - scripts/prepare-herdr.ps1

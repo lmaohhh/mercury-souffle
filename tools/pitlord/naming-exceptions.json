@@ -6,7 +6,6 @@
   {"path": ".github/workflows/build.yml", "literal": "Hermes-linux-amd64.deb", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
   {"path": ".github/workflows/build.yml", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": ".github/workflows/build.yml", "literal": "hermes-rust", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
-
   {"path": ".github/workflows/cua-installer.yml", "literal": "Hermes-windows-AMD64.zip", "count": 1, "reason": "Existing Windows portable artifact alias uploaded with the CUA installer", "remove_when": "Legacy upgrade window closes"},
 
   {"path": ".github/workflows/daily-prerelease.yml", "literal": "Mercury Hermes; do", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
