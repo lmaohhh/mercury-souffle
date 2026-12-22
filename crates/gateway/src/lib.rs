@@ -3927,6 +3927,59 @@ impl Shared {
         Ok(())
     }
 
+    async fn run_controlled_turn(
+        self: &Arc<Self>,
+        target: &mut Session,
+        session: &Arc<LiveSession>,
+        admission: &Receipt,
+        summary: &SessionSummary,
+        prompt: String,
+        config: Config,
+        tx: async_channel::Sender<Event>,
+        rx: &async_channel::Receiver<Event>,
+        cancel: CancellationToken,
+        controls: mercury_engine::TurnControls,
+        stream: &mut TurnStream,
+        restricted: bool,
+        hosted: bool,
+        #[cfg(feature = "reliquary")] governed_revision: Option<u64>,
+    ) -> Result<()> {
+        let future = target.run_controlled_turn(
+            config,
+            admission.options.clone(),
+            prompt,
+            admission.attachments.clone(),
+            tx,
+            cancel.clone(),
+            controls,
+        );
+        tokio::pin!(future);
+        let mut recheck = tokio::time::interval(Duration::from_millis(200));
+        loop {
+            tokio::select! {
+                result = &mut future => break result,
+                _ = recheck.tick(), if restricted || admission.group.is_some() => {
+                    if !self.can_run_member(admission, summary) {
+                        cancel.cancel();
+                    }
+                    #[cfg(feature = "reliquary")]
+                    if admission.member_turn.is_none()
+                        && let (Some(route), Some(login), Some(revision)) = (
+                            admission.governed_memory.as_ref(), admission.verified_login.as_ref(), governed_revision
+                        )
+                        && self.check_protected(route, login, reliquary_governance::Permission::Recall).ok()
+                            != Some(revision)
+                    {
+                        cancel.cancel();
+                    }
+                },
+                event = rx.recv() => if !restricted && let Ok(event) = event {
+                    self.handle_worker_event(session, event, stream, &cancel, hosted);
+                },
+            }
+        }
+    }
+
     async fn run_turn(
         self: Arc<Self>,
         session: Arc<LiveSession>,
@@ -4113,34 +4166,25 @@ impl Shared {
                     return false;
                 }
             }
-            let mut result = {
-                let future = target.run_controlled_turn(config, admission.options.clone(), prompt, admission.attachments.clone(), tx, cancel.clone(), controls);
-                tokio::pin!(future);
-                let mut recheck = tokio::time::interval(Duration::from_millis(200));
-                loop {
-                    tokio::select! {
-                        result=&mut future => break result,
-                        _=recheck.tick(), if restricted || admission.group.is_some() => {
-                            if !self.can_run_member(&admission, &summary) {
-                                cancel.cancel();
-                            }
-                            #[cfg(feature = "reliquary")]
-                            if admission.member_turn.is_none()
-                                && let (Some(route), Some(login), Some(revision)) = (
-                                    admission.governed_memory.as_ref(), admission.verified_login.as_ref(), governed_revision
-                                )
-                                && self.check_protected(route, login, reliquary_governance::Permission::Recall).ok()
-                                    != Some(revision)
-                            {
-                                cancel.cancel();
-                            }
-                        },
-                        event=rx.recv() => if !restricted && let Ok(event)=event {
-                            self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
-                        },
-                    }
-                }
-            };
+            let mut result = self
+                .run_controlled_turn(
+                    target,
+                    &session,
+                    &admission,
+                    &summary,
+                    prompt,
+                    config,
+                    tx,
+                    &rx,
+                    cancel.clone(),
+                    controls,
+                    &mut stream,
+                    restricted,
+                    hosted,
+                    #[cfg(feature = "reliquary")]
+                    governed_revision,
+                )
+                .await;
             target.clear_native_query();
             target.set_python_memory(None);
             let abandoned = result.is_err() || target.history().turns.get(initial_count).is_some_and(|turn|
