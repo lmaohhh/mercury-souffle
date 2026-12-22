@@ -122,6 +122,19 @@ reads with one snapshot over 1,000 local conversation folders, run
 The measurement covers catalog I/O, validation and projection. It excludes
 gateway startup and window rendering.
 
+A save encodes each project and chat body once. It uses the same catalog
+header, record order, and SQLite transaction as before. Reads still load
+current catalog state and check every session directory: a missing or unsafe
+folder can change without advancing the SQLite revision.
+
+The [Native catalog focused checks](../../.github/workflows/native-catalog.yml)
+run `cargo test --locked -p mercury-library --lib catalog_hotpath_tests:: -- --nocapture`
+in GitHub Actions. The 3- and 256-session fixtures report catalog reads, row JSON
+parses and typed materializations, directory checks, serialized JSON bytes, and
+time in the acquired lock.
+The byte count includes unchanged records presented to SQLite's comparison. It
+does not measure database writes, WAL traffic, or physical storage activity.
+
 An original one-conversation Rust `conversation.json` at the library root is
 copied into the catalog once. Its source file is retained unchanged.
 
