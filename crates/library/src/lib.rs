@@ -14,7 +14,14 @@ mod import;
 mod lifecycle;
 mod native_backup;
 mod storage;
+mod capability;
 
+pub use capability::{
+    BoundedReader, ByteLimit, EntryLimit, ProfileStorageCapability, RunId, RunStorage, SessionId,
+    SessionStorage, StorageMetadata, StorageName, StorageNameError, SubagentId, SubagentStorage,
+    DEFAULT_MAX_ENTRIES, DEFAULT_MAX_READ_BYTES, DEFAULT_MAX_WRITE_BYTES,
+    MAX_STORAGE_COMPONENT_BYTES,
+};
 pub use import::{
     Disposition, UpstreamArchive, UpstreamHistory, UpstreamMessage, UpstreamSession, ImportPreview,
     ImportReport, PreviewItem, PreviewKind, ProfileImportReport, preview_upstream_profile, upstream_archive_path,
