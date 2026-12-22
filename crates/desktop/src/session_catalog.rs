@@ -50,7 +50,7 @@ impl Mercury {
             context_revision: self.local_search.context_revision,
             run_id: self.run_id,
             root: library.root().to_owned(),
-            route: self.chat.backend_route().cloned(),
+            route: self.local_search_route(),
             project_id: self.project.as_ref().map(|project| project.id.clone()),
             archive: self.archive_filter,
             query: self.search.clone(),
@@ -74,7 +74,7 @@ impl Mercury {
                 .library
                 .as_ref()
                 .is_some_and(|library| library.root() == request.root)
-            && self.chat.backend_route() == request.route.as_ref()
+            && self.local_search_route().as_ref() == request.route.as_ref()
             && self.project.as_ref().map(|project| project.id.clone()) == request.project_id
             && self.archive_filter == request.archive
             && self.search == request.query

@@ -1555,6 +1555,10 @@ impl Mercury {
         if self.commands.is_open() { self.commands.focus().map(Message::Commands) } else { Task::none() }
     }
 
+    fn local_search_route(&self) -> Option<remote::Route> {
+        self.chat.connection().map(|connection| connection.route.clone())
+    }
+
     fn update_search_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Search(value) => self.search_chats(value),
