@@ -81,3 +81,53 @@ fn refresh_pinned_code_execution_adds_removes_and_respects_foreign_owners(){
     let unchanged_paging=refresh_pinned_code_execution(foreign_paging.clone(),&live);
     assert_eq!(unchanged_paging.tools,foreign_paging.tools);assert_eq!(unchanged_paging.owners,foreign_paging.owners);
 }
+
+#[test]
+fn model_tool_availability_rechecks_a_pinned_stock_tool_setting() {
+    let profile = tempfile::tempdir().unwrap();
+    let session = Session::open(profile.path()).unwrap();
+    let call = ToolCall {
+        id: "clock".into(),
+        name: "get_current_time".into(),
+        arguments: "{}".into(),
+    };
+    let spec = json!({"type":"function","function":{"name":"get_current_time"}});
+    let live = history::PromptSnapshot {
+        system: String::new(),
+        host_system: None,
+        plugin_prompt: String::new(),
+        plugin_references: Vec::new(),
+        tools: vec![spec.clone()],
+        owners: std::collections::BTreeMap::from([(call.name.clone(), "stock".into())]),
+    };
+    let availability = || ModelToolAvailability {
+        call: &call,
+        owner: live.owners.get(&call.name),
+        spec: Some(&spec),
+        live: &live,
+        live_spec: Some(&spec),
+        external: None,
+        external_tool: None,
+        python_tool: None,
+        current_python: false,
+        memory_eligible: false,
+        clarify: false,
+        attachment_tool: false,
+        retention: None,
+        ego: None,
+        native_tools: &[],
+        bot_dm: false,
+        #[cfg(feature = "warlock")]
+        warlock: None,
+    };
+
+    assert!(session.model_tool_available(availability()));
+    let mut current = settings::ProfileSettings::default();
+    current.clock_tools = false;
+    std::fs::write(
+        profile.path().join("agent-settings.json"),
+        serde_json::to_vec(&current).unwrap(),
+    )
+    .unwrap();
+    assert!(!session.model_tool_available(availability()));
+}

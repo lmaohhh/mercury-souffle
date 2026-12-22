@@ -7,6 +7,8 @@
   {"path": ".github/workflows/build.yml", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": ".github/workflows/build.yml", "literal": "hermes-rust", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
 
+  {"path": ".github/workflows/cua-installer.yml", "literal": "Hermes-windows-AMD64.zip", "count": 1, "reason": "Existing Windows portable artifact alias uploaded with the CUA installer", "remove_when": "Legacy upgrade window closes"},
+
   {"path": ".github/workflows/daily-prerelease.yml", "literal": "Mercury Hermes; do", "count": 1, "reason": "Shipped updater and installer compatibility", "remove_when": "Legacy upgrade window closes"},
   {"path": ".github/workflows/upstream-sync.yml", "literal": "hermes-agent", "count": 2, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "Cargo.lock", "literal": "git+https://github.com/Lokee86/hermes-rust-rewrite.git?rev=036f8720136dac1200992639b648b968623e6583#036f8720136dac1200992639b648b968623e6583", "count": 1, "reason": "Reviewed external glib 0.18.5 Git backport", "remove_when": "Identical neutral source is verified or GTK no longer requires this backport"},

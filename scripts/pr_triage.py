@@ -46,8 +46,9 @@ def summary(pr, files):
         *prompts,
         "Review the diff and regression coverage for this commit before running CI.",
         "",
-        "Maintainers can apply `run-ci` once to start Build, Standards and Security. "
-        "A new push needs another review and label. Check the current commit's Checks tab for results.",
+        "Maintainers can apply `run-ci` once to start the label-gated Standards and Security checks. "
+        "Build is tag-only and is not started by this label. A new push needs another review and label. "
+        "Check the current commit's Checks tab for results.",
     ])
 
 
