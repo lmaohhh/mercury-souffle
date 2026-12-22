@@ -1,0 +1,98 @@
+name: Durable turn publication
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/turn-publication.yml
+      - crates/engine/src/history.rs
+      - crates/engine/src/db.rs
+      - crates/engine/src/lib.rs
+      - crates/engine/src/context.rs
+      - crates/gateway/src/authority.rs
+      - crates/gateway/src/authority/**
+      - crates/gateway/src/lib.rs
+      - crates/gateway/src/scheduler.rs
+      - crates/gateway/src/peer_routes.rs
+      - crates/gateway/tests/hosted_room.rs
+      - crates/gateway/tests/websocket.rs
+      - crates/gateway/tests/storage_failure.rs
+      - Cargo.toml
+      - Cargo.lock
+      - crates/engine/Cargo.toml
+      - crates/gateway/Cargo.toml
+      - crates/gateway/core/Cargo.toml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  turn-publication:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install focused Linux test dependencies
+        run: scripts/ci-apt-install.sh libasound2-dev strace
+      - run: rustup update stable
+      - name: Check SQLite writer invariants
+        run: 'cargo test --locked -p mercury-engine --lib history::storage_tests::'
+      - name: Measure synthetic logical publication work
+        run: cargo test --locked -p mercury-engine --lib history::publication_probe::ordinary_publications_separate_copying_from_durable_work -- --exact --nocapture
+      - name: Observe SQLite writes and flush syscalls
+        shell: bash
+        run: |
+          set -euo pipefail
+          executable="$(cargo test --locked -p mercury-engine --lib --no-run --message-format=json | jq -ser '[.[] | select(.reason == "compiler-artifact" and .profile.test == true and .target.kind == ["lib"] and .target.name == "mercury_engine") | .executable | strings] | if length == 1 then .[0] else error("expected one engine lib test executable") end')"
+          trace="$(mktemp -d)"
+          trap 'rm -rf -- "$trace"' EXIT
+          strace -ff -qq -y -s 0 -e trace=write,writev,pwrite64,pwritev,pwritev2,fsync,fdatasync -o "$trace/sqlite" \
+            "$executable" history::publication_probe::ordinary_publications_separate_copying_from_durable_work --exact --nocapture
+          python3 - "$trace" <<'PY'
+          import re
+          import sys
+          from collections import Counter
+          from pathlib import Path
+
+          calls, written = Counter(), Counter()
+          pattern = re.compile(r"^(write|writev|pwrite64|pwritev|pwritev2|fsync|fdatasync)\(\d+<([^>]+)>(?:,.*)?\)\s+=\s+(\d+)$")
+          writes = {"write", "writev", "pwrite64", "pwritev", "pwritev2"}
+          for trace in Path(sys.argv[1]).glob("sqlite.*"):
+              with trace.open() as stream:
+                  for line in stream:
+                      match = pattern.match(line)
+                      if match is None:
+                          continue
+                      call, path, result = match.groups()
+                      file = Path(path).name
+                      if file not in {"mercury.db", "mercury.db-wal"}:
+                          continue
+                      calls[file, call] += 1
+                      if call in writes:
+                          written[file] += int(result)
+
+          for file in ("mercury.db", "mercury.db-wal"):
+              write_count = sum(calls[file, call] for call in writes)
+              print(f"fixture total: file={file} writes={write_count} bytes={written[file]} "
+                    f"fsync={calls[file, 'fsync']} fdatasync={calls[file, 'fdatasync']}")
+          wal = "mercury.db-wal"
+          if not written[wal] or not (calls[wal, "fsync"] or calls[wal, "fdatasync"]):
+              raise SystemExit("No successful WAL write or sync observed")
+          PY
+      - name: Check compaction keeps its committed summary and active tail
+        run: cargo test --locked -p mercury-engine --lib context::tests::turn_limit_compaction_commits_a_complete_shrinking_summary_and_preserves_the_active_tail -- --exact
+      - name: Check gateway admission fencing and retry
+        run: cargo test --locked -p mercury-gateway-core --lib authority::publication_tests::selected_model_admission_is_fenced_and_retryable -- --exact
+      - name: Check restricted reply publication
+        run: cargo test --locked -p mercury-gateway-core --lib scheduler::tests::a_restricted_turn_keeps_its_held_reply_off_the_wire -- --exact
+      - name: Check hosted lease fencing across restart
+        run: cargo test --locked -p mercury-gateway --test hosted_room expired_hosted_work_cannot_publish_or_run_queued_work_and_survives_restart -- --exact
+      - name: Check gateway recovery from a streaming checkpoint
+        run: cargo test --locked -p mercury-gateway --test websocket crash_checkpoint_holds_follower_until_fenced_resolution_and_preserves_attachments -- --exact
+      - name: Check failed durable commits remain fenced
+        run: cargo test --locked -p mercury-gateway --test storage_failure a_failed_commit_marks_the_streamed_reply_unsaved_and_recovery_fences_it -- --exact
