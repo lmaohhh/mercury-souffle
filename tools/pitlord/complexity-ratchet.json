@@ -14,7 +14,7 @@
     "crates/desktop/src/bots.rs#update_remote": 49,
     "crates/desktop/src/capabilities.rs#plugins": 36,
     "crates/desktop/src/capabilities.rs#update": 130,
-    "crates/desktop/src/chat_view.rs#gateway_update": 175,
+    "crates/desktop/src/chat_view.rs#gateway_update": 174,
     "crates/desktop/src/chat_view.rs#open_gateway_chat": 35,
     "crates/desktop/src/chat_view/machines/actions.rs#machine_event": 31,
     "crates/desktop/src/checkpoint_ui.rs#update": 30,
