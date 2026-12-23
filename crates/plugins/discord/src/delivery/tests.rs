@@ -307,6 +307,22 @@ struct Wire {
 }
 
 impl Wire {
+    fn publication(id: &str, channel: &str, payload: &Value) -> Value {
+        let mut message = json!({
+            "id": id,
+            "channel_id": channel,
+            "author": {"id": BOT},
+            "nonce": payload["nonce"],
+        });
+        if payload["attachments"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+        {
+            message["attachments"] = payload["attachments"].clone();
+        }
+        message
+    }
+
     async fn delete(&self, path: &str) -> Response {
         let bucket = [("x-ratelimit-bucket", "delete-bucket")];
         if let Some(response) = self.delete_response.lock().await.take() {
@@ -400,14 +416,14 @@ impl Wire {
                     .next_receipt
                     .fetch_add(1, Ordering::Relaxed)
                     .to_string();
-                json!({"id":id,"channel_id":"301","author":{"id":BOT},"nonce":payload["nonce"]})
+                Self::publication(&id, "301", &payload)
             }
             (Method::POST, "/channels/400/messages") => {
                 let id = state
                     .next_receipt
                     .fetch_add(1, Ordering::Relaxed)
                     .to_string();
-                json!({"id":id,"channel_id":"400","author":{"id":BOT},"nonce":payload["nonce"]})
+                Self::publication(&id, "400", &payload)
             }
             (Method::POST, "/channels/302/messages") => {
                 json!({"id":"903","channel_id":"302","author":{"id":BOT},"nonce":payload["nonce"]})
@@ -421,7 +437,7 @@ impl Wire {
                 json!({"id":"902","channel_id":"301","author":{"id":author}})
             }
             (Method::PATCH, "/channels/301/messages/902") => {
-                json!({"id":"902","channel_id":"301","author":{"id":BOT}})
+                Self::publication("902", "301", &payload)
             }
             (Method::POST, "/channels/311/threads") => {
                 json!({"id":"400","type":11,"owner_id":BOT,"parent_id":"311",
