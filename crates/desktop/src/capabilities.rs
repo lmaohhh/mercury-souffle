@@ -130,7 +130,7 @@ pub(super) fn open(app: &mut Mercury) -> Task<Message> {
         state.warlock_manual = false;
     }
     if let Some(root) = &root {
-        match skill_catalog::status(root) { Ok(status) => state.status = status, Err(e) => state.error = Some(crate::tr_format!("Could not read installed skills: {e:#}", "无法读取已安装的技能。{e:#}", "無法讀取已安裝的技能。{e:#}")) }
+        match skill_catalog::status(root) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, root, &state.status); }, Err(e) => state.error = Some(crate::tr_format!("Could not read installed skills: {e:#}", "无法读取已安装的技能。{e:#}", "無法讀取已安裝的技能。{e:#}")) }
         match connector::summary(root) {
             Ok(info) => { state.has_token = info.has_token; state.environment = info.environment; state.saved_url.clone_from(&info.url); state.url = info.url; }
             Err(e) => state.error = Some(e.to_string()),
@@ -242,23 +242,24 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.installing.remove(&id);
             let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
             match result {
-                Ok(status) => { state.status = status; state.notice = Some(crate::tr_format!("Installed {name}. Mercury can use it in your next message.", "已安装 {name}。Mercury 可在下一条消息中使用它。", "已安裝 {name}。Mercury 可在下一則訊息中使用它。"));
+                Ok(status) => { state.status = status; if let Some(root) = root.as_deref() { super::slash::skills_updated(&mut app.slash, root, &state.status); } state.notice = Some(crate::tr_format!("Installed {name}. Mercury can use it in your next message.", "已安装 {name}。Mercury 可在下一条消息中使用它。", "已安裝 {name}。Mercury 可在下一則訊息中使用它。"));
                     if state.detail.as_deref() == Some(id.as_str()) { state.document = root.as_ref().and_then(|r| skill_catalog::document(r, &id).ok().flatten()); } }
                 Err(e) => state.error = Some(crate::tr_format!("Could not install {name}: {e}", "无法安装 {name}。{e}", "無法安裝 {name}。{e}")),
             }
         }
         Action::Enable(id, on) => {
             let Some(root) = root else { return Task::none() };
-            match skill_catalog::enable(&root, &id, on) { Ok(status) => state.status = status, Err(e) => state.error = Some(format!("{e:#}")) }
+            match skill_catalog::enable(&root, &id, on) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, &root, &state.status); }, Err(e) => state.error = Some(format!("{e:#}")) }
         }
         Action::EnableAll(on) => {
             let Some(root) = root else { return Task::none() };
             let ids: Vec<String> = state.status.installed.iter().filter(|id| state.status.disabled.contains(*id) == on).cloned().collect();
             for id in ids { match skill_catalog::enable(&root, &id, on) { Ok(status) => state.status = status, Err(e) => { state.error = Some(format!("{e:#}")); break; } } }
+            super::slash::skills_updated(&mut app.slash, &root, &state.status);
         }
         Action::Remove(id) => {
             let Some(root) = root else { return Task::none() };
-            match skill_catalog::remove(&root, &id) { Ok(status) => { state.status = status; state.document = None; } Err(e) => state.error = Some(format!("{e:#}")) }
+            match skill_catalog::remove(&root, &id) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, &root, &state.status); state.document = None; } Err(e) => state.error = Some(format!("{e:#}")) }
         }
         Action::PluginCategory(f) => { state.plugin_category = f.value; state.limit = PAGE; }
         Action::PluginsInstalledOnly(on) => { state.plugins_installed_only = on; state.limit = PAGE; }

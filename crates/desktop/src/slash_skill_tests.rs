@@ -49,6 +49,169 @@ fn request_retries_and_picker_state_are_scoped_to_the_connection_and_chat() {
 }
 
 #[test]
+fn command_catalog_loads_are_cached_and_profile_bound() {
+    let mut state = State::default();
+    let first = state.begin_catalog_request("profile-a", false).expect("first lookup starts");
+    assert!(state.begin_catalog_request("profile-a", false).is_none(), "in-flight lookups deduplicate");
+    assert!(state.finish_catalog_request("profile-a", first, true));
+    assert!(state.catalog_loaded, "an empty successful catalog is still loaded");
+    assert!(state.begin_catalog_request("profile-a", false).is_none(), "loaded catalogs are reused");
+
+    let second = state.begin_catalog_request("profile-b", false).expect("a new profile starts a lookup");
+    assert!(!state.finish_catalog_request("profile-a", first, true), "late replies from the old profile are ignored");
+    assert!(state.finish_catalog_request("profile-b", second, true));
+
+    let failed_refresh = state.begin_catalog_request("profile-b", true).expect("forced lifecycle refresh starts");
+    assert!(state.finish_catalog_request("profile-b", failed_refresh, false));
+    assert!(state.begin_catalog_request("profile-b", false).is_none(), "failed work does not retry on every keystroke");
+    assert!(state.begin_catalog_request("profile-b", true).is_some(), "a later explicit refresh retries the failure");
+}
+
+#[test]
+fn command_catalog_tasks_deduplicate_through_prepare_and_reuse_empty_results() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, boot) = Mercury::new();
+        drop(boot);
+        let first = prepare(&mut app, false);
+        let profile = app.slash.catalog_profile.clone().expect("route/profile is captured");
+        let request_id = app.slash.catalog_loading.expect("catalog request is in flight");
+        assert!(iced_runtime::task::into_stream(first).is_some(), "the first prepare schedules catalog work");
+
+        let _duplicate = prepare(&mut app, false);
+        assert_eq!(app.slash.catalog_loading, Some(request_id));
+        assert_eq!(app.slash.catalog_generation, request_id, "the duplicate did not schedule another RPC");
+
+        let _ = update(
+            &mut app,
+            Action::CatalogLoaded(profile, request_id, Ok(json!({"commands": {}, "plugin_commands": {}}))),
+        );
+        assert!(app.slash.catalog_loaded, "a successful empty result is cached");
+        let _cached = prepare(&mut app, false);
+        assert_eq!(app.slash.catalog_generation, request_id, "a cached empty result is reused");
+    });
+}
+
+#[test]
+fn skill_candidate_loads_are_deduplicated_and_profile_bound() {
+    let mut state = State::default();
+    let first = state.begin_skill_catalog("profile-a", false).expect("first lookup starts");
+    assert!(state.begin_skill_catalog("profile-a", false).is_none(), "in-flight lookups deduplicate");
+    assert!(state.finish_skill_catalog("profile-a", first));
+    assert!(state.skills_loaded, "an empty successful catalog is still loaded");
+    assert!(state.begin_skill_catalog("profile-a", false).is_none(), "loaded candidates are reused");
+
+    let second = state.begin_skill_catalog("profile-b", false).expect("a new profile starts a lookup");
+    assert!(!state.finish_skill_catalog("profile-a", first), "late replies from the old profile are ignored");
+    assert!(state.finish_skill_catalog("profile-b", second));
+}
+
+#[test]
+fn slash_completions_can_render_preloaded_skill_candidates() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        app.composer = text_editor::Content::with_text("/exa");
+        app.slash.skills = vec![Item {
+            name: "/example".into(),
+            description: "Skill".into(),
+            group: "Skills",
+        }];
+
+        assert!(items(&app).iter().any(|item| item.name == "/example"));
+    });
+}
+
+#[test]
+fn dynamic_skill_submission_is_deferred_and_stale_results_preserve_the_new_draft() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let command = "/procedure keep this draft";
+        app.composer = text_editor::Content::with_text(command);
+
+        let task = run_with_origin(&mut app, command, true).expect("slash input is handled");
+        assert!(iced_runtime::task::into_stream(task).is_some(), "skill resolution is asynchronous");
+        assert_eq!(app.composer.text().trim(), command, "resolution does not rewrite the draft");
+        let request_id = app.slash.pending_dispatch.as_ref().expect("lookup is tracked").request_id;
+
+        app.composer = text_editor::Content::with_text("a newer draft");
+        let followup = update(&mut app, Action::SkillDispatchFinished(request_id, Some("example/procedure".into())));
+        assert!(iced_runtime::task::into_stream(followup).is_none(), "a stale result dispatches nothing");
+        assert_eq!(app.composer.text(), "a newer draft");
+        assert!(app.banner.is_none());
+    });
+}
+
+#[test]
+fn dynamic_skill_resolution_requires_an_installed_enabled_skill() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root();
+        let id = "example/notes".to_owned();
+        mercury_engine::skill_catalog::put_documents(root, "example/", vec![(id.clone(), "Notes".into())]).unwrap();
+        assert_eq!(installed_skill_id(root, "notes"), Some(id.clone()));
+
+        mercury_engine::skill_catalog::enable(root, &id, false).unwrap();
+        assert_eq!(installed_skill_id(root, "notes"), None, "a cached suggestion cannot bypass current disabled state");
+    });
+}
+
+#[test]
+fn capability_status_changes_cancel_pending_dynamic_skill_dispatch() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let id = "example/procedure".to_owned();
+        mercury_engine::skill_catalog::put_documents(&root, "example/", vec![(id.clone(), SKILL.into())]).unwrap();
+        let command = "/procedure keep this draft";
+        app.composer = text_editor::Content::with_text(command);
+        let task = run_with_origin(&mut app, command, true).expect("slash input is handled");
+        let request_id = app.slash.pending_dispatch.as_ref().expect("lookup is tracked").request_id;
+        drop(task);
+
+        mercury_engine::skill_catalog::enable(&root, &id, false).unwrap();
+        let status = mercury_engine::skill_catalog::status(&root).unwrap();
+        skills_updated(&mut app.slash, &root, &status);
+        let followup = update(&mut app, Action::SkillDispatchFinished(request_id, Some(id)));
+        assert!(iced_runtime::task::into_stream(followup).is_none(), "disabled capability state cancels the late result");
+        assert_eq!(app.composer.text().trim(), command);
+        assert!(app.banner.is_none());
+    });
+}
+
+#[test]
+fn dynamic_skill_results_are_dropped_after_the_selected_route_changes() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let command = "/procedure keep this draft";
+        app.composer = text_editor::Content::with_text(command);
+        let task = run_with_origin(&mut app, command, true).expect("slash input is handled");
+        let request_id = app.slash.pending_dispatch.as_ref().expect("lookup is tracked").request_id;
+        drop(task);
+
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        let followup = update(&mut app, Action::SkillDispatchFinished(request_id, Some("example/procedure".into())));
+        assert!(iced_runtime::task::into_stream(followup).is_none(), "a reply from the old route dispatches nothing");
+        assert_eq!(app.composer.text().trim(), command);
+        assert!(app.banner.is_none());
+    });
+}
+
+#[test]
+fn unresolved_dynamic_skill_submission_preserves_the_exact_composer_draft() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let command = "/not-installed keep this text";
+        app.composer = text_editor::Content::with_text(command);
+        let task = run_with_origin(&mut app, command, true).expect("slash input is handled");
+        let request_id = app.slash.pending_dispatch.as_ref().expect("lookup is tracked").request_id;
+        drop(task);
+
+        let _ = update(&mut app, Action::SkillDispatchFinished(request_id, None));
+        assert_eq!(app.composer.text().trim(), command);
+        assert!(app.banner.as_ref().is_some_and(|banner| banner.error));
+    });
+}
+
+#[test]
 fn skill_errors_restore_only_an_empty_current_composer_submission() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();

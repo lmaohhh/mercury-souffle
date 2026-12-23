@@ -1597,10 +1597,13 @@ impl Mercury {
                 let changed = action.is_edit(); self.composer.perform(action);
                 if changed {
                     self.slash.index = 0;
-                    let entered_slash = !was_slash && self.composer.text().trim_start().starts_with('/');
+                    let is_slash = self.composer.text().trim_start().starts_with('/');
+                    let entered_slash = !was_slash && is_slash;
                     self.draft_revision=self.draft_revision.wrapping_add(1);
-                    if !self.draft_save_pending { self.draft_save_pending=true; return Task::batch([self.draft_timer(), if entered_slash { slash::refresh(self) } else { Task::none() }]); }
-                    if entered_slash { return slash::refresh(self); }
+                    let should_prepare = is_slash && (entered_slash || slash::needs_prepare(&self.slash));
+                    let slash_task = if should_prepare { slash::prepare(self, entered_slash) } else { Task::none() };
+                    if !self.draft_save_pending { self.draft_save_pending=true; return Task::batch([self.draft_timer(), slash_task]); }
+                    if should_prepare { return slash_task; }
                 }
             }
             Message::IntroSize(size) => self.intro_width=size.width,

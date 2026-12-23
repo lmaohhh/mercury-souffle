@@ -1357,7 +1357,8 @@ impl Mercury {
                 }
                 let reply = if was_running && !self.running { self.read_finished_reply() } else { Task::none() };
                 let scroll = if self.follow_stream { self.schedule_chat_scroll_restore() } else { Task::none() };
-                followup = Task::batch([plugin, super::slash::refresh(self), reply, scroll]);
+                let slash_catalog = if was_running && !self.running { super::slash::refresh(self) } else { super::slash::prepare(self, false) };
+                followup = Task::batch([plugin, slash_catalog, reply, scroll]);
                 // A resume re-anchors the goal row, but only a read tells what the owner holds now.
                 followup = Task::batch([followup, self.refresh_goal()]);
                 self.approvals = snapshot["prompts"]
