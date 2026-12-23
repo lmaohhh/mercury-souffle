@@ -15,13 +15,13 @@ use super::{
     manual_thread::{ManualThreadIngress, Reservation, verified_thread},
 };
 use crate::messaging::{
-    DeliveryBody, DeliveryResult, EffectIdentity, EffectObservation, EffectOperation,
+    DeliveryBody, DeliveryPart, DeliveryResult, EffectIdentity, EffectObservation, EffectOperation,
     EffectReceipt, GatewayError, Ingress, ProviderDeliveryState, ProvisionResource, ReceiptKind,
     RetryScope, Room, RoomKind, SendAttempt,
 };
 use render::{
-    CONTENT_LIMIT, is_nonce, is_voice_nonce, limit, measure, nonce, prompt_payload,
-    references_message, snowflake,
+    CONTENT_LIMIT, is_markdown_nonce, is_nonce, is_voice_nonce, limit, markdown_nonce, measure,
+    nonce, prompt_payload, references_message, snowflake,
 };
 use reqwest::{Method, RequestBuilder, StatusCode, multipart};
 use serde_json::{Value, json};
@@ -36,6 +36,7 @@ const UNKNOWN_MESSAGE: u64 = 10_008;
 const THREAD_EXISTS: u64 = 160_004;
 const MAX_JSON: usize = 2 * 1024 * 1024;
 const MAX_UPLOAD: usize = 24 * 1024 * 1024;
+const CAPTION_DELETE_TIMEOUT: Duration = Duration::from_millis(500);
 
 pub(super) fn manual_nonce(delivery: &str, ordinal: u32) -> String {
     nonce(delivery, ordinal, false)
@@ -96,7 +97,10 @@ pub(crate) async fn observe_create(
     room: &Room,
     dispatch: &Value,
 ) -> Result<(), GatewayError> {
-    let Some(key) = dispatch["nonce"].as_str().filter(|value| is_nonce(value)) else {
+    let Some(key) = dispatch["nonce"]
+        .as_str()
+        .filter(|value| is_nonce(value) || is_markdown_nonce(value))
+    else {
         return Ok(());
     };
     let channel = room.thread.as_deref().unwrap_or(&room.chat);
@@ -106,6 +110,14 @@ pub(crate) async fn observe_create(
     let Some(id) = own_message(dispatch, bot_id, channel) else {
         return Ok(());
     };
+    // An explicit non-empty attachment list is required for generated Markdown.
+    // Pre-prefix persisted operations need their stored body to distinguish them
+    // from ordinary text, whose operation keys intentionally remain unchanged.
+    if !has_confirmed_attachment(dispatch)
+        && (is_markdown_nonce(key) || legacy_markdown_operation(ingress, room, key)?)
+    {
+        return Ok(());
+    }
     let timestamp =
         ((id.parse::<u64>().map_err(|_| GatewayError::Invalid)? >> 22) as i64) + 1_420_070_400_000;
     ingress
@@ -241,26 +253,7 @@ async fn publish(
         .as_deref()
         .filter(|id| snowflake(id))
     {
-        let original = read_message(client, channel, target).await;
-        match original {
-            Ok(message) if own_message(&message, bot_id, channel) == Some(target) => {}
-            Ok(_) => return Err(DeliveryResult::Rejected),
-            Err(error) => return Err(error),
-        }
-        let request = body(
-            client.bot(Method::PATCH, &["channels", channel, "messages", target]),
-            payload,
-            uploads,
-        )?;
-        let edited = client
-            .execute(request, Call::Edit)
-            .await?
-            .into_publication(Call::Edit, markdown)?;
-        return if own_message(&edited, bot_id, channel) == Some(target) {
-            Ok(confirmed(target, false))
-        } else {
-            Err(DeliveryResult::Uncertain)
-        };
+        return publish_edit(client, bot_id, channel, target, payload, uploads, markdown).await;
     }
     if attempt.payload.edit_target.is_some() {
         return Err(DeliveryResult::Rejected);
@@ -271,8 +264,10 @@ async fn publish(
     }
     let key = match attempt.payload.effect.operation_key.as_ref() {
         Some(value) if is_nonce(value) => value.clone(),
+        Some(value) if is_markdown_nonce(value) => value.clone(),
         Some(_) => return Err(DeliveryResult::Rejected),
         // Only the exact edit fallback loses its original edit operation.
+        None if markdown => markdown_nonce(&attempt.delivery_id, attempt.part, false),
         None => nonce(&attempt.delivery_id, attempt.part, false),
     };
     payload["nonce"] = json!(&key);
@@ -297,11 +292,58 @@ async fn publish(
         return Err(DeliveryResult::Uncertain);
     }
     let id = own_message(&created, bot_id, channel).ok_or(DeliveryResult::Uncertain)?;
+    if markdown && !has_confirmed_attachment(&created) {
+        delete_caption_only(client, channel, id).await;
+        return Err(DeliveryResult::AttachmentNotPublished);
+    }
     let marker = matches!(
         attempt.payload.body,
         DeliveryBody::Progress { .. } | DeliveryBody::Prompt { .. }
     );
     Ok(confirmed(id, marker))
+}
+
+async fn publish_edit(
+    client: &Rest<'_>,
+    bot_id: &str,
+    channel: &str,
+    target: &str,
+    payload: Value,
+    uploads: Vec<Upload>,
+    markdown: bool,
+) -> SendResult<DeliveryResult> {
+    let original = read_message(client, channel, target).await?;
+    if own_message(&original, bot_id, channel) != Some(target) {
+        return Err(DeliveryResult::Rejected);
+    }
+    let request = body(
+        client.bot(Method::PATCH, &["channels", channel, "messages", target]),
+        payload,
+        uploads,
+    )?;
+    let edited = client
+        .execute(request, Call::Edit)
+        .await?
+        .into_publication(Call::Edit, markdown)?;
+    if own_message(&edited, bot_id, channel) != Some(target) {
+        return Err(DeliveryResult::Uncertain);
+    }
+    if markdown && !has_confirmed_attachment(&edited) {
+        // The first text part edits this same message, so it stays in place.
+        return Err(DeliveryResult::AttachmentNotPublished);
+    }
+    Ok(confirmed(target, false))
+}
+
+/// Removes a caption that was published without its file. Failed or slow cleanup
+/// never holds back the complete ordered text alternative.
+async fn delete_caption_only(client: &Rest<'_>, channel: &str, id: &str) {
+    let request = client.bot(Method::DELETE, &["channels", channel, "messages", id]);
+    let _ = tokio::time::timeout(
+        CAPTION_DELETE_TIMEOUT,
+        client.execute(request, Call::Mutation),
+    )
+    .await;
 }
 
 async fn publish_voice_note(
@@ -778,6 +820,54 @@ impl HttpReply {
         }
         call.transport_failure()
     }
+}
+
+fn has_confirmed_attachment(body: &Value) -> bool {
+    body["attachments"]
+        .as_array()
+        .is_some_and(|items| !items.is_empty())
+}
+
+/// Old uncertain Markdown parts retain ordinary nonces. Inspect only the exact
+/// persisted operation in this connection and destination; never infer from a
+/// nonce that may belong to normal text or another room.
+fn legacy_markdown_operation(
+    ingress: &Ingress,
+    room: &Room,
+    operation_key: &str,
+) -> Result<bool, GatewayError> {
+    let connection = ingress.connection_name().to_owned();
+    let destination = crate::messaging::storage::key("destination", &(&room.chat, &room.thread))
+        .map_err(|_| GatewayError::TemporarilyUnavailable)?;
+    ingress
+        .storage()
+        .read(|db| {
+            let mut query = db.prepare(
+                "SELECT p.body FROM messaging_effect_identifiers k
+                 JOIN messaging_parts p ON p.delivery=k.delivery AND p.ordinal=k.ordinal
+                 WHERE k.connection=?1 AND k.destination=?2 AND k.kind='operation'
+                   AND k.value=?3 AND k.recipient='' LIMIT 2",
+            )?;
+            let bodies = query
+                .query_map(
+                    rusqlite::params![connection, destination, operation_key],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let [body] = bodies.as_slice() else {
+                // A duplicate identity is ambiguous, so do not confirm it.
+                return Ok(!bodies.is_empty());
+            };
+            let part: DeliveryPart = serde_json::from_str(body)?;
+            if &part.room != room || part.effect.operation_key.as_deref() != Some(operation_key) {
+                return Ok(true);
+            }
+            Ok(matches!(
+                &part.body,
+                DeliveryBody::Reply(message) if measure(&message.text) > CONTENT_LIMIT
+            ))
+        })
+        .map_err(|_| GatewayError::TemporarilyUnavailable)
 }
 
 struct Rest<'a> {

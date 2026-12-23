@@ -21,6 +21,10 @@ const MAX_FENCE_HEADER: usize = 96;
 const NO_REPLY_PREFIX: &str = "m0n";
 const REPLY_PREFIX: &str = "m0r";
 const VOICE_PREFIX: &str = "m0v";
+// Generated Markdown uploads keep their own prefixes so caption-only echoes
+// cannot confirm the complete reply.
+const MARKDOWN_NO_REPLY_PREFIX: &str = "m0m";
+const MARKDOWN_REPLY_PREFIX: &str = "m0q";
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -75,6 +79,16 @@ pub(super) fn nonce(delivery: &str, part: u32, reply: bool) -> String {
     format!("{prefix}{}", URL_SAFE_NO_PAD.encode(&digest.as_ref()[..16]))
 }
 
+pub(super) fn markdown_nonce(delivery: &str, part: u32, reply: bool) -> String {
+    let prefix = if reply {
+        MARKDOWN_REPLY_PREFIX
+    } else {
+        MARKDOWN_NO_REPLY_PREFIX
+    };
+    let key = nonce(delivery, part, reply);
+    format!("{prefix}{}", &key[NO_REPLY_PREFIX.len()..])
+}
+
 pub(super) fn is_nonce(value: &str) -> bool {
     value.len() == 25
         && value
@@ -89,8 +103,14 @@ pub(super) fn is_voice_nonce(key: &str) -> bool {
     key.starts_with(VOICE_PREFIX) && is_nonce(key)
 }
 
+pub(super) fn is_markdown_nonce(key: &str) -> bool {
+    key.strip_prefix(MARKDOWN_NO_REPLY_PREFIX)
+        .or_else(|| key.strip_prefix(MARKDOWN_REPLY_PREFIX))
+        .is_some_and(|suffix| is_nonce(&format!("{NO_REPLY_PREFIX}{suffix}")))
+}
+
 pub(super) fn references_message(key: &str) -> bool {
-    key.starts_with(REPLY_PREFIX)
+    key.starts_with(REPLY_PREFIX) || key.starts_with(MARKDOWN_REPLY_PREFIX)
 }
 
 #[cfg(test)]
@@ -289,6 +309,9 @@ fn publication(
         && (options.reply_mode == ReplyMode::All
             || first && options.reply_mode == ReplyMode::First);
     let mut effect = create_effect(intent, ordinal as u32, reply);
+    if measure(&message.text) > CONTENT_LIMIT {
+        effect.operation_key = Some(markdown_nonce(&intent.id, ordinal as u32, reply));
+    }
     if !inline {
         effect.operation = publish_using_destination();
     }
