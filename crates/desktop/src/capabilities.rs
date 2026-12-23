@@ -130,7 +130,7 @@ pub(super) fn open(app: &mut Mercury) -> Task<Message> {
         state.warlock_manual = false;
     }
     if let Some(root) = &root {
-        match skill_catalog::status(root) { Ok(status) => state.status = status, Err(e) => state.error = Some(crate::tr_format!("Could not read installed skills: {e:#}", "无法读取已安装的技能。{e:#}", "無法讀取已安裝的技能。{e:#}")) }
+        match skill_catalog::status(root) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, root, &state.status); }, Err(e) => state.error = Some(crate::tr_format!("Could not read installed skills: {e:#}", "无法读取已安装的技能。{e:#}", "無法讀取已安裝的技能。{e:#}")) }
         match connector::summary(root) {
             Ok(info) => { state.has_token = info.has_token; state.environment = info.environment; state.saved_url.clone_from(&info.url); state.url = info.url; }
             Err(e) => state.error = Some(e.to_string()),
@@ -174,13 +174,11 @@ pub(super) fn at_launch(app: &Mercury) -> Task<Message> {
 
 fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.document = None; state.review.close(); }
 
-fn refresh_runtime_plugins(app:&mut Mercury)->Task<Message>{
-    let Ok(conn)=app.chat_connection() else{return Task::none()};
-    Task::perform(async move{conn.request("commands.catalog",json!({})).await},|result|Message::Capability(Action::RuntimePlugins(result)))
+fn refresh_runtime_plugins(app: &mut Mercury) -> Task<Message> {
+    super::slash::plugins_changed(app)
 }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
-    let status_conn = if matches!(&action,Action::Show(Page::Plugins)){app.chat_connection().ok()}else{None};
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
     let review_root = root.as_deref().filter(|_| review::local_root(app).is_some());
     let workspace = matches!(action, Action::DiscoverSkills).then(|| app.workspace()).flatten();
@@ -192,10 +190,10 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             if page == Page::Skills { review::refresh(state, review_root); return update(app, Action::DiscoverSkills); }
             if page == Page::Plugins {
                 if let Some(root) = &root { load_plugins(state, root); }
-                if let Some(conn)=status_conn {return Task::perform(async move{conn.request("commands.catalog",json!({})).await},|r|Message::Capability(Action::RuntimePlugins(r)));}
+                return super::slash::show_plugins(app);
             }
         }
-        Action::RuntimePlugins(result)=>match result{Ok(value)=>{state.gateway_plugins=value["plugin_status"].as_array().cloned().unwrap_or_default();return super::slash::refresh(app);},Err(error)=>state.error=Some(crate::tr_format!("Could not refresh plugin status: {error}", "无法刷新插件状态。{error}", "無法重新整理外掛程式狀態。{error}"))},
+        Action::RuntimePlugins(result)=>match result{Ok(value)=>{state.gateway_plugins=value["plugin_status"].as_array().cloned().unwrap_or_default();},Err(error)=>state.error=Some(crate::tr_format!("Could not refresh plugin status: {error}", "无法刷新插件状态。{error}", "無法重新整理外掛程式狀態。{error}"))},
         Action::Search(s) => { state.search = s; reset_paging(state); }
         Action::Loaded(result) => {
             state.loading = false;
@@ -242,23 +240,24 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.installing.remove(&id);
             let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
             match result {
-                Ok(status) => { state.status = status; state.notice = Some(crate::tr_format!("Installed {name}. Mercury can use it in your next message.", "已安装 {name}。Mercury 可在下一条消息中使用它。", "已安裝 {name}。Mercury 可在下一則訊息中使用它。"));
+                Ok(status) => { state.status = status; if let Some(root) = root.as_deref() { super::slash::skills_updated(&mut app.slash, root, &state.status); } state.notice = Some(crate::tr_format!("Installed {name}. Mercury can use it in your next message.", "已安装 {name}。Mercury 可在下一条消息中使用它。", "已安裝 {name}。Mercury 可在下一則訊息中使用它。"));
                     if state.detail.as_deref() == Some(id.as_str()) { state.document = root.as_ref().and_then(|r| skill_catalog::document(r, &id).ok().flatten()); } }
                 Err(e) => state.error = Some(crate::tr_format!("Could not install {name}: {e}", "无法安装 {name}。{e}", "無法安裝 {name}。{e}")),
             }
         }
         Action::Enable(id, on) => {
             let Some(root) = root else { return Task::none() };
-            match skill_catalog::enable(&root, &id, on) { Ok(status) => state.status = status, Err(e) => state.error = Some(format!("{e:#}")) }
+            match skill_catalog::enable(&root, &id, on) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, &root, &state.status); }, Err(e) => state.error = Some(format!("{e:#}")) }
         }
         Action::EnableAll(on) => {
             let Some(root) = root else { return Task::none() };
             let ids: Vec<String> = state.status.installed.iter().filter(|id| state.status.disabled.contains(*id) == on).cloned().collect();
             for id in ids { match skill_catalog::enable(&root, &id, on) { Ok(status) => state.status = status, Err(e) => { state.error = Some(format!("{e:#}")); break; } } }
+            super::slash::skills_updated(&mut app.slash, &root, &state.status);
         }
         Action::Remove(id) => {
             let Some(root) = root else { return Task::none() };
-            match skill_catalog::remove(&root, &id) { Ok(status) => { state.status = status; state.document = None; } Err(e) => state.error = Some(format!("{e:#}")) }
+            match skill_catalog::remove(&root, &id) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, &root, &state.status); state.document = None; } Err(e) => state.error = Some(format!("{e:#}")) }
         }
         Action::PluginCategory(f) => { state.plugin_category = f.value; state.limit = PAGE; }
         Action::PluginsInstalledOnly(on) => { state.plugins_installed_only = on; state.limit = PAGE; }

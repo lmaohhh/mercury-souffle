@@ -370,7 +370,7 @@ fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
         let view_key = remote::Route::remote(&root, origin, "").unwrap().view_key().unwrap();
         let summary = remote::remote_summary(&root, &view_key, &json!({"id":"remote-a"})).unwrap();
         app.open_gateway_chat(summary.clone());
-        app.chat.pending = Some(PendingSubmission { id: "held".into(), params: json!({}), origin: Origin::Composer });
+        app.chat.pending = Some(PendingSubmission { id: "held".into(), params: json!({}), origin: Origin::Composer, skill_draft: None });
         app.chat.pause.completed(true, Some(1));
         let _ = app.gateway_update(remote::Update::Offline("restarting".into()));
         assert!(app.chat.pending.is_some(), "a held message survives the gateway restart");
@@ -544,7 +544,7 @@ fn a_resend_reply_after_a_gateway_switch_cannot_settle_the_new_chat() {
         // resend's uploads are still in flight.
         app.chat = View::default();
         app.run_id = app.run_id.wrapping_add(1);
-        app.chat.pending = Some(PendingSubmission { id: id.clone(), params: json!({}), origin: Origin::Composer });
+        app.chat.pending = Some(PendingSubmission { id: id.clone(), params: json!({}), origin: Origin::Composer, skill_draft: None });
         app.composer = text_editor::Content::with_text("new draft");
         let _ = app.update(Message::Gateway(epoch, remote::Update::Submitted(id.clone(), Ok(json!({})))));
         assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(id.as_str()),
@@ -564,6 +564,7 @@ fn a_retry_of_the_same_resend_reuses_its_submission_id() {
             id: "first-attempt".into(),
             params: json!({"session_id":summary.id,"text":"ask again"}),
             origin: Origin::Transcript,
+            skill_draft: None,
         });
         let _task = app.update(Message::Resend(app.run_id, 0));
         assert_eq!(app.chat.pending.as_ref().unwrap().id, "first-attempt",
@@ -585,7 +586,7 @@ fn a_different_resend_never_reuses_an_earlier_submission_id() {
         ] {
             // Each case starts from an idle chat with the earlier submission still recorded.
             app.chat.submitting = false;
-            app.chat.pending = Some(PendingSubmission { id: "earlier".into(), params, origin });
+            app.chat.pending = Some(PendingSubmission { id: "earlier".into(), params, origin, skill_draft: None });
             let _task = app.update(Message::Resend(app.run_id, 0));
             assert_ne!(app.chat.pending.as_ref().unwrap().id, "earlier",
                 "a {origin:?} submission that differs from the pending one gets a fresh id");
