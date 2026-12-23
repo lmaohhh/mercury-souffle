@@ -21,6 +21,7 @@ struct Terminal<'a> {
     session: String,
     methods: BTreeSet<String>,
     approvals: BTreeMap<String, u64>,
+    unknown: BTreeMap<String, u64>,
     rewind: Option<Value>,
     human: bool,
     listening: bool,
@@ -126,6 +127,8 @@ fn single_line(text: &str) -> String {
         .collect()
 }
 
+const MISSING_ARGUMENT: &str = "Unknown control or missing argument. Use :help";
+
 const CONTROLS: &[(&str, &str)] = &[
     (":new", "session.create"),
     (":sessions", "session.list"),
@@ -134,6 +137,7 @@ const CONTROLS: &[(&str, &str)] = &[
     (":status", "session.resume"),
     (":branch [title]", "session.branch"),
     (":cancel ADMISSION", "prompt.cancel"),
+    (":resolve ADMISSION", "prompt.resolve_unknown"),
     (":once ID", "approval.respond"),
     (":deny ID", "approval.respond"),
     (":rewind TURN_ID|0", "session.rewind.preview"),
@@ -186,6 +190,7 @@ impl<'a> Terminal<'a> {
             cursor,
             methods,
             approvals: BTreeMap::new(),
+            unknown: BTreeMap::new(),
             rewind: None,
             human,
             listening: true,
@@ -296,6 +301,20 @@ impl<'a> Terminal<'a> {
         for prompt in snapshot["prompts"].as_array().into_iter().flatten() {
             self.remember(prompt)
         }
+        // Only admissions this snapshot reports as unknown can be resolved,
+        // and only at their captured execution generation.
+        self.unknown = snapshot["pending"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|pending| pending["status"] == "unknown")
+            .filter_map(|pending| {
+                Some((
+                    pending["admission_id"].as_str()?.to_owned(),
+                    pending["execution_generation"].as_u64()?,
+                ))
+            })
+            .collect();
         self.output(&json!({"type":"session.resume","session_id":self.session,
             "seq":self.cursor.seq,"replay_epoch":self.cursor.epoch,"payload":snapshot}))
     }
@@ -319,6 +338,7 @@ impl<'a> Terminal<'a> {
             | Err(RecvError::Closed) => {
                 self.listening = false;
                 self.approvals.clear();
+                self.unknown.clear();
                 self.rewind = None;
                 return self.show("chat.disconnected", json!({"command":":reconnect"}));
             }
@@ -414,6 +434,27 @@ impl<'a> Terminal<'a> {
         self.show("approval.respond",json!({"prompt_id":id,"execution_generation":generation,"choice":choice,"result":result}))
     }
 
+    async fn cancel(&mut self, id: &str) -> Result<()> {
+        let reply = self
+            .request("prompt.cancel", json!({"admission_id":id}))
+            .await?;
+        self.show("prompt.cancel", reply)
+    }
+
+    async fn resolve(&mut self, id: &str) -> Result<()> {
+        ensure!(!id.is_empty(), MISSING_ARGUMENT);
+        let generation = *self
+            .unknown
+            .get(id)
+            .context("Use an unknown admission ID from :status")?;
+        let params = json!({"admission_id":id,"execution_generation":generation});
+        let result = self.request("prompt.resolve_unknown", params).await?;
+        // The execution is settled now, even if the refresh below fails.
+        self.unknown.clear();
+        self.show("prompt.resolve_unknown", result)?;
+        self.refresh().await
+    }
+
     async fn preview(&mut self, turn: &str) -> Result<()> {
         self.rewind = None;
         ensure!(
@@ -487,12 +528,8 @@ impl<'a> Terminal<'a> {
             ":help" if arg.is_empty() => self.help("", true).await,
             ":complete" => self.help(arg, false).await,
             ":once" | ":deny" => self.answer(arg.trim(), &cmd[1..]).await,
-            ":cancel" if !arg.trim().is_empty() => {
-                let reply = self
-                    .request("prompt.cancel", json!({"admission_id":arg.trim()}))
-                    .await?;
-                self.show("prompt.cancel", reply)
-            }
+            ":cancel" if !arg.trim().is_empty() => self.cancel(arg.trim()).await,
+            ":resolve" => self.resolve(arg.trim()).await,
             ":branch" => {
                 let reply = self
                     .request(
@@ -519,7 +556,7 @@ impl<'a> Terminal<'a> {
                 self.show("session.mutate", result)?;
                 self.refresh().await
             }
-            _ => bail!("Unknown control or missing argument. Use :help"),
+            _ => bail!(MISSING_ARGUMENT),
         }
     }
 }

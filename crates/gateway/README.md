@@ -88,8 +88,10 @@ printf '%s' 'Summarize the project' | mercury-gateway gateway chat --data-dir "$
 | `:help`, `:complete /he`, `/help` | Show available controls, complete a prefix, or run the owner's slash command. The owner supplies the current inventory. |
 | `:sessions`, `:attach ID`, `:new`, `:branch TITLE` | List chats in this profile, resume one, create one, or continue in a copy of the attached chat. |
 | `:status`, `:reconnect`, `:quit` | Read the current transcript and pending work, open a fresh connection to the same chat, or detach. Reconnect never repeats a message or decision. |
-| `:once ID`, `:deny ID`, `:cancel ADMISSION` | Answer a displayed prompt using its execution generation, or cancel a specific admission. |
+| `:once ID`, `:deny ID`, `:cancel ADMISSION`, `:resolve ADMISSION` | Answer a displayed prompt using its execution generation, cancel a specific admission, or mark an `unknown` admission from the latest `:status` interrupted at its execution generation. |
 | `:rewind TURN_ID`, `:rewind 0`, `:confirm` | Preview keeping history through a displayed turn or clearing it. Confirming submits the preview's revision, generation and owner epoch. |
+
+Resolving one admission can settle every unknown member of the same execution, as described in [Waiting input runs as one turn](#waiting-input-runs-as-one-turn). Check possible external effects for all of them first.
 
 To start attached, use `--interactive --session ID`. Each plain line sends one message. When standard input or output is redirected, interactive mode writes JSON Lines. A recoverable command error produces a `chat.error` record. End input or send `:quit` to detach.
 
@@ -602,7 +604,7 @@ After editing profile instructions or changing tool availability, an attached pr
 
 Native `prompt.submit` admissions are stored with the transcript in `mercury.db`. A retry with the same submission ID and original payload returns the saved admission even after a queue edit or restart. Reusing that ID with a different payload returns `admission_conflict`. A started admission with an unproven outcome reopens as `unknown` and holds the queue until it is resolved. [Chat lifecycle](../../docs/architecture.md#reconnect-and-recover) · [Queued edit and restart fixture](tests/websocket.rs)
 
-Resume the session and get the admission with `prompt.receipt`. Check any possible external effects before calling `prompt.resolve_unknown` with the receipt's admission ID and execution generation. A successful response records a terminal `interrupted` receipt with `result.unknown_execution: true` and lets the gateway start the next eligible queued turn. Repeating the resolution with the same generation returns the existing receipt. If the generation has changed, reload the session and confirm the current receipt before acting.
+Resume the session and get the admission with `prompt.receipt`. Check any possible external effects before calling `prompt.resolve_unknown` with the receipt's admission ID and execution generation. A successful response records a terminal `interrupted` receipt with `result.unknown_execution: true` and lets the gateway start the next eligible queued turn. Repeating the resolution with the same generation returns the existing receipt. If the generation has changed, reload the session and confirm the current receipt before acting. From a terminal, attach with `gateway chat --interactive --session ID` and use `:resolve ADMISSION`.
 
 On restart, eligible queued heads resume through their producer's recovery path. A turn that had started becomes `unknown` when the owner loads its session. Its effects may already have occurred. The head blocks later work until an attached native client resolves it with `prompt.resolve_unknown` and the current execution generation. Interrupting an active session parks its queued followers for explicit `prompt.resume_parked`. [Turn authority and recovery](src/authority.rs) · [Turn controls](src/turn_control.rs)
 
