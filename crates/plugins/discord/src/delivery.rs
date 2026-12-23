@@ -15,7 +15,7 @@ use super::{
     manual_thread::{ManualThreadIngress, Reservation, verified_thread},
 };
 use crate::messaging::{
-    DeliveryBody, DeliveryResult, EffectIdentity, EffectObservation, EffectOperation,
+    DeliveryBody, DeliveryPart, DeliveryResult, EffectIdentity, EffectObservation, EffectOperation,
     EffectReceipt, GatewayError, Ingress, ProviderDeliveryState, ProvisionResource, ReceiptKind,
     RetryScope, Room, RoomKind, SendAttempt,
 };
@@ -107,13 +107,17 @@ pub(crate) async fn observe_create(
     if is_voice_nonce(key) && !voice_note::accepted_note(dispatch) {
         return Ok(());
     }
-    // A caption without its file is not evidence that the reply was delivered.
-    if is_markdown_nonce(key) && caption_only(dispatch) {
-        return Ok(());
-    }
     let Some(id) = own_message(dispatch, bot_id, channel) else {
         return Ok(());
     };
+    // An explicit non-empty attachment list is required for generated Markdown.
+    // Pre-prefix persisted operations need their stored body to distinguish them
+    // from ordinary text, whose operation keys intentionally remain unchanged.
+    if !has_confirmed_attachment(dispatch)
+        && (is_markdown_nonce(key) || legacy_markdown_operation(ingress, room, key)?)
+    {
+        return Ok(());
+    }
     let timestamp =
         ((id.parse::<u64>().map_err(|_| GatewayError::Invalid)? >> 22) as i64) + 1_420_070_400_000;
     ingress
@@ -288,7 +292,7 @@ async fn publish(
         return Err(DeliveryResult::Uncertain);
     }
     let id = own_message(&created, bot_id, channel).ok_or(DeliveryResult::Uncertain)?;
-    if markdown && caption_only(&created) {
+    if markdown && !has_confirmed_attachment(&created) {
         delete_caption_only(client, channel, id).await;
         return Err(DeliveryResult::AttachmentNotPublished);
     }
@@ -324,7 +328,7 @@ async fn publish_edit(
     if own_message(&edited, bot_id, channel) != Some(target) {
         return Err(DeliveryResult::Uncertain);
     }
-    if markdown && caption_only(&edited) {
+    if markdown && !has_confirmed_attachment(&edited) {
         // The first text part edits this same message, so it stays in place.
         return Err(DeliveryResult::AttachmentNotPublished);
     }
@@ -818,10 +822,52 @@ impl HttpReply {
     }
 }
 
-fn caption_only(body: &Value) -> bool {
+fn has_confirmed_attachment(body: &Value) -> bool {
     body["attachments"]
         .as_array()
-        .is_some_and(|items| items.is_empty())
+        .is_some_and(|items| !items.is_empty())
+}
+
+/// Old uncertain Markdown parts retain ordinary nonces. Inspect only the exact
+/// persisted operation in this connection and destination; never infer from a
+/// nonce that may belong to normal text or another room.
+fn legacy_markdown_operation(
+    ingress: &Ingress,
+    room: &Room,
+    operation_key: &str,
+) -> Result<bool, GatewayError> {
+    let connection = ingress.connection_name().to_owned();
+    let destination = crate::messaging::storage::key("destination", &(&room.chat, &room.thread))
+        .map_err(|_| GatewayError::TemporarilyUnavailable)?;
+    ingress
+        .storage()
+        .read(|db| {
+            let mut query = db.prepare(
+                "SELECT p.body FROM messaging_effect_identifiers k
+                 JOIN messaging_parts p ON p.delivery=k.delivery AND p.ordinal=k.ordinal
+                 WHERE k.connection=?1 AND k.destination=?2 AND k.kind='operation'
+                   AND k.value=?3 AND k.recipient='' LIMIT 2",
+            )?;
+            let bodies = query
+                .query_map(
+                    rusqlite::params![connection, destination, operation_key],
+                    |row| row.get::<_, String>(0),
+                )?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let [body] = bodies.as_slice() else {
+                // A duplicate identity is ambiguous, so do not confirm it.
+                return Ok(!bodies.is_empty());
+            };
+            let part: DeliveryPart = serde_json::from_str(body)?;
+            if &part.room != room || part.effect.operation_key.as_deref() != Some(operation_key) {
+                return Ok(true);
+            }
+            Ok(matches!(
+                &part.body,
+                DeliveryBody::Reply(message) if measure(&message.text) > CONTENT_LIMIT
+            ))
+        })
+        .map_err(|_| GatewayError::TemporarilyUnavailable)
 }
 
 struct Rest<'a> {

@@ -1020,7 +1020,17 @@ async fn unknown_markdown_upload_waits_and_late_confirmation_skips_the_text() {
             .await
             .is_err()
     );
-    let mut echo = json!({"id":"901","channel_id":"301","author":{"id":BOT},"nonce":primary["nonce"],"attachments":[]});
+    assert!(is_markdown_nonce(primary["nonce"].as_str().unwrap()));
+    let mut echo = json!({"id":"901","channel_id":"301","author":{"id":BOT},"nonce":primary["nonce"]});
+    observe_create(&ingress, BOT, &room, &echo).await.unwrap();
+    part_is(&reopened, &id, 0, "uncertain").await;
+    part_is(&reopened, &id, 1, "standby").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), fixture.sent.recv())
+            .await
+            .is_err()
+    );
+    echo["attachments"] = json!([]);
     observe_create(&ingress, BOT, &room, &echo).await.unwrap();
     part_is(&reopened, &id, 0, "uncertain").await;
     part_is(&reopened, &id, 1, "standby").await;
@@ -1048,7 +1058,43 @@ async fn unknown_markdown_upload_waits_and_late_confirmation_skips_the_text() {
 }
 
 #[tokio::test]
-async fn an_early_authenticated_echo_fences_text_even_if_rest_reports_upload_refusal() {
+async fn legacy_markdown_nonce_caption_echo_stays_uncertain_until_file_is_observed() {
+    let mut fixture = RestFixture::start(markdown_options(), false).await;
+    fixture.adapter.operation_key = Some(nonce("legacy-markdown", 0, false));
+    let sent = post_long_reply(
+        &fixture,
+        respond(StatusCode::BAD_GATEWAY, Value::Null),
+    )
+    .await;
+    let key = sent.primary["nonce"].as_str().unwrap();
+    assert!(is_nonce(key));
+    assert!(!is_markdown_nonce(key));
+    part_is(&sent.gateway, &sent.id, 0, "uncertain").await;
+    part_is(&sent.gateway, &sent.id, 1, "standby").await;
+    sent.gateway.shutdown().await.unwrap();
+
+    let (gateway, ingress) = fixture.gateway(sent._root.path(), AccessPolicy::default()).await;
+    let mut echo = caption_reply("901", "301");
+    echo["nonce"] = sent.primary["nonce"].clone();
+    observe_create(&ingress, BOT, &direct("301"), &echo)
+        .await
+        .unwrap();
+    part_is(&gateway, &sent.id, 0, "uncertain").await;
+    part_is(&gateway, &sent.id, 1, "standby").await;
+    expect_quiet(&fixture).await;
+
+    echo["attachments"] = json!([{"id":"950","filename":"reply.md","size":5_280}]);
+    observe_create(&ingress, BOT, &direct("301"), &echo)
+        .await
+        .unwrap();
+    part_is(&gateway, &sent.id, 0, "sent").await;
+    part_is(&gateway, &sent.id, 1, "skipped").await;
+    expect_quiet(&fixture).await;
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_early_authenticated_attached_echo_fences_text_even_if_rest_reports_upload_refusal() {
     let root = TempDir::new().unwrap();
     let fixture = RestFixture::start(markdown_options(), false).await;
     let (gateway, ingress) = fixture.gateway(root.path(), AccessPolicy::default()).await;
@@ -1072,7 +1118,7 @@ async fn an_early_authenticated_echo_fences_text_even_if_rest_reports_upload_ref
         .unwrap();
     let primary = multipart_json(&fixture.sent().await.bytes).unwrap();
     tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
-    let echo = json!({"id":"901","channel_id":"301","author":{"id":BOT},"nonce":primary["nonce"]});
+    let echo = json!({"id":"901","channel_id":"301","author":{"id":BOT},"nonce":primary["nonce"],"attachments":[{"id":"950","filename":"reply.md","size":5_280}]});
     observe_create(&ingress, BOT, &room, &echo).await.unwrap();
     resume.send(()).unwrap();
     status(&gateway, |row| {
@@ -1527,6 +1573,22 @@ async fn caption_only_upload_response_falls_back_to_the_full_ordered_text() {
         respond(StatusCode::OK, caption_reply("900", "301")),
     )
     .await;
+    expect_cleanup(&fixture, "/channels/301/messages/900").await;
+    expect_full_text(&fixture, &sent.id, &sent.text).await;
+    status(&sent.gateway, |row| {
+        row["id"] == sent.id && row["state"] == "sent"
+    })
+    .await;
+    expect_quiet(&fixture).await;
+    sent.gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn upload_response_without_attachment_metadata_falls_back_to_ordered_text() {
+    let fixture = RestFixture::start(markdown_options(), false).await;
+    let mut response = caption_reply("900", "301");
+    response.as_object_mut().unwrap().remove("attachments");
+    let sent = post_long_reply(&fixture, respond(StatusCode::OK, response)).await;
     expect_cleanup(&fixture, "/channels/301/messages/900").await;
     expect_full_text(&fixture, &sent.id, &sent.text).await;
     status(&sent.gateway, |row| {
