@@ -51,4 +51,4 @@ jobs:
         with:
           shared-key: terminal-resolve
       - name: Run focused interactive CLI chat regressions
-        run: cargo test --locked -p mercury-gateway --test cli_chat interactive_chat_
+        run: 'cargo +stable test --locked -p mercury-gateway --test cli_chat interactive_chat_'
