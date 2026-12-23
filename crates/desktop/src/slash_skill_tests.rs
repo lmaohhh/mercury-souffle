@@ -229,8 +229,13 @@ fn worker_checks_current_eligibility_even_when_an_old_suggestion_remains() {
             mercury_engine::skill_catalog::enable(&root, &id, true).unwrap();
             drop(resolve(&mut app, command).await);
             assert!(app.chat.submitting);
-            assert_eq!(app.composer.text().trim(),
+            assert_eq!(app.composer.text(), before, "do not replace the command with the wire prompt");
+            let (submission, params) = app.chat.pending_submission_for_test().unwrap();
+            assert_eq!(params["text"],
                 "Use the \"procedure\" skill (call skill_view with name \"catalog:example/procedure\" first), then: preserve punctuation!");
+            let submission = submission.to_owned();
+            drop(app.gateway_update(remote::Update::Submitted(submission, Ok(json!({})))));
+            assert!(app.composer.text().is_empty());
         });
     });
 }
@@ -380,6 +385,143 @@ fn reject_late_result(app: &mut Mercury, request_id: u64) {
     assert!(iced_runtime::task::into_stream(task).is_none());
     assert_eq!(app.composer.text(), before);
     assert_eq!(app.chat.submitting, submitting);
+}
+
+fn resolve_pending_command(app: &mut Mercury, id: u64) -> Task<Message> {
+    update(app, Action::SkillDispatchFinished(id, Some("example/procedure".into())))
+}
+
+#[test]
+fn refused_skill_handoffs_leave_the_exact_draft_in_place() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        fixture_chat(&mut app);
+        let refuse = |app: &mut Mercury| {
+            let id = pending_command(app);
+            let before = app.composer.text();
+            let sending = app.chat.submitting;
+            let task = resolve_pending_command(app, id);
+            assert_eq!(task.units(), 0);
+            assert_eq!(app.composer.text(), before);
+            assert_eq!(app.chat.submitting, sending);
+            assert!(app.chat.pending_submission_for_test().is_none());
+        };
+        app.chat.ready = false;
+        refuse(&mut app);
+        app.chat.ready = true;
+        app.chat.held.applying = true;
+        refuse(&mut app);
+        app.chat.held.applying = false;
+        app.running = true;
+        app.chat.held.local = true;
+        refuse(&mut app);
+        app.running = false;
+        app.chat.held.local = false;
+        app.chat.submitting = true;
+        refuse(&mut app);
+        app.chat.submitting = false;
+        app.config = app.portal_config();
+        app.portal_connected = false;
+        app.free_tier.status = None;
+        assert!(crate::starter::sign_up_required(&app));
+        refuse(&mut app);
+        assert!(app.starter.held.is_none(), "an expanded skill must not be replayed after sign-in");
+    });
+}
+
+#[test]
+fn rejected_skill_keeps_text_files_and_retry_id_until_matching_acceptance() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        fixture_chat(&mut app);
+        let dir = app.current.as_ref().unwrap().directory.clone();
+        let file = mercury_engine::Attachment::capture_bytes(&dir, "notes.txt".into(), b"notes").unwrap();
+        app.draft_files.replace(&dir, vec![file.clone()]).unwrap();
+        let id = pending_command(&mut app);
+        let draft = app.composer.text();
+        app.save_draft().unwrap();
+        drop(resolve_pending_command(&mut app, id));
+        let (submission, params) = app.chat.pending_submission_for_test().unwrap();
+        assert_eq!(params["attachments"], json!([file.clone()]));
+        assert_eq!(params["text"], "Use the \"procedure\" skill (call skill_view with name \"catalog:example/procedure\" first), then: keep this draft");
+        let submission = submission.to_owned();
+        assert_eq!(app.composer.text(), draft);
+        drop(app.gateway_update(remote::Update::Submitted(submission.clone(), Err("fixture rejection".into()))));
+        assert!(!app.chat.submitting);
+        assert_eq!(app.composer.text(), draft);
+        assert_eq!(app.draft_files.files, vec![file.clone()]);
+        assert_eq!(std::fs::read_to_string(dir.join("draft.txt")).unwrap(), draft);
+        assert_eq!(crate::attachments::DraftFiles::load(&dir).unwrap().files, vec![file.clone()]);
+
+        drop(app.send());
+        let retry = app.slash.pending_dispatch.as_ref().unwrap().request_id;
+        drop(resolve_pending_command(&mut app, retry));
+        assert_eq!(app.chat.pending_submission_for_test().unwrap().0, submission.as_str());
+        drop(app.gateway_update(remote::Update::Submitted("other".into(), Ok(json!({})))));
+        assert!(app.chat.submitting, "a stale receipt must not settle this send");
+        assert_eq!(app.composer.text(), draft);
+        assert_eq!(app.draft_files.files, vec![file]);
+        drop(app.gateway_update(remote::Update::Submitted(submission, Ok(json!({})))));
+        assert!(!app.chat.submitting);
+        assert!(app.composer.text().is_empty());
+        assert!(app.draft_files.files.is_empty());
+        assert!(!dir.join("draft.txt").exists());
+        assert!(crate::attachments::DraftFiles::load(&dir).unwrap().files.is_empty());
+    });
+}
+
+#[test]
+fn skill_receipts_do_not_consume_newer_edits_or_restored_text() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        fixture_chat(&mut app);
+        for restore in [false, true] {
+            let id = pending_command(&mut app);
+            let original = app.composer.text();
+            drop(resolve_pending_command(&mut app, id));
+            let submission = app.chat.pending_submission_for_test().unwrap().0.to_owned();
+            drop(app.update_inner(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('x')))));
+            assert_ne!(app.composer.text(), original);
+            if restore { app.composer = text_editor::Content::with_text(&original); }
+            let newer = app.composer.text();
+            drop(app.gateway_update(remote::Update::Submitted(submission, Ok(json!({})))));
+            assert_eq!(app.composer.text(), newer);
+            assert!(app.chat.pending_submission_for_test().is_none());
+        }
+    });
+}
+
+#[test]
+fn composer_paste_retires_the_lookup_before_the_clipboard_read_runs() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        fixture_chat(&mut app);
+        app.screen = Screen::Chat;
+        let window = iced::window::Id::unique();
+        app.webview.window = Some(window);
+        let id = pending_command(&mut app);
+        drop(app.update_inner(Message::PasteImageCheck(iced::window::Id::unique())));
+        assert_eq!(app.slash.pending_dispatch.as_ref().unwrap().request_id, id);
+        // Inspect the returned work without polling it: this test must not read the real clipboard.
+        let paste = app.update_inner(Message::PasteImageCheck(window));
+        assert!(paste.units() > 0);
+        assert!(app.slash.pending_dispatch.is_none());
+        reject_late_result(&mut app, id);
+        let id = pending_command(&mut app);
+        let menu = app.update_inner(Message::ComposerPaste);
+        assert!(menu.units() > 0);
+        assert!(app.slash.pending_dispatch.is_none());
+        reject_late_result(&mut app, id);
+
+        let id = pending_command(&mut app);
+        let original = app.composer.text();
+        drop(resolve_pending_command(&mut app, id));
+        let submission = app.chat.pending_submission_for_test().unwrap().0.to_owned();
+        let newer_paste = app.update_inner(Message::PasteImageCheck(window));
+        assert!(newer_paste.units() > 0);
+        drop(app.gateway_update(remote::Update::Submitted(submission, Ok(json!({})))));
+        assert_eq!(app.composer.text(), original, "the paste still owns its draft");
+    });
 }
 
 #[test]

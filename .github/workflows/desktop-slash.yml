@@ -12,6 +12,13 @@ on:
       - crates/desktop/src/slash_skill_tests.rs
       - crates/desktop/src/capabilities.rs
       - crates/desktop/src/chat_view.rs
+      - crates/desktop/src/attachments.rs
+      - crates/desktop/src/chat_view/quick_entry_tests.rs
+      - crates/desktop/src/chat_view/transcript_resend_tests.rs
+      - crates/desktop/src/quick_entry.rs
+      - crates/desktop/src/remote.rs
+      - crates/desktop/src/starter.rs
+      - crates/engine/src/skill_catalog.rs
       - scripts/ci-apt-install.sh
       - scripts/python-runtime.sh
       - scripts/python-runtime.ps1
@@ -26,6 +33,13 @@ on:
       - crates/desktop/src/slash_skill_tests.rs
       - crates/desktop/src/capabilities.rs
       - crates/desktop/src/chat_view.rs
+      - crates/desktop/src/attachments.rs
+      - crates/desktop/src/chat_view/quick_entry_tests.rs
+      - crates/desktop/src/chat_view/transcript_resend_tests.rs
+      - crates/desktop/src/quick_entry.rs
+      - crates/desktop/src/remote.rs
+      - crates/desktop/src/starter.rs
+      - crates/engine/src/skill_catalog.rs
       - scripts/ci-apt-install.sh
       - scripts/python-runtime.sh
       - scripts/python-runtime.ps1
@@ -78,4 +92,12 @@ jobs:
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
       - name: Run Desktop slash regressions
-        run: 'cargo test --locked -p mercury-desktop --lib slash::skill_tests:: -- --nocapture'
+        run: >-
+          cargo test --locked -p mercury-desktop --lib -- --nocapture
+          slash::skill_tests::
+          chat_view::quick_entry_tests::
+          chat_view::transcript_resend_tests::reply_pause_events_follow_the_gateway_and_drop_with_the_chat
+          chat_view::transcript_resend_tests::a_resend_reply_after_a_gateway_switch_cannot_settle_the_new_chat
+          chat_view::transcript_resend_tests::a_retry_of_the_same_resend_reuses_its_submission_id
+          chat_view::transcript_resend_tests::a_different_resend_never_reuses_an_earlier_submission_id
+          chat_view::transcript_resend_tests::resends_the_original_turn_with_its_attachments_and_preserves_the_composer

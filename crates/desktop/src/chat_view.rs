@@ -144,6 +144,10 @@ impl View {
 }
 #[cfg(test)]
 impl View {
+    pub(super) fn pending_submission_for_test(&self) -> Option<(&str, &Value)> {
+        self.pending.as_ref().map(|pending| (pending.id.as_str(), &pending.params))
+    }
+
     pub fn has_startup_provider(&self, provider: &Config) -> bool {
         self.connection.as_ref().is_some_and(|connection| connection.has_startup_provider(provider))
     }
@@ -163,13 +167,24 @@ struct PendingSubmission {
     id: String,
     params: Value,
     origin: Origin,
+    // Local only: a resolved skill sends an expanded prompt, not the user's slash command.
+    skill_draft: Option<super::slash::ComposerDraft>,
+}
+
+impl PendingSubmission {
+    fn matches_composer(&self, app: &Mercury) -> bool {
+        match &self.skill_draft {
+            Some(draft) => draft.current(app),
+            None => self.params["text"].as_str() == Some(app.composer.text().trim()),
+        }
+    }
 }
 
 impl Mercury {
     /// A Quick Entry retry sends its capture under the submission it was first sent with, even
     /// after opening the chat again cleared the pending one.
     pub(super) fn restore_capture_submission(&mut self, id: String, params: Value) {
-        self.chat.pending = Some(PendingSubmission { id, params, origin: Origin::QuickEntry });
+        self.chat.pending = Some(PendingSubmission { id, params, origin: Origin::QuickEntry, skill_draft: None });
     }
 
     pub(super) fn disconnect_gateway(&mut self, route: &remote::Route) -> Result<(), String> {
@@ -841,7 +856,17 @@ impl Mercury {
     pub(super) fn submit_gateway_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
         let origin = if from_composer { Origin::Composer } else { Origin::QuickEntry };
         let files = if from_composer { self.draft_files.files.clone() } else { Vec::new() };
-        self.submit_gateway_message(prompt, files, origin)
+        self.submit_gateway_message(prompt, files, origin, None)
+    }
+
+    pub(super) fn submit_skill_prompt(&mut self, prompt: String, draft: super::slash::ComposerDraft) -> Task<Message> {
+        // A sign-in hold would clear the command and replay an already expanded skill later.
+        // Keep the command instead: a new submission checks eligibility again after sign-in.
+        if starter::sign_up_required(self) {
+            self.note(crate::tr_format!("Sign in, then submit the skill command again.", "请登录后重新提交技能命令。", "請登入後重新提交技能命令。"));
+            return Task::none();
+        }
+        self.submit_gateway_message(prompt, self.draft_files.files.clone(), Origin::Composer, Some(draft))
     }
 
     /// Replay a turn from the transcript with its own prompt and attachments. It never reads the
@@ -859,7 +884,7 @@ impl Mercury {
             self.error(refusal);
             return Task::none();
         }
-        self.submit_gateway_message(prompt, files, Origin::Transcript)
+        self.submit_gateway_message(prompt, files, Origin::Transcript, None)
     }
 
     /// The first attached original this profile can no longer read, named for the user. A resend
@@ -878,7 +903,10 @@ impl Mercury {
 
     /// Submit `prompt` with exactly `files` on behalf of `origin`. A composer send reads the
     /// draft; a transcript resend hands over the old turn's own references.
-    pub(super) fn submit_gateway_message(&mut self, prompt: String, files: Vec<mercury_engine::Attachment>, origin: Origin) -> Task<Message> {
+    fn submit_gateway_message(
+        &mut self, prompt: String, files: Vec<mercury_engine::Attachment>, origin: Origin,
+        skill_draft: Option<super::slash::ComposerDraft>,
+    ) -> Task<Message> {
         self.slash.cancel_pending_dispatch();
         if self.chat.submitting {
             return Task::none();
@@ -928,7 +956,7 @@ impl Mercury {
             .filter(|pending| pending.params == params && pending.origin == origin)
             .map(|pending| pending.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), origin });
+        self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), origin, skill_draft });
         self.chat.submitting = true;
         let selection = conn.select_settings();
         let sid = sid.clone();
@@ -1510,8 +1538,12 @@ impl Mercury {
                 }
             }
             Update::Submitted(id, result) => {
+                // An earlier receipt must never unlock or consume a later submission.
+                if self.chat.pending.as_ref().is_some_and(|pending| pending.id != id) {
+                    return Task::none();
+                }
                 self.chat.submitting = false;
-                let capture = self.chat.pending.as_ref().filter(|pending| pending.id == id && pending.origin == Origin::QuickEntry)
+                let capture = self.chat.pending.as_ref().filter(|pending| pending.origin == Origin::QuickEntry)
                     .and_then(|pending| Some((pending.params["text"].as_str()?.to_owned(), pending.id.clone(), pending.params.clone())));
                 if let Err(e) = result {
                     // Quick Entry closed when it sent; offer the capture there again.
@@ -1527,16 +1559,14 @@ impl Mercury {
                     return Task::none();
                 }
                 if capture.is_some() { self.quick_entry.delivered(); }
-                if let Some(pending) = self.chat.pending.take()
-                    && pending.id == id
-                {
+                if let Some(pending) = self.chat.pending.take() {
                     let same_files = pending.params
                         .get("attachments")
                         .cloned()
                         .unwrap_or_else(|| json!([]))
                         == json!(self.draft_files.files);
                     if pending.origin == Origin::Composer
-                        && pending.params["text"].as_str() == Some(self.composer.text().trim())
+                        && pending.matches_composer(self)
                         && same_files
                     {
                         self.composer = text_editor::Content::new();

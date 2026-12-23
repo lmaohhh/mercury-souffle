@@ -895,6 +895,9 @@ impl Mercury {
     /// Read the clipboard's image and attach it. `fallback_to_text` pastes the clipboard's text
     /// when it holds no image (the menu); the Ctrl+V listener passes false.
     fn paste_clipboard(&mut self, fallback_to_text: bool) -> Task<Message> {
+        // A real composer paste starts before the asynchronous clipboard result arrives.
+        self.slash.draft_changed();
+        self.draft_revision = self.draft_revision.wrapping_add(1);
         self.composer_menu = false;
         let epoch = self.run_id;
         let draft = self.draft_epoch;

@@ -166,7 +166,7 @@ pub(super) struct State {
     skill_request: Option<SkillRequest>,
 }
 
-struct ComposerDraft {
+pub(super) struct ComposerDraft {
     epoch: u64,
     revision: u64,
     text: String,
@@ -178,7 +178,7 @@ impl ComposerDraft {
         Self { epoch: app.draft_epoch, revision: app.draft_revision, text: app.composer.text(), files: app.draft_files.files.clone() }
     }
 
-    fn current(&self, app: &Mercury) -> bool {
+    pub(super) fn current(&self, app: &Mercury) -> bool {
         self.epoch == app.draft_epoch && self.revision == app.draft_revision
             && self.text == app.composer.text() && self.files == app.draft_files.files
             && app.draft_files.pending == 0 && app.draft_files.picking.is_none()
@@ -532,9 +532,11 @@ fn finish_dispatch(app: &mut Mercury, id: u64, result: Option<String>) -> Task<M
     };
     let slug = &pending.word[1..];
     let request = if pending.arg.is_empty() { "Follow this skill's instructions." } else { &pending.arg };
-    send_command_prompt(app,
-        format!("Use the \"{slug}\" skill (call skill_view with name \"catalog:{skill_id}\" first), then: {request}"),
-        pending.draft.is_some(), false)
+    let prompt = format!("Use the \"{slug}\" skill (call skill_view with name \"catalog:{skill_id}\" first), then: {request}");
+    match pending.draft {
+        Some(draft) => app.submit_skill_prompt(prompt, draft),
+        None => app.send_prompt(prompt, false),
+    }
 }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
