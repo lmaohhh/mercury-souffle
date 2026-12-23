@@ -28,7 +28,7 @@ fn request_retries_and_picker_state_are_scoped_to_the_connection_and_chat() {
     assert_ne!(changed_again, changed);
     state.index = 2;
     state.dismissed_for = Some("/le".into());
-    state.catalog_profile = Some("profile".into());
+    state.scope = Some(Scope { root: "profile".into(), route: Some("local".into()) });
     state.catalog.push(Item {
         name: "/example".into(),
         description: String::new(),
@@ -42,7 +42,7 @@ fn request_retries_and_picker_state_are_scoped_to_the_connection_and_chat() {
     state.invalidate();
     assert!(state.skill_request.is_none());
     assert!(
-        state.catalog_profile.is_none()
+        state.scope.is_none()
             && state.catalog.is_empty()
             && state.plugin_no_args.is_empty()
     );
@@ -51,58 +51,185 @@ fn request_retries_and_picker_state_are_scoped_to_the_connection_and_chat() {
 #[test]
 fn command_catalog_loads_are_cached_and_profile_bound() {
     let mut state = State::default();
-    let first = state.begin_catalog_request("profile-a", false).expect("first lookup starts");
-    assert!(state.begin_catalog_request("profile-a", false).is_none(), "in-flight lookups deduplicate");
-    assert!(state.finish_catalog_request("profile-a", first, true));
-    assert!(state.catalog_loaded, "an empty successful catalog is still loaded");
-    assert!(state.begin_catalog_request("profile-a", false).is_none(), "loaded catalogs are reused");
-
-    let second = state.begin_catalog_request("profile-b", false).expect("a new profile starts a lookup");
-    assert!(!state.finish_catalog_request("profile-a", first, true), "late replies from the old profile are ignored");
-    assert!(state.finish_catalog_request("profile-b", second, true));
-
-    let failed_refresh = state.begin_catalog_request("profile-b", true).expect("forced lifecycle refresh starts");
-    assert!(state.finish_catalog_request("profile-b", failed_refresh, false));
-    assert!(state.begin_catalog_request("profile-b", false).is_none(), "failed work does not retry on every keystroke");
-    assert!(state.begin_catalog_request("profile-b", true).is_some(), "a later explicit refresh retries the failure");
+    let first_scope = Scope { root: "a".into(), route: Some("local".into()) };
+    let second_scope = Scope { root: "b".into(), ..first_scope.clone() };
+    state.bind(&first_scope);
+    let first = state.commands.begin(Request::Lazy).unwrap();
+    assert!(state.commands.begin(Request::Reopen).is_none());
+    assert!(matches!(state.commands.finish(first, true), Some(Phase::Ready(_))));
+    assert!(state.commands.begin(Request::Reopen).is_none());
+    state.bind(&second_scope);
+    let second = state.commands.begin(Request::Lazy).expect("new profile");
+    assert!(state.commands.finish(first, true).is_none());
+    assert!(matches!(state.commands.finish(second, true), Some(Phase::Ready(_))));
+    let failed = state.commands.begin(Request::Refresh).unwrap();
+    assert!(matches!(state.commands.finish(failed, false), Some(Phase::Failed)));
+    assert!(state.commands.begin(Request::Lazy).is_none());
+    assert!(state.commands.begin(Request::Reopen).is_some());
 }
 
 #[test]
 fn command_catalog_tasks_deduplicate_through_prepare_and_reuse_empty_results() {
     crate::interaction_tests::isolated_ui_test(|| {
-        let (mut app, boot) = Mercury::new();
-        drop(boot);
+        let (mut app, _boot) = Mercury::new();
+        fixture_chat(&mut app);
         let first = prepare(&mut app, false);
-        let profile = app.slash.catalog_profile.clone().expect("route/profile is captured");
-        let request_id = app.slash.catalog_loading.expect("catalog request is in flight");
-        assert!(iced_runtime::task::into_stream(first).is_some(), "the first prepare schedules catalog work");
-
-        let _duplicate = prepare(&mut app, false);
-        assert_eq!(app.slash.catalog_loading, Some(request_id));
-        assert_eq!(app.slash.catalog_generation, request_id, "the duplicate did not schedule another RPC");
-
-        let _ = update(
-            &mut app,
-            Action::CatalogLoaded(profile, request_id, Ok(json!({"commands": {}, "plugin_commands": {}}))),
-        );
-        assert!(app.slash.catalog_loaded, "a successful empty result is cached");
-        let _cached = prepare(&mut app, false);
-        assert_eq!(app.slash.catalog_generation, request_id, "a cached empty result is reused");
+        let profile = app.slash.scope.clone().expect("route/profile is captured");
+        let id = app.slash.commands.generation;
+        assert!(iced_runtime::task::into_stream(first).is_some());
+        assert!(iced_runtime::task::into_stream(prepare(&mut app, false)).is_none());
+        let result = Ok(json!({"commands": {}, "plugin_commands": {}}));
+        let wrong = Scope { route: Some("different".into()), ..profile.clone() };
+        drop(update(&mut app, Action::CatalogLoaded(wrong, id, result.clone())));
+        assert!(app.slash.commands.phase == Phase::Loading, "a mismatched route is ignored");
+        drop(update(&mut app, Action::CatalogLoaded(profile.clone(), id.wrapping_add(1), result.clone())));
+        assert!(app.slash.commands.phase == Phase::Loading, "a mismatched generation is ignored");
+        drop(update(&mut app, Action::CatalogLoaded(profile, id, result)));
+        assert!(matches!(app.slash.commands.phase, Phase::Ready(_)));
+        assert!(iced_runtime::task::into_stream(prepare(&mut app, true)).is_none());
+        assert_eq!(app.slash.commands.generation, id);
     });
 }
 
 #[test]
 fn skill_candidate_loads_are_deduplicated_and_profile_bound() {
     let mut state = State::default();
-    let first = state.begin_skill_catalog("profile-a", false).expect("first lookup starts");
-    assert!(state.begin_skill_catalog("profile-a", false).is_none(), "in-flight lookups deduplicate");
-    assert!(state.finish_skill_catalog("profile-a", first));
-    assert!(state.skills_loaded, "an empty successful catalog is still loaded");
-    assert!(state.begin_skill_catalog("profile-a", false).is_none(), "loaded candidates are reused");
+    let first_scope = Scope { root: "profile-a".into(), route: Some("local".into()) };
+    state.bind(&first_scope);
+    let first = state.candidates.begin(Request::Lazy).unwrap();
+    assert!(state.candidates.begin(Request::Lazy).is_none());
+    assert!(matches!(state.candidates.finish(first, true), Some(Phase::Ready(_))));
+    assert!(state.candidates.begin(Request::Reopen).is_none());
+    state.bind(&Scope { root: "profile-b".into(), ..first_scope });
+    let second = state.candidates.begin(Request::Lazy).unwrap();
+    assert!(state.candidates.finish(first, true).is_none());
+    assert!(matches!(state.candidates.finish(second, true), Some(Phase::Ready(_))));
+    let refresh = state.candidates.begin(Request::Refresh).unwrap();
+    assert!(state.candidates.begin(Request::Refresh).is_none());
+    assert!(state.candidates.begin(Request::Refresh).is_none());
+    assert!(matches!(state.candidates.finish(refresh, true), Some(Phase::Cold)));
+    let replacement = state.candidates.begin(Request::Lazy).unwrap();
+    state.chat_changed();
+    assert!(state.candidates.finish(replacement, true).is_none());
+    assert!(state.candidates.begin(Request::Lazy).is_some());
+}
 
-    let second = state.begin_skill_catalog("profile-b", false).expect("a new profile starts a lookup");
-    assert!(!state.finish_skill_catalog("profile-a", first), "late replies from the old profile are ignored");
-    assert!(state.finish_skill_catalog("profile-b", second));
+#[test]
+fn failed_skill_reads_retry_on_reopen_but_empty_success_is_reusable() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        fixture_chat(&mut app);
+        drop(prepare(&mut app, false));
+        let scope = app.slash.scope.clone().unwrap();
+        let first = app.slash.candidates.generation;
+        drop(update(&mut app, Action::SkillsLoaded(scope.clone(), first, Err("unavailable".into()))));
+        assert!(app.slash.candidates.phase == Phase::Failed);
+        assert!(iced_runtime::task::into_stream(prepare(&mut app, false)).is_none());
+        assert!(iced_runtime::task::into_stream(prepare(&mut app, true)).is_some());
+        let second = app.slash.candidates.generation;
+        assert_ne!(first, second);
+        drop(update(&mut app, Action::SkillsLoaded(scope.clone(), first, Ok(vec!["stale/entry".into()]))));
+        assert!(app.slash.skills.is_empty());
+        drop(update(&mut app, Action::SkillsLoaded(scope, second, Ok(vec![]))));
+        assert!(matches!(app.slash.candidates.phase, Phase::Ready(_)));
+        assert!(iced_runtime::task::into_stream(prepare(&mut app, true)).is_none());
+    });
+}
+
+fn fixture_chat(app: &mut Mercury) {
+    let summary = app.library.as_ref().unwrap().create_session(None, None).unwrap();
+    app.config = Config { base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), ..Default::default() };
+    app.open_gateway_chat(summary);
+    app.chat.ready = true;
+    app.slash.invalidate();
+}
+
+#[test]
+fn deferred_quick_entry_keeps_both_loads_and_reuses_the_empty_catalog() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (url, mut seen, server) = fixture_gateway().await;
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            crate::connections::save_test_token(&root, &url, "fixture-token").unwrap();
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = url;
+            let route = remote::Route::selected(&root, &app.connections).unwrap();
+            let summary = remote::remote_summary(&root, &route.view_key().unwrap(), &json!({"id":"quick-chat"})).unwrap();
+            app.open_gateway_chat(summary);
+            let connection = app.chat.connection().unwrap();
+            app.slash.invalidate();
+            app.chat.ready = false;
+            app.composer = text_editor::Content::with_text("different draft");
+            let draft = app.composer.text();
+            drop(app.quick_chat("/version".into(), false));
+            let task = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));
+            assert!(app.banner.as_ref().is_some_and(|note| note.text.starts_with("Mercury ")), "the queued command ran");
+            assert_eq!(app.composer.text(), draft);
+            assert!(iced_runtime::task::into_stream(prepare(&mut app, true)).is_none(), "dedup while both loads are pending");
+            let mut stream = iced_runtime::task::into_stream(task).expect("snapshot returned the catalog tasks");
+            let mut replies = (0, 0);
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while let Some(event) = stream.next().await {
+                    if let iced_runtime::Action::Output(Message::Slash(action)) = event {
+                        match &action {
+                            Action::CatalogLoaded(_, _, Ok(_)) => replies.0 += 1,
+                            Action::SkillsLoaded(_, _, Ok(_)) => replies.1 += 1,
+                            _ => panic!("unexpected slash response"),
+                        }
+                        assert!(iced_runtime::task::into_stream(update(&mut app, action)).is_none());
+                    }
+                }
+            }).await.expect("snapshot tasks did not complete");
+            assert_eq!(replies, (1, 1));
+            assert!(app.slash.catalog.is_empty());
+            assert!(iced_runtime::task::into_stream(prepare(&mut app, true)).is_none(), "reopening reuses both loads");
+            let mut calls = 0;
+            while let Ok(request) = seen.try_recv() {
+                if request["method"] == "commands.catalog" { calls += 1; }
+            }
+            assert_eq!(calls, 1);
+            connection.close();
+            server.abort();
+        });
+    });
+}
+
+async fn resolve(app: &mut Mercury, command: &str) -> Task<Message> {
+    let task = run_with_origin(app, command, true).unwrap();
+    let mut stream = iced_runtime::task::into_stream(task).expect("skill worker");
+    let event = tokio::time::timeout(Duration::from_secs(10), stream.next()).await.unwrap();
+    let Some(iced_runtime::Action::Output(Message::Slash(action @ Action::SkillDispatchFinished(..)))) = event else {
+        panic!("worker returned no skill resolution");
+    };
+    update(app, action)
+}
+
+#[test]
+fn worker_checks_current_eligibility_even_when_an_old_suggestion_remains() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _boot) = Mercury::new();
+            fixture_chat(&mut app);
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let id = "example/procedure".to_owned();
+            mercury_engine::skill_catalog::put_documents(&root, "example/", vec![(id.clone(), SKILL.into())]).unwrap();
+            app.slash.skills = skill_items([id.clone()]);
+            let command = "/procedure preserve punctuation!  ";
+            app.composer = text_editor::Content::with_text(command);
+            let before = app.composer.text();
+            mercury_engine::skill_catalog::enable(&root, &id, false).unwrap();
+            drop(resolve(&mut app, command).await);
+            assert!(!app.chat.submitting);
+            assert!(app.banner.take().is_some_and(|banner| banner.error));
+            assert_eq!(app.composer.text(), before);
+            mercury_engine::skill_catalog::enable(&root, &id, true).unwrap();
+            drop(resolve(&mut app, command).await);
+            assert!(app.chat.submitting);
+            assert_eq!(app.composer.text().trim(),
+                "Use the \"procedure\" skill (call skill_view with name \"catalog:example/procedure\" first), then: preserve punctuation!");
+        });
+    });
 }
 
 #[test]
@@ -167,9 +294,10 @@ fn capability_status_changes_cancel_pending_dynamic_skill_dispatch() {
         let request_id = app.slash.pending_dispatch.as_ref().expect("lookup is tracked").request_id;
         drop(task);
 
-        mercury_engine::skill_catalog::enable(&root, &id, false).unwrap();
+        drop(crate::capabilities::update(&mut app, crate::capabilities::Action::Enable(id.clone(), false)));
         let status = mercury_engine::skill_catalog::status(&root).unwrap();
-        skills_updated(&mut app.slash, &root, &status);
+        assert!(status.disabled.contains(&id));
+        assert!(!app.slash.skills.iter().any(|item| item.name == "/procedure"));
         let followup = update(&mut app, Action::SkillDispatchFinished(request_id, Some(id)));
         assert!(iced_runtime::task::into_stream(followup).is_none(), "disabled capability state cancels the late result");
         assert_eq!(app.composer.text().trim(), command);
@@ -187,7 +315,12 @@ fn dynamic_skill_results_are_dropped_after_the_selected_route_changes() {
         let request_id = app.slash.pending_dispatch.as_ref().expect("lookup is tracked").request_id;
         drop(task);
 
+        let root = app.library.as_ref().unwrap().root();
+        let url = "http://127.0.0.1:1";
+        crate::connections::save_test_token(root, url, "fixture-token").unwrap();
         app.connections.config.mode = crate::connections::Mode::Remote;
+        app.connections.config.url = url.into();
+        assert!(remote::Route::selected(root, &app.connections).is_ok());
         let followup = update(&mut app, Action::SkillDispatchFinished(request_id, Some("example/procedure".into())));
         assert!(iced_runtime::task::into_stream(followup).is_none(), "a reply from the old route dispatches nothing");
         assert_eq!(app.composer.text().trim(), command);
@@ -199,15 +332,140 @@ fn dynamic_skill_results_are_dropped_after_the_selected_route_changes() {
 fn unresolved_dynamic_skill_submission_preserves_the_exact_composer_draft() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        let command = "/not-installed keep this text";
+        let command = "  /not-installed keep this text   ";
         app.composer = text_editor::Content::with_text(command);
+        let draft = app.composer.text();
         let task = run_with_origin(&mut app, command, true).expect("slash input is handled");
         let request_id = app.slash.pending_dispatch.as_ref().expect("lookup is tracked").request_id;
         drop(task);
 
         let _ = update(&mut app, Action::SkillDispatchFinished(request_id, None));
-        assert_eq!(app.composer.text().trim(), command);
+        assert_eq!(app.composer.text(), draft);
         assert!(app.banner.as_ref().is_some_and(|banner| banner.error));
+    });
+}
+
+#[test]
+fn the_skill_limit_applies_to_matches_not_the_whole_catalog() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let mut ids: Vec<_> = (0..25).map(|n| format!("example/alpha{n:02}")).collect();
+        ids.push("example/zzneedle".into());
+        app.slash.skills = skill_items(ids);
+        app.composer = text_editor::Content::with_text("/");
+        let rows: Vec<_> = items(&app).into_iter().filter(|row| row.group == "Skills").collect();
+        assert_eq!(rows.len(), 20);
+        assert_eq!(rows[19].name, "/alpha19");
+        app.composer = text_editor::Content::with_text("/NEEDLE");
+        let rows: Vec<_> = items(&app).into_iter().filter(|row| row.group == "Skills").collect();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].name, "/zzneedle");
+    });
+}
+
+fn pending_command(app: &mut Mercury) -> u64 {
+    app.composer = text_editor::Content::with_text("  /procedure keep this draft  ");
+    app.banner = None;
+    drop(app.send());
+    app.slash.pending_dispatch.as_ref().expect("dynamic lookup started").request_id
+}
+
+fn reject_late_result(app: &mut Mercury, request_id: u64) {
+    let before = app.composer.text();
+    let submitting = app.chat.submitting;
+    let task = update(app, Action::SkillDispatchFinished(request_id, Some("example/procedure".into())));
+    assert!(iced_runtime::task::into_stream(task).is_none());
+    assert_eq!(app.composer.text(), before);
+    assert_eq!(app.chat.submitting, submitting);
+}
+
+#[test]
+fn whitespace_reverted_edits_attachments_and_reopened_chats_retire_dispatch() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = app.library.as_ref().unwrap().create_session(None, None).unwrap();
+        app.open_gateway_chat(summary.clone());
+        app.chat.ready = true;
+        let id = pending_command(&mut app);
+        app.composer = text_editor::Content::with_text("/procedure keep this draft ");
+        reject_late_result(&mut app, id);
+
+        let id = pending_command(&mut app);
+        let original = app.composer.text();
+        app.composer.perform(text_editor::Action::Move(text_editor::Motion::DocumentEnd));
+        drop(app.update_inner(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Insert('x')))));
+        assert_ne!(app.composer.text(), original);
+        app.composer = text_editor::Content::with_text(&original);
+        assert_eq!(app.composer.text(), original);
+        reject_late_result(&mut app, id);
+
+        let id = pending_command(&mut app);
+        let file = mercury_engine::Attachment::capture_bytes(&summary.directory, "notes.txt".into(), b"new").unwrap();
+        app.draft_files.files.push(file.clone());
+        reject_late_result(&mut app, id);
+        assert_eq!(app.draft_files.files, vec![file]);
+        let id = pending_command(&mut app);
+        app.draft_files.pending += 1;
+        reject_late_result(&mut app, id);
+        app.draft_files.pending = 0;
+        let id = pending_command(&mut app);
+        app.advance_draft_epoch();
+        reject_late_result(&mut app, id);
+        let id = pending_command(&mut app);
+        app.run_id = app.run_id.wrapping_add(1);
+        reject_late_result(&mut app, id);
+        let id = pending_command(&mut app);
+        app.chat.set_session_id_for_test(Some("different-session".into()));
+        reject_late_result(&mut app, id);
+    });
+}
+
+#[test]
+fn new_dispatch_queue_and_resend_supersede_the_previous_lookup() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let summary = app.library.as_ref().unwrap().create_session(None, None).unwrap();
+        app.open_gateway_chat(summary);
+        app.chat.ready = true;
+        let first = pending_command(&mut app);
+        let second = pending_command(&mut app);
+        assert_ne!(first, second);
+        reject_late_result(&mut app, first);
+        assert_eq!(app.slash.pending_dispatch.as_ref().unwrap().request_id, second);
+        app.running = true;
+        drop(app.update_inner(Message::QueueCurrent));
+        assert!(app.chat.submitting);
+        assert!(app.slash.pending_dispatch.is_none());
+        reject_late_result(&mut app, second);
+
+        app.running = false;
+        app.chat.submitting = false;
+        app.history.turns.push(mercury_engine::Turn {
+            prompt: "earlier prompt".into(), model: String::new(), context: String::new(),
+            attachments: vec![], entries: vec![], message_times: vec![], status: mercury_engine::Status::Complete,
+        });
+        let id = pending_command(&mut app);
+        drop(app.resend_turn(0));
+        assert!(app.chat.submitting);
+        assert!(app.slash.pending_dispatch.is_none());
+        reject_late_result(&mut app, id);
+    });
+}
+
+#[test]
+fn plugin_mutation_reloads_skills_even_without_a_gateway() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let id = pending_command(&mut app);
+        app.slash.skills = skill_items(["plugin/fixture/procedure".to_owned()]);
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        app.connections.config.url.clear();
+        let task = crate::capabilities::update(&mut app,
+            crate::capabilities::Action::PluginInstalled("fixture".into(), Ok("updated".into())));
+        assert!(app.slash.pending_dispatch.is_none());
+        assert!(app.slash.skills.is_empty());
+        assert!(iced_runtime::task::into_stream(task).is_some(), "skill reload is independent of the RPC");
+        reject_late_result(&mut app, id);
     });
 }
 

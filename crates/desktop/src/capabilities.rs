@@ -174,13 +174,11 @@ pub(super) fn at_launch(app: &Mercury) -> Task<Message> {
 
 fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.document = None; state.review.close(); }
 
-fn refresh_runtime_plugins(app:&mut Mercury)->Task<Message>{
-    let Ok(conn)=app.chat_connection() else{return Task::none()};
-    Task::perform(async move{conn.request("commands.catalog",json!({})).await},|result|Message::Capability(Action::RuntimePlugins(result)))
+fn refresh_runtime_plugins(app: &mut Mercury) -> Task<Message> {
+    super::slash::plugins_changed(app)
 }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
-    let status_conn = if matches!(&action,Action::Show(Page::Plugins)){app.chat_connection().ok()}else{None};
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
     let review_root = root.as_deref().filter(|_| review::local_root(app).is_some());
     let workspace = matches!(action, Action::DiscoverSkills).then(|| app.workspace()).flatten();
@@ -192,10 +190,10 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             if page == Page::Skills { review::refresh(state, review_root); return update(app, Action::DiscoverSkills); }
             if page == Page::Plugins {
                 if let Some(root) = &root { load_plugins(state, root); }
-                if let Some(conn)=status_conn {return Task::perform(async move{conn.request("commands.catalog",json!({})).await},|r|Message::Capability(Action::RuntimePlugins(r)));}
+                return super::slash::show_plugins(app);
             }
         }
-        Action::RuntimePlugins(result)=>match result{Ok(value)=>{state.gateway_plugins=value["plugin_status"].as_array().cloned().unwrap_or_default();return super::slash::refresh(app);},Err(error)=>state.error=Some(crate::tr_format!("Could not refresh plugin status: {error}", "无法刷新插件状态。{error}", "無法重新整理外掛程式狀態。{error}"))},
+        Action::RuntimePlugins(result)=>match result{Ok(value)=>{state.gateway_plugins=value["plugin_status"].as_array().cloned().unwrap_or_default();},Err(error)=>state.error=Some(crate::tr_format!("Could not refresh plugin status: {error}", "无法刷新插件状态。{error}", "無法重新整理外掛程式狀態。{error}"))},
         Action::Search(s) => { state.search = s; reset_paging(state); }
         Action::Loaded(result) => {
             state.loading = false;

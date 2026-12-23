@@ -1099,6 +1099,7 @@ impl Mercury {
     /// lands, so a delayed result cannot join the next draft of the same chat.
     fn advance_draft_epoch(&mut self) {
         self.draft_epoch = self.draft_epoch.wrapping_add(1);
+        self.slash.draft_changed();
         // Discarded callbacks cannot release their slots in the next draft.
         self.draft_files.pending = 0;
         self.draft_files.picking = None;
@@ -1354,6 +1355,8 @@ impl Mercury {
                         && character.as_str() == "/" && modifiers.is_empty() {
                         self.composer.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("/".into()))));
                         if let Err(error) = self.save_draft() { self.error(error); }
+                        self.slash.draft_changed();
+                        return Task::batch([slash::prepare(self, true), widget::operation::focus(COMPOSER_ID)]);
                     }
                     widget::operation::focus(COMPOSER_ID)
                 }
@@ -1567,6 +1570,23 @@ impl Mercury {
         }
     }
 
+    fn edit_composer(&mut self, action: text_editor::Action) -> Task<Message> {
+        let changed = action.is_edit();
+        let was_slash = changed && self.composer.text().trim_start().starts_with('/');
+        self.composer.perform(action);
+        if !changed { return Task::none(); }
+        self.slash.draft_changed();
+        self.slash.index = 0;
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+        let is_slash = self.composer.text().trim_start().starts_with('/');
+        let work = if is_slash && (!was_slash || slash::needs_prepare(&self.slash)) {
+            slash::prepare(self, !was_slash)
+        } else { Task::none() };
+        if self.draft_save_pending { return work; }
+        self.draft_save_pending = true;
+        Task::batch([self.draft_timer(), work])
+    }
+
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
@@ -1592,20 +1612,7 @@ impl Mercury {
                 return if self.commands.is_open() { Task::batch([work, Task::perform(async { tokio::task::yield_now().await; }, |_| Message::FocusCommands)]) } else { work };
             }
             Message::Edit(_) if self.reasoning.anchor.is_some()=>return Task::none(),
-            Message::Edit(action) => {
-                let was_slash = self.composer.text().trim_start().starts_with('/');
-                let changed = action.is_edit(); self.composer.perform(action);
-                if changed {
-                    self.slash.index = 0;
-                    let is_slash = self.composer.text().trim_start().starts_with('/');
-                    let entered_slash = !was_slash && is_slash;
-                    self.draft_revision=self.draft_revision.wrapping_add(1);
-                    let should_prepare = is_slash && (entered_slash || slash::needs_prepare(&self.slash));
-                    let slash_task = if should_prepare { slash::prepare(self, entered_slash) } else { Task::none() };
-                    if !self.draft_save_pending { self.draft_save_pending=true; return Task::batch([self.draft_timer(), slash_task]); }
-                    if should_prepare { return slash_task; }
-                }
-            }
+            Message::Edit(action) => return self.edit_composer(action),
             Message::IntroSize(size) => self.intro_width=size.width,
             Message::ToggleBackdrop => {
                 let new=!self.backdrop;
@@ -1620,7 +1627,10 @@ impl Mercury {
                 self.draft_save_pending=false;
                 if let Err(error)=self.save_draft(){self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}"));}
             }
-            Message::Attachment(action) => return self.attachment_action(action),
+            Message::Attachment(action) => {
+                self.slash.draft_changed();
+                return self.attachment_action(action);
+            }
             Message::Send => return self.send(),
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
             Message::GatewayListing(event) => return self.update_listing(event),
@@ -1739,6 +1749,7 @@ impl Mercury {
                 return self.paste_clipboard(false);
             }
             Message::PastedImage(epoch, draft, _, Ok(Some(path))) if epoch == self.run_id && draft == self.draft_epoch => {
+                self.slash.draft_changed();
                 return self.attachment_action(attachments::Action::Pasted(path));
             }
             Message::PastedImage(epoch, draft, true, Ok(None)) if epoch == self.run_id && draft == self.draft_epoch => {

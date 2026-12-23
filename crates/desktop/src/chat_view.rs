@@ -311,6 +311,7 @@ impl Mercury {
         if let Some(detach) = self.chat.detach.take() {
             detach.cancel();
         }
+        self.slash.invalidate();
         self.chat.connection = None;
         self.chat.mark_unready();
     }
@@ -325,6 +326,7 @@ impl Mercury {
             detach.cancel();
         }
         self.run_id = self.run_id.wrapping_add(1);
+        self.slash.chat_changed();
         // Old-run picker and capture callbacks will now be discarded.
         self.advance_draft_epoch();
         self.chat.mark_unready();
@@ -404,6 +406,7 @@ impl Mercury {
             self.create_chat();
         }
         if self.chat.creating || !self.chat.ready {
+            self.slash.cancel_pending_dispatch();
             self.chat.quick_prompt = Some(prompt);
             return Task::none();
         }
@@ -451,6 +454,7 @@ impl Mercury {
         }
         let conn = self.pooled_gateway(root, route);
         if self.chat.pending_plugin.as_ref().is_some_and(|pending|!Arc::ptr_eq(&pending.connection,&conn)){self.chat.pending_plugin=None;}
+        self.slash.clear_catalogs();
         self.chat.connection = Some(conn.clone());
         self.chat.mark_unready();
         self.chat.draft_loaded = false;
@@ -579,6 +583,7 @@ impl Mercury {
             detach.cancel();
         }
         self.run_id = self.run_id.wrapping_add(1);
+        self.slash.chat_changed();
         if let Some(pending)=self.chat.pending_plugin.as_mut(){pending.epoch=self.run_id;}
         self.chat.mark_unready();
         self.chat.draft_loaded = false;
@@ -874,6 +879,7 @@ impl Mercury {
     /// Submit `prompt` with exactly `files` on behalf of `origin`. A composer send reads the
     /// draft; a transcript resend hands over the old turn's own references.
     pub(super) fn submit_gateway_message(&mut self, prompt: String, files: Vec<mercury_engine::Attachment>, origin: Origin) -> Task<Message> {
+        self.slash.cancel_pending_dispatch();
         if self.chat.submitting {
             return Task::none();
         }
@@ -1357,8 +1363,7 @@ impl Mercury {
                 }
                 let reply = if was_running && !self.running { self.read_finished_reply() } else { Task::none() };
                 let scroll = if self.follow_stream { self.schedule_chat_scroll_restore() } else { Task::none() };
-                let slash_catalog = if was_running && !self.running { super::slash::refresh(self) } else { super::slash::prepare(self, false) };
-                followup = Task::batch([plugin, slash_catalog, reply, scroll]);
+                followup = Task::batch([plugin, super::slash::after_snapshot(self, was_running), reply, scroll]);
                 // A resume re-anchors the goal row, but only a read tells what the owner holds now.
                 followup = Task::batch([followup, self.refresh_goal()]);
                 self.approvals = snapshot["prompts"]
@@ -1387,7 +1392,8 @@ impl Mercury {
                 self.fresh_draft = still_draft(self.fresh_draft, self.history.turns.is_empty(), self.running);
                 self.refresh_archived_availability();
                 if let Some(prompt) = self.chat.quick_prompt.take() {
-                    return self.send_prompt(prompt, false);
+                    // Preparing the catalogs has already reserved their in-flight slots.
+                    return Task::batch([followup, self.send_prompt(prompt, false)]);
                 }
             }
             Update::Deltas(frames) => self.append_streamed_text(&frames),
@@ -1463,6 +1469,7 @@ impl Mercury {
             }
             Update::Offline(e) => {
                 crate::accounts::sign_in::gateway_down(self);
+                self.slash.clear_catalogs();
                 if matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
                     if self.chat.ready { let _ = self.save_draft(); }
                     self.bots.clear_remote();

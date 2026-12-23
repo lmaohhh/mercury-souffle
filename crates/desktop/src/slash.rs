@@ -91,37 +91,108 @@ const TERMINAL_ONLY: &[&str] = &["/busy", "/clear", "/copy", "/cron", "/exit", "
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Item { pub name: String, pub description: String, pub group: &'static str }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct Scope {
+    root: std::path::PathBuf,
+    // The existing gateway event key includes the sign-in binding and named profile, not a token.
+    route: Option<String>,
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Phase {
+    #[default]
+    Cold,
+    Loading,
+    RefreshPending,
+    Ready(std::time::Instant),
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Request { Lazy, Reopen, Refresh }
+
+#[derive(Default)]
+struct Load {
+    generation: u64,
+    phase: Phase,
+}
+
+impl Load {
+    fn begin(&mut self, request: Request) -> Option<u64> {
+        match self.phase {
+            Phase::Loading | Phase::RefreshPending => {
+                if request == Request::Refresh { self.phase = Phase::RefreshPending; }
+                return None;
+            }
+            Phase::Ready(since) if request != Request::Refresh && since.elapsed() < std::time::Duration::from_secs(3600) => return None,
+            Phase::Failed if request == Request::Lazy => return None,
+            _ => {}
+        }
+        self.generation = self.generation.wrapping_add(1);
+        self.phase = Phase::Loading;
+        Some(self.generation)
+    }
+
+    // A mutation while work was in flight supersedes that reply; start just one replacement.
+    fn finish(&mut self, id: u64, success: bool) -> Option<Phase> {
+        if id != self.generation { return None; }
+        self.phase = match self.phase {
+            Phase::RefreshPending => Phase::Cold,
+            Phase::Loading if success => Phase::Ready(std::time::Instant::now()),
+            Phase::Loading => Phase::Failed,
+            _ => return None,
+        };
+        Some(self.phase)
+    }
+
+    fn retire(&mut self) {
+        if matches!(self.phase, Phase::Loading | Phase::RefreshPending) { self.phase = Phase::Cold; }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub index: usize,
     pub dismissed_for: Option<String>,
+    scope: Option<Scope>,
     catalog: Vec<Item>,
-    catalog_profile: Option<String>,
-    catalog_generation: u64,
-    catalog_loading: Option<u64>,
-    catalog_loaded: bool,
-    catalog_attempted: bool,
-    catalog_refresh_pending: bool,
+    commands: Load,
+    report_plugins: bool,
     skills: Vec<Item>,
-    skills_profile: Option<String>,
-    skills_generation: u64,
-    skills_loading: Option<u64>,
-    skills_loaded: bool,
-    skills_refresh_pending: bool,
+    candidates: Load,
     pending_dispatch: Option<PendingDispatch>,
     dispatch_generation: u64,
     plugin_no_args: std::collections::HashSet<String>,
     skill_request: Option<SkillRequest>,
 }
-#[derive(Clone)]
+
+struct ComposerDraft {
+    epoch: u64,
+    revision: u64,
+    text: String,
+    files: Vec<mercury_engine::Attachment>,
+}
+
+impl ComposerDraft {
+    fn capture(app: &Mercury) -> Self {
+        Self { epoch: app.draft_epoch, revision: app.draft_revision, text: app.composer.text(), files: app.draft_files.files.clone() }
+    }
+
+    fn current(&self, app: &Mercury) -> bool {
+        self.epoch == app.draft_epoch && self.revision == app.draft_revision
+            && self.text == app.composer.text() && self.files == app.draft_files.files
+            && app.draft_files.pending == 0 && app.draft_files.picking.is_none()
+    }
+}
+
 struct PendingDispatch {
     request_id: u64,
-    profile: String,
+    scope: Scope,
+    run_id: u64,
     session_id: Option<String>,
-    line: String,
+    draft: Option<ComposerDraft>,
     word: String,
     arg: String,
-    from_composer: bool,
 }
 #[derive(Clone)]
 struct SkillRequest {
@@ -135,88 +206,42 @@ struct SkillRequest {
 impl State {
     pub fn reset_picker(&mut self) { self.index=0; self.dismissed_for=None; }
     pub fn invalidate(&mut self) {
-        self.catalog.clear(); self.catalog_profile = None; self.catalog_generation = self.catalog_generation.wrapping_add(1);
-        self.catalog_loading = None; self.catalog_loaded = false; self.catalog_attempted = false; self.catalog_refresh_pending = false;
-        self.skills.clear(); self.skills_profile = None; self.skills_generation = self.skills_generation.wrapping_add(1);
-        self.skills_loading = None; self.skills_loaded = false; self.skills_refresh_pending = false;
-        self.pending_dispatch = None; self.dispatch_generation = self.dispatch_generation.wrapping_add(1);
-        self.plugin_no_args.clear(); self.skill_request = None; self.reset_picker();
+        self.clear_catalogs();
+        self.skill_request = None;
+        self.reset_picker();
     }
 
-    fn begin_catalog_request(&mut self, profile: &str, force: bool) -> Option<u64> {
-        if self.catalog_profile.as_deref() != Some(profile) {
-            self.catalog.clear();
-            self.plugin_no_args.clear();
-            self.catalog_profile = Some(profile.to_owned());
-            self.catalog_generation = self.catalog_generation.wrapping_add(1);
-            self.catalog_loading = None;
-            self.catalog_loaded = false;
-            self.catalog_attempted = false;
-            self.catalog_refresh_pending = false;
+    pub(super) fn clear_catalogs(&mut self) {
+        self.scope = None;
+        self.catalog.clear();
+        self.plugin_no_args.clear();
+        self.skills.clear();
+        self.commands.phase = Phase::Cold;
+        self.candidates.phase = Phase::Cold;
+        self.report_plugins = false;
+        self.cancel_pending_dispatch();
+    }
+
+    fn bind(&mut self, scope: &Scope) {
+        if self.scope.as_ref() != Some(scope) {
+            self.clear_catalogs();
+            self.scope = Some(scope.clone());
         }
-        if force {
-            if self.catalog_loading.is_some() {
-                self.catalog_refresh_pending = true;
-                return None;
-            }
-            self.catalog_loaded = false;
-            self.catalog_attempted = false;
+    }
+
+    pub(super) fn chat_changed(&mut self) {
+        // Ready snapshots belong to the profile. Outstanding replies belong to the old chat.
+        self.commands.retire();
+        self.candidates.retire();
+        self.cancel_pending_dispatch();
+    }
+
+    pub(super) fn cancel_pending_dispatch(&mut self) { self.pending_dispatch = None; }
+
+    pub(super) fn draft_changed(&mut self) {
+        if self.pending_dispatch.as_ref().is_some_and(|pending| pending.draft.is_some()) {
+            self.cancel_pending_dispatch();
         }
-        if self.catalog_loaded || self.catalog_loading.is_some() || self.catalog_attempted { return None; }
-        self.catalog_generation = self.catalog_generation.wrapping_add(1);
-        let request_id = self.catalog_generation;
-        self.catalog_loading = Some(request_id);
-        self.catalog_attempted = true;
-        Some(request_id)
-    }
-
-    fn finish_catalog_request(&mut self, profile: &str, request_id: u64, loaded: bool) -> bool {
-        if self.catalog_profile.as_deref() != Some(profile) || self.catalog_loading != Some(request_id) { return false; }
-        self.catalog_loading = None;
-        self.catalog_loaded = loaded;
-        true
-    }
-
-    fn begin_skill_catalog(&mut self, profile: &str, force: bool) -> Option<u64> {
-        if self.skills_profile.as_deref() != Some(profile) {
-            self.skills.clear();
-            self.skills_profile = Some(profile.to_owned());
-            self.skills_generation = self.skills_generation.wrapping_add(1);
-            self.skills_loading = None;
-            self.skills_loaded = false;
-            self.skills_refresh_pending = false;
-        }
-        if force {
-            if self.skills_loading.is_some() {
-                self.skills_refresh_pending = true;
-                return None;
-            }
-            self.skills_loaded = false;
-        }
-        if self.skills_loaded || self.skills_loading.is_some() { return None; }
-        self.skills_generation = self.skills_generation.wrapping_add(1);
-        let request_id = self.skills_generation;
-        self.skills_loading = Some(request_id);
-        Some(request_id)
-    }
-
-    fn finish_skill_catalog(&mut self, profile: &str, request_id: u64) -> bool {
-        if self.skills_profile.as_deref() != Some(profile) || self.skills_loading != Some(request_id) { return false; }
-        self.skills_loading = None;
-        self.skills_loaded = true;
-        true
-    }
-
-    fn begin_dispatch(&mut self, profile: String, session_id: Option<String>, line: String, word: String, arg: String, from_composer: bool) -> u64 {
-        self.dispatch_generation = self.dispatch_generation.wrapping_add(1);
-        let request_id = self.dispatch_generation;
-        self.pending_dispatch = Some(PendingDispatch { request_id, profile, session_id, line, word, arg, from_composer });
-        request_id
-    }
-
-    fn cancel_pending_dispatch(&mut self) {
-        self.dispatch_generation = self.dispatch_generation.wrapping_add(1);
-        self.pending_dispatch = None;
     }
 
     pub(super) fn begin_skill_request(&mut self, connection: Arc<super::remote::Connection>, session_id: Option<String>, command: String, from_composer: bool) -> Result<String, &'static str> {
@@ -247,41 +272,14 @@ impl State {
     }
 }
 
-fn catalog_task(app: &mut Mercury, force: bool) -> Task<Message> {
-    let connection = match app.chat_connection() {
-        Ok(connection) => connection,
-        Err(_) => {
-            let root = app.library.as_ref().map(|library| library.root().to_string_lossy().into_owned()).unwrap_or_default();
-            let profile = format!("{root}:unavailable");
-            if let Some(request_id) = app.slash.begin_catalog_request(&profile, force) {
-                let _ = app.slash.finish_catalog_request(&profile, request_id, false);
-            }
-            return Task::none();
-        }
-    };
-    let root = app.library.as_ref().map(|library| library.root().to_string_lossy().into_owned()).unwrap_or_default();
-    let profile = match &connection.route {
-        super::remote::Route::Local => format!("{root}:local"),
-        route => format!("{root}:{}", route.view_key().unwrap_or_default()),
-    };
-    let Some(request_id) = app.slash.begin_catalog_request(&profile, force) else { return Task::none() };
-    Task::perform(
-        async move { connection.request("commands.catalog", serde_json::json!({})).await },
-        move |result| Message::Slash(Action::CatalogLoaded(profile, request_id, result)),
-    )
-}
-
 fn installed_skill_ids(root: &std::path::Path) -> Result<Vec<String>, String> {
     let status = mercury_engine::skill_catalog::status(root).map_err(|error| format!("{error:#}"))?;
-    let disabled = status.disabled;
-    let mut installed: Vec<_> = status.installed.into_iter().filter(|id| !disabled.contains(id)).collect();
-    installed.sort();
-    installed.dedup();
-    Ok(installed)
+    Ok(status.installed.into_iter().filter(|id| !status.disabled.contains(id)).collect())
 }
 
 fn installed_skill_id(root: &std::path::Path, slug: &str) -> Option<String> {
-    installed_skill_ids(root).ok()?.into_iter().find(|id| id.rsplit('/').next() == Some(slug))
+    let status = mercury_engine::skill_catalog::status(root).ok()?;
+    status.installed.into_iter().find(|id| id.rsplit('/').next() == Some(slug) && !status.disabled.contains(id))
 }
 
 fn skill_items(ids: impl IntoIterator<Item = String>) -> Vec<Item> {
@@ -290,73 +288,94 @@ fn skill_items(ids: impl IntoIterator<Item = String>) -> Vec<Item> {
         Some(Item { name: format!("/{slug}"), description: tr("Skill").into(), group: "Skills" })
     }).collect();
     skills.sort_by(|a, b| a.name.cmp(&b.name));
-    skills.truncate(20);
     skills
 }
 
-fn skill_catalog_task(app: &mut Mercury, force: bool) -> Task<Message> {
-    let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else {
-        app.slash.skills.clear();
-        app.slash.skills_profile = None;
-        app.slash.skills_generation = app.slash.skills_generation.wrapping_add(1);
-        app.slash.skills_loading = None;
-        app.slash.skills_loaded = true;
-        app.slash.skills_refresh_pending = false;
+fn selected_scope(app: &Mercury) -> Option<Scope> {
+    let root = app.library.as_ref()?.root().to_owned();
+    let route = super::remote::Route::selected(&root, &app.connections).ok().map(|route| route.event_key());
+    Some(Scope { root, route })
+}
+
+fn catalog_task(state: &mut State, scope: Scope, connection: Option<Arc<super::remote::Connection>>, request: Request) -> Task<Message> {
+    let Some(id) = state.commands.begin(request) else { return Task::none(); };
+    let Some(connection) = connection else {
+        let _ = state.commands.finish(id, false);
+        state.report_plugins = false;
         return Task::none();
     };
-    let profile = root.to_string_lossy().into_owned();
-    let Some(request_id) = app.slash.begin_skill_catalog(&profile, force) else { return Task::none() };
     Task::perform(
-        async move {
-            tokio::task::spawn_blocking(move || installed_skill_ids(&root))
-                .await
-                .unwrap_or_else(|error| Err(error.to_string()))
-        },
-        move |result| Message::Slash(Action::SkillsLoaded(profile, request_id, result)),
+        async move { connection.request("commands.catalog", serde_json::json!({})).await },
+        move |result| Message::Slash(Action::CatalogLoaded(scope, id, result)),
     )
 }
 
-pub(super) fn prepare(app: &mut Mercury, force_skills: bool) -> Task<Message> {
-    let retry_failed_catalog = force_skills
-        && app.slash.catalog_attempted
-        && !app.slash.catalog_loaded
-        && app.slash.catalog_loading.is_none();
-    Task::batch([catalog_task(app, retry_failed_catalog), skill_catalog_task(app, force_skills)])
+fn skill_catalog_task(state: &mut State, scope: Scope, request: Request) -> Task<Message> {
+    let Some(id) = state.candidates.begin(request) else { return Task::none(); };
+    let root = scope.root.clone();
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || installed_skill_ids(&root))
+                .await.unwrap_or_else(|error| Err(error.to_string()))
+        },
+        move |result| Message::Slash(Action::SkillsLoaded(scope, id, result)),
+    )
+}
+
+fn load(app: &mut Mercury, commands: Request, skills: Request, report_plugins: bool) -> Task<Message> {
+    let Some(root) = app.library.as_ref().map(|lib| lib.root().to_owned()) else {
+        app.slash.clear_catalogs();
+        return Task::none();
+    };
+    // Use the attached connection for cache hits. Only selecting a new gateway or explicitly
+    // refreshing needs to consult saved remote settings. Route changes invalidate the snapshot.
+    let connection = match app.chat.connection() {
+        Some(conn) if commands != Request::Refresh && conn.matches(&root, &conn.route) => Some(conn),
+        _ => app.chat_connection().ok(),
+    };
+    let scope = Scope { root, route: connection.as_ref().map(|conn| conn.route.event_key()) };
+    app.slash.bind(&scope);
+    app.slash.report_plugins |= report_plugins;
+    Task::batch([
+        catalog_task(&mut app.slash, scope.clone(), connection, commands),
+        skill_catalog_task(&mut app.slash, scope, skills),
+    ])
+}
+
+pub(super) fn prepare(app: &mut Mercury, reopen: bool) -> Task<Message> {
+    let request = if reopen { Request::Reopen } else { Request::Lazy };
+    load(app, request, request, false)
 }
 
 pub(super) fn needs_prepare(state: &State) -> bool {
-    (!state.catalog_loaded && !state.catalog_attempted && state.catalog_loading.is_none())
-        || (!state.skills_loaded && state.skills_loading.is_none())
+    state.commands.phase == Phase::Cold || state.candidates.phase == Phase::Cold
 }
 
-/// Refresh after a completed turn or a plugin capability change.
-pub(super) fn refresh(app: &mut Mercury) -> Task<Message> {
-    Task::batch([catalog_task(app, true), skill_catalog_task(app, false)])
+pub(super) fn after_snapshot(app: &mut Mercury, was_running: bool) -> Task<Message> {
+    let completed = was_running && !app.running
+        && app.history.turns.last().is_some_and(|turn| turn.status == mercury_engine::Status::Complete);
+    if completed { load(app, Request::Refresh, Request::Lazy, false) } else { prepare(app, false) }
+}
+
+// A plugin can own both commands and installed skills. Retire old eligibility before either
+// refresh starts, even if the gateway is unavailable. One RPC also supplies the Plugins page.
+pub(super) fn plugins_changed(app: &mut Mercury) -> Task<Message> {
+    app.slash.cancel_pending_dispatch();
+    app.slash.skills.clear();
+    app.slash.catalog.clear();
+    app.slash.plugin_no_args.clear();
+    load(app, Request::Refresh, Request::Refresh, true)
+}
+
+pub(super) fn show_plugins(app: &mut Mercury) -> Task<Message> {
+    load(app, Request::Refresh, Request::Lazy, true)
 }
 
 pub(super) fn skills_updated(state: &mut State, root: &std::path::Path, status: &mercury_engine::skill_catalog::Status) {
-    let profile = root.to_string_lossy().into_owned();
     state.cancel_pending_dispatch();
-    if state.skills_profile.as_deref() != Some(profile.as_str()) {
-        state.skills.clear();
-        state.skills_profile = Some(profile);
-    }
-    state.skills_generation = state.skills_generation.wrapping_add(1);
-    state.skills_loading = None;
-    state.skills_loaded = true;
-    state.skills_refresh_pending = false;
+    if state.scope.as_ref().is_some_and(|scope| scope.root != root) { state.clear_catalogs(); return; }
+    state.candidates.phase = Phase::Ready(std::time::Instant::now());
     state.skills = skill_items(status.installed.iter().filter(|id| !status.disabled.contains(*id)).cloned());
-}
-
-fn command_scope(app: &Mercury) -> String {
-    let root = app.library.as_ref().map(|library| library.root().to_string_lossy().into_owned()).unwrap_or_default();
-    let route = app.library.as_ref().and_then(|library| super::remote::Route::selected(library.root(), &app.connections).ok())
-        .map(|route| match route {
-            super::remote::Route::Local => "local".to_owned(),
-            route => route.view_key().unwrap_or_default(),
-        })
-        .unwrap_or_else(|| "unavailable".to_owned());
-    format!("{root}:{route}")
 }
 
 /// The completion list for the composer's text, or empty when no popup should show.
@@ -374,7 +393,7 @@ pub(super) fn items(app: &Mercury) -> Vec<Item> {
     out.extend(app.slash.catalog.iter().filter(|item| item.name[1..].to_lowercase().starts_with(&query)).cloned());
     out.extend(app.slash.skills.iter()
         .filter(|item| item.name[1..].to_lowercase().contains(&query))
-        .cloned());
+        .take(20).cloned());
     out
 }
 
@@ -449,61 +468,76 @@ fn reference_items(app: &Mercury, line: &str) -> Option<Vec<Item>> {
 
 /// Keys the composer hands to the popup while it is open.
 #[derive(Clone)]
-pub(super) enum Action { Up, Down, Pick(usize), Accept, Dismiss, CatalogLoaded(String,u64,Result<serde_json::Value,String>), SkillsLoaded(String,u64,Result<Vec<String>,String>), SkillDispatchFinished(u64,Option<String>), PluginFinished(std::sync::Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), SkillFinished(Arc<super::remote::Connection>,String,u64,String,Result<serde_json::Value,String>) }
+pub(super) enum Action { Up, Down, Pick(usize), Accept, Dismiss, CatalogLoaded(Scope,u64,Result<serde_json::Value,String>), SkillsLoaded(Scope,u64,Result<Vec<String>,String>), SkillDispatchFinished(u64,Option<String>), PluginFinished(std::sync::Arc<super::remote::Connection>,String,u64,Result<serde_json::Value,String>), SkillFinished(Arc<super::remote::Connection>,String,u64,String,Result<serde_json::Value,String>) }
+
+fn apply_catalog(app: &mut Mercury, value: &serde_json::Value) {
+    let commands = value["commands"].as_object();
+    let plugin_map = value["plugin_commands"].as_object();
+    app.slash.plugin_no_args.clear();
+    app.slash.catalog = plugin_map.into_iter().flat_map(|map|map.iter()).filter_map(|(name,description)| {
+        let command=format!("/{name}");
+        let meta=commands.and_then(|map|map.get(&command));
+        if meta.and_then(|meta|meta["argument_mode"].as_str())==Some("none"){app.slash.plugin_no_args.insert(command.clone());}
+        let description=meta.and_then(|meta|meta["description"].as_str()).or_else(||description.as_str()).unwrap_or(tr("Plugin command"));
+        (!name.is_empty()).then(||Item {name:command,description:description.to_owned(),group:"Plugins"})
+    }).collect();
+    app.slash.catalog.sort_by(|a,b|a.name.cmp(&b.name));
+}
+
+fn catalog_loaded(app: &mut Mercury, scope: Scope, id: u64, result: Result<serde_json::Value, String>) -> Task<Message> {
+    if app.slash.scope.as_ref() != Some(&scope) { return Task::none(); }
+    let Some(phase) = app.slash.commands.finish(id, result.is_ok()) else { return Task::none(); };
+    if selected_scope(app).as_ref() != Some(&scope) {
+        app.slash.clear_catalogs();
+        return Task::none();
+    }
+    if phase == Phase::Cold { return load(app, Request::Lazy, Request::Lazy, false); }
+    if let Ok(value) = &result { apply_catalog(app, value); }
+    if std::mem::take(&mut app.slash.report_plugins) {
+        return super::capabilities::update(app, super::capabilities::Action::RuntimePlugins(result));
+    }
+    Task::none()
+}
+
+fn skills_loaded(app: &mut Mercury, scope: Scope, id: u64, result: Result<Vec<String>, String>) -> Task<Message> {
+    if app.slash.scope.as_ref() != Some(&scope) { return Task::none(); }
+    let Some(phase) = app.slash.candidates.finish(id, result.is_ok()) else { return Task::none(); };
+    if selected_scope(app).as_ref() != Some(&scope) {
+        app.slash.clear_catalogs();
+        return Task::none();
+    }
+    if phase == Phase::Cold { return skill_catalog_task(&mut app.slash, scope, Request::Lazy); }
+    if let Ok(ids) = result { app.slash.skills = skill_items(ids); }
+    Task::none()
+}
+
+fn finish_dispatch(app: &mut Mercury, id: u64, result: Option<String>) -> Task<Message> {
+    let Some(pending) = app.slash.pending_dispatch.take_if(|p| p.request_id == id) else { return Task::none(); };
+    if app.run_id != pending.run_id || app.chat.session_id() != pending.session_id.as_deref()
+        || pending.draft.as_ref().is_some_and(|draft| !draft.current(app))
+        || selected_scope(app).as_ref() != Some(&pending.scope) { return Task::none(); }
+    // A command discovered while the lookup ran must not turn this submission into a skill.
+    // Do not execute a newly discovered plugin on the user's behalf either.
+    if plugin_command(app, &pending.word) {
+        app.note(crate::tr_format!("The command list changed. Submit the command again.", "命令列表已更改。请重新提交命令。", "命令清單已變更。請重新提交命令。"));
+        return Task::none();
+    }
+    let Some(skill_id) = result else {
+        unknown_command(app, &pending.word);
+        return Task::none();
+    };
+    let slug = &pending.word[1..];
+    let request = if pending.arg.is_empty() { "Follow this skill's instructions." } else { &pending.arg };
+    send_command_prompt(app,
+        format!("Use the \"{slug}\" skill (call skill_view with name \"catalog:{skill_id}\" first), then: {request}"),
+        pending.draft.is_some(), false)
+}
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let action = match action {
-    Action::CatalogLoaded(profile, request_id, result) => {
-        if !app.slash.finish_catalog_request(&profile, request_id, result.is_ok()) { return Task::none(); }
-        if let Ok(value) = result {
-            let commands = value["commands"].as_object();
-            let plugin_map = value["plugin_commands"].as_object();
-            app.slash.plugin_no_args.clear();
-            app.slash.catalog = plugin_map.into_iter().flat_map(|map|map.iter()).filter_map(|(name,description)| {
-                let command=format!("/{name}");
-                let meta=commands.and_then(|map|map.get(&command));
-                if meta.and_then(|meta|meta["argument_mode"].as_str())==Some("none"){app.slash.plugin_no_args.insert(command.clone());}
-                let description=meta.and_then(|meta|meta["description"].as_str()).or_else(||description.as_str()).unwrap_or(tr("Plugin command"));
-                (!name.is_empty()).then(||Item {name:command,description:description.to_owned(),group:"Plugins"})
-            }).collect();
-            app.slash.catalog.sort_by(|a,b|a.name.cmp(&b.name));
-        }
-        if std::mem::take(&mut app.slash.catalog_refresh_pending) {
-            app.slash.catalog_loaded = false;
-            app.slash.catalog_attempted = false;
-            return catalog_task(app, false);
-        }
-        return Task::none();
-    },
-    Action::SkillsLoaded(profile, request_id, result) => {
-        if !app.slash.finish_skill_catalog(&profile, request_id) { return Task::none(); }
-        app.slash.skills = result.map(skill_items).unwrap_or_default();
-        if std::mem::take(&mut app.slash.skills_refresh_pending) {
-            app.slash.skills_loaded = false;
-            return skill_catalog_task(app, false);
-        }
-        return Task::none();
-    },
-    Action::SkillDispatchFinished(request_id, result) => {
-        let Some(pending) = app.slash.pending_dispatch.as_ref()
-            .filter(|pending| pending.request_id == request_id).cloned() else { return Task::none(); };
-        app.slash.pending_dispatch = None;
-        let current = command_scope(app) == pending.profile
-            && app.chat.session_id().map(str::to_owned) == pending.session_id
-            && (!pending.from_composer || app.composer.text().trim() == pending.line);
-        if !current { return Task::none(); }
-        match result {
-            Some(id) => {
-                let slug = pending.word.strip_prefix('/').unwrap_or(&pending.word);
-                let request = if pending.arg.is_empty() { "Follow this skill's instructions.".to_owned() } else { pending.arg };
-                return send_command_prompt(app,
-                    format!("Use the \"{slug}\" skill (call skill_view with name \"catalog:{id}\" first), then: {request}"),
-                    pending.from_composer, false);
-            }
-            None => app.error(crate::tr_format!("Unknown command {}. Type / to see what's available.", "未知命令 {}。输入 / 查看可用命令。", "未知命令 {}。輸入 / 查看可用命令。", pending.word)),
-        }
-        return Task::none();
-    },
+    Action::CatalogLoaded(scope, id, result) => return catalog_loaded(app, scope, id, result),
+    Action::SkillsLoaded(scope, id, result) => return skills_loaded(app, scope, id, result),
+    Action::SkillDispatchFinished(id, result) => return finish_dispatch(app, id, result),
     Action::PluginFinished(connection,session_id,epoch,result) => {
         if app.plugin_target_is_current(&connection,&session_id,epoch) {match result { Ok(value) => app.note(value["output"].as_str().unwrap_or_default().to_owned()), Err(error) => app.error(error) }}
         return Task::none();
@@ -640,35 +674,44 @@ fn native_commands_show_the_installed_version_and_save_a_mercury_transcript() {
     assert!(!owner_goal_command("/plan") && !owner_goal_command("/btw"));
 }
 
+#[cfg(test)]
+async fn fixture_gateway() -> (String, tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>, tokio::task::JoinHandle<()>) {
+    use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+    let (seen_tx, seen_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
+    let router = Router::new()
+        .route("/api/auth/ws-ticket", post(|| async {
+            Json(serde_json::json!({"ticket":"fixture"}))
+        }))
+        .route("/api/ws", get(move |ws: WebSocketUpgrade| {
+            let seen_tx = seen_tx.clone();
+            async move {
+                ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
+                    while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
+                        let request: serde_json::Value = serde_json::from_str(&text).unwrap();
+                        let _ = seen_tx.send(request.clone());
+                        let result = if request["method"] == "commands.catalog" {
+                            serde_json::json!({"commands":{},"plugin_commands":{},"plugin_status":[]})
+                        } else {
+                            serde_json::json!({"status":"noop","summary":{"headline":"Nothing to summarize"}})
+                        };
+                        let reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],"result":result});
+                        if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
+                    }
+                })
+            }
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    (base, seen_rx, server)
+}
+
 #[test]
 fn manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline() {
     super::interaction_tests::isolated_ui_test(|| {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
-            use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
             use iced::futures::StreamExt;
-
-            let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<serde_json::Value>();
-            let router = Router::new()
-                .route("/api/auth/ws-ticket", post(|| async {
-                    Json(serde_json::json!({"ticket":"fixture"}))
-                }))
-                .route("/api/ws", get(move |ws: WebSocketUpgrade| {
-                    let seen_tx = seen_tx.clone();
-                    async move {
-                        ws.protocols(["hermes-gateway-v1"]).on_upgrade(move |mut socket| async move {
-                            while let Some(Ok(WsMessage::Text(text))) = socket.recv().await {
-                                let request: serde_json::Value = serde_json::from_str(&text).unwrap();
-                                let _ = seen_tx.send(request.clone());
-                                let reply = serde_json::json!({"jsonrpc":"2.0","id":request["id"],
-                                    "result":{"status":"noop","summary":{"headline":"Nothing to summarize"}}});
-                                if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
-                            }
-                        })
-                    }
-                }));
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+            let (base, mut seen_rx, server) = fixture_gateway().await;
 
             let (mut app, _boot) = Mercury::new();
             app.current = None;
@@ -728,6 +771,47 @@ fn manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline() {
     });
 }
 
+fn plugin_command(app: &Mercury, word: &str) -> bool {
+    app.slash.catalog.iter().any(|item| item.name == word)
+        || word == "/cpa" || word == "/identity" && app.profile_settings.saved.memory_ego_enabled
+}
+
+fn unknown_command(app: &mut Mercury, word: &str) {
+    app.error(crate::tr_format!("Unknown command {word}. Type / to see what's available.", "未知命令 {word}。输入 / 查看可用命令。", "未知命令 {word}。輸入 / 查看可用命令。"));
+}
+
+fn defer_skill(app: &mut Mercury, word: String, arg: &str, from_composer: bool) -> Task<Message> {
+    if TERMINAL_ONLY.contains(&word.as_str()) {
+        app.note(crate::tr_format!("{word} is available only in the upstream CLI.", "{word} 仅在上游命令行中可用。", "{word} 僅適用於上游命令列。"));
+        return Task::none();
+    }
+    if from_composer && (app.draft_files.pending != 0 || app.draft_files.picking.is_some()) {
+        app.note(crate::tr_format!("Wait for the attachment to finish before sending.", "请等待附件处理完成后再发送。", "請等待附件處理完成後再傳送。"));
+        return Task::none();
+    }
+    let Some(scope) = selected_scope(app) else { unknown_command(app, &word); return Task::none(); };
+    if scope.route.is_none() || app.chat.connection().is_some_and(|conn| {
+        !conn.matches(&scope.root, &conn.route) || Some(conn.route.event_key()) != scope.route
+    }) {
+        app.error(tr("Wait for the chat to connect before sending."));
+        return Task::none();
+    }
+    app.slash.bind(&scope);
+    let root = scope.root.clone();
+    let slug = word[1..].to_owned();
+    let request_id = app.slash.dispatch_generation.wrapping_add(1);
+    app.slash.dispatch_generation = request_id;
+    app.slash.pending_dispatch = Some(PendingDispatch {
+        request_id, scope, run_id: app.run_id, session_id: app.chat.session_id().map(str::to_owned),
+        draft: from_composer.then(|| ComposerDraft::capture(app)), word, arg: arg.to_owned(),
+    });
+    // Suggestions never authorize a dispatch. Ask the existing status authority on a worker.
+    Task::perform(
+        async move { tokio::task::spawn_blocking(move || installed_skill_id(&root, &slug)).await.unwrap_or(None) },
+        move |result| Message::Slash(Action::SkillDispatchFinished(request_id, result)),
+    )
+}
+
 pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool) -> Option<Task<Message>> {
     app.slash.cancel_pending_dispatch();
     let line = line.trim();
@@ -740,8 +824,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
             app.composer = text_editor::Content::new(); let _ = app.save_draft(); app.slash.reset_picker();
         }
     };
-    if canonical.is_none() && (app.slash.catalog.iter().any(|item| item.name == word)
-        || word == "/cpa" || word == "/identity" && app.profile_settings.saved.memory_ego_enabled) {
+    if canonical.is_none() && plugin_command(app, &word) {
         clear(app);
         return Some(app.run_plugin_command(word[1..].to_owned(),arg.to_owned()));
     }
@@ -909,27 +992,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
             app.note(tr("Slash commands: type / to browse them."));
             Task::batch([prepare(app, false), iced::widget::operation::focus(super::COMPOSER_ID)])
         }
-        _ => {
-            // Resolve a dynamic skill on a blocking worker. The completion cache is only a
-            // suggestion; this fresh status check remains the dispatch authority.
-            if TERMINAL_ONLY.contains(&word.as_str()) { app.note(crate::tr_format!("{word} is available only in the upstream CLI.", "{word} 仅在上游命令行中可用。", "{word} 僅適用於上游命令列。")); return Some(Task::none()); }
-            let Some(root) = app.library.as_ref().map(|library| library.root().to_owned()) else {
-                app.error(crate::tr_format!("Unknown command {word}. Type / to see what's available.", "未知命令 {word}。输入 / 查看可用命令。", "未知命令 {word}。輸入 / 查看可用命令。"));
-                return Some(Task::none());
-            };
-            let slug = word[1..].to_owned();
-            let request_id = app.slash.begin_dispatch(
-                command_scope(app), app.chat.session_id().map(str::to_owned), line.to_owned(),
-                word.clone(), arg.to_owned(), from_composer,
-            );
-            return Some(Task::perform(
-                async move {
-                    tokio::task::spawn_blocking(move || installed_skill_id(&root, &slug))
-                        .await.unwrap_or(None)
-                },
-                move |result| Message::Slash(Action::SkillDispatchFinished(request_id, result)),
-            ));
-        }
+        _ => defer_skill(app, word, arg, from_composer),
     };
     Some(task)
 }
