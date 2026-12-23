@@ -1,0 +1,55 @@
+name: Discord delivery regressions
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/discord-delivery.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/plugins/discord/Cargo.toml
+      - crates/plugins/discord/src/delivery.rs
+      - crates/plugins/discord/src/delivery/render.rs
+      - crates/plugins/discord/src/delivery/tests.rs
+  push:
+    paths:
+      - .github/workflows/discord-delivery.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/plugins/discord/Cargo.toml
+      - crates/plugins/discord/src/delivery.rs
+      - crates/plugins/discord/src/delivery/render.rs
+      - crates/plugins/discord/src/delivery/tests.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: discord-delivery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  delivery:
+    name: Discord delivery regressions (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update stable Rust
+        run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          "CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: discord-delivery
+      - name: Run only Discord delivery regression tests
+        run: 'cargo +stable test --locked -p mercury-discord-plugin --lib delivery::tests::'
