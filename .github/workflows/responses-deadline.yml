@@ -1,0 +1,54 @@
+name: Responses reasoning deadline focused checks
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/responses-deadline.yml
+      - Cargo.lock
+      - Cargo.toml
+      - crates/engine/Cargo.toml
+      - crates/engine/src/provider.rs
+      - crates/engine/src/provider/responses_reasoning.rs
+      - crates/engine/src/provider/tests.rs
+      - docs/verification.md
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/responses-deadline.yml
+      - Cargo.lock
+      - Cargo.toml
+      - crates/engine/Cargo.toml
+      - crates/engine/src/provider.rs
+      - crates/engine/src/provider/responses_reasoning.rs
+      - crates/engine/src/provider/tests.rs
+      - docs/verification.md
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: responses-deadline-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  responses-deadline:
+    name: Responses deadline (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update stable Rust
+        run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
+      - name: Exercise Responses deadline regression tests
+        run: 'cargo +stable test --locked -p mercury-engine --lib provider::tests::'
