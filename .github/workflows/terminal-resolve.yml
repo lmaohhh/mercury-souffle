@@ -1,0 +1,54 @@
+name: Terminal unknown-admission recovery
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/terminal-resolve.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/gateway/Cargo.toml
+      - crates/gateway/README.md
+      - crates/gateway/src/owner/cli/chat/interactive.rs
+      - crates/gateway/tests/cli_chat.rs
+  push:
+    paths:
+      - .github/workflows/terminal-resolve.yml
+      - Cargo.toml
+      - Cargo.lock
+      - crates/gateway/Cargo.toml
+      - crates/gateway/README.md
+      - crates/gateway/src/owner/cli/chat/interactive.rs
+      - crates/gateway/tests/cli_chat.rs
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: terminal-resolve-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cli-chat:
+    name: Terminal resolve regressions (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Update stable Rust
+        run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: terminal-resolve
+      - name: Run focused interactive CLI chat regressions
+        run: 'cargo +stable test --locked -p mercury-gateway --test cli_chat interactive_chat_'
