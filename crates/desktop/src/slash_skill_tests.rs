@@ -76,6 +76,7 @@ fn command_catalog_tasks_deduplicate_through_prepare_and_reuse_empty_results() {
         let first = prepare(&mut app, false);
         let profile = app.slash.scope.clone().expect("route/profile is captured");
         let id = app.slash.commands.generation;
+        assert_eq!(first.units(), 2, "a cold picker needs both catalogs");
         assert!(iced_runtime::task::into_stream(first).is_some());
         assert!(iced_runtime::task::into_stream(prepare(&mut app, false)).is_none());
         let result = Ok(json!({"commands": {}, "plugin_commands": {}}));
@@ -125,7 +126,9 @@ fn failed_skill_reads_retry_on_reopen_but_empty_success_is_reusable() {
         drop(update(&mut app, Action::SkillsLoaded(scope.clone(), first, Err("unavailable".into()))));
         assert!(app.slash.candidates.phase == Phase::Failed);
         assert!(iced_runtime::task::into_stream(prepare(&mut app, false)).is_none());
-        assert!(iced_runtime::task::into_stream(prepare(&mut app, true)).is_some());
+        let retry = prepare(&mut app, true);
+        assert_eq!(retry.units(), 1, "retry only the failed skill lookup");
+        assert!(iced_runtime::task::into_stream(retry).is_some());
         let second = app.slash.candidates.generation;
         assert_ne!(first, second);
         drop(update(&mut app, Action::SkillsLoaded(scope.clone(), first, Ok(vec!["stale/entry".into()]))));
@@ -464,6 +467,7 @@ fn plugin_mutation_reloads_skills_even_without_a_gateway() {
             crate::capabilities::Action::PluginInstalled("fixture".into(), Ok("updated".into())));
         assert!(app.slash.pending_dispatch.is_none());
         assert!(app.slash.skills.is_empty());
+        assert_eq!(task.units(), 1, "only the skill lookup can run without a gateway");
         assert!(iced_runtime::task::into_stream(task).is_some(), "skill reload is independent of the RPC");
         reject_late_result(&mut app, id);
     });

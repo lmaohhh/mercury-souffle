@@ -336,10 +336,14 @@ fn load(app: &mut Mercury, commands: Request, skills: Request, report_plugins: b
     let scope = Scope { root, route: connection.as_ref().map(|conn| conn.route.event_key()) };
     app.slash.bind(&scope);
     app.slash.report_plugins |= report_plugins;
-    Task::batch([
-        catalog_task(&mut app.slash, scope.clone(), connection, commands),
-        skill_catalog_task(&mut app.slash, scope, skills),
-    ])
+    let catalog = catalog_task(&mut app.slash, scope.clone(), connection, commands);
+    let candidates = skill_catalog_task(&mut app.slash, scope, skills);
+    // Iced batches own a stream even when every input is Task::none(). Only combine real loads.
+    match (catalog.units(), candidates.units()) {
+        (0, _) => candidates,
+        (_, 0) => catalog,
+        _ => Task::batch([catalog, candidates]),
+    }
 }
 
 pub(super) fn prepare(app: &mut Mercury, reopen: bool) -> Task<Message> {
