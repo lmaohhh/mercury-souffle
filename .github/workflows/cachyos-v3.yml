@@ -43,7 +43,7 @@ jobs:
           zig_dir=$(dirname "$zig_path")
           test "$(zig version)" = 0.16.0
           docker info >/dev/null
-          docker run --rm --pull always --platform linux/amd64 \
+          docker run --rm --interactive --pull always --platform linux/amd64 \
             --volume "$GITHUB_WORKSPACE:/workspace" \
             --volume "$zig_dir:/opt/zig:ro" \
             --workdir /workspace \
