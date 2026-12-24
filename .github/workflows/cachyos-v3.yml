@@ -65,15 +65,72 @@ jobs:
           rustup default stable
           rust_host=$(rustc -vV | sed -n 's/^host: //p')
           test "$rust_host" = x86_64-unknown-linux-gnu
-          cpu_flags=$(python -c 'import pathlib; print(next(line.split(":", 1)[1] for line in pathlib.Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("flags")))')
-          # Linux exposes the LZCNT CPUID feature as `abm` in /proc/cpuinfo.
-          if [[ " $cpu_flags " == *" abm "* ]] && [[ " $cpu_flags " != *" lzcnt "* ]]; then
-            echo "Linux reports the LZCNT CPUID feature as abm."
-            cpu_flags+=" lzcnt"
-          fi
-          for feature in avx avx2 bmi1 bmi2 f16c fma lzcnt movbe xsave sse3 ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm; do
-            case " $cpu_flags " in *" $feature "*) ;; *) echo "Runner CPU lacks x86-64-v3 feature: $feature" >&2; exit 1 ;; esac
-          done
+          cat > /tmp/mercury-x86-v3-check.c <<'CPU_PROBE'
+          #include <cpuid.h>
+          #include <stdint.h>
+          #include <stdio.h>
+
+          static int require_feature(const char *name, unsigned int value, unsigned int bit) {
+            if ((value & (1u << bit)) == 0) {
+              fprintf(stderr, "Runner CPU lacks x86-64-v3 feature: %s\n", name);
+              return 1;
+            }
+            return 0;
+          }
+
+          #define REQUIRE(name, reg, bit) \\
+            do { if (require_feature((name), (reg), (bit))) return 1; } while (0)
+
+          int main(void) {
+            unsigned int eax, ebx, ecx, edx;
+            if (__get_cpuid_max(0, 0) < 7 || !__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+              fputs("CPUID lacks required basic leaves\n", stderr);
+              return 1;
+            }
+
+            REQUIRE("SSE3", ecx, 0);
+            REQUIRE("SSSE3", ecx, 9);
+            REQUIRE("FMA", ecx, 12);
+            REQUIRE("CMPXCHG16B", ecx, 13);
+            REQUIRE("SSE4.1", ecx, 19);
+            REQUIRE("SSE4.2", ecx, 20);
+            REQUIRE("MOVBE", ecx, 22);
+            REQUIRE("POPCNT", ecx, 23);
+            REQUIRE("XSAVE", ecx, 26);
+            REQUIRE("OSXSAVE", ecx, 27);
+            REQUIRE("AVX", ecx, 28);
+            REQUIRE("F16C", ecx, 29);
+
+            if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+              fputs("CPUID lacks the x86-64-v3 structured feature leaf\n", stderr);
+              return 1;
+            }
+            REQUIRE("BMI1", ebx, 3);
+            REQUIRE("AVX2", ebx, 5);
+            REQUIRE("BMI2", ebx, 8);
+
+            if (__get_cpuid_max(0x80000000u, 0) < 0x80000001u ||
+                !__get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx)) {
+              fputs("CPUID lacks required extended leaves\n", stderr);
+              return 1;
+            }
+            REQUIRE("LZCNT", ecx, 5);
+            REQUIRE("LAHF/SAHF", ecx, 0);
+
+            uint32_t xcr0_low, xcr0_high;
+            __asm__ volatile("xgetbv" : "=a"(xcr0_low), "=d"(xcr0_high) : "c"(0));
+            uint64_t xcr0 = ((uint64_t)xcr0_high << 32) | xcr0_low;
+            if ((xcr0 & 0x6u) != 0x6u) {
+              fputs("OS has not enabled XMM/YMM state for AVX\n", stderr);
+              return 1;
+            }
+            puts("Runner CPUID and XCR0 satisfy x86-64-v3.");
+            return 0;
+          }
+          CPU_PROBE
+          gcc -O0 -march=x86-64 -Wall -Wextra -Werror \\
+            /tmp/mercury-x86-v3-check.c -o /tmp/mercury-x86-v3-check
+          /tmp/mercury-x86-v3-check
           ghostty_dir=$(cargo metadata --locked --format-version 1 --filter-platform "$rust_host" \
             --features mercury-cliproxyapi-launcher/embedded-herdr |
             python -c 'import json, pathlib, sys; package = next(p for p in json.load(sys.stdin)["packages"] if p["name"] == "ghostty-vt"); print((pathlib.Path(package["manifest_path"]).parents[2] / "vendor" / "ghostty").as_posix(), end="")')
