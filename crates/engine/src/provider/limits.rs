@@ -185,7 +185,6 @@ pub(crate) fn is_context_overflow(text: &str) -> bool {
         ]
         .iter()
         .any(|needle| text.contains(needle))
-        || found(&TOKEN_CAP, text)
 }
 
 fn explicit_context_limit(text: &str) -> bool {
@@ -347,6 +346,9 @@ fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
         Some(413) if names_throttle(&text) => Some(Limit::RateLimit),
         Some(413) if names_quota(&text) => Some(Limit::Quota),
         Some(413) if is_context_overflow(&text) => Some(Limit::Tokens),
+        Some(413) if found(&TOKEN_CAP, &text) && !names_throttle(&text) && !names_quota(&text) => {
+            Some(Limit::Tokens)
+        }
         Some(413) if found(&BYTES, &text) => Some(Limit::Bytes),
         Some(413) if names_payload(&text) => Some(Limit::Bytes),
         Some(413) if text.contains("input is too long") => Some(Limit::Tokens),

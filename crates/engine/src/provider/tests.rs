@@ -1875,6 +1875,7 @@ fn http_400_limit_matrix_keeps_context_body_and_rejection_paths_distinct() {
         (Some(StatusCode::BAD_REQUEST), Value::Null, "response content-length exceeds 1048576 bytes", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "response size exceeds 1048576 bytes", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "tool result content is too large", FailureKind::Rejection),
+        (Some(StatusCode::BAD_REQUEST), Value::Null, "field token limit is 100 tokens", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "image dimensions exceed the maximum", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "unsupported reasoning_effort", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "invalid encrypted reasoning content", FailureKind::Rejection),
