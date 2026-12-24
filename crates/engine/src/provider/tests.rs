@@ -1965,8 +1965,7 @@ fn streamed_body_caps_use_the_same_compactable_classification() {
     assert!(!crate::context::is_overflow(&response));
     assert_eq!(is_byte_cap(&response), Some(false));
 
-    let coded_audio =
-        provider_error(&json!({"status":413,"error":{"code":"audio_too_large"}}));
+    let coded_audio = provider_error(&json!({"status":413,"error":{"code":"audio_too_large"}}));
     assert_eq!(
         coded_audio.downcast_ref::<ProviderFailure>().unwrap().kind,
         FailureKind::Rejection
