@@ -357,12 +357,16 @@ pub(super) fn classify(
     let status = size_code.then_some(413).or(status);
     let context = context_code || is_context_overflow(message);
     let malformed = malformed_code || is_malformed(message);
-    // Keep explicit byte/quota/rate evidence, but don't let a bare 413 override a context code.
-    let suppress_ambiguous_413 = context_code && status == Some(413) && !size_code;
-    let limit = refused(status, message, suppress_ambiguous_413);
     if is_non_compactable(message) {
         return Some(super::FailureKind::Rejection);
     }
+    // A structured whole-request size code outranks conflicting message wording.
+    if size_code {
+        return Some(super::FailureKind::BodyTooLarge);
+    }
+    // Keep explicit byte/quota/rate evidence, but don't let a bare 413 override a context code.
+    let suppress_ambiguous_413 = context_code && status == Some(413);
+    let limit = refused(status, message, suppress_ambiguous_413);
     // A bare 413 is a byte-cap fallback, not evidence that an invalid request body can
     // be repaired by shortening the conversation. Explicit byte codes/prose still win.
     if malformed && !context && !size_code && status == Some(413) && !byte_cap(message) {
