@@ -849,7 +849,7 @@ impl Session {
         }
         hosted_effects::check()?;
         *retried = true;
-        let budget = context::note_overflow(provider, request_size);
+        let budget = context::overflow_budget(provider, request_size, &error);
         self.fit_model_messages(
             index, provider, messages, advertised, budget, continuation_route,
             summary_dispatch_budget, events, restricted,

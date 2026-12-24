@@ -173,6 +173,24 @@ pub(crate) fn note_overflow(provider: &Provider, size: usize) -> usize {
     (*window as f64 * FILL) as usize
 }
 
+/// Shrink this request after a whole-request byte cap without changing the learned token window.
+/// The provider rejected serialized bytes, not the model's token capacity.
+pub(crate) fn trim_for_body_cap(provider: &Provider, size: usize) -> usize {
+    let ceiling = window_tokens(provider)
+        .map(|window| (window as f64 * FILL) as usize)
+        .unwrap_or(size);
+    (ceiling.min(size) * 3 / 4).max(1_024)
+}
+
+/// Choose the retry budget while learning a smaller window only for an input-token overflow.
+pub(crate) fn overflow_budget(provider: &Provider, size: usize, error: &anyhow::Error) -> usize {
+    if crate::provider::is_byte_cap(error) == Some(true) {
+        trim_for_body_cap(provider, size)
+    } else {
+        note_overflow(provider, size)
+    }
+}
+
 /// Bound optional standing context after assembling the native request.
 pub(crate) fn ego_budget(provider: &Provider, used: usize) -> usize {
     let key = route_window_key(provider);
@@ -191,9 +209,7 @@ pub(crate) fn is_overflow(error: &anyhow::Error) -> bool {
         return classified;
     }
     let text = format!("{error:#}").to_ascii_lowercase();
-    ["context length", "context_length", "context window", "context_window", "maximum context", "prompt is too long", "too many tokens", "input is too long", "input token count"]
-        .iter()
-        .any(|needle| text.contains(needle))
+    crate::provider::is_context_overflow_text(&text)
 }
 
 /// The fallback window for callers which do not know the endpoint.
@@ -1110,6 +1126,29 @@ mod tests {
             assert!(is_overflow(&anyhow::anyhow!("{text}")), "{text}");
         }
         assert!(!is_overflow(&anyhow::anyhow!("Could not reach model provider")));
+    }
+
+    #[test]
+    fn byte_cap_budget_trims_this_request_without_learning_a_smaller_window() {
+        let provider = Provider::new(Config {
+            kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+            base_url: "http://127.0.0.1:1/v1".into(), model: "body-cap-fixture".into(), api_key: String::new(),
+        }).unwrap();
+        let key = route_window_key(&provider);
+        WINDOWS.lock().unwrap().insert(key.clone(), 1_000_000);
+        let bytes = crate::provider::provider_error(&json!({
+            "status":400, "error":{"message":"Request body too large"}
+        }));
+        assert!(is_overflow(&bytes));
+        assert_eq!(overflow_budget(&provider, 400_000, &bytes), 300_000);
+        assert_eq!(WINDOWS.lock().unwrap().get(&key).copied(), Some(1_000_000));
+
+        let tokens = crate::provider::provider_error(&json!({
+            "status":413, "error":{"message":"This model's maximum context length is 8192 tokens"}
+        }));
+        assert!(is_overflow(&tokens));
+        assert_eq!(overflow_budget(&provider, 400_000, &tokens), 240_000);
+        assert_eq!(WINDOWS.lock().unwrap().remove(&key), Some(320_000));
     }
 
     #[tokio::test]
