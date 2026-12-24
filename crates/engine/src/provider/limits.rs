@@ -55,8 +55,9 @@ static BYTE_SIZE_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
     .expect("byte-size subject")
 });
 
-static OVERFLOW_VERB: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"exceed|too large|too big|payload is below").expect("overflow verb"));
+static OVERFLOW_VERB: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"exceed|too large|too big|payload is below").expect("overflow verb")
+});
 
 static TOKEN_CAP: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
@@ -69,11 +70,13 @@ static TOKEN_CAP: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static OTHER_MAX_SIZE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"maximum size (?:allowed for\b|of \d+\s+(?!bytes?\b|[kmg]i?b\b))").expect("other maximum")
+    Regex::new(r"maximum size (?:allowed for\b|of \d+\s+(?!bytes?\b|[kmg]i?b\b))")
+        .expect("other maximum")
 });
 
-static BYTES: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b\d+(?:\.\d+)?\s*(?:bytes?|[kmg]i?b)\b").expect("byte quantity"));
+static BYTES: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b\d+(?:\.\d+)?\s*(?:bytes?|[kmg]i?b)\b").expect("byte quantity")
+});
 
 static TIMED_QUOTA: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:tokens?|requests?)\s*(?:/\s*|per\s+)(?:seconds?|minutes?|hours?|days?|sec|min|hr|[smhd])\b|\b[tr]p[smhd]\b")
@@ -93,22 +96,41 @@ fn names_throttle(text: &str) -> bool {
 }
 
 fn names_quota(text: &str) -> bool {
-    ["quota", "billing", "credits", "usage limit", "usage_limit", "account limit"]
-        .iter()
-        .any(|word| text.contains(word))
+    [
+        "quota",
+        "billing",
+        "credits",
+        "usage limit",
+        "usage_limit",
+        "account limit",
+    ]
+    .iter()
+    .any(|word| text.contains(word))
 }
 
 pub(crate) fn is_explicit_auth(text: &str) -> bool {
-    ["incorrect api key provided", "api key not valid", "no connected db", "no api key passed in"]
-        .iter()
-        .any(|phrase| text.contains(phrase))
+    [
+        "incorrect api key provided",
+        "api key not valid",
+        "no connected db",
+        "no api key passed in",
+    ]
+    .iter()
+    .any(|phrase| text.contains(phrase))
 }
 
 fn request_byte_quantity(text: &str) -> bool {
     found(&BYTES, text)
-        && ["request body", "request payload", "request size", "decoded body", "message size", "payload"]
-            .iter()
-            .any(|subject| text.contains(subject))
+        && [
+            "request body",
+            "request payload",
+            "request size",
+            "decoded body",
+            "message size",
+            "payload",
+        ]
+        .iter()
+        .any(|subject| text.contains(subject))
 }
 
 /// True when the message names the whole request body as too large.
@@ -126,7 +148,8 @@ pub(crate) fn byte_cap(message: &str) -> bool {
     if found(&BYTE_SIZE_SUBJECT, &text) {
         return true;
     }
-    let content_length = ["content length", "content-length"].iter()
+    let content_length = ["content length", "content-length"]
+        .iter()
         .any(|subject| text.contains(subject) && !text.contains(&format!("response {subject}")));
     content_length
         && text
@@ -144,12 +167,20 @@ pub(crate) fn is_context_overflow(text: &str) -> bool {
         || text.contains("maximum allowed input length")
         || (text.contains("input length") && text.contains("exceeds maximum"));
     let tgi_inputs = text.contains("inputs")
-        && (text.contains("max_new_tokens") || text.contains("must have less than") || text.contains("tokens"));
+        && (text.contains("max_new_tokens")
+            || text.contains("must have less than")
+            || text.contains("tokens"));
     input_length
         || tgi_inputs
         || [
-            "context length", "context_length", "context window", "context_window",
-            "maximum context", "prompt is too long", "too many tokens", "input is too long",
+            "context length",
+            "context_length",
+            "context window",
+            "context_window",
+            "maximum context",
+            "prompt is too long",
+            "too many tokens",
+            "input is too long",
             "input token count",
         ]
         .iter()
@@ -160,8 +191,21 @@ pub(crate) fn is_context_overflow(text: &str) -> bool {
 fn component_size_error(text: &str, component: &str) -> bool {
     text.contains(component)
         && [
-            "size", "length", "large", "long", "exceed", "maximum", "invalid", "unsupported",
-            "content", "dimension", "patch", "corrupt", "level", "effort", "token",
+            "size",
+            "length",
+            "large",
+            "long",
+            "exceed",
+            "maximum",
+            "invalid",
+            "unsupported",
+            "content",
+            "dimension",
+            "patch",
+            "corrupt",
+            "level",
+            "effort",
+            "token",
         ]
         .iter()
         .any(|word| text.contains(word))
@@ -170,30 +214,66 @@ fn component_size_error(text: &str, component: &str) -> bool {
 /// These failures cannot be repaired by shrinking conversation history.
 pub(crate) fn is_non_compactable(text: &str) -> bool {
     [
-        "response body", "response payload", "response size", "response content-length",
-        "response content length", "response_size", "response_content_length",
+        "response body",
+        "response payload",
+        "response size",
+        "response content-length",
+        "response content length",
+        "response_size",
+        "response_content_length",
     ]
     .iter()
     .any(|needle| text.contains(needle))
         || (text.contains("response")
-            && ["too large", "too long", "exceed", "maximum", "bytes", "length", "limit"]
-                .iter()
-                .any(|word| text.contains(word)))
-        || ["image", "media", "multimodal"].iter().any(|component| component_size_error(text, component))
-        || ["tool", "function", "tool_call"].iter().any(|component| component_size_error(text, component))
-        || ["reasoning", "thinking"].iter().any(|component| component_size_error(text, component))
+            && [
+                "too large",
+                "too long",
+                "exceed",
+                "maximum",
+                "bytes",
+                "length",
+                "limit",
+            ]
+            .iter()
+            .any(|word| text.contains(word)))
+        || ["image", "media", "multimodal"]
+            .iter()
+            .any(|component| component_size_error(text, component))
+        || ["tool", "function", "tool_call"]
+            .iter()
+            .any(|component| component_size_error(text, component))
+        || ["reasoning", "thinking"]
+            .iter()
+            .any(|component| component_size_error(text, component))
         || text.contains("encrypted")
         || text.contains("page_size")
-        || (text.contains("field") && ["size", "length", "large", "long", "exceed"].iter().any(|word| text.contains(word)))
-        || (text.contains("parameter") && ["size", "length", "page"].iter().any(|word| text.contains(word)))
+        || (text.contains("field")
+            && ["size", "length", "large", "long", "exceed"]
+                .iter()
+                .any(|word| text.contains(word)))
+        || (text.contains("parameter")
+            && ["size", "length", "page"]
+                .iter()
+                .any(|word| text.contains(word)))
 }
 
 pub(crate) fn is_malformed(text: &str) -> bool {
     [
-        "invalid_request_body", "invalid request body", "unknown parameter", "unsupported parameter",
-        "empty content", "missing user query", "missing user message", "malformed request",
-        "invalid message", "invalid role", "unsupported model", "content policy", "policy violation",
-        "not entitled", "entitlement",
+        "invalid_request_body",
+        "invalid request body",
+        "unknown parameter",
+        "unsupported parameter",
+        "empty content",
+        "missing user query",
+        "missing user message",
+        "malformed request",
+        "invalid message",
+        "invalid role",
+        "unsupported model",
+        "content policy",
+        "policy violation",
+        "not entitled",
+        "entitlement",
     ]
     .iter()
     .any(|needle| text.contains(needle))
@@ -202,7 +282,11 @@ pub(crate) fn is_malformed(text: &str) -> bool {
 /// Classify a status/message pair when it names a request limit. A structured size code is
 /// treated like 413 for this decision, while the original status remains on ProviderFailure.
 pub(super) fn classify(
-    status: Option<u16>, message: &str, size_code: bool, context_code: bool, malformed_code: bool,
+    status: Option<u16>,
+    message: &str,
+    size_code: bool,
+    context_code: bool,
+    malformed_code: bool,
 ) -> Option<super::FailureKind> {
     let status = size_code.then_some(413).or(status);
     let context = context_code || is_context_overflow(message);
@@ -242,7 +326,13 @@ fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
         Some(413) if text.contains("input is too long") => Some(Limit::Tokens),
         Some(413) => Some(Limit::Bytes),
         Some(400) if byte_cap(&text) => Some(Limit::Bytes),
-        Some(400) if names_payload(&text) && !found(&TOKEN_CAP, &text) && !found(&OTHER_MAX_SIZE, &text) => Some(Limit::Bytes),
+        Some(400)
+            if names_payload(&text)
+                && !found(&TOKEN_CAP, &text)
+                && !found(&OTHER_MAX_SIZE, &text) =>
+        {
+            Some(Limit::Bytes)
+        }
         Some(400) if names_throttle(&text) => Some(Limit::RateLimit),
         Some(400) if names_quota(&text) => Some(Limit::Quota),
         None if byte_cap(&text) => Some(Limit::Bytes),
