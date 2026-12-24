@@ -1,0 +1,292 @@
+name: CachyOS x86-64-v3 standalone
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/cachyos-v3.yml
+      - Cargo.toml
+      - Cargo.lock
+      - RELIQUARY-NOTICE
+      - assets/**
+      - crates/**
+      - packaging/**
+      - public/ds-assets/filler-bg0.jpg
+      - vendor/**
+  workflow_dispatch:
+    inputs:
+      windows_run_id:
+        description: Successful CUA Windows installer run to publish with this build (leave empty for build-only)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and smoke CachyOS x86-64-v3 standalone
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Build and smoke one executable in the official CachyOS v3 image
+        shell: bash
+        env:
+          MERCURY_SOURCE_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          zig_path=$(readlink -f "$(command -v zig)")
+          zig_dir=$(dirname "$zig_path")
+          test "$(zig version)" = 0.16.0
+          docker info >/dev/null
+          docker run --rm --interactive --pull always --platform linux/amd64 \
+            --volume "$GITHUB_WORKSPACE:/workspace" \
+            --volume "$zig_dir:/opt/zig:ro" \
+            --workdir /workspace \
+            --env MERCURY_SOURCE_SHA \
+            --env "MERCURY_DESKTOP_SOURCE_REVISION=$MERCURY_SOURCE_SHA" \
+            --env 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C target-cpu=x86-64-v3' \
+            --env 'CFLAGS=-march=x86-64-v3' \
+            --env 'CXXFLAGS=-march=x86-64-v3' \
+            cachyos/cachyos-v3@sha256:5a83f2dc2af8be9cf037b4ab27dfc87f914aa3cb4f0681100377a5072224aa62 \
+            bash -s <<'CACHYOS'
+          set -euo pipefail
+          export PATH="/opt/zig:$PATH"
+          test "$(zig version)" = 0.16.0
+          pacman -Syu --noconfirm --needed \
+            base-devel ca-certificates clang cmake curl git imagemagick \
+            libxkbcommon libxkbcommon-x11 alsa-lib gtk3 webkit2gtk-4.1 \
+            pkgconf python rustup xdotool xorg-server-xvfb xorg-xauth xorg-xdpyinfo
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rust_host=$(rustc -vV | sed -n 's/^host: //p')
+          test "$rust_host" = x86_64-unknown-linux-gnu
+          cat > /tmp/mercury-x86-v3-check.c <<'CPU_PROBE'
+          #include <cpuid.h>
+          #include <stdint.h>
+          #include <stdio.h>
+
+          static int require_feature(const char *name, unsigned int value, unsigned int bit) {
+            if ((value & (1u << bit)) == 0) {
+              fprintf(stderr, "Runner CPU lacks x86-64-v3 feature: %s\n", name);
+              return 1;
+            }
+            return 0;
+          }
+
+          #define REQUIRE(name, reg, bit) do { if (require_feature((name), (reg), (bit))) return 1; } while (0)
+
+          int main(void) {
+            unsigned int eax, ebx, ecx, edx;
+            if (__get_cpuid_max(0, 0) < 7 || !__get_cpuid(1, &eax, &ebx, &ecx, &edx)) {
+              fputs("CPUID lacks required basic leaves\n", stderr);
+              return 1;
+            }
+
+            REQUIRE("SSE3", ecx, 0);
+            REQUIRE("SSSE3", ecx, 9);
+            REQUIRE("FMA", ecx, 12);
+            REQUIRE("CMPXCHG16B", ecx, 13);
+            REQUIRE("SSE4.1", ecx, 19);
+            REQUIRE("SSE4.2", ecx, 20);
+            REQUIRE("MOVBE", ecx, 22);
+            REQUIRE("POPCNT", ecx, 23);
+            REQUIRE("XSAVE", ecx, 26);
+            REQUIRE("OSXSAVE", ecx, 27);
+            REQUIRE("AVX", ecx, 28);
+            REQUIRE("F16C", ecx, 29);
+
+            if (!__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx)) {
+              fputs("CPUID lacks the x86-64-v3 structured feature leaf\n", stderr);
+              return 1;
+            }
+            REQUIRE("BMI1", ebx, 3);
+            REQUIRE("AVX2", ebx, 5);
+            REQUIRE("BMI2", ebx, 8);
+
+            if (__get_cpuid_max(0x80000000u, 0) < 0x80000001u ||
+                !__get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx)) {
+              fputs("CPUID lacks required extended leaves\n", stderr);
+              return 1;
+            }
+            REQUIRE("LZCNT", ecx, 5);
+            REQUIRE("LAHF/SAHF", ecx, 0);
+
+            uint32_t xcr0_low, xcr0_high;
+            __asm__ volatile("xgetbv" : "=a"(xcr0_low), "=d"(xcr0_high) : "c"(0));
+            uint64_t xcr0 = ((uint64_t)xcr0_high << 32) | xcr0_low;
+            if ((xcr0 & 0x6u) != 0x6u) {
+              fputs("OS has not enabled XMM/YMM state for AVX\n", stderr);
+              return 1;
+            }
+            puts("Runner CPUID and XCR0 satisfy x86-64-v3.");
+            return 0;
+          }
+          CPU_PROBE
+          gcc -O0 -march=x86-64 -Wall -Wextra -Werror \
+            /tmp/mercury-x86-v3-check.c -o /tmp/mercury-x86-v3-check
+          /tmp/mercury-x86-v3-check
+          ghostty_dir=$(cargo metadata --locked --format-version 1 --filter-platform "$rust_host" \
+            --features mercury-cliproxyapi-launcher/embedded-herdr |
+            python -c 'import json, pathlib, sys; package = next(p for p in json.load(sys.stdin)["packages"] if p["name"] == "ghostty-vt"); print((pathlib.Path(package["manifest_path"]).parents[2] / "vendor" / "ghostty").as_posix(), end="")')
+          cd "$ghostty_dir"
+          zig build --fetch=needed
+          cd /workspace
+          cargo build --locked --release -p mercury-cliproxyapi-launcher \
+            --features embedded-herdr --bin mercury-cliproxyapi-desktop
+          binary=target/release/mercury-cliproxyapi-desktop
+          test -s "$binary"
+          file "$binary" | grep -F ELF
+          version_output=$("$binary" --version)
+          printf '%s\n' "$version_output"
+          grep -Fq Mercury <<<"$version_output"
+          licenses=$("$binary" --licenses)
+          grep -Fq 'https://github.com/Lokee86/Reliquary/archive/' <<<"$licenses"
+          ldd "$binary" > /tmp/mercury-ldd.txt
+          if grep -Fq 'not found' /tmp/mercury-ldd.txt; then cat /tmp/mercury-ldd.txt; exit 1; fi
+          install -D -m 0755 "$binary" dist/Mercury-linux-x86_64-v3
+          smoke=$(mktemp -d)
+          mkdir -p "$smoke/data" "$smoke/home"
+          Xvfb :99 -screen 0 1280x800x24 -nolisten tcp >"$smoke/xvfb.log" 2>&1 &
+          xvfb_pid=$!
+          app_pid=
+          cleanup() {
+            if [[ -n "$app_pid" ]]; then kill "$app_pid" 2>/dev/null || true; fi
+            kill "$xvfb_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          export DISPLAY=:99
+          for _ in $(seq 1 30); do
+            if xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then break; fi
+            sleep 1
+          done
+          xdpyinfo -display "$DISPLAY" >/dev/null
+          MERCURY_DATA_DIR="$smoke/data" HERMES_HOME="$smoke/home" ICED_BACKEND=tiny-skia \
+            "$PWD/dist/Mercury-linux-x86_64-v3" >"$smoke/app.log" 2>&1 &
+          app_pid=$!
+          window=
+          for _ in $(seq 1 60); do
+            if ! kill -0 "$app_pid" 2>/dev/null; then cat "$smoke/app.log"; exit 1; fi
+            window=$(xdotool search --onlyvisible --name Mercury 2>/dev/null || true)
+            if [[ -n "$window" ]]; then break; fi
+            sleep 1
+          done
+          if [[ -z "$window" ]]; then cat "$smoke/app.log"; echo "No Mercury window appeared" >&2; exit 1; fi
+          sleep 8
+          kill -0 "$app_pid"
+          import -window root "$smoke/smoke.png"
+          colors=$(identify -format '%k' "$smoke/smoke.png")
+          test "$colors" -ge 20
+          echo "Visible Mercury window $window; screenshot has $colors colors."
+          CACHYOS
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Mercury-CachyOS-x86_64-v3
+          path: dist/Mercury-linux-x86_64-v3
+          if-no-files-found: error
+          retention-days: 7
+
+  publish-test-release:
+    name: Publish the matched Windows and CachyOS test assets
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'lmaohhh/mercury-souffle' && inputs.windows_run_id != '' }}
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate the Windows run and release-source relationship
+        id: windows
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
+          EXPECTED_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          [[ "$WINDOWS_RUN_ID" =~ ^[0-9]+$ ]]
+          run_json=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$WINDOWS_RUN_ID")
+          jq -e '.path == ".github/workflows/cua-installer.yml" and .event == "workflow_dispatch" and .head_branch == "main" and .status == "completed" and .conclusion == "success"' <<<"$run_json" >/dev/null
+          windows_sha=$(jq -er '.head_sha' <<<"$run_json")
+          [[ "$windows_sha" =~ ^[0-9a-f]{40}$ ]]
+          echo "head_sha=$windows_sha" >> "$GITHUB_OUTPUT"
+          git cat-file -e "$windows_sha^{commit}"
+          git merge-base --is-ancestor "$windows_sha" "$EXPECTED_SHA"
+          changed=$(git diff --name-only "$windows_sha" "$EXPECTED_SHA")
+          if [[ -n "$changed" ]]; then
+            while IFS= read -r path; do
+              case "$path" in
+                .github/workflows/cachyos-v3.yml|README.md|docs/development.md|tools/pitlord/naming-exceptions.json) ;;
+                *) echo "::error::The Windows build predates a product or packaging change: $path"; exit 1 ;;
+              esac
+            done <<<"$changed"
+          fi
+          artifact=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$WINDOWS_RUN_ID/artifacts" \
+            --jq '.artifacts[] | select(.name == "Mercury-CUA-Windows-Installer" and .expired == false) | .id' | sed -n '1p')
+          test -n "$artifact"
+          echo "Windows run $WINDOWS_RUN_ID succeeded at $windows_sha; product/package files match $EXPECTED_SHA."
+      - name: Download the two verified build artifacts
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/linux" "$RUNNER_TEMP/windows" "$RUNNER_TEMP/release"
+          gh run download "$GITHUB_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name Mercury-CachyOS-x86_64-v3 --dir "$RUNNER_TEMP/linux"
+          gh run download "$WINDOWS_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name Mercury-CUA-Windows-Installer --dir "$RUNNER_TEMP/windows"
+          test -s "$RUNNER_TEMP/linux/Mercury-linux-x86_64-v3"
+          test -s "$RUNNER_TEMP/windows/Mercury-windows-AMD64-setup.exe"
+          cp "$RUNNER_TEMP/linux/Mercury-linux-x86_64-v3" "$RUNNER_TEMP/release/"
+          cp "$RUNNER_TEMP/windows/Mercury-windows-AMD64-setup.exe" "$RUNNER_TEMP/release/"
+          cd "$RUNNER_TEMP/release"
+          sha256sum Mercury-linux-x86_64-v3 Mercury-windows-AMD64-setup.exe > SHA256SUMS
+      - name: Create the fork-only prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WINDOWS_HEAD_SHA: ${{ steps.windows.outputs.head_sha }}
+          WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
+        run: |
+          set -euo pipefail
+          tag=souffle-test-0.4.0
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
+            echo "::error::Tag $tag already exists; refusing to replace an existing release."; exit 1
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::Release $tag already exists; refusing to overwrite its assets."; exit 1
+          fi
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Test-only prerelease from the Mercury Soufflé fork, not an upstream Mercury release.
+
+          - Mercury-windows-AMD64-setup.exe is the Zen 4 Windows installer from CUA workflow run $WINDOWS_RUN_ID (source $WINDOWS_HEAD_SHA).
+          - Mercury-linux-x86_64-v3 is one CachyOS x86-64-v3 desktop ELF built from $GITHUB_SHA. It requires an x86-64-v3 CPU plus the Linux GTK 3 and WebKitGTK 4.1 runtime libraries; it is not the bundled Linux package.
+          - The Windows build is an ancestor of this release source; intervening changes add the CachyOS workflow, README/development docs, and one scoped naming-exception entry. Windows product/installer inputs are unchanged.
+
+          Verify downloads with SHA256SUMS.
+          EOF
+          cd "$RUNNER_TEMP/release"
+          gh release create "$tag" Mercury-linux-x86_64-v3 Mercury-windows-AMD64-setup.exe SHA256SUMS \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Mercury 0.4.0 — CachyOS x86-64-v3 test build" \
+            --notes-file "$RUNNER_TEMP/release-notes.md"
+          release_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")
+          jq -e --arg tag "$tag" '(.tag_name == $tag) and (.draft == false) and (.prerelease == true) and (([.assets[].name] | sort) == ["Mercury-linux-x86_64-v3", "Mercury-windows-AMD64-setup.exe", "SHA256SUMS"])' <<<"$release_json" >/dev/null
+          mkdir -p "$RUNNER_TEMP/release-readback"
+          gh release download "$tag" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/release-readback"
+          cmp "$RUNNER_TEMP/release/SHA256SUMS" "$RUNNER_TEMP/release-readback/SHA256SUMS"
+          (cd "$RUNNER_TEMP/release-readback" && sha256sum --check SHA256SUMS)
