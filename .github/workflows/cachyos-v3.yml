@@ -128,7 +128,7 @@ jobs:
             return 0;
           }
           CPU_PROBE
-          gcc -O0 -march=x86-64 -Wall -Wextra -Werror \\
+          gcc -O0 -march=x86-64 -Wall -Wextra -Werror \
             /tmp/mercury-x86-v3-check.c -o /tmp/mercury-x86-v3-check
           /tmp/mercury-x86-v3-check
           ghostty_dir=$(cargo metadata --locked --format-version 1 --filter-platform "$rust_host" \
