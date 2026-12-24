@@ -287,6 +287,7 @@ pub(crate) fn is_non_compactable(text: &str) -> bool {
         || [
             "image",
             "audio",
+            "video",
             "media",
             "multimodal",
             "system",
@@ -366,7 +367,7 @@ pub(super) fn classify(
     }
     // Keep explicit byte/quota/rate evidence, but don't let a bare 413 override a context code.
     let suppress_ambiguous_413 = context_code && status == Some(413);
-    let limit = refused(status, message, suppress_ambiguous_413);
+    let limit = refused(status, message, suppress_ambiguous_413, context);
     // A bare 413 is a byte-cap fallback, not evidence that an invalid request body can
     // be repaired by shortening the conversation. Explicit byte codes/prose still win.
     if malformed && !context && !size_code && status == Some(413) && !byte_cap(message) {
@@ -389,7 +390,12 @@ pub(super) fn classify(
     malformed.then_some(super::FailureKind::Rejection)
 }
 
-fn refused(status: Option<u16>, message: &str, suppress_ambiguous_413: bool) -> Option<Limit> {
+fn refused(
+    status: Option<u16>,
+    message: &str,
+    suppress_ambiguous_413: bool,
+    context: bool,
+) -> Option<Limit> {
     let text = message.to_ascii_lowercase();
     match status {
         Some(413) if request_byte_quantity(&text) || byte_cap(&text) => Some(Limit::Bytes),
@@ -418,7 +424,8 @@ fn refused(status: Option<u16>, message: &str, suppress_ambiguous_413: bool) -> 
         {
             Some(Limit::Bytes)
         }
-        Some(400) if names_throttle(&text) => Some(Limit::RateLimit),
+        Some(400) if names_explicit_throttle(&text) => Some(Limit::RateLimit),
+        Some(400) if !context && names_throttle(&text) => Some(Limit::RateLimit),
         Some(400) if names_quota(&text) => Some(Limit::Quota),
         None if byte_cap(&text) => Some(Limit::Bytes),
         _ => None,

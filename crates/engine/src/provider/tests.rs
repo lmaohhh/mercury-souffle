@@ -1855,6 +1855,7 @@ fn http_400_limit_matrix_keeps_context_body_and_rejection_paths_distinct() {
     let cases = [
         (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"context_length_exceeded"}}), "", FailureKind::Overflow),
         (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"context_window_exceeded","message":"INVALID_REQUEST_BODY: request rejected"}}), "INVALID_REQUEST_BODY: request rejected", FailureKind::Overflow),
+        (Some(StatusCode::BAD_REQUEST), json!({"error":{"code":"context_length_exceeded","message":"Try again later"}}), "Try again later", FailureKind::Overflow),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "requested input length 135000 exceeds maximum input length 131072", FailureKind::Overflow),
         (Some(StatusCode::UNPROCESSABLE_ENTITY), Value::Null, "`inputs` must have less than 131072 tokens", FailureKind::Overflow),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "Range of input length should be between 1 and 131072", FailureKind::Overflow),
@@ -1900,6 +1901,7 @@ fn http_400_limit_matrix_keeps_context_body_and_rejection_paths_distinct() {
         (Some(StatusCode::BAD_REQUEST), Value::Null, "image dimensions exceed the maximum", FailureKind::Rejection),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "image is too big", FailureKind::Rejection),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "audio is too big", FailureKind::Rejection),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "video payload too large", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "unsupported reasoning_effort", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "invalid encrypted reasoning content", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "invalid_request_body", FailureKind::Rejection),
