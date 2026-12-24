@@ -1,4 +1,5 @@
 mod interrupted_batch;
+mod persistent;
 use super::*;
 use axum::{
     Json, Router,
@@ -444,6 +445,11 @@ fn endpoint_detection_preserves_explicit_paths_and_supports_ipv6_loopback() {
             "https://api.anthropic.com/v1/messages",
         ),
         (
+            GOOGLE_AI_STUDIO,
+            Protocol::OpenAi,
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        ),
+        (
             "https://api.anthropic.com",
             Protocol::Anthropic,
             "https://api.anthropic.com/v1/messages",
@@ -491,6 +497,11 @@ fn credential_fallback_is_limited_to_exact_official_origins_and_paths() {
         Some("OPENAI_API_KEY")
     );
     assert_eq!(official_key_env(ANTHROPIC), Some("ANTHROPIC_API_KEY"));
+    assert_eq!(official_key_env(GOOGLE_AI_STUDIO), Some("GEMINI_API_KEY"));
+    assert_eq!(
+        official_key_env("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+        Some("GEMINI_API_KEY")
+    );
     assert_eq!(official_key_env(OPENCODE_GO), Some("OPENCODE_GO_API_KEY"));
     assert_eq!(official_key_env("https://opencode.ai/zen/go/v1/"), Some("OPENCODE_GO_API_KEY"));
     for base in [
@@ -501,10 +512,40 @@ fn credential_fallback_is_limited_to_exact_official_origins_and_paths() {
         "https://api.openai.com:444/v1",
         "https://user@api.openai.com/v1",
         "https://api.openai.com/v1?api_key=wrong",
+        "https://generativelanguage.googleapis.com/v1beta/models",
         crate::portal::INFERENCE,
     ] {
         assert_eq!(official_key_env(base), None);
     }
+}
+
+#[test]
+fn google_ai_studio_auto_config_requires_api_key() {
+    let mut cfg = Config {
+        kind: ProviderKind::Auto,
+        base_url: GOOGLE_AI_STUDIO.into(),
+        model: "gemini-2.5-flash".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let err = cfg
+        .validate()
+        .expect_err("empty Google AI Studio key should be rejected");
+    assert!(
+        err.to_string()
+            .contains("Enter your provider API key in Provider settings"),
+        "unexpected error: {err}"
+    );
+    cfg.api_key = "   ".into();
+    assert!(
+        cfg.validate().is_err(),
+        "whitespace-only Google AI Studio key should be rejected"
+    );
+    cfg.api_key = "synthetic-gemini-key".into();
+    assert!(
+        cfg.validate().is_ok(),
+        "non-empty Google AI Studio key should pass validation"
+    );
 }
 
 #[test]
@@ -2526,6 +2567,32 @@ async fn opencode_go_requests_carry_bearer_session_and_mercury_identity() {
 }
 
 #[tokio::test]
+async fn notes_opt_out_removes_memory_from_the_next_provider_request() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let router = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        let tx = tx.clone();
+        async move {
+            tx.send(body["tools"].clone()).unwrap();
+            sse(OPENAI_TEXT)
+        }
+    }));
+    let (base, server) = serve(router).await;
+    let home = tempfile::tempdir().unwrap();
+    let mut session = crate::Session::open(home.path()).unwrap();
+    let (events, _receiver) = async_channel::unbounded();
+    for enabled in [true, false, true] {
+        crate::settings::ProfileSettings::update(
+            home.path(), json!({"memory_provider":"notes", "memory_tool":enabled}).as_object().unwrap(),
+        ).unwrap();
+        session.turn(config(format!("{base}/v1")), "Hello".into(), events.clone(), crate::CancellationToken::new()).await.unwrap();
+        let tools = rx.try_recv().unwrap();
+        let advertised = tools.as_array().unwrap().iter().any(|tool| tool["function"]["name"] == "memory");
+        assert_eq!(advertised, enabled);
+    }
+    server.abort();
+}
+
+#[tokio::test]
 async fn opencode_go_session_header_is_stable_per_conversation() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     let recorded = seen.clone();
@@ -4183,6 +4250,31 @@ async fn clip_request(protocol: &str, audio_input: crate::settings::AudioInput, 
     server.abort();
     let body = bodies.lock().unwrap().pop().expect("one request");
     (body, base64::engine::general_purpose::STANDARD.encode(wav))
+}
+
+#[tokio::test]
+async fn a_tool_pdf_rechecks_the_active_fallback_before_another_request() {
+    let bodies = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen = bodies.clone();
+    let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
+        seen.lock().unwrap().push(body);
+        async { sse(OPENAI_TEXT) }
+    }));
+    let (base, server) = serve(app).await;
+    let route = Provider::new(config(format!("{base}/v1"))).unwrap().with_fallback_pdf(Some(false));
+    let mut messages = vec![json!({"role":"user","content":"Read the report"})];
+    route.stream(messages.clone(), |_| Ok(())).await.unwrap();
+    let tool = |parts: Value| json!({"role":"tool","tool_call_id":"report","content":"Report","tool_media":{"parts":parts}});
+    messages.push(tool(json!([{"type":"media","mime":"application/pdf","data":"JVBERi0="}])));
+    let error = route.stream(messages.clone(), |_| Ok(())).await.unwrap_err();
+    assert!(can_fallback(&error));
+    assert!(error.to_string().contains("PDF input"));
+    messages[1] = tool(json!([{"type":"text","text":"The saved tool attachment is unavailable."}]));
+    route.stream(messages, |_| Ok(())).await.unwrap();
+    server.abort();
+    let sent = bodies.lock().unwrap();
+    assert_eq!(sent.len(), 2);
+    assert!(sent.iter().all(|body| !body.to_string().contains("JVBERi0=")));
 }
 
 #[tokio::test]

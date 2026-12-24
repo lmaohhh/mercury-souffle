@@ -163,6 +163,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         for (name, hint, press) in [
             ("Fireworks", tr("Fast open models with one API key"), Message::SettingsView(settings::View::ApiKeys)),
             ("OpenRouter", tr("One key, hundreds of models — a solid default"), Message::SettingsView(settings::View::ApiKeys)),
+            ("Google AI Studio", tr("Gemini models with one API key"), Message::Models(super::models::Action::Preset(super::models::Preset::GoogleAiStudio))),
             ("OpenCode Go", tr("An OpenCode Go subscription — paste its API key"), Message::Models(super::models::Action::Preset(super::models::Preset::OpenCodeGo))),
             ("Command Code", tr("Paste your Command Code API key"), Message::Models(super::models::Action::Preset(super::models::Preset::CommandCode))),
         ] {

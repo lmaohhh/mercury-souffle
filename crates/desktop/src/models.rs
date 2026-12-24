@@ -56,7 +56,8 @@ pub(super) enum Action {
     ResetOptions,
     ToggleZdr,
     RefreshUsage,
-    UsageLoaded(Result<mercury_engine::models::GoUsage, String>),
+    UsageApplied(UsageRequest, Result<serde_json::Value, String>),
+    UsageLoaded(UsageRequest, Result<mercury_engine::models::GoUsage, String>),
     ProviderPushed(Result<serde_json::Value, String>),
 }
 impl std::fmt::Debug for Action {
@@ -71,6 +72,7 @@ pub(super) enum Preset {
     OpenRouter,
     OpenAi,
     Anthropic,
+    GoogleAiStudio,
     OpenCodeGo,
     CommandCode,
     /// An endpoint the user describes from scratch: no name and no address to delete first.
@@ -88,6 +90,7 @@ impl Preset {
             Self::OpenRouter => "OpenRouter",
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
+            Self::GoogleAiStudio => "Google AI Studio",
             Self::OpenCodeGo => "OpenCode Go",
             Self::CommandCode => "Command Code",
             Self::Custom => "",
@@ -104,7 +107,7 @@ impl Preset {
         match self {
             Self::Nous => settings::View::Accounts,
             Self::Custom | Self::Ollama | Self::LmStudio | Self::LlamaCpp | Self::Vllm | Self::CliProxyApi => settings::View::CustomEndpoints,
-            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
+            Self::OpenRouter | Self::OpenAi | Self::Anthropic | Self::GoogleAiStudio | Self::OpenCodeGo | Self::CommandCode => settings::View::ApiKeys,
         }
     }
     fn base(self) -> &'static str {
@@ -113,6 +116,7 @@ impl Preset {
             Self::OpenRouter => mercury_engine::OPENROUTER,
             Self::OpenAi => mercury_engine::OPENAI,
             Self::Anthropic => mercury_engine::ANTHROPIC,
+            Self::GoogleAiStudio => mercury_engine::GOOGLE_AI_STUDIO,
             Self::OpenCodeGo => OPENCODE_GO,
             Self::CommandCode => mercury_engine::COMMANDCODE,
             Self::Custom => "",
@@ -169,6 +173,21 @@ fn catalog_key(profile: Option<&Path>, endpoint: Option<&str>, config: &Config) 
     hasher.finish()
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct UsageRequest {
+    id: uuid::Uuid,
+    owner: u64,
+    mode: connections::Mode,
+    gateway: Option<String>,
+}
+
+impl UsageRequest {
+    fn matches(&self, app: &Mercury) -> bool {
+        self.owner == app.catalog_owner() && self.mode == app.connections.config.mode
+            && self.gateway == app.chat.route_key()
+    }
+}
+
 /// One catalog request, kept with the reply so a late answer can be matched to the owner that
 /// asked for it instead of replacing a newer list.
 #[derive(Clone, PartialEq, Eq)]
@@ -182,6 +201,8 @@ pub(super) struct CatalogRequest {
 }
 
 pub(super) struct State {
+    usage_request: Option<UsageRequest>,
+    usage_apply: Option<UsageRequest>,
     pub picker: bool,
     pub return_focus: Option<&'static str>,
     pub query: String,
@@ -242,6 +263,8 @@ impl Default for State {
             options: GenerationOptions::default(),
             usage: None,
             usage_loading: false,
+            usage_request: None,
+            usage_apply: None,
             usage_error: None,
             disconnecting: false,
             generation: 0,
@@ -455,6 +478,10 @@ impl State {
     }
 
     pub fn invalidate(&mut self) {
+        if self.usage_loading && self.usage_apply.is_none() {
+            self.usage_request = None;
+            self.usage_loading = false;
+        }
         self.generation = self.generation.wrapping_add(1);
         self.loading = false;
         self.catalog.clear();
@@ -749,7 +776,7 @@ impl Mercury {
             Task::none()
         } else {
             self.note(tr("Model selected"));
-            self.push_provider_to_remote()
+            self.apply_with_usage(false)
         };
         Task::batch([restore, push])
     }
@@ -840,41 +867,139 @@ impl Mercury {
             |result| Message::Models(Action::ProviderPushed(result)),
         )
     }
+    fn begin_usage(&mut self) -> UsageRequest {
+        let request = UsageRequest {
+            id: uuid::Uuid::new_v4(),
+            owner: self.catalog_owner(),
+            mode: self.connections.config.mode,
+            gateway: self.chat.route_key(),
+        };
+        self.models.usage_request = Some(request.clone());
+        self.models.usage_loading = true;
+        self.models.usage_error = None;
+        self.models.usage = None;
+        request
+    }
+
+    #[cfg(test)]
+    fn current_usage(&self, request: &UsageRequest) -> bool {
+        self.models.usage_request.as_ref() == Some(request) && request.matches(self)
+    }
+
+    fn usage_blocked(&self) -> bool {
+        self.models.usage_apply.as_ref().is_some_and(|r| r.matches(self))
+    }
+
+    fn usage_display(&self) -> (bool, bool, bool) {
+        let current = self.models.usage_request.as_ref().is_some_and(|r| r.matches(self));
+        let loading = current && self.models.usage_loading;
+        (current, loading, !self.running && !loading && !self.usage_blocked())
+    }
+
+    fn usage_error(&self, current: bool) -> Option<&str> {
+        if current {
+            self.models.usage_error.as_deref()
+        } else {
+            self.usage_blocked().then(|| tr("Apply provider settings on the gateway to refresh usage."))
+        }
+    }
+
+    fn apply_with_usage(&mut self, refresh: bool) -> Task<Message> {
+        let push = self.push_provider_to_remote();
+        if !matches!(self.connections.config.mode, connections::Mode::Remote | connections::Mode::Ssh) {
+            return if refresh { self.refresh_opencode_usage() } else { push };
+        }
+        if self.config.kind != ProviderKind::OpenCodeGo {
+            return push;
+        }
+        // Even a cold catalog can finish before provider.set. Keep reads blocked until it succeeds.
+        let request = self.begin_usage();
+        self.models.usage_apply = Some(request.clone());
+        if push.units() == 0 {
+            self.models.usage_loading = false;
+            self.models.usage_error = self.models.error.clone();
+            return push;
+        }
+        push.map(move |message| match message {
+            Message::Models(Action::ProviderPushed(result)) =>
+                Message::Models(Action::UsageApplied(request.clone(), result)),
+            other => other,
+        })
+    }
+
+    fn usage_applied(&mut self, request: UsageRequest, result: Result<serde_json::Value, String>) -> Task<Message> {
+        if self.models.usage_apply.as_ref() != Some(&request) {
+            return Task::none();
+        }
+        let refresh = result.is_ok();
+        if self.models.usage_request.as_ref() == Some(&request) {
+            self.models.usage_loading = false;
+            self.models.usage_error = result.as_ref().err().cloned();
+        }
+        if refresh {
+            self.models.usage_apply = None;
+        }
+        if !request.matches(self) { return Task::none(); }
+        let push = self.models_update(Action::ProviderPushed(result));
+        if refresh { Task::batch([push, self.refresh_opencode_usage()]) } else { push }
+    }
+
+    fn usage_loaded(&mut self, request: UsageRequest, result: Result<mercury_engine::models::GoUsage, String>) {
+        if !self.models.usage_loading || self.models.usage_request.as_ref() != Some(&request) { return; }
+        self.models.usage_loading = false;
+        if !request.matches(self) { return; }
+        match result {
+            Ok(usage) => {
+                self.models.usage = Some(usage);
+                self.models.usage_error = None;
+            }
+            Err(error) => {
+                self.models.usage = None;
+                self.models.usage_error = Some(error);
+            }
+        }
+    }
+
     fn refresh_opencode_usage(&mut self) -> Task<Message> {
+        if self.usage_blocked() {
+            return Task::none();
+        }
         self.models.usage_error = None;
         if self.config.kind != ProviderKind::OpenCodeGo {
             self.models.usage = None;
+            self.models.usage_request = None;
             self.models.usage_loading = false;
             return Task::none();
         }
-        self.models.usage_loading = true;
         match self.connections.config.mode {
             connections::Mode::Remote | connections::Mode::Ssh => {
                 let conn = match self.chat_connection() {
                     Ok(conn) => conn,
                     Err(error) => {
-                        self.models.usage_loading = false;
-                        self.models.usage_error = Some(error);
+                        let request = self.begin_usage();
+                        self.usage_loaded(request, Err(error));
                         return Task::none();
                     }
                 };
+                let request = self.begin_usage();
                 Task::perform(
                     async move {
                         conn.request("provider.usage", serde_json::json!({})).await
                             .and_then(|value| serde_json::from_value(value)
                                 .map_err(|error| crate::tr_format!("Invalid OpenCode Go usage: {error}", "OpenCode Go 用量无效：{error}", "OpenCode Go 用量無效：{error}")))
                     },
-                    |result| Message::Models(Action::UsageLoaded(result)),
+                    move |result| Message::Models(Action::UsageLoaded(request.clone(), result)),
                 )
             }
             connections::Mode::Local | connections::Mode::Cloud => {
                 let config = self.config.clone();
+                let request = self.begin_usage();
                 Task::perform(
                     async move {
                         mercury_engine::models::opencode_go_usage(config).await
                             .map_err(|error| format!("{error:#}"))
                     },
-                    |result| Message::Models(Action::UsageLoaded(result)),
+                    move |result| Message::Models(Action::UsageLoaded(request.clone(), result)),
                 )
             }
         }
@@ -1026,13 +1151,12 @@ impl Mercury {
                                 // an unchanged recommendation leaves the gateway record alone.
                                 route_changed = self.models.options.native_route() != before;
                             }
-                            let usage = self.refresh_opencode_usage();
                             // A refreshed catalog can change `recommended_api`; push the new
                             // route so the gateway's endpoint record is not left stale.
                             next = if should_push_provider_route(route_changed, self.models.selected_endpoint.is_some()) {
-                                Task::batch([usage, self.push_provider_to_remote()])
+                                self.apply_with_usage(self.config.kind == ProviderKind::OpenCodeGo)
                             } else {
-                                usage
+                                self.refresh_opencode_usage()
                             };
                         }
                     }
@@ -1139,13 +1263,8 @@ impl Mercury {
                         } else {
                             Task::none()
                         };
-                        let usage = if should_refresh_go_usage(self.config.kind, self.models.catalog_scope.is_some()) {
-                            self.refresh_opencode_usage()
-                        } else {
-                            Task::none()
-                        };
-                        let push = self.push_provider_to_remote();
-                        return Task::batch([discover, usage, push]);
+                        let usage = should_refresh_go_usage(self.config.kind, self.models.catalog_scope.is_some());
+                        return Task::batch([discover, self.apply_with_usage(usage)]);
                     }
                     Err(error) => self.models.error = Some(error),
                 }
@@ -1173,7 +1292,7 @@ impl Mercury {
                     Ok(()) => {
                         self.note(tr("Provider settings saved"));
                         let refresh = self.refresh_perception_runtime();
-                        let push = self.push_provider_to_remote();
+                        let push = self.apply_with_usage(false);
                         if !close {
                             return Task::batch([self.discover_saved_models(), refresh, push]);
                         }
@@ -1320,16 +1439,8 @@ impl Mercury {
                 }
             }
             Action::RefreshUsage if !self.running => return self.refresh_opencode_usage(),
-            Action::UsageLoaded(result) => {
-                self.models.usage_loading = false;
-                match result {
-                    Ok(usage) => {
-                        self.models.usage = Some(usage);
-                        self.models.usage_error = None;
-                    }
-                    Err(error) => self.models.usage_error = Some(error),
-                }
-            }
+            Action::UsageApplied(request, result) => return self.usage_applied(request, result),
+            Action::UsageLoaded(request, result) => self.usage_loaded(request, result),
             Action::ProviderPushed(result) => match result {
                 Ok(_) => {
                     self.note(tr("Provider applied to the remote gateway"));
@@ -1680,21 +1791,21 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
             content = content.push(text(line).size(11).color(p.muted));
         }
         if shows_opencode_go_usage(app.config.kind) {
+            let (current, loading, can_refresh) = app.usage_display();
             content = content.push(
                 row![
                     text(tr("OpenCode Go usage")).size(12),
                     Space::new().width(Fill),
-                    button(text(if app.models.usage_loading { tr("Loading…") } else { tr("Refresh") }).size(11))
-                        .on_press_maybe((!app.running && !app.models.usage_loading)
-                            .then_some(Message::Models(Action::RefreshUsage)))
+                    button(text(if loading { tr("Loading…") } else { tr("Refresh") }).size(11))
+                        .on_press_maybe(can_refresh.then_some(Message::Models(Action::RefreshUsage)))
                         .padding([4, 8])
                         .style(button::text),
                 ]
                 .align_y(Alignment::Center),
             );
-            if let Some(error) = &app.models.usage_error {
+            if let Some(error) = app.usage_error(current) {
                 content = content.push(text(error).size(11).color(p.muted));
-            } else if let Some(usage) = &app.models.usage {
+            } else if let Some(usage) = app.models.usage.as_ref().filter(|_| current) {
                 for (label, window) in [
                     (tr("5-hour limit"), usage.rolling.as_ref()),
                     (tr("Weekly limit"), usage.weekly.as_ref()),
@@ -1799,52 +1910,66 @@ pub(super) fn model_rows<'a>(app: &'a Mercury, compact: bool) -> Element<'a, Mes
     }
     content.into()
 }
-pub(super) fn endpoint_rows(app: &Mercury) -> Element<'_, Message> {
+pub(super) fn endpoint_row<'a>(app: &'a Mercury, endpoint: &'a EndpointProfile) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
+    row![
+        button(
+            column![
+                text(&endpoint.name).size(13),
+                text(&endpoint.base_url).size(11).color(p.muted)
+            ]
+            .spacing(4)
+        )
+        .on_press_maybe(
+            (!app.running)
+                .then_some(Message::Models(Action::UseEndpoint(endpoint.id.clone())))
+        )
+        .padding([8, 0])
+        .width(Fill)
+        .style(button::text),
+        text(
+            // What is known about the row without asking the server: whether it is
+            // the endpoint in use, and whether a key is stored for it.
+            if app.models.selected_endpoint.as_deref() == Some(&endpoint.id) {
+                tr("In use")
+            } else if endpoint.has_key {
+                tr("Key saved")
+            } else {
+                tr("No key")
+            }
+        )
+        .size(11)
+        .color(p.muted),
+        button(text(tr("Remove")).size(11))
+            .on_press_maybe((!app.running).then_some(Message::Models(
+                Action::RemoveEndpoint(endpoint.id.clone())
+            )))
+            .padding(6)
+            .style(button::text)
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center)
+    .into()
+}
+pub(super) fn endpoint_rows(app: &Mercury) -> Element<'_, Message> {
     let mut list = column![].spacing(8);
     for endpoint in &app.models.endpoints {
-        list =
-            list.push(
-                row![
-                    button(
-                        column![
-                            text(&endpoint.name).size(13),
-                            text(&endpoint.base_url).size(11).color(p.muted)
-                        ]
-                        .spacing(4)
-                    )
-                    .on_press_maybe(
-                        (!app.running)
-                            .then_some(Message::Models(Action::UseEndpoint(endpoint.id.clone())))
-                    )
-                    .padding([8, 0])
-                    .width(Fill)
-                    .style(button::text),
-                    text(
-                        // What is known about the row without asking the server: whether it is
-                        // the endpoint in use, and whether a key is stored for it.
-                        if app.models.selected_endpoint.as_deref() == Some(&endpoint.id) {
-                            tr("In use")
-                        } else if endpoint.has_key {
-                            tr("Key saved")
-                        } else {
-                            tr("No key")
-                        }
-                    )
-                    .size(11)
-                    .color(p.muted),
-                    button(text(tr("Remove")).size(11))
-                        .on_press_maybe((!app.running).then_some(Message::Models(
-                            Action::RemoveEndpoint(endpoint.id.clone())
-                        )))
-                        .padding(6)
-                        .style(button::text)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
+        list = list.push(endpoint_row(app, endpoint));
     }
     list.into()
+}
+pub(super) fn unselected_endpoint_rows(app: &Mercury) -> Element<'_, Message> {
+    let mut list = column![].spacing(8);
+    for endpoint in &app.models.endpoints {
+        if app.models.selected_endpoint.as_deref() != Some(endpoint.id.as_str()) {
+            list = list.push(endpoint_row(app, endpoint));
+        }
+    }
+    list.into()
+}
+pub(super) fn selected_endpoint_profile(app: &Mercury) -> Option<&EndpointProfile> {
+    let selected = app.models.selected_endpoint.as_deref()?;
+    app.models.endpoints.iter().find(|endpoint| endpoint.id == selected)
 }
 pub(super) fn provider_label(app: &Mercury) -> &str {
     app.models
@@ -1866,6 +1991,8 @@ pub(super) fn provider_label(app: &Mercury) -> &str {
             "OpenAI"
         } else if app.config.base_url.contains("api.anthropic.com") {
             "Anthropic"
+        } else if app.config.base_url.contains("generativelanguage.googleapis.com") {
+            "Google AI Studio"
         } else {
             tr("Custom endpoint")
         })
@@ -2126,6 +2253,7 @@ mod tests {
         assert_eq!((Preset::OpenRouter.name(), Preset::OpenRouter.base()), ("OpenRouter", mercury_engine::OPENROUTER));
         assert_eq!((Preset::OpenAi.name(), Preset::OpenAi.base()), ("OpenAI", mercury_engine::OPENAI));
         assert_eq!((Preset::Anthropic.name(), Preset::Anthropic.base()), ("Anthropic", mercury_engine::ANTHROPIC));
+        assert_eq!((Preset::GoogleAiStudio.name(), Preset::GoogleAiStudio.base()), ("Google AI Studio", mercury_engine::GOOGLE_AI_STUDIO));
         assert_eq!((Preset::OpenCodeGo.name(), Preset::OpenCodeGo.base()), ("OpenCode Go", OPENCODE_GO));
         assert_eq!((Preset::CommandCode.name(), Preset::CommandCode.base()), ("Command Code", mercury_engine::COMMANDCODE));
         assert_eq!((Preset::Custom.name(), Preset::Custom.base()), ("", ""), "a new endpoint starts empty");
@@ -2134,6 +2262,21 @@ mod tests {
         assert_eq!((Preset::LlamaCpp.name(), Preset::LlamaCpp.base()), ("llama.cpp", "http://localhost:8080/v1"));
         assert_eq!((Preset::Vllm.name(), Preset::Vllm.base()), ("vLLM", "http://localhost:8000/v1"));
         assert_eq!((Preset::CliProxyApi.name(), Preset::CliProxyApi.base()), ("CLIProxyAPI", CLIPROXYAPI));
+    }
+
+    #[test]
+    fn google_ai_studio_preset_selects_api_keys_view_and_base_url() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.portal_connected = false;
+            app.models.endpoints.clear();
+            let _ = app.update(Message::Models(Action::Preset(Preset::GoogleAiStudio)));
+            assert_eq!(app.settings_view, settings::View::ApiKeys);
+            assert_eq!(app.config.kind, ProviderKind::Auto);
+            assert_eq!(app.config.base_url, mercury_engine::GOOGLE_AI_STUDIO);
+            assert_eq!(app.models.endpoint_name, "Google AI Studio");
+            assert_eq!(provider_label(&app), "Google AI Studio");
+        });
     }
 
     #[test]
@@ -2492,6 +2635,7 @@ mod tests {
                 ("https://openrouter.ai/api/v1", "OpenRouter"),
                 ("https://api.openai.com/v1", "OpenAI"),
                 ("https://api.anthropic.com/v1", "Anthropic"),
+                ("https://generativelanguage.googleapis.com/v1beta/openai", "Google AI Studio"),
                 ("https://example.test/v1", "Custom endpoint"),
             ] {
                 app.config.base_url = base.into();
@@ -2545,6 +2689,7 @@ mod tests {
                 Ok((source, vec![route_model("other", "messages", &[]), route_model("kimi-k3", "responses", &[])])),
             )));
             assert_eq!(app.models.catalog.len(), 2);
+            assert_eq!(app.usage_display(), (true, true, false));
             assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
             assert_eq!(app.models.options.api_base_url.as_deref(), Some("https://opencode.ai/inference/go/openai/v1"));
             assert_eq!(app.models.options.reasoning_efforts, ["low", "high"]);
@@ -3196,6 +3341,117 @@ mod tests {
     }
 
     #[test]
+    fn usage_follows_only_the_current_account_and_latest_refresh() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = go_config("kimi-k3");
+            let old = app.begin_usage();
+            let new = app.begin_usage();
+            app.usage_loaded(old.clone(), Err("old failure".into()));
+            assert!(app.models.usage_loading);
+            let quota = serde_json::from_value(serde_json::json!({
+                "weekly":{"status":"rate-limited","percent":100}
+            })).unwrap();
+            app.usage_loaded(new.clone(), Ok(quota));
+            app.usage_loaded(old, Ok(Default::default()));
+            app.models.invalidate();
+            assert_eq!(app.usage_display(), (true, false, true));
+            assert!(app.models.usage.as_ref().unwrap().weekly.as_ref().unwrap().limited());
+            app.config.api_key = "rotated".into();
+            assert!(!new.matches(&app));
+            app.usage_loaded(new, Err("old account".into()));
+            assert!(app.models.usage_error.is_none());
+            let latest = app.begin_usage();
+            app.usage_loaded(latest, Err("unavailable".into()));
+            assert!(app.models.usage.is_none());
+            assert_eq!(app.models.usage_error.as_deref(), Some("unavailable"));
+            let request = app.begin_usage();
+            app.models.invalidate();
+            app.usage_loaded(request, Ok(Default::default()));
+            assert!(app.models.usage.is_none() && !app.models.usage_loading);
+        });
+    }
+
+    #[test]
+    fn usage_waits_for_a_successful_current_provider_change() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = go_config("kimi-k3");
+            let first = app.begin_usage();
+            app.models.selected_endpoint = Some("second".into());
+            let second = app.begin_usage();
+            app.models.usage_apply = Some(second.clone());
+            assert_eq!(app.models_update(Action::UsageApplied(first, Ok(serde_json::json!({})))).units(), 0);
+            assert!(app.current_usage(&second) && app.models.usage_loading);
+            let _ = app.models_update(Action::UsageApplied(second, Err("not applied".into())));
+            assert!(!app.models.usage_loading);
+            assert!(app.models.usage.is_none());
+            assert_eq!(app.models.error.as_deref(), Some("not applied"));
+            let current = app.begin_usage();
+            app.models.usage_apply = Some(current.clone());
+            let task = app.models_update(Action::UsageApplied(current.clone(), Ok(serde_json::json!({}))));
+            assert!(task.units() > 0 && app.models.usage_loading);
+            assert!(!app.current_usage(&current));
+        });
+    }
+
+    #[test]
+    fn usage_retires_completed_requests_when_the_gateway_is_temporarily_inactive() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            app.config = go_config("kimi-k3");
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            let pending = app.begin_usage();
+            app.models.usage_apply = Some(pending.clone());
+            app.connections.config.mode = crate::connections::Mode::Local;
+            assert_eq!(app.usage_applied(pending, Ok(serde_json::json!({}))).units(), 0);
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            assert_eq!(app.usage_display(), (true, false, true));
+            let read = app.begin_usage();
+            app.connections.config.mode = crate::connections::Mode::Local;
+            app.usage_loaded(read, Ok(Default::default()));
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            assert!(app.models.usage.is_none());
+            assert_eq!(app.usage_display(), (true, false, true));
+        });
+    }
+
+    #[test]
+    fn usage_cannot_race_a_cold_remote_selection_or_failed_save() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = crate::Mercury::new();
+            let origin = "http://127.0.0.1:1";
+            crate::connections::save_test_token(app.library.as_ref().unwrap().root(), origin, "fixture-token").unwrap();
+            app.connections.config.mode = crate::connections::Mode::Remote;
+            app.connections.config.url = origin.into();
+            app.refresh_gateway_route();
+            let directory = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(directory.path()).unwrap();
+            let saved = vault.save(None, "Go", &go_config("kimi-k3")).unwrap();
+            app.models.vault = Some(vault);
+            for action in [Action::UseEndpoint(saved.id), Action::SaveEndpoint] {
+                let push = app.models_update(action);
+                assert!(push.units() > 0);
+                let pending = app.models.usage_apply.clone().unwrap();
+                assert_eq!(app.refresh_opencode_usage().units(), 0);
+                assert!(app.current_usage(&pending));
+                assert_eq!(app.usage_display(), (true, true, false));
+                let _ = app.usage_applied(pending, Err("busy".into()));
+                assert_eq!(app.models_update(Action::RefreshUsage).units(), 0);
+                assert_eq!(app.usage_display(), (true, false, false));
+                assert_eq!(app.usage_error(true), Some("busy"));
+                assert!(app.models.usage.is_none());
+                app.connections.config.mode = crate::connections::Mode::Local;
+                let other = app.begin_usage();
+                app.usage_loaded(other, Ok(Default::default()));
+                app.connections.config.mode = crate::connections::Mode::Remote;
+                assert_eq!(app.usage_display(), (false, false, false));
+                assert!(app.usage_error(false).is_some());
+            }
+        });
+    }
+
+    #[test]
     fn refreshing_usage_honors_go_and_the_running_guard() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Mercury::new();
@@ -3218,8 +3474,8 @@ mod tests {
             let _ = app.update(Message::Models(Action::RefreshUsage));
             assert!(!app.models.usage_loading);
 
-            app.models.usage_loading = true;
-            let _ = app.update(Message::Models(Action::UsageLoaded(Ok(Default::default()))));
+            let request = app.begin_usage();
+            let _ = app.update(Message::Models(Action::UsageLoaded(request, Ok(Default::default()))));
             assert!(!app.models.usage_loading);
             assert!(app.models.usage.is_some());
         });

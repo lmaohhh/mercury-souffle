@@ -220,7 +220,12 @@ def register(host):
         handle.dispose()
     host.register_command("dispose", dispose)
     host.register_memory_provider(FixtureMemory())
-    host.register_memory_observer(None)
+    try:
+        host.register_memory_observer(None)
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("unsupported registrar returned")
     if hasattr(host, "llm"):
         host.register_command("session-source", lambda raw, source: source.session_id)
         def unloaded():
@@ -271,7 +276,12 @@ fn an_unsupported_registration_class_is_declared_rather_than_silently_ignored() 
     let (_fixture, mut host) = launch_plugin(r#"
 def register(ctx):
     ctx.register_tool("echo", "fixture", {"name": "echo", "parameters": {"type": "object"}}, lambda args: args)
-    ctx.register_browser_provider(object())
+    try:
+        ctx.register_browser_provider(object())
+    except AttributeError:
+        pass
+    else:
+        raise AssertionError("unsupported registrar returned")
 "#, false);
     let described = host.request("hermes/describe", json!({}));
     assert_eq!(described["result"]["unsupported"], json!(["class:browser_provider"]),
@@ -904,4 +914,608 @@ def register(ctx):
         "outside destination must remain completely empty after rejected calls"
     );
     host.expect_exit();
+}
+
+#[test]
+fn missing_registrars_are_absent_with_and_without_a_profile() {
+    let source = r#"
+def register(ctx):
+    for name in ('register_tool', 'register_command', 'register_hook',
+                 'register_system_prompt_section', 'register_context_reference',
+                 'register_memory_provider', 'register_platform'):
+        assert callable(getattr(ctx, name)), name
+    missing = ('register_middleware', 'register_auxiliary_task', 'register_prompt_section',
+               'register_provider', 'register_memory_observer', 'register_unknown',
+               'register_model_provider', 'register_model', 'register_terminal_provider',
+               'register_terminal', 'register_browser_provider', 'register_browser',
+               'register_secret_provider', 'register_secrets', 'register_cron_provider',
+               'register_delegation_provider', 'register_desktop', 'register_desktop_pane')
+    for name in missing:
+        assert not hasattr(ctx, name), name
+        assert getattr(ctx, name, None) is None, name
+        try:
+            getattr(ctx, name)(object())
+        except AttributeError:
+            pass
+        else:
+            raise AssertionError(name)
+    assert not hasattr(ctx, 'unknown_attribute')
+    ctx.register_command('checked', lambda raw: 'yes')
+"#;
+    for profile in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let plugin = dir.path().join("fixture");
+        std::fs::create_dir(&plugin).unwrap();
+        std::fs::write(plugin.join("__init__.py"), source).unwrap();
+        let mut command = fixture_command(&dir, &plugin);
+        if !profile {
+            command.env_remove("HERMES_HOME");
+        }
+        let mut host = Host::spawn(command);
+        assert_eq!(host.command("checked")["result"], "yes");
+        let described = host.request("hermes/describe", json!({}));
+        let unsupported = described["result"]["unsupported"].as_array().unwrap();
+        assert!(unsupported.contains(&json!("class:browser_provider")));
+        assert!(unsupported.contains(&json!("register_middleware")));
+        assert!(!unsupported.contains(&json!("unknown_attribute")));
+        host.expect_exit();
+    }
+}
+
+#[test]
+fn an_uncaught_missing_registrar_withdraws_the_activation() {
+    let (dir, mut host) = launch_plugin(
+        r#"
+from pathlib import Path
+def register(ctx):
+    ctx.on_unload(lambda: Path(ctx.get_config('trace')).write_text('cleaned', encoding='utf-8'))
+    ctx.register_command('staged', lambda raw: 'must not survive')
+    ctx.register_memory_observer(None)
+"#,
+        false,
+    );
+    let reply = host.request("initialize", json!({}));
+    let message = reply["error"]["message"].as_str().unwrap();
+    assert!(message.contains("AttributeError"), "{message}");
+    assert!(
+        message.contains("unsupported registrar register_memory_observer"),
+        "{message}"
+    );
+    assert!(host.request("hermes/describe", json!({}))["error"].is_object());
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("trace")).unwrap(),
+        "cleaned"
+    );
+    host.expect_exit();
+}
+
+const REPLAY_REGISTRATIONS: &str = r#"
+from pathlib import Path
+owners = []
+class Reference:
+    prefix = 'replay'
+    def expand(self, target):
+        return target
+class Memory:
+    name = 'Replay'
+    def __init__(self, handles):
+        self.handles = handles
+    def initialize(self, session_id, **kwargs):
+        self.fail_shutdown = kwargs.get('fail_shutdown', False)
+        assert all(handle.active for handle in self.handles)
+        # A session may dispose its own replay handle, never the activation's tool.
+        self.handles[0].dispose()
+        self.handles[0].dispose()
+        assert not self.handles[0].active
+    def shutdown(self):
+        if self.fail_shutdown:
+            raise RuntimeError('shutdown fixture')
+def register(ctx):
+    generation = len(owners)
+    handles = []
+    owners.append(handles)
+    handles.append(ctx.register_tool(name='companion', toolset='fixture',
+        schema={'name': 'companion', 'parameters': {'type': 'object'}},
+        handler=lambda args: {'generation': generation}))
+    handles.append(ctx.register_command('owner', lambda raw: str(generation)))
+    handles.append(ctx.register_hook('pre_tool_call', lambda **kwargs: {'generation': generation}))
+    handles.append(ctx.register_system_prompt_section('replay', str(generation)))
+    handles.append(ctx.register_context_reference(Reference()))
+    handles.append(ctx.register_platform('replay', 'Replay', lambda config: config, lambda: True))
+    handles.append(ctx.register_memory_provider(Memory(handles)))
+    handles.append(ctx.on_unload(lambda: Path(ctx.get_config('trace')).write_text('once', encoding='utf-8')))
+    assert all(handle is not None and handle.active for handle in handles)
+    assert handles[0].plugin_key == ctx.plugin_id and handles[0].kind == 'tool'
+    assert handles[0].key == 'companion'
+    ctx.register_tool('audit', 'fixture', {'name': 'audit'},
+                      lambda args: [[handle.active for handle in group] for group in owners])
+"#;
+
+fn replay_audit(host: &mut Host) -> Value {
+    let reply = host.request("tools/call", json!({"name": "audit"}));
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn memory_replay_owns_real_handles_without_replacing_activation_contributions() {
+    let (dir, mut host) = launch_plugin(REPLAY_REGISTRATIONS, false);
+    let before = host.request("hermes/describe", json!({}))["result"].clone();
+    for session in ["a", "b", "a"] {
+        let reply = host.request("hermes/memory.open", json!({"session_id": session}));
+        assert_eq!(reply["result"]["available"], true, "{reply}");
+    }
+    let audit = replay_audit(&mut host);
+    assert_eq!(
+        audit.as_array().unwrap().len(),
+        3,
+        "an already open session never replays"
+    );
+    assert_eq!(audit[0], json!(vec![true; 8]));
+    assert_eq!(
+        audit[1],
+        json!([false, true, true, true, true, true, true, true])
+    );
+    assert_eq!(host.command("owner")["result"], "0");
+    let companion = host.request("tools/call", json!({"name": "companion"}));
+    assert_eq!(
+        companion["result"]["content"][0]["text"],
+        r#"{"generation": 0}"#
+    );
+    let hooks = host.request("hermes/hook", json!({"name": "pre_tool_call"}));
+    assert_eq!(hooks["result"]["results"], json!([{"generation": 0}]));
+    assert_eq!(
+        host.request("hermes/prompt.section", json!({"key": "replay"}))["result"],
+        "0"
+    );
+    assert_eq!(host.expand("replay", "same")["result"], "same");
+    assert_eq!(host.request("hermes/describe", json!({}))["result"], before);
+    assert!(
+        !dir.path().join("trace").exists(),
+        "replay never runs activation unload callbacks"
+    );
+    assert!(host.request("hermes/memory.close", json!({"session_id": "a"}))["error"].is_null());
+    let after = replay_audit(&mut host);
+    assert_eq!(after[0], json!(vec![true; 8]));
+    assert_eq!(after[1], json!(vec![false; 8]));
+    assert_eq!(
+        after[2], audit[2],
+        "closing one session does not release another's handles"
+    );
+    assert!(
+        !dir.path().join("trace").exists(),
+        "session close is not plugin unload"
+    );
+    host.request("hermes/unload", json!({}));
+    host.expect_exit();
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("trace")).unwrap(),
+        "once"
+    );
+}
+
+#[test]
+fn replay_cleanup_runs_even_when_provider_shutdown_fails() {
+    let (dir, mut host) = launch_plugin(REPLAY_REGISTRATIONS, false);
+    let opened = host.request(
+        "hermes/memory.open",
+        json!({
+            "session_id": "failure", "context": {"fail_shutdown": true}
+        }),
+    );
+    assert_eq!(opened["result"]["available"], true, "{opened}");
+    assert!(
+        host.request("hermes/memory.close", json!({"session_id": "failure"}))["error"].is_object()
+    );
+    let audit = replay_audit(&mut host);
+    assert_eq!(audit[0], json!(vec![true; 8]));
+    assert_eq!(audit[1], json!(vec![false; 8]));
+    assert!(!dir.path().join("trace").exists());
+    host.expect_exit();
+}
+
+#[test]
+fn failed_and_unavailable_replays_release_only_their_own_registrations() {
+    let (_dir, mut host) = launch_plugin(
+        r#"
+handles = []
+count = 0
+class Memory:
+    name = 'Fixture'
+    def __init__(self, generation):
+        self.generation = generation
+    def is_available(self):
+        return self.generation != 2
+    def initialize(self, session_id):
+        if self.generation == 3:
+            raise RuntimeError('initialize fixture')
+    def shutdown(self):
+        pass
+def register(ctx):
+    global count
+    generation = count
+    count += 1
+    handle = ctx.register_tool('companion', 'fixture', {'name': 'companion'}, lambda args: 'original')
+    assert handle is not None
+    handles.append(handle)
+    audit_handle = ctx.register_tool('audit', 'fixture', {'name': 'audit'}, lambda args: [h.active for h in handles])
+    if generation == 1:
+        def broken_release():
+            raise RuntimeError('cleanup fixture')
+        audit_handle._release = broken_release
+        raise RuntimeError('registration fixture')
+    ctx.register_memory_provider(Memory(generation))
+"#,
+        false,
+    );
+    for (session, unavailable) in [
+        ("registration", false),
+        ("availability", true),
+        ("initialization", false),
+    ] {
+        let reply = host.request("hermes/memory.open", json!({"session_id": session}));
+        if unavailable {
+            assert_eq!(reply["result"]["available"], false, "{reply}");
+        } else {
+            assert!(reply["error"].is_object(), "{reply}");
+        }
+    }
+    assert_eq!(replay_audit(&mut host), json!([true, false, false, false]));
+    let good = host.request("hermes/memory.open", json!({"session_id": "good"}));
+    assert_eq!(good["result"]["available"], true, "{good}");
+    assert_eq!(
+        replay_audit(&mut host),
+        json!([true, false, false, false, true])
+    );
+    host.request("hermes/memory.close", json!({"session_id": "good"}));
+    assert_eq!(
+        replay_audit(&mut host),
+        json!([true, false, false, false, false])
+    );
+    assert_eq!(
+        host.request("hermes/describe", json!({}))["result"]["provider"],
+        "Fixture"
+    );
+    host.expect_exit();
+}
+
+#[test]
+fn missing_registrars_stay_absent_inside_a_session_provider() {
+    let (_dir, mut host) = launch_plugin(
+        r#"
+class Memory:
+    name = 'Fixture'
+    def __init__(self, ctx):
+        self.ctx = ctx
+    def initialize(self, session_id):
+        for name in ('register_middleware', 'register_auxiliary_task', 'register_prompt_section',
+                     'register_browser_provider', 'register_provider', 'register_memory_observer'):
+            assert not hasattr(self.ctx, name), name
+            assert getattr(self.ctx, name, None) is None, name
+        for name in ('register_tool', 'register_hook', 'register_command', 'register_platform',
+                     'register_system_prompt_section', 'register_context_reference', 'register_memory_provider'):
+            assert callable(getattr(self.ctx, name)), name
+def register(ctx):
+    ctx.register_memory_provider(Memory(ctx))
+"#,
+        false,
+    );
+    let reply = host.request("hermes/memory.open", json!({"session_id": "absence"}));
+    assert_eq!(reply["result"]["available"], true, "{reply}");
+    host.expect_exit();
+}
+
+#[test]
+fn a_failure_note_names_only_a_registrar_the_boundary_refused() {
+    let plain = "Plugin activation failed: AttributeError";
+    let named48 = "register_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let subclass = r#"
+class Name(str):
+    def __format__(self, spec):
+        return 'INJECTED'
+"#;
+    let hostile = r#"
+class Hostile:
+    @property
+    def __class__(self):
+        raise RuntimeError('INJECTED')
+"#;
+    let forged = "raise AttributeError('x', name='register_forged', obj=ctx)";
+    let reraise = r#"try:
+        ctx.register_skill('s')
+    except AttributeError as exc:
+        getattr(ctx, 'optional', None)
+        raise exc"#;
+    let mutate_name_args = r#"try:
+        ctx.register_skill('s')
+    except AttributeError as exc:
+        exc.name = 'register_x)\nINJECTED-NAME'
+        exc.args = ('INJECTED-ARGS',)
+        raise"#;
+    let wrap_context = r#"try:
+        ctx.register_skill('s')
+    except AttributeError:
+        raise AttributeError('INJECTED-WRAP')"#;
+    let wrap_cause = r#"try:
+        ctx.register_skill('s')
+    except AttributeError as exc:
+        raise AttributeError('INJECTED-FROM') from exc"#;
+    let cases: [(&str, &str, Option<&str>); 20] = [
+        ("", "ctx.register_skill('skill')", Some("register_skill")),
+        (
+            "",
+            "ctx.__getattr__('register_skill')",
+            Some("register_skill"),
+        ),
+        (
+            "",
+            "getattr(ctx, 'register_' + 'a' * 48)(None)",
+            Some(named48),
+        ),
+        ("", "getattr(ctx, 'register_' + 'a' * 49)(None)", None),
+        ("", "getattr(ctx, 'register_Mixed')(None)", None),
+        ("", "object().missing", None),
+        ("", "object().register_anything", None),
+        ("", forged, None),
+        (
+            "",
+            "hasattr(ctx, 'register_probe'); raise AttributeError('x')",
+            None,
+        ),
+        (
+            subclass,
+            "getattr(ctx, Name('register_x'))(None)",
+            Some("register_x"),
+        ),
+        (
+            hostile,
+            "raise AttributeError('x', name='register_x', obj=Hostile())",
+            None,
+        ),
+        (
+            "",
+            "ctx.register_skill('a'); ctx.register_cli_command('b')",
+            Some("register_skill"),
+        ),
+        ("", "ctx.register_(None)", None),
+        ("", "getattr(ctx, 'register_x\\nrun: y')(None)", None),
+        (
+            "",
+            "hasattr(ctx, 'register_a'); raise AttributeError('PluginHost.register_a is unavailable')",
+            None,
+        ),
+        ("", reraise, Some("register_skill")),
+        ("", mutate_name_args, Some("register_skill")),
+        ("", wrap_context, None),
+        ("", wrap_cause, None),
+        ("", "getattr(ctx, 'register_\\u0430')(None)", None),
+    ];
+    for (preamble, call, registrar) in cases {
+        let source = format!("{preamble}\ndef register(ctx):\n    {call}\n");
+        let (_dir, mut host) = launch_plugin(&source, false);
+        let reply = host.request("initialize", json!({}));
+        let message = reply["error"]["message"].as_str().unwrap();
+        let expected = match registrar {
+            Some(name) => format!("{plain} (unsupported registrar {name})"),
+            None => plain.to_string(),
+        };
+        assert!(message.ends_with(&expected), "{call}: {message}");
+        assert!(!message.contains("INJECTED"), "{call}: {message}");
+        host.expect_exit();
+    }
+}
+
+#[test]
+fn a_closed_replay_context_refuses_late_registration_and_forwards_configuration() {
+    let (dir, mut host) = launch_plugin(
+        r#"
+from pathlib import Path
+kept = []
+class Memory:
+    name = 'Fixture'
+    def __init__(self, ctx):
+        self.ctx = ctx
+        kept.append(ctx)
+    def initialize(self, session_id):
+        Path(self.ctx.get_config('trace')).write_text('configured', encoding='utf-8')
+    def shutdown(self):
+        pass
+def register(ctx):
+    ctx.register_memory_provider(Memory(ctx))
+    def late(raw):
+        try:
+            kept[-1].register_tool('late', 'fixture', {'name': 'late'}, lambda args: 'late')
+        except RuntimeError:
+            return 'fenced'
+        return 'registered'
+    ctx.register_command('late', late)
+"#,
+        false,
+    );
+    let opened = host.request("hermes/memory.open", json!({"session_id": "fence"}));
+    assert_eq!(opened["result"]["available"], true, "{opened}");
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("trace")).unwrap(),
+        "configured"
+    );
+    let closed = host.request("hermes/memory.close", json!({"session_id": "fence"}));
+    assert!(closed["error"].is_null(), "{closed}");
+    assert_eq!(host.command("late")["result"], "fenced");
+    host.expect_exit();
+}
+
+const RETENTION_PROBE: &str = r#"
+import gc, weakref
+kinds = ['activation', 'closed', 'unavailable', 'initialize', 'shutdown', 'refused', 'open']
+tracked = {}
+class Data:
+    def __init__(self):
+        self.payload = bytearray(4096)
+class Memory:
+    name = 'Retention'
+    def __init__(self, kind):
+        self.kind = kind
+        self.data = Data()
+    def is_available(self):
+        return self.kind != 'unavailable'
+    def initialize(self, session_id, **kwargs):
+        if self.kind == 'initialize':
+            raise RuntimeError('initialize fixture')
+    def shutdown(self):
+        if self.kind == 'shutdown':
+            raise RuntimeError('shutdown fixture')
+def track(key, value):
+    tracked.setdefault(key, []).append(weakref.ref(value))
+def alive(args):
+    gc.collect()
+    return {key: sum(ref() is not None for ref in refs) for key, refs in tracked.items()}
+def lookup(ctx):
+    frame = Data()
+    track('runtime/frame', frame)
+    return hasattr(ctx, 'register_skill')
+def register(ctx):
+    kind = kinds.pop(0)
+    provider = Memory(kind)
+    frame = Data()
+    track(kind + '/provider', provider)
+    track(kind + '/frame', frame)
+    assert not hasattr(ctx, 'register_skill')
+    assert getattr(ctx, 'register_cli_command', None) is None
+    if kind == 'refused':
+        ctx.register_skill('uncaught')
+    ctx.register_memory_provider(provider)
+    if kind == 'activation':
+        ctx.register_tool('alive', 'fixture', {'name': 'alive'}, alive)
+        ctx.register_tool('lookup', 'fixture', {'name': 'lookup'}, lambda args: lookup(ctx))
+"#;
+
+fn record_retention(
+    host: &mut Host,
+    observed: &mut serde_json::Map<String, Value>,
+    step: &str,
+    kind: &str,
+    parts: &[&str],
+) {
+    let reply = host.request("tools/call", json!({"name": "alive"}));
+    let counts: Value =
+        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    for part in parts {
+        let count = counts[format!("{kind}/{part}").as_str()].clone();
+        observed.insert(format!("{step}/{part}"), count);
+    }
+}
+
+#[test]
+fn a_guarded_registrar_lookup_keeps_no_plugin_frame_or_session_alive() {
+    let (_dir, mut host) = launch_plugin(RETENTION_PROBE, false);
+    let both = ["provider", "frame"];
+    let mut observed = serde_json::Map::new();
+    record_retention(&mut host, &mut observed, "activation", "activation", &both);
+    for (kind, outcome) in [
+        ("closed", "closed"),
+        ("unavailable", "unavailable"),
+        ("initialize", "error"),
+        ("shutdown", "close-error"),
+        ("refused", "error"),
+        ("open", "kept-open"),
+    ] {
+        let opened = host.request("hermes/memory.open", json!({"session_id": kind}));
+        match outcome {
+            "unavailable" => assert_eq!(opened["result"]["available"], false, "{opened}"),
+            "error" => assert!(opened["error"].is_object(), "{opened}"),
+            _ => assert_eq!(opened["result"]["available"], true, "{opened}"),
+        }
+        if outcome == "kept-open" {
+            record_retention(&mut host, &mut observed, "open-while-open", kind, &both);
+        }
+        if matches!(outcome, "closed" | "close-error" | "kept-open") {
+            let closed = host.request("hermes/memory.close", json!({"session_id": kind}));
+            assert_eq!(
+                closed["error"].is_object(),
+                outcome == "close-error",
+                "{closed}"
+            );
+        }
+        record_retention(&mut host, &mut observed, kind, kind, &both);
+    }
+    let looked = host.request("tools/call", json!({"name": "lookup"}));
+    assert_eq!(looked["result"]["content"][0]["text"], "false", "{looked}");
+    record_retention(&mut host, &mut observed, "runtime", "runtime", &["frame"]);
+    let expected = json!({
+        "activation/provider": 1, "activation/frame": 0,
+        "closed/provider": 0, "closed/frame": 0,
+        "unavailable/provider": 0, "unavailable/frame": 0,
+        "initialize/provider": 0, "initialize/frame": 0,
+        "shutdown/provider": 0, "shutdown/frame": 0,
+        "refused/provider": 0, "refused/frame": 0,
+        "open-while-open/provider": 1, "open-while-open/frame": 0,
+        "open/provider": 0, "open/frame": 0,
+        "runtime/frame": 0,
+    });
+    assert_eq!(Value::Object(observed), expected);
+    host.expect_exit();
+}
+
+const RELEASE_WATCHER: &str = r#"
+import gc, threading, time, weakref
+from pathlib import Path
+class Data:
+    pass
+def watch(ref, trace):
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline:
+        gc.collect()
+        if ref() is None:
+            trace.write_text('released', encoding='utf-8')
+            return
+        time.sleep(0.02)
+    trace.write_text('retained', encoding='utf-8')
+def register(ctx):
+    frame = Data()
+    trace = Path(ctx.get_config('trace'))
+    threading.Thread(target=watch, args=(weakref.ref(frame), trace), daemon=True).start()
+"#;
+
+fn watched(trace: &Path) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let text = std::fs::read_to_string(trace).unwrap_or_default();
+        if text == "released" || text == "retained" {
+            return text;
+        }
+        assert!(Instant::now() < deadline, "The watcher wrote no result");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn a_failed_activation_releases_the_frames_its_refusal_saw() {
+    let refused = "    ctx.register_skill('uncaught')\n";
+    let plugin_error = r#"    try:
+        raise ValueError('INJECTED-CONTEXT')
+    except ValueError:
+        hasattr(ctx, 'register_skill')
+        raise RuntimeError('INJECTED')
+"#;
+    let mut observed = serde_json::Map::new();
+    for (case, body, note) in [
+        (
+            "refused",
+            refused,
+            "AttributeError (unsupported registrar register_skill)",
+        ),
+        ("plugin-error", plugin_error, "RuntimeError"),
+    ] {
+        let (dir, mut host) = launch_plugin(&format!("{RELEASE_WATCHER}{body}"), false);
+        let reply = host.request("initialize", json!({}));
+        let message = reply["error"]["message"].as_str().unwrap();
+        let expected = format!("Plugin activation failed: {note}");
+        assert!(message.ends_with(&expected), "{case}: {message}");
+        assert!(!message.contains("INJECTED"), "{case}: {message}");
+        observed.insert(case.to_string(), json!(watched(&dir.path().join("trace"))));
+        host.expect_exit();
+    }
+    assert_eq!(
+        Value::Object(observed),
+        json!({"refused": "released", "plugin-error": "released"})
+    );
 }

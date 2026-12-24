@@ -301,8 +301,8 @@ impl<'a> Terminal<'a> {
         for prompt in snapshot["prompts"].as_array().into_iter().flatten() {
             self.remember(prompt)
         }
-        // Only admissions this snapshot reports as unknown can be resolved,
-        // and only at their captured execution generation.
+        // Only an admission this snapshot reports as unknown, at its own
+        // execution generation, may be resolved.
         self.unknown = snapshot["pending"]
             .as_array()
             .into_iter()

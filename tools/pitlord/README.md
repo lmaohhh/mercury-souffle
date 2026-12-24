@@ -34,13 +34,15 @@ When moving [plugin catalog tests](../../crates/engine/src/plugins/updates/catal
 
 The [rename rollout](../../docs/mercury-rename-plan.md) started with a naming-only baseline. Both gates now run without a baseline. New paths, case variations and changed occurrences require review even when a file already contains an exception.
 
+The [Python-host registration tests](../../crates/python-host/tests/plugin.rs) exercise the existing plugin protocol during activation, refusal and session replay. When extending these cases, recount the existing test-path literals without broadening their patterns or changing the [capability contract](../../crates/python-host/README.md#capability-contract).
+
 ## Rust source boundaries
 
 [Policy](policy.json) composes the shared adoption rules with [Mercury's source rules](semantic.json). File ownership follows the source roots. The gateway assembly includes the CLI, bundled registration and its integration tests. The gateway core contains the profile owner and shared messaging behavior. Stock adapters, the Reliquary adapter and shared Telegram transport have distinct responsibilities. The CLIProxyAPI provider and its launchers have separate ownership areas. The launcher crate assembles gateway and desktop binaries with the provider. Stock messaging adapters stay independent of both. New shared support files under `crates/` are covered when they are outside the named roles.
 
 The source rules protect the foundation, restrict stock adapter imports and resolved calls into profile ownership and assembly code, and check cycles between declared areas. The owner rule also applies to calls through fully qualified Rust paths. Runtime lifecycle and persistence are covered by [behavioral tests](../../docs/verification.md). Each stock provider remains independent of other concrete providers through the Cargo check.
 
-Standards and the build tests use the same [Warlock v0.5.3 installer](../../scripts/fetch-warlock.sh). It verifies the platform ZIP before unpacking it. Keep `bin/` and `adapters/` together. With an existing release, put its `bin/` on `PATH` and export `LEXICON_ADAPTERS` pointing to its absolute `adapters/` path.
+Standards and the build tests use the same [Warlock v0.5.5 installer](../../scripts/fetch-warlock.sh). It verifies the platform ZIP before unpacking it. Keep `bin/` and `adapters/` together. With an existing release, put its `bin/` on `PATH` and export `LEXICON_ADAPTERS` pointing to its absolute `adapters/` path.
 
 For a fresh installation, run these commands in Bash from the repository root.
 
@@ -57,9 +59,9 @@ The wrapper checks that Lexicon and Arcana published the same current snapshot u
 
 ## Cyclomatic complexity
 
-Pitlord measures branching in the indexed Rust sources under `crates/`. The scan reports scores above 15. The [policy](semantic.json) blocks named functions above 25 unless a [reviewed ceiling](complexity-ratchet.json) already applies. Closures use line and column identifiers that change when code moves, so their individual scores stay advisory. Functions with the same name in one file share the highest ceiling for that path and name.
+Pitlord measures branching in the indexed Rust sources under `crates/`. The scan reports scores above 15. The [policy](semantic.json) blocks named functions above 25 unless a [reviewed ceiling](complexity-ratchet.json) already applies. Closures use line and column identifiers that change when code moves, so their individual scores stay advisory. Functions with the same name in one file share the highest ceiling for that path and name. When an existing method gains branches, extract cohesive helpers first so the ratchet can move down instead of up.
 
-The wrapper checks without writing ceilings by default. After simplifying a function, run the following command and commit the lowered or removed entries. CI runs the same tightening pass and requires a clean diff. The base comparison rejects new or raised ceilings. A move to a new file changes the key, so simplify a high-scoring function before moving it. Remove obsolete entries when deleting a function. Pitlord keeps entries it cannot observe.
+The wrapper checks without writing ceilings by default. After simplifying a function, run the following command and commit the lowered or removed entries. CI runs the same tightening pass and requires a clean diff. The base comparison rejects new or raised ceilings. For the v0.5.3 to v0.5.5 transition only, CI scores the unchanged base with v0.5.5 before comparing ceilings. This accounts for Rust error propagation with `?` and changes to how match arms and nested functions are counted. Only named functions already above 25 on the base qualify. A move to a new file changes the key, so simplify a high-scoring function before moving it. Remove obsolete entries when deleting a function. Pitlord keeps entries it cannot observe.
 
 ```sh
 python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS" --tighten
@@ -96,3 +98,5 @@ When moving authentication test fixtures, move their registered wire literals to
 Named MCP fixture exceptions cover the legacy environment aliases and the sealed token marker accepted by older profiles.
 
 After a merge that changes gateway dispatch, run the Standards comparison with `--tighten` against the new base. The measured limit for `profile_method` depends on both the upstream methods and the extracted access checks.
+
+The optional Chat Completions plugin and its HTTP tests preserve the published session continuation header. Keep its wire literals scoped to those paths when updating the naming policy.

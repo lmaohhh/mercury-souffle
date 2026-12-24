@@ -191,7 +191,7 @@ struct AdapterFixture {
     client: DiscordClient,
     ready: async_channel::Sender<Ingress>,
     options: PlanOptions,
-    /// Replaces the first part's operation key for validation tests.
+    /// Replaces the first part's operation key.
     operation_key: Option<String>,
 }
 
@@ -1445,6 +1445,130 @@ fn discord_counts_exact_limits_and_splits_a_single_oversized_cluster_losslessly(
     assert_eq!(recovered, body);
 }
 
+#[tokio::test]
+async fn caption_only_upload_response_falls_back_to_the_full_ordered_text() {
+    let root = TempDir::new().unwrap();
+    let fixture = RestFixture::start(markdown_options(), false).await;
+    let (gateway, ingress) = fixture.gateway(root.path(), AccessPolicy::default()).await;
+    let route = ingress
+        .verify_destination(direct("301"), chrono::Utc::now().timestamp_millis() + 60_000)
+        .await
+        .unwrap();
+    *fixture.upload_response.lock().await = Some(UploadResponse {
+        status: StatusCode::OK,
+        body: json!({
+            "id": "900",
+            "channel_id": "301",
+            "author": {"id": BOT},
+            "content": "Full reply attached.",
+            "attachments": [],
+        }),
+        pause: None,
+    });
+    let text = "Complete reply including @everyone and useful text. ".repeat(115);
+    let id = gateway
+        .send_messaging_notification(&route, "caption-only", text.clone())
+        .unwrap();
+    let upload = fixture.sent().await;
+    assert!(
+        std::str::from_utf8(&upload.bytes)
+            .unwrap()
+            .contains("filename=\"reply.md\"")
+    );
+    expect_cleanup(&fixture, "/channels/301/messages/900").await;
+    let mut recovered = String::new();
+    for (index, expected) in render::split_markdown(&text).iter().enumerate() {
+        let sent = fixture.sent().await;
+        assert_eq!(sent.method, Method::POST);
+        assert_eq!(sent.path, "/channels/301/messages");
+        let body: Value = serde_json::from_slice(&sent.bytes).unwrap();
+        assert_eq!(body["content"], *expected);
+        assert!(body["content"].as_str().unwrap().len() <= 2_000);
+        assert_eq!(body["nonce"], nonce(&id, (index + 1) as u32, index == 0));
+        recovered.push_str(body["content"].as_str().unwrap());
+    }
+    assert_eq!(recovered, text);
+    status(&gateway, |row| {
+        row["id"] == id && row["part"] == 0 && row["part_state"] == "skipped"
+            && row["error"] == "attachment_not_accepted"
+    })
+    .await;
+    status(&gateway, |row| row["id"] == id && row["state"] == "sent").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), fixture.sent.recv())
+            .await
+            .is_err()
+    );
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn forum_caption_only_upload_keeps_full_reply_in_the_single_child_thread() {
+    let root = TempDir::new().unwrap();
+    let fixture = RestFixture::start(
+        PlanOptions {
+            surface: DeliverySurface::ForumPost,
+            ..markdown_options()
+        },
+        false,
+    )
+    .await;
+    let access = AccessPolicy {
+        rooms: [("311".into(), Default::default())].into_iter().collect(),
+        ..AccessPolicy::default()
+    };
+    let (gateway, ingress) = fixture.gateway(root.path(), access).await;
+    let room = Room {
+        kind: RoomKind::Group,
+        chat: "311".into(),
+        thread: None,
+    };
+    let route = ingress
+        .verify_destination(room, chrono::Utc::now().timestamp_millis() + 60_000)
+        .await
+        .unwrap();
+    *fixture.upload_response.lock().await = Some(UploadResponse {
+        status: StatusCode::OK,
+        body: json!({
+            "id": "901",
+            "channel_id": "400",
+            "author": {"id": BOT},
+            "content": "Reply follows in this thread.",
+            "attachments": [],
+        }),
+        pause: None,
+    });
+    let text = "Long forum reply text ".repeat(240);
+    let id = gateway
+        .send_messaging_notification(&route, "forum-caption-only", text.clone())
+        .unwrap();
+    let starter = fixture.sent().await;
+    assert_eq!(starter.path, "/channels/311/threads");
+    let starter_payload: Value = serde_json::from_slice(&starter.bytes).unwrap();
+    assert_eq!(
+        starter_payload["message"]["content"],
+        "Reply follows in this thread."
+    );
+    let upload = fixture.sent().await;
+    assert_eq!(upload.path, "/channels/400/messages");
+    assert!(multipart_json(&upload.bytes).is_some());
+    expect_cleanup(&fixture, "/channels/400/messages/901").await;
+    for expected in render::split_markdown(&text) {
+        let sent = fixture.sent().await;
+        assert_eq!(sent.path, "/channels/400/messages");
+        let body: Value = serde_json::from_slice(&sent.bytes).unwrap();
+        assert_eq!(body["content"], expected);
+        assert!(body["content"].as_str().unwrap().len() <= 2_000);
+    }
+    status(&gateway, |row| row["id"] == id && row["state"] == "sent").await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), fixture.sent.recv())
+            .await
+            .is_err()
+    );
+    gateway.shutdown().await.unwrap();
+}
+
 fn caption_reply(id: &str, channel: &str) -> Value {
     json!({
         "id": id, "channel_id": channel, "author": {"id": BOT},
@@ -1453,11 +1577,7 @@ fn caption_reply(id: &str, channel: &str) -> Value {
 }
 
 fn respond(status: StatusCode, body: Value) -> UploadResponse {
-    UploadResponse {
-        status,
-        body,
-        pause: None,
-    }
+    UploadResponse { status, body, pause: None }
 }
 
 async fn part_is(gateway: &RunningGateway, id: &str, part: u32, state: &str) {
@@ -1481,7 +1601,7 @@ async fn expect_cleanup(fixture: &RestFixture, path: &str) {
     assert_eq!(cleanup.path, path);
 }
 
-/// Every fallback chunk arrives in order at the original channel; only the first replies.
+/// Every chunk arrives in order, and only the first replies to the anchor.
 async fn expect_full_text(fixture: &RestFixture, id: &str, text: &str) {
     for (index, expected) in render::split_markdown(text).iter().enumerate() {
         let sent = fixture.sent().await;
@@ -1503,15 +1623,13 @@ struct LongReply {
     primary: Value,
 }
 
-/// Sends a reply that needs a generated Markdown file and returns after upload dispatch.
+/// Sends a reply that needs a generated Markdown file and returns once the
+/// provider has received the upload.
 async fn post_long_reply(fixture: &RestFixture, response: UploadResponse) -> LongReply {
     let root = TempDir::new().unwrap();
     let (gateway, ingress) = fixture.gateway(root.path(), AccessPolicy::default()).await;
     let route = ingress
-        .verify_destination(
-            direct("301"),
-            chrono::Utc::now().timestamp_millis() + 60_000,
-        )
+        .verify_destination(direct("301"), chrono::Utc::now().timestamp_millis() + 60_000)
         .await
         .unwrap();
     *fixture.upload_response.lock().await = Some(response);
@@ -1522,24 +1640,12 @@ async fn post_long_reply(fixture: &RestFixture, response: UploadResponse) -> Lon
     let upload = fixture.sent().await;
     assert_eq!(upload.method, Method::POST);
     let primary = multipart_json(&upload.bytes).unwrap();
-    LongReply {
-        _root: root,
-        gateway,
-        ingress,
-        id,
-        text,
-        primary,
-    }
+    LongReply { _root: root, gateway, ingress, id, text, primary }
 }
 
-/// Publishes a progress message, then edits it into a generated Markdown upload.
+/// Publishes a progress message, then edits it into a long reply.
 async fn edit_long_reply(fixture: &RestFixture, response: UploadResponse) -> LongReply {
-    edit_reply(
-        fixture,
-        "Complete reply with useful text. ".repeat(160),
-        response,
-    )
-    .await
+    edit_reply(fixture, "Complete reply with useful text. ".repeat(160), response).await
 }
 
 async fn edit_reply(fixture: &RestFixture, text: String, response: UploadResponse) -> LongReply {
@@ -1571,32 +1677,7 @@ async fn edit_reply(fixture: &RestFixture, text: String, response: UploadRespons
     let primary = multipart_json(&edit.bytes)
         .or_else(|| serde_json::from_slice(&edit.bytes).ok())
         .unwrap();
-    LongReply {
-        _root: root,
-        gateway,
-        ingress,
-        id: reply.id,
-        text,
-        primary,
-    }
-}
-
-#[tokio::test]
-async fn caption_only_upload_response_falls_back_to_the_full_ordered_text() {
-    let fixture = RestFixture::start(markdown_options(), false).await;
-    let sent = post_long_reply(
-        &fixture,
-        respond(StatusCode::OK, caption_reply("900", "301")),
-    )
-    .await;
-    expect_cleanup(&fixture, "/channels/301/messages/900").await;
-    expect_full_text(&fixture, &sent.id, &sent.text).await;
-    status(&sent.gateway, |row| {
-        row["id"] == sent.id && row["state"] == "sent"
-    })
-    .await;
-    expect_quiet(&fixture).await;
-    sent.gateway.shutdown().await.unwrap();
+    LongReply { _root: root, gateway, ingress, id: reply.id, text, primary }
 }
 
 #[tokio::test]
@@ -1692,14 +1773,14 @@ async fn failed_caption_cleanup_never_holds_back_the_ordered_text() {
     ] {
         let fixture = RestFixture::start(markdown_options(), false).await;
         let (entered, waiting) = oneshot::channel();
+        // Held for the whole case, so a stalled cleanup never gets an answer.
         let (_resume, release) = oneshot::channel();
         *fixture.delete_response.lock().await = Some(UploadResponse {
             status: status_code.unwrap_or(StatusCode::NO_CONTENT),
             body: json!({"retry_after": 60.0, "global": false}),
-            pause: status_code.is_none().then_some(Preflight {
-                started: entered,
-                release,
-            }),
+            pause: status_code
+                .is_none()
+                .then_some(Preflight { started: entered, release }),
         });
         let sent = post_long_reply(
             &fixture,
@@ -1711,17 +1792,14 @@ async fn failed_caption_cleanup_never_holds_back_the_ordered_text() {
             tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
         }
         expect_full_text(&fixture, &sent.id, &sent.text).await;
-        status(&sent.gateway, |row| {
-            row["id"] == sent.id && row["state"] == "sent"
-        })
-        .await;
+        status(&sent.gateway, |row| row["id"] == sent.id && row["state"] == "sent").await;
         expect_quiet(&fixture).await;
         sent.gateway.shutdown().await.unwrap();
     }
 }
 
 #[tokio::test]
-async fn caption_only_echo_during_upload_does_not_confirm_the_file() {
+async fn caption_only_echo_during_the_upload_does_not_confirm_the_file() {
     let fixture = RestFixture::start(markdown_options(), false).await;
     let (entered, waiting) = oneshot::channel();
     let (resume, release) = oneshot::channel();
@@ -1730,32 +1808,64 @@ async fn caption_only_echo_during_upload_does_not_confirm_the_file() {
         UploadResponse {
             status: StatusCode::OK,
             body: caption_reply("900", "301"),
-            pause: Some(Preflight {
-                started: entered,
-                release,
-            }),
+            pause: Some(Preflight { started: entered, release }),
         },
     )
     .await;
     tokio::time::timeout(WAIT, waiting).await.unwrap().unwrap();
     let mut echo = caption_reply("900", "301");
     echo["nonce"] = sent.primary["nonce"].clone();
-    observe_create(&sent.ingress, BOT, &direct("301"), &echo)
-        .await
-        .unwrap();
+    observe_create(&sent.ingress, BOT, &direct("301"), &echo).await.unwrap();
     resume.send(()).unwrap();
     expect_cleanup(&fixture, "/channels/301/messages/900").await;
     expect_full_text(&fixture, &sent.id, &sent.text).await;
-    status(&sent.gateway, |row| {
-        row["id"] == sent.id && row["state"] == "sent"
-    })
-    .await;
-    observe_create(&sent.ingress, BOT, &direct("301"), &echo)
-        .await
-        .unwrap();
+    status(&sent.gateway, |row| row["id"] == sent.id && row["state"] == "sent").await;
+    // A late copy of the same echo changes nothing either.
+    observe_create(&sent.ingress, BOT, &direct("301"), &echo).await.unwrap();
     part_is(&sent.gateway, &sent.id, 0, "skipped").await;
     expect_quiet(&fixture).await;
     sent.gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unknown_upload_is_confirmed_only_by_an_echo_that_carries_the_file() {
+    let fixture = RestFixture::start(markdown_options(), false).await;
+    let sent = post_long_reply(&fixture, respond(StatusCode::BAD_GATEWAY, Value::Null)).await;
+    part_is(&sent.gateway, &sent.id, 0, "uncertain").await;
+    let mut echo = caption_reply("900", "301");
+    echo["nonce"] = sent.primary["nonce"].clone();
+    observe_create(&sent.ingress, BOT, &direct("301"), &echo).await.unwrap();
+    expect_quiet(&fixture).await;
+    part_is(&sent.gateway, &sent.id, 0, "uncertain").await;
+    part_is(&sent.gateway, &sent.id, 1, "standby").await;
+
+    echo["attachments"] = json!([{"id": "950", "filename": "reply.md", "size": sent.text.len()}]);
+    observe_create(&sent.ingress, BOT, &direct("301"), &echo).await.unwrap();
+    part_is(&sent.gateway, &sent.id, 0, "sent").await;
+    part_is(&sent.gateway, &sent.id, 1, "skipped").await;
+    expect_quiet(&fixture).await;
+    sent.gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn plain_text_echo_with_an_empty_attachment_list_still_confirms_delivery() {
+    let root = TempDir::new().unwrap();
+    let fixture = RestFixture::start(PlanOptions::default(), true).await;
+    let (gateway, ingress) = fixture.gateway(root.path(), AccessPolicy::default()).await;
+    let route = ingress
+        .verify_destination(direct("301"), chrono::Utc::now().timestamp_millis() + 60_000)
+        .await
+        .unwrap();
+    let id = gateway
+        .send_messaging_notification(&route, "plain", "short reply".into())
+        .unwrap();
+    let body: Value = serde_json::from_slice(&fixture.sent().await.bytes).unwrap();
+    part_is(&gateway, &id, 0, "uncertain").await;
+    let mut echo = caption_reply("900", "301");
+    echo["nonce"] = body["nonce"].clone();
+    observe_create(&ingress, BOT, &direct("301"), &echo).await.unwrap();
+    part_is(&gateway, &id, 0, "sent").await;
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1796,7 +1906,7 @@ async fn unowned_caption_only_edit_stays_uncertain_without_text() {
 }
 
 #[tokio::test]
-async fn caption_only_edit_reuses_the_owned_target_for_the_first_text_part() {
+async fn caption_only_edit_reuses_the_owned_message_for_the_first_text_part() {
     let fixture = RestFixture::start(markdown_options(), false).await;
     let sent = edit_long_reply(
         &fixture,
@@ -1815,40 +1925,53 @@ async fn caption_only_edit_reuses_the_owned_target_for_the_first_text_part() {
         let body: Value = serde_json::from_slice(&request.bytes).unwrap();
         assert_eq!(body["content"], *expected);
     }
-    status(&sent.gateway, |row| {
-        row["id"] == sent.id && row["state"] == "sent"
-    })
-    .await;
+    status(&sent.gateway, |row| row["id"] == sent.id && row["state"] == "sent").await;
     part_is(&sent.gateway, &sent.id, 0, "skipped").await;
     expect_quiet(&fixture).await;
     sent.gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
-async fn edited_replies_confirm_with_an_owned_file_and_ordinary_text_edits_still_confirm() {
+async fn upload_posted_after_a_refused_edit_keeps_its_own_key() {
     let fixture = RestFixture::start(markdown_options(), false).await;
-    let mut attached = caption_reply("902", "301");
-    attached["attachments"] = json!([{"id": "950", "filename": "reply.md", "size": 5_280}]);
-    let sent = edit_long_reply(&fixture, respond(StatusCode::OK, attached)).await;
-    part_is(&sent.gateway, &sent.id, 0, "sent").await;
-    part_is(&sent.gateway, &sent.id, 1, "skipped").await;
-    expect_quiet(&fixture).await;
-    sent.gateway.shutdown().await.unwrap();
-
-    let fixture = RestFixture::start(markdown_options(), false).await;
-    let sent = edit_reply(
+    let sent = edit_long_reply(
         &fixture,
-        "Final text".into(),
-        respond(StatusCode::OK, caption_reply("902", "301")),
+        respond(StatusCode::NOT_FOUND, json!({"code": UNKNOWN_MESSAGE})),
     )
     .await;
+    assert!(sent.primary["nonce"].is_null());
+    let upload = fixture.sent().await;
+    assert_eq!(upload.method, Method::POST);
+    let body = multipart_json(&upload.bytes).unwrap();
+    let key = body["nonce"].as_str().unwrap();
+    assert!(is_markdown_nonce(key));
+    assert_ne!(key, nonce(&sent.id, 0, false));
+    assert!(body["message_reference"].is_null());
     part_is(&sent.gateway, &sent.id, 0, "sent").await;
-    expect_quiet(&fixture).await;
+    part_is(&sent.gateway, &sent.id, 1, "skipped").await;
     sent.gateway.shutdown().await.unwrap();
 }
 
+#[test]
+fn generated_upload_keys_are_distinct_and_keep_the_reply_setting() {
+    let input = intent(direct("301"), "e\u{301}".repeat(2_200));
+    for (reply_mode, replies) in [
+        (ReplyMode::Off, false),
+        (ReplyMode::First, true),
+        (ReplyMode::All, true),
+    ] {
+        let plan = prepare_with(&input, PlanOptions { reply_mode, ..markdown_options() }).unwrap();
+        let key = |part: usize| plan[part].effect.operation_key.as_deref().unwrap();
+        assert!(is_markdown_nonce(key(0)));
+        assert_eq!(references_message(key(0)), replies);
+        assert_ne!(key(0), nonce(&input.id, 0, replies));
+        // The text alternative keeps the ordinary message key.
+        assert_eq!(key(1), nonce(&input.id, 1, replies));
+    }
+}
+
 #[tokio::test]
-async fn short_text_after_a_refused_edit_keeps_the_ordinary_operation_key() {
+async fn short_text_posted_after_a_refused_edit_keeps_the_ordinary_key() {
     let fixture = RestFixture::start(markdown_options(), false).await;
     let sent = edit_reply(
         &fixture,
@@ -1868,6 +1991,26 @@ async fn short_text_after_a_refused_edit_keeps_the_ordinary_operation_key() {
 }
 
 #[tokio::test]
+async fn edited_replies_are_confirmed_unless_the_generated_file_is_missing() {
+    let fixture = RestFixture::start(markdown_options(), false).await;
+    let mut attached = caption_reply("902", "301");
+    attached["attachments"] = json!([{"id": "950", "filename": "reply.md", "size": 5_280}]);
+    let sent = edit_long_reply(&fixture, respond(StatusCode::OK, attached)).await;
+    part_is(&sent.gateway, &sent.id, 0, "sent").await;
+    part_is(&sent.gateway, &sent.id, 1, "skipped").await;
+    expect_quiet(&fixture).await;
+    sent.gateway.shutdown().await.unwrap();
+
+    // An ordinary text edit has no file, so an empty list is expected.
+    let fixture = RestFixture::start(markdown_options(), false).await;
+    let response = respond(StatusCode::OK, caption_reply("902", "301"));
+    let sent = edit_reply(&fixture, "Final text".into(), response).await;
+    part_is(&sent.gateway, &sent.id, 0, "sent").await;
+    expect_quiet(&fixture).await;
+    sent.gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn only_a_generated_operation_key_can_be_published() {
     for (key, state) in [
         (markdown_nonce("planned", 0, false), "sent"),
@@ -1878,10 +2021,7 @@ async fn only_a_generated_operation_key_can_be_published() {
         fixture.adapter.operation_key = Some(key.clone());
         let (gateway, ingress) = fixture.gateway(root.path(), AccessPolicy::default()).await;
         let route = ingress
-            .verify_destination(
-                direct("301"),
-                chrono::Utc::now().timestamp_millis() + 60_000,
-            )
+            .verify_destination(direct("301"), chrono::Utc::now().timestamp_millis() + 60_000)
             .await
             .unwrap();
         let id = gateway
@@ -1911,30 +2051,6 @@ fn markdown_keys_are_recognized_only_in_their_exact_form() {
         assert!(!is_markdown_nonce(&format!("{prefix}{}", &hash[1..])));
         assert!(!is_markdown_nonce(&format!("{prefix}*{}", &hash[1..])));
         assert!(!is_markdown_nonce(&format!("{prefix}{ordinary}")));
-    }
-}
-
-#[test]
-fn generated_upload_keys_are_distinct_and_keep_the_reply_setting() {
-    let input = intent(direct("301"), "e\u{301}".repeat(2_200));
-    for (reply_mode, replies) in [
-        (ReplyMode::Off, false),
-        (ReplyMode::First, true),
-        (ReplyMode::All, true),
-    ] {
-        let plan = prepare_with(
-            &input,
-            PlanOptions {
-                reply_mode,
-                ..markdown_options()
-            },
-        )
-        .unwrap();
-        let key = |part: usize| plan[part].effect.operation_key.as_deref().unwrap();
-        assert!(is_markdown_nonce(key(0)));
-        assert_eq!(references_message(key(0)), replies);
-        assert_ne!(key(0), nonce(&input.id, 0, replies));
-        assert_eq!(key(1), nonce(&input.id, 1, replies));
     }
 }
 

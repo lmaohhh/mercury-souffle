@@ -107,6 +107,10 @@ When using the [whole-profile importer](../crates/library/README.md#review-messa
 
 Desktop keeps earlier local settings intact. [Messaging notices](first-chat.md#check-a-messaging-connection) never start connections or show old enabled flags as live status.
 
+## Undo archiving a chat
+
+After a chat is archived, its notice offers **Undo**. The Undo archive shortcut defaults to Command+Z on macOS and Ctrl+Z elsewhere. Text fields keep their own Undo. The action restores the archived flag in the same profile and gateway, and leaves the current draft open. Dismissing the notice clears its Undo action. Archived empty chats are excluded when choosing a reusable draft.
+
 ## Choose an SSH profile
 
 In **Settings → Gateways → SSH**, leave **Remote profile** blank to use the remote machine's default selection. Enter a profile ID to launch that profile with the stock CLI's profile flag. An explicit **default** selects its default home. Both save actions check the name. The launch trims spaces and converts ASCII letters to lowercase. Use 1–64 ASCII letters, digits, hyphens or underscores, starting with a letter or digit. The CLI reserves **hermes**, **test**, **tmp**, **root** and **sudo**.
@@ -133,6 +137,8 @@ In the calling profile's `agent-settings.json`, add the server's exact configure
 
 Mercury connects and discovers tools before sending the batch. It checks permission and approval for each call, then runs consecutive approved calls to the same negotiated Streamable HTTP session together. Each result belongs to its original call and appears in the model's call order. The default, legacy SSE, stdio, and sessions using sampling or elicitation execute serially.
 
+When an MCP server rejects a request, Mercury reports the HTTP status and up to 300 characters of the response after redacting recognized credentials. It allows 250 ms to read the entire diagnostic. Event streams, incomplete bodies and bodies over 8 KiB return the status alone.
+
 If a Streamable HTTP server [expires a session with HTTP 404](https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#session-management), Mercury stops using its ID. On the next tool refresh, it waits 250 ms and attempts one new handshake with a 60-second deadline. The original profile, credentials and tool filters must still match. A changed tool definition needs a fresh selection. A failed tool call is never replayed by this recovery path.
 
 ## Choose which of a server's tools the agent can use
@@ -154,6 +160,8 @@ A filtered tool is left out of the next turn's tool list, and a call to it fails
 ### MCP OAuth connections
 
 MCP OAuth discovery, registration, token exchange, and refresh connect directly to public HTTPS endpoints. They do not use HTTP proxies or follow redirects. For local development, configure a loopback MCP URL to use loopback OAuth endpoints. A public grant cannot refresh through loopback.
+
+Stored grants belong to their server URL. Older grants migrate only when their recorded OAuth resource matches the configured URL, including equivalent host case, default ports and trailing slashes. A changed URL or missing, invalid or unreadable grant requires sign-in again.
 
 ### MCP resources and prompts
 

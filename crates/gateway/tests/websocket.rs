@@ -254,6 +254,54 @@ fn event(delta: Value, finish: Option<&str>) -> String {
 const RETENTION_REQUEST: &str = "Remember that Lantern uses the amber checklist.";
 const RETENTION_FACT: &str = "Lantern uses the amber checklist.";
 
+async fn structured_model(
+    memory_requests: &AtomicUsize,
+    headers: &HeaderMap,
+    review: &ObservationReview,
+    request: &Value,
+    schema: &Value,
+) -> Response {
+    assert_mercury_inference(headers);
+    let updated_decision = schema["name"] == "decision_answers"
+        && request["model"] == "fixture-updated-decision";
+    let route = match schema["name"].as_str().unwrap() {
+        "insomnia_authority_disposition_ledger" | "insomnia_memory_wording"
+        | "insomnia_memory_entity_mentions" => "insomnia",
+        "insomnia_memory_ownership" => "metadata",
+        "decision_response" => "recall",
+        "decision_answers" if request["model"] == "fixture-replacement-decision" || updated_decision => {
+            "replacement-decision"
+        }
+        "decision_answers" => "decision",
+        _ => "general",
+    };
+    if updated_decision {
+        assert!(headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok())
+            == Some("Bearer fixture-replacement-decision-key"));
+    } else {
+        assert_memory_route(headers, request, route);
+    }
+    memory_requests.fetch_add(1, Ordering::Relaxed);
+    if schema["name"] == "insomnia_authority_disposition_ledger"
+        && review.hold_capture.load(Ordering::Acquire)
+    {
+        review.started.notify_one();
+        review.finish.notified().await;
+    }
+    if schema["name"] == "decision_answers" {
+        if route == "decision" {
+            review.original_decision_calls.fetch_add(1, Ordering::Relaxed);
+        }
+        let payload = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
+        let value = perception_decision_fixture(&payload, review).await;
+        if updated_decision && payload["questions"].get("verify").is_some() {
+            review.updated_decision_verified.notify_one();
+        }
+        return Json(json!({"choices":[{"message":{"content":value.to_string()}}]})).into_response();
+    }
+    Json(structured_memory_fixture(request, schema)).into_response()
+}
+
 async fn model(
     State(memory_requests): State<Arc<AtomicUsize>>,
     headers: HeaderMap,
@@ -261,45 +309,7 @@ async fn model(
     Json(request): Json<Value>,
 ) -> Response {
     if let Some(schema) = request["response_format"].get("json_schema") {
-        assert_mercury_inference(&headers);
-        let updated_decision = schema["name"] == "decision_answers"
-            && request["model"] == "fixture-updated-decision";
-        let route = match schema["name"].as_str().unwrap() {
-            "insomnia_authority_disposition_ledger" | "insomnia_memory_wording"
-            | "insomnia_memory_entity_mentions" => "insomnia",
-            "insomnia_memory_ownership" => "metadata",
-            "decision_response" => "recall",
-            "decision_answers" if request["model"] == "fixture-replacement-decision" || updated_decision => {
-                "replacement-decision"
-            }
-            "decision_answers" => "decision",
-            _ => "general",
-        };
-        if updated_decision {
-            assert!(headers.get(header::AUTHORIZATION).and_then(|value| value.to_str().ok())
-                == Some("Bearer fixture-replacement-decision-key"));
-        } else {
-            assert_memory_route(&headers, &request, route);
-        }
-        memory_requests.fetch_add(1, Ordering::Relaxed);
-        if schema["name"] == "insomnia_authority_disposition_ledger"
-            && review.hold_capture.load(Ordering::Acquire)
-        {
-            review.started.notify_one();
-            review.finish.notified().await;
-        }
-        if schema["name"] == "decision_answers" {
-            if route == "decision" {
-                review.original_decision_calls.fetch_add(1, Ordering::Relaxed);
-            }
-            let payload = serde_json::from_str(request["messages"][1]["content"].as_str().unwrap()).unwrap();
-            let value = perception_decision_fixture(&payload, &review).await;
-            if updated_decision && payload["questions"].get("verify").is_some() {
-                review.updated_decision_verified.notify_one();
-            }
-            return Json(json!({"choices":[{"message":{"content":value.to_string()}}]})).into_response();
-        }
-        return Json(structured_memory_fixture(&request, schema)).into_response();
+        return structured_model(&memory_requests, &headers, &review, &request, schema).await;
     }
     let messages = request["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
@@ -310,6 +320,22 @@ async fn model(
     let tool = |id: &str, name: &str, args: Value| json!({"index":0,"id":id,"function":{
         "name":name,"arguments":args.to_string()
     }});
+    if last["role"] == "user" && last["content"] == "Delegate the publication" {
+        return send(json!({"tool_calls":[tool("delegate-publication", "delegate_task",
+            json!({"tasks":[{"goal":"Publish the fixture artifact"}]}))]}), "tool_calls");
+    }
+    if last["role"] == "user" && last["content"].as_str().is_some_and(|text| text.contains("Publish the fixture artifact")) {
+        return send(json!({"tool_calls":[tool("publish-artifact", "terminal",
+            json!({"command":"echo publication-canary > published.txt"}))]}), "tool_calls");
+    }
+    if last["tool_call_id"] == "publish-artifact" {
+        // Pass through the actual tool result, including any leaked arguments.
+        return send(json!({"content":last["content"]}), "stop");
+    }
+    if last["tool_call_id"] == "delegate-publication" {
+        let result: Value = serde_json::from_str(last["content"].as_str().unwrap()).unwrap();
+        return send(json!({"content":result["results"][0]["summary"]}), "stop");
+    }
     if last["role"] == "user" && last["content"] == RETENTION_REQUEST {
         assert!(request["tools"].as_array().unwrap().iter().any(|spec| {
             spec["function"]["name"] == "create_memory"
@@ -1002,14 +1028,12 @@ async fn foreground_chat_switches_release_only_that_viewers_old_attachments() {
     gateway.shutdown().await.unwrap();
 }
 
-#[cfg(feature = "reliquary")]
 struct PortableGateway {
     process: tokio::process::Child,
     endpoint: Value,
     home: std::path::PathBuf,
 }
 
-#[cfg(feature = "reliquary")]
 impl PortableGateway {
     const TOKEN: &str = "stock-plugin-test-token-for-local-gateway";
     const IO_TIMEOUT_SECS: u64 = 60;
@@ -1045,6 +1069,7 @@ impl PortableGateway {
         client
     }
 
+    #[cfg(feature = "reliquary")]
     async fn private_request(&self, method: &str, params: Value) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1055,6 +1080,7 @@ impl PortableGateway {
         result
     }
 
+    #[cfg(feature = "reliquary")]
     async fn rewind(&self, session_id: &str, keep_turns: usize) -> Value {
         use mercury_gateway::{client::{ClientOptions, GatewayClient}, owner};
         let control = owner::discover(&self.home).await.unwrap().unwrap();
@@ -1073,6 +1099,7 @@ impl PortableGateway {
         changed
     }
 
+    #[cfg(feature = "reliquary")]
     async fn reconcile_memory(&self) -> Value {
         self.private_request("plugins.memory.sync", json!({})).await
     }
@@ -1867,6 +1894,9 @@ async fn stock_reliquary_enrolls_renames_and_recalls_only_on_request() {
     assert!(store.is_dir(), "the shared store root belongs to all profiles");
 }
 
+#[path = "websocket/profile_notes.rs"]
+mod profile_notes;
+
 #[tokio::test]
 async fn disabled_memory_ignores_broken_enrollment_and_profile_notes() {
     use mercury_engine::settings::ProfileSettings;
@@ -1989,7 +2019,27 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
     // Stock clients read -32601 as "this gateway lacks the method", on either connection.
     let mut legacy = Client::legacy(&gateway).await;
     assert_eq!(legacy.call("python.exec", json!({})).await["error"]["code"], -32601);
-    let refused = legacy.call("profiles.list", json!({})).await;
+    // The mobile client opens its agent before it has a session handle.
+    for params in [
+        json!({"include_sessions":true}),
+        json!({"profile":"default","include_sessions":true}),
+    ] {
+        let listed = legacy.ok("profiles.list", params).await;
+        assert_eq!(listed["profiles"].as_array().unwrap().len(), 1);
+        assert_eq!(listed["profiles"][0]["name"], "default");
+    }
+    let caps = legacy.ok("groups.capabilities", json!({})).await;
+    assert_eq!(caps["methods"], json!([]));
+    assert_eq!(caps["driver"], false);
+    for method in ["profiles.list", "groups.capabilities"] {
+        let reply = legacy.call(method, json!({"profile":"another"})).await;
+        assert_eq!(reply["error"]["data"]["reason"], "unsupported_profile");
+    }
+    for method in ["groups.list_all", "groups.create", "profiles.create", "projects.tree"] {
+        let reply = legacy.call(method, json!({"name":"blocked"})).await;
+        assert!(reply.get("error").is_some(), "{method}: {reply}");
+    }
+    let refused = legacy.call("profiles.describe", json!({})).await;
     assert_eq!(refused["error"]["code"], 4001);
     assert_eq!(refused["error"]["data"]["reason"], "unsupported_control");
     legacy.socket.close(None).await.unwrap();
@@ -1997,6 +2047,41 @@ async fn ticket_auth_is_single_use_and_boundaries_fail_closed() {
     let mut unsafe_config = GatewayConfig::new(root.path(), provider.config());
     unsafe_config.bind = "0.0.0.0:0".parse().unwrap();
     assert!(Gateway::start(unsafe_config).await.is_err());
+}
+
+#[tokio::test]
+async fn mobile_chat_commands_are_limited_to_the_attached_profile_owner() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut owner = Client::legacy(&gateway).await;
+    let session = owner.ok("session.create", json!({"title":"Mobile commands"})).await;
+    let sid = session["session_id"].as_str().unwrap();
+    let mut completion = owner.ok("complete.slash", json!({"session_id":sid,"text":"/"})).await;
+    let items = completion["items"].as_array_mut().unwrap();
+    let mut names: Vec<_> = items.iter().map(|item| item["text"].as_str().unwrap()).collect();
+    names.sort_unstable();
+    assert_eq!(names, ["/compact", "/compress", "/status"]);
+
+    for name in ["status", "compact"] {
+        let result = owner.ok("command.dispatch", json!({"session_id":sid,"name":name})).await;
+        assert_eq!(result["type"], "exec");
+    }
+    let result = owner.ok("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["status"], "noop");
+    for (method, params) in [
+        ("command.dispatch", json!({"session_id":sid,"name":"archive"})),
+        ("session.compress", json!({"session_id":sid,"action":"keep_alive"})),
+        ("session.compress", json!({"session_id":sid,"profile":"another"})),
+    ] {
+        assert!(owner.call(method, params).await.get("error").is_some(), "{method}");
+    }
+    let mut unattached = Client::legacy(&gateway).await;
+    let result = unattached.call("session.compress", json!({"session_id":sid})).await;
+    assert_eq!(result["error"]["data"]["reason"], "not_attached");
+    unattached.socket.close(None).await.unwrap();
+    owner.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -2038,6 +2123,45 @@ async fn legacy_desktop_reads_readiness_before_opening_a_session() {
     );
 
     desktop.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_disconnected_approval_expires_once_at_the_engine_deadline() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    mercury_engine::settings::ProfileSettings::update(
+        root.path(), json!({"approval_timeout":2}).as_object().unwrap(),
+    ).unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let mut viewer = Client::native(&gateway).await;
+    let session = client.ok("session.create", json!({"title":"Expiry"})).await;
+    let sid = &session["session_id"];
+    let snapshot = viewer.ok("session.resume", json!({"session_id":sid})).await;
+    client.ok("prompt.submit", json!({"session_id":sid,"text":"Read the clock"})).await;
+    let request = client.event("approval.request").await;
+    let id = &request["payload"]["prompt_id"];
+    assert_eq!(request["payload"]["timeout_s"], 2);
+    client.socket.close(None).await.unwrap();
+    let settled = viewer.event_with_timeout("approval.settled", 10).await;
+    assert_eq!(settled["payload"]["prompt_id"], *id);
+    assert_eq!(settled["payload"]["status"], "expired");
+    assert_eq!(viewer.event("message.complete").await["payload"]["text"], "Tool denied.");
+
+    let mut resumed = Client::native(&gateway).await;
+    resumed.ok("session.resume", json!({"session_id":sid})).await;
+    let late = resumed.ok("request.answer", json!({"id":id,"result":{"choice":"once"}})).await;
+    assert_eq!(late["status"], "expired");
+    let replay = resumed.ok("session.events.since", json!({
+        "session_id":sid,"last_sequence":request["seq"],"replay_epoch":snapshot["replay_epoch"]
+    })).await;
+    let decisions: Vec<_> = replay["events"].as_array().unwrap().iter()
+        .filter(|event| matches!(event["type"].as_str(), Some("approval.settled" | "approval.cancelled"))).collect();
+    assert_eq!(decisions, [&settled]);
+    assert_eq!(resumed.ok("approval.pending", json!({"session_id":sid})).await["approvals"], json!([]));
+    viewer.socket.close(None).await.unwrap();
+    resumed.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
 
@@ -2267,6 +2391,54 @@ async fn a_create_retry_names_changed_fields_and_keeps_equivalent_retries_idempo
         json!(["generation_options", "model"])
     );
     restored.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_legacy_peer_cannot_admit_an_interrupt() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut native = Client::native(&gateway).await;
+    let sid = native
+        .ok("session.create", json!({"title":"Legacy interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let head = native
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"legacy-interrupt-head","text":"slow"}))
+        .await;
+    native.event("message.delta").await;
+
+    // A legacy connection is not offered native queueing, and may not stop a turn either.
+    let mut legacy = Client::legacy(&gateway).await;
+    let refused = legacy
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"legacy-interrupt","text":"replace it",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(refused["error"]["data"]["reason"], "unsupported_control", "{refused}");
+    let state = native.ok("session.resume", json!({"session_id":sid})).await;
+    assert_eq!(state["running"], true, "the running turn was not stopped: {state}");
+    let pending = state["pending"].as_array().unwrap();
+    assert_eq!(pending.len(), 1, "no replacement receipt was created: {state}");
+    assert_eq!(pending[0]["submission_id"], "legacy-interrupt-head", "{state}");
+    assert_eq!(pending[0]["status"], "started", "{state}");
+
+    // The same request from the native protocol is admitted beside the running turn.
+    let admitted = native
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"native-interrupt","text":"replace it",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(admitted["status"], "queued", "{admitted}");
+    legacy.socket.close(None).await.unwrap();
+    native.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
 
@@ -2935,7 +3107,17 @@ async fn crash_checkpoint_holds_follower_until_fenced_resolution_and_preserves_a
     let mut client = Client::native(&gateway).await;
     let sid = client.ok("session.create",json!({"title":"Crash fixture"})).await["session_id"].as_str().unwrap().to_owned();
     let session = json!({"session_id":sid});
-    let head = client.ok("prompt.submit",json!({"session_id":sid,"text":"slow","submission_id":"head"})).await;
+    let submit = json!({"session_id":sid,"text":"abandon fixture","submission_id":"head"});
+    let head = client.ok("prompt.submit", submit.clone()).await;
+    let approval = client.event("approval.request").await;
+    client.ok("approval.respond", json!({
+        "session_id":sid, "prompt_id":approval["payload"]["prompt_id"],
+        "execution_generation":approval["execution_generation"], "choice":"once",
+    })).await;
+    // Take the crash checkpoint after the tool actually launched but before
+    // the provider's final response can commit its parent admission.
+    let tool = client.event("tool.complete").await;
+    assert_eq!(tool["payload"]["result"]["status"], "running", "{tool}");
     client.event("message.delta").await;
     let attached = client.ok("file.attach", json!({"session_id":sid,"name":"notes.txt","data_url":"data:text/plain;base64,aGVsbG8="})).await;
     let next = json!({"session_id":sid,"submission_id":"follower","text":"Read the note","queued":true,"attachments":[attached["attachment"]]});
@@ -2961,6 +3143,9 @@ async fn crash_checkpoint_holds_follower_until_fenced_resolution_and_preserves_a
     let restored = client.ok("session.resume",session.clone()).await;
     assert_eq!(restored["pending"][0]["status"],"unknown");
     assert_eq!(restored["pending"][1]["status"],"queued");
+    let retry = client.ok("prompt.submit", submit).await;
+    assert_eq!(retry["admission_id"], head["admission_id"]);
+    assert_eq!(retry["status"], "unknown");
     let mut resolve = json!({"session_id":sid,"admission_id":head["admission_id"],"execution_generation":0});
     assert_eq!(client.call("prompt.resolve_unknown",resolve.clone()).await["error"]["data"]["reason"],"stale_generation");
     resolve["execution_generation"] = head["execution_generation"].clone();
@@ -2976,6 +3161,80 @@ async fn crash_checkpoint_holds_follower_until_fenced_resolution_and_preserves_a
     assert_eq!(history["native_history"]["turns"][1]["attachments"][0],attached["attachment"]);
     assert_eq!(history["native_history"]["turns"][0]["status"]["state"],"interrupted");
     assert!(history["pending"].as_array().unwrap().is_empty());
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn parked_and_queued_turns_wait_for_their_admitted_workspace() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let original = TempDir::new().unwrap();
+    let other = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let created = client.ok("session.create", json!({"cwd":original.path()})).await;
+    let sid = &created["session_id"];
+    let session = json!({"session_id":sid});
+    let head = client.ok("prompt.submit", json!({"session_id":sid,"text":"slow"})).await;
+    client.event("message.delta").await;
+    let follower = client.ok("prompt.submit", json!({
+        "session_id":sid,"text":"Read the clock","queued":true,"submission_id":"original",
+    })).await;
+    let parked = json!({"session_id":sid,"admission_id":follower["admission_id"]});
+    client.ok("session.interrupt", json!({
+        "session_id":sid,"execution_generation":head["execution_generation"],
+    })).await;
+    assert_eq!(client.event("message.complete").await["payload"]["status"], "interrupted");
+
+    let moved = json!({"session_id":sid,"cwd":other.path()});
+    client.ok("session.cwd.set", moved.clone()).await;
+    for (method, params) in [("prompt.resume_parked", parked.clone()), ("prompt.resume_queue", session.clone())] {
+        let refused = client.call(method, params).await;
+        assert_eq!(refused["error"]["data"]["reason"], "stale_workspace", "{refused}");
+        assert_eq!(client.ok("prompt.receipt", parked.clone()).await["status"], "parked");
+    }
+    // A submission in the new workspace must not jump the parked head.
+    let later = client.ok("prompt.submit", json!({
+        "session_id":sid,"text":"Another question","queued":true,"submission_id":"other",
+    })).await;
+    assert_eq!(later["status"], "queued");
+    client.ok("session.cwd.set", json!({"session_id":sid,"cwd":original.path()})).await;
+    client.ok("prompt.resume_parked", parked).await;
+    let approval = client.event("approval.request").await;
+    assert_eq!(approval["admission_id"], follower["admission_id"]);
+    let other_prompt = json!({"session_id":sid,"admission_id":later["admission_id"]});
+    let steer = client.call("prompt.steer_queued", other_prompt.clone()).await;
+    assert_eq!(steer["error"]["data"]["reason"], "stale_workspace", "{steer}");
+    assert_eq!(client.ok("prompt.receipt", other_prompt).await["status"], "queued");
+    client.ok("approval.respond", json!({
+        "session_id":sid,"prompt_id":approval["payload"]["prompt_id"],
+        "execution_generation":approval["execution_generation"],"choice":"deny",
+    })).await;
+    assert_eq!(client.event("message.complete").await["payload"]["text"], "Tool denied.");
+
+    // The worker and a fresh submission both encounter the same blocked head.
+    let blocked = client.event("error").await;
+    assert_eq!(blocked["payload"]["admission_id"], later["admission_id"]);
+    assert_eq!(blocked["payload"]["reason"], "queued_claim_failed");
+    let submit = json!({"session_id":sid,"queued":true,"text":"Do not skip ahead"});
+    for (method, params) in [("prompt.submit", submit), ("prompt.resume_queue", session.clone())] {
+        let refused = client.call(method, params).await;
+        assert_eq!(refused["error"]["data"]["reason"], "stale_workspace", "{refused}");
+    }
+    let waiting = client.ok("session.resume", session.clone()).await;
+    assert_eq!(waiting["running"], false);
+    assert_eq!(waiting["execution_generation"], approval["execution_generation"]);
+    assert_eq!(waiting["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(waiting["pending"][0]["admission_id"], later["admission_id"]);
+    assert_eq!(waiting["pending"][0]["status"], "queued");
+    let edited = client.ok("prompt.replace_queued", json!({
+        "session_id":sid,"admission_id":later["admission_id"],"text":"Updated question"
+    })).await;
+    assert_eq!(edited["status"], "queued");
+    client.ok("session.cwd.set", moved).await;
+    client.ok("prompt.resume_queue", session).await;
+    assert_eq!(client.event("message.complete").await["admission_id"], later["admission_id"]);
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
@@ -3191,6 +3450,420 @@ async fn prompt_steer_queued_transfers_queued_text_into_running_turn() {
 }
 
 #[tokio::test]
+async fn an_interrupting_send_runs_before_existing_queued_work_and_alone() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Interrupting send"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"interrupt-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let first = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"interrupt-one","text":"first waiting","queued":true}))
+        .await;
+    let second = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"interrupt-two","text":"second waiting","queued":true}))
+        .await;
+    assert_eq!(first["status"], "queued");
+    assert_eq!(second["status"], "queued");
+
+    // An interrupting send is a replacement, not one more member of the batch: it cannot be
+    // queued and it must name the turn it replaces.
+    let both = client
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"interrupt-both","text":"both",
+                "queued":true,"interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(both["error"]["data"]["reason"], "invalid_params", "{both}");
+    let nameless = client
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"interrupt-nameless","text":"nameless",
+                "interrupt_admission_id":""}),
+        )
+        .await;
+    assert_eq!(nameless["error"]["data"]["reason"], "invalid_params", "{nameless}");
+
+    // The replacement carries its own files.
+    let attached = client
+        .ok("file.attach", json!({"session_id":sid,"name":"layout.txt","data_url":"data:text/plain;base64,aGVsbG8="}))
+        .await;
+    let correction = json!({"session_id":sid,"submission_id":"interrupt-correction",
+        "text":"use this layout","attachments":[attached["attachment"]],
+        "interrupt_admission_id":head["admission_id"]});
+    let admitted = client.ok("prompt.submit", correction.clone()).await;
+    assert_eq!(admitted["status"], "queued");
+    // A message admitted after the replacement never rides its execution: the replacement
+    // runs alone, on the slot the interrupted turn left.
+    let later = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"interrupt-later","text":"after the correction","queued":true}))
+        .await;
+    assert_eq!(later["status"], "queued");
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    for _ in 0..3 {
+        assert_eq!(
+            client.event("message.complete").await["payload"]["status"],
+            "complete"
+        );
+    }
+
+    // The replacement ran ahead of both messages that were already waiting; those then kept
+    // the order they were admitted in, and the later message ran on its own afterwards.
+    let settled = client.ok("session.resume", session.clone()).await;
+    let turns = settled["native_history"]["turns"].as_array().unwrap();
+    let prompts: Vec<&str> = turns.iter().map(|turn| turn["prompt"].as_str().unwrap()).collect();
+    assert_eq!(prompts.len(), 4, "{prompts:?}");
+    assert_eq!(prompts[0], "slow");
+    assert_eq!(prompts[1], "use this layout");
+    assert_eq!(prompts[2], "first waiting\n\nsecond waiting");
+    assert_eq!(prompts[3], "after the correction");
+
+    // Retrying the interruption replays its admission: no second turn and no second stop.
+    let replayed = client.ok("prompt.submit", correction).await;
+    assert_eq!(replayed["admission_id"], admitted["admission_id"]);
+    assert_eq!(replayed["status"], "terminal");
+    let after = client.ok("session.resume", session).await;
+    assert_eq!(after["native_history"]["turns"].as_array().unwrap().len(), 4);
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn replaying_a_queued_submission_as_an_interrupt_is_refused() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Replay delivery"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"delivery-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let queued = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"delivery-queued","text":"behind","queued":true}))
+        .await;
+    assert_eq!(queued["status"], "queued");
+
+    // The same identity coming back as a replacement is a different delivery, not a replay.
+    let refused = client
+        .call(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"delivery-queued","text":"behind",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(
+        refused["error"]["data"]["reason"],
+        "admission_conflict",
+        "{refused}"
+    );
+
+    // While the stored delivery is still honoured on its own identity.
+    let replayed = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"delivery-queued","text":"behind","queued":true}))
+        .await;
+    assert_eq!(replayed["admission_id"], queued["admission_id"]);
+    assert_eq!(replayed["status"], "queued");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_interrupting_send_waits_behind_prompts_the_user_parked() {
+    let provider = Provider::start_observing_requests().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Parked interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"parked-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let waiting = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"parked-waiting","text":"waiting","queued":true}))
+        .await;
+    assert_eq!(waiting["status"], "queued");
+    // Stopping the turn parks what was waiting; a new send does not jump over it.
+    client
+        .ok(
+            "session.interrupt",
+            json!({"session_id":sid,"execution_generation":head["execution_generation"]}),
+        )
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    let replacement = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"parked-replacement","text":"replace that",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replacement["status"], "queued");
+    let settled = client.ok("session.resume", json!({"session_id":sid})).await;
+    let pending: Vec<(&str, &str)> = settled["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| (row["admission_id"].as_str().unwrap(), row["status"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        pending,
+        vec![
+            (waiting["admission_id"].as_str().unwrap(), "parked"),
+            (replacement["admission_id"].as_str().unwrap(), "queued")
+        ]
+    );
+
+    // Resuming the queue restores admission order: the prompt that was parked runs first and
+    // completes on its own, before the replacement that was admitted while it was parked.
+    client.ok("prompt.resume_queue", json!({"session_id":sid})).await;
+    let first_done = client.event_with_timeout("message.complete", 20).await;
+    assert_eq!(first_done["payload"]["status"], "complete", "{first_done}");
+    let second_done = client.event_with_timeout("message.complete", 20).await;
+    assert_eq!(second_done["payload"]["status"], "complete", "{second_done}");
+    let prompts: Vec<String> = {
+        let requests = provider.observed_requests.as_ref().unwrap().lock().unwrap();
+        requests
+            .iter()
+            .filter_map(|request| {
+                request["messages"]
+                    .as_array()?
+                    .iter()
+                    .filter(|message| message["role"] == "user")
+                    .filter_map(|message| message["content"].as_str())
+                    .last()
+                    .map(str::to_owned)
+            })
+            .collect()
+    };
+    assert_eq!(prompts.len(), 3, "each prompt is its own turn: {prompts:?}");
+    assert!(prompts[1].contains("waiting"), "the parked prompt runs first: {prompts:?}");
+    assert!(prompts[2].contains("replace that"), "the replacement runs after it: {prompts:?}");
+    let requests_before = provider.observed_requests.as_ref().unwrap().lock().unwrap().len();
+
+    // Resuming the queue took the replacement's claimed slot, not its identity: replaying that
+    // submission with the interrupt it named returns the stored receipt instead of a conflict,
+    // and starts nothing new.
+    let replayed = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"parked-replacement","text":"replace that",
+                "interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replayed["admission_id"], replacement["admission_id"], "{replayed}");
+    assert_eq!(replayed["status"], "terminal", "{replayed}");
+    assert_eq!(
+        provider.observed_requests.as_ref().unwrap().lock().unwrap().len(),
+        requests_before,
+        "the replay starts no new turn"
+    );
+    let settled = client.ok("session.resume", json!({"session_id":sid})).await;
+    assert!(settled["pending"].as_array().unwrap().is_empty(), "nothing is left pending: {settled}");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_replayed_interruption_never_stops_the_replacement_it_named() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Replayed interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let first = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"replay-first","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let replacement = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"replay-second","text":"slow",
+                "interrupt_admission_id":first["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replacement["status"], "queued");
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+
+    // The replacement owns the session now.
+    client.event("message.delta").await;
+    let running = client
+        .ok("prompt.receipt", json!({"session_id":sid,"admission_id":replacement["admission_id"]}))
+        .await;
+    assert_eq!(running["status"], "started");
+
+    // A lost acknowledgement retried with the now-current admission as the target: the replay
+    // answers with the receipt it already knew and stops nothing.
+    let replay = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"replay-second","text":"slow",
+                "interrupt_admission_id":replacement["admission_id"]}),
+        )
+        .await;
+    assert_eq!(replay["admission_id"], replacement["admission_id"]);
+    assert_eq!(replay["status"], "started");
+    let still = client
+        .ok("prompt.receipt", json!({"session_id":sid,"admission_id":replacement["admission_id"]}))
+        .await;
+    assert_eq!(still["status"], "started", "the replay interrupted its own replacement");
+    assert_eq!(still["execution_generation"], running["execution_generation"]);
+    let pending = client.ok("session.resume", session).await;
+    assert_eq!(pending["pending"].as_array().unwrap().len(), 1, "no second replacement was admitted");
+
+    client
+        .ok("prompt.cancel", json!({"session_id":sid,"admission_id":replacement["admission_id"]}))
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_attachment_only_interrupt_still_replaces_the_running_turn() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Attachment interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"layout-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    let attached = client
+        .ok("file.attach", json!({"session_id":sid,"name":"layout.txt","data_url":"data:text/plain;base64,aGVsbG8="}))
+        .await;
+    let correction = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"layout-only","text":"",
+                "attachments":[attached["attachment"]],"interrupt_admission_id":head["admission_id"]}),
+        )
+        .await;
+    assert_eq!(correction["status"], "queued");
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+
+    // Its own turn kept the captionless attachment; the text is the one the file line carries.
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "complete"
+    );
+    let settled = client.ok("session.resume", session).await;
+    let turns = settled["native_history"]["turns"].as_array().unwrap();
+    assert_eq!(turns.len(), 2, "{turns:?}");
+    assert_eq!(turns[0]["prompt"], "slow");
+    assert_eq!(turns[1]["attachments"].as_array().unwrap().len(), 1);
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_interrupting_send_leaves_a_turn_it_does_not_name_running() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let sid = client
+        .ok("session.create", json!({"title":"Stale interrupt"}))
+        .await["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let session = json!({"session_id":sid});
+
+    let head = client
+        .ok("prompt.submit", json!({"session_id":sid,"submission_id":"stale-head","text":"slow"}))
+        .await;
+    client.event("message.delta").await;
+    // A replacement that names another turn is admitted for the next slot but stops nothing:
+    // the turn it does not own keeps running.
+    let queued = client
+        .ok(
+            "prompt.submit",
+            json!({"session_id":sid,"submission_id":"stale-correction","text":"later",
+                "interrupt_admission_id":"another-turn"}),
+        )
+        .await;
+    assert_eq!(queued["status"], "queued");
+    let running = client
+        .ok("prompt.receipt", json!({"session_id":sid,"admission_id":head["admission_id"]}))
+        .await;
+    assert_eq!(running["status"], "started");
+
+    client
+        .ok("prompt.cancel", json!({"session_id":sid,"admission_id":head["admission_id"]}))
+        .await;
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "interrupted"
+    );
+    assert_eq!(
+        client.event("message.complete").await["payload"]["status"],
+        "complete"
+    );
+    let settled = client.ok("session.resume", session).await;
+    let prompts: Vec<&str> = settled["native_history"]["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|turn| turn["prompt"].as_str().unwrap())
+        .collect();
+    assert_eq!(prompts, vec!["slow", "later"]);
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn rollback_session_diff_diffs_earliest_checkpoint_without_mutating() {
     let provider = Provider::start().await;
     let root = TempDir::new().unwrap();
@@ -3334,6 +4007,62 @@ async fn rollback_session_diff_never_follows_symlinks_out_of_the_workspace() {
 }
 
 #[tokio::test]
+async fn restricted_publication_is_refused_for_interactive_scheduled_and_delegated_turns() {
+    use mercury_engine::{cron::{Draft, RunStatus, Store}, settings::ProfileSettings};
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let workspace = TempDir::new().unwrap();
+    let terminal = |enabled: bool| {
+        ProfileSettings::update(root.path(), json!({"terminal_tools":enabled}).as_object().unwrap()).unwrap();
+    };
+    let assert_refusal = |text: &str| {
+        assert!(!text.contains("publication-canary") && !text.contains("published.txt"), "{text}");
+        let refusal: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(refusal["error"], "Tool is unavailable for this turn", "{text}");
+    };
+    let store = Store::open_view(root.path()).unwrap();
+    let job = store.create(Draft {
+        name: "Restricted publication".into(), prompt: "Publish the fixture artifact".into(),
+        schedule: "in 1m".into(), catch_up: Some(true), ..Draft::default()
+    }, chrono::Utc::now() - chrono::Duration::minutes(2)).unwrap();
+    terminal(false);
+    let gateway = provider.gateway(&root).await;
+    // Even a provider that fabricates a disabled tool call gets the same
+    // non-sensitive refusal, delivered to the scheduled job's own output.
+    let scheduled = timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(run) = store.runs(&job.id).unwrap().into_iter().find(|run| run.status == RunStatus::Completed) {
+                break run;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }).await.unwrap();
+    assert_refusal(&scheduled.output);
+
+    let mut client = Client::native(&gateway).await;
+    for text in ["Publish the fixture artifact", "Delegate the publication"] {
+        terminal(true);
+        let chat = client.ok("session.create", json!({"cwd":workspace.path(),"title":text})).await;
+        let sid = &chat["session_id"];
+        client.ok("prompt.submit", json!({"session_id":sid, "submission_id":"publish", "text":text})).await;
+        let request = client.event("approval.request").await;
+        assert_eq!(request["payload"]["tool_name"], "terminal");
+        // A pending once-only confirmation cannot override a later revocation.
+        terminal(false);
+        client.ok("approval.respond", json!({
+            "session_id":sid, "prompt_id":request["payload"]["prompt_id"],
+            "execution_generation":request["execution_generation"], "choice":"once",
+        })).await;
+        let completed = client.event("message.complete").await;
+        assert_eq!(completed["payload"]["status"], "complete", "{completed}");
+        assert_refusal(completed["payload"]["text"].as_str().unwrap());
+        assert!(!workspace.path().join("published.txt").exists());
+    }
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn due_routine_runs_and_publishes_with_no_desktop() {
     use mercury_engine::cron::{Draft, RunStatus, Store};
     let provider = Provider::start().await;
@@ -3363,6 +4092,42 @@ async fn due_routine_runs_and_publishes_with_no_desktop() {
     let history: mercury_engine::History = serde_json::from_value(saved_json(&chat.directory)).unwrap();
     assert_eq!(history.turns.len(), 1);
     assert_eq!(store.runs(&job.id).unwrap().len(), 1);
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pausing_a_routine_keeps_its_pending_approval_and_retry_identity() {
+    use mercury_engine::cron::{Draft, Store};
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let store = Store::open_view(root.path()).unwrap();
+    let job = store.create(Draft {
+        name: "Pause pending".into(), prompt: "Read the clock".into(),
+        schedule: "in 1h".into(), ..Draft::default()
+    }, chrono::Utc::now()).unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::native(&gateway).await;
+    let request = json!({"job_id":job.id,"request_id":"before-pause"});
+    let run = client.ok("cron.trigger", request.clone()).await;
+    let session = json!({"session_id":run["session_id"]});
+    let snapshot = client.ok("session.resume", session.clone()).await;
+    let approval = if snapshot["prompts"].as_array().unwrap().is_empty() {
+        client.event("approval.request").await["payload"].clone()
+    } else {
+        snapshot["prompts"][0].clone()
+    };
+    store.pause(&job.id, chrono::Utc::now()).unwrap();
+    let retry = client.ok("cron.trigger", request).await;
+    assert_eq!(retry["run_id"], run["run_id"]);
+    assert_eq!(store.runs(&job.id).unwrap().len(), 1);
+    let pending = client.ok("approval.pending", session).await;
+    assert_eq!(pending["approvals"], json!([approval]));
+    client.ok("approval.respond", json!({
+        "session_id":run["session_id"],"prompt_id":approval["prompt_id"],
+        "execution_generation":approval["execution_generation"],"choice":"deny"
+    })).await;
+    assert_eq!(client.event("message.complete").await["payload"]["text"], "Tool denied.");
+    client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
 
@@ -4552,6 +5317,33 @@ async fn resolving_one_unknown_member_resolves_the_whole_execution_after_restart
     }
     client.ok("prompt.submit", json!({"session_id":sid,"text":"after resolution"})).await;
     assert_eq!(client.event_with_timeout("message.complete", 20).await["payload"]["status"], "complete");
+    client.socket.close(None).await.unwrap();
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn mobile_hidden_chat_keeps_active_session_and_visibility_on_retry() {
+    let provider = Provider::start().await;
+    let root = TempDir::new().unwrap();
+    let gateway = provider.gateway(&root).await;
+    let mut client = Client::legacy(&gateway).await;
+    let visible = client.ok("session.create", json!({"title":"Visible"})).await;
+    let params = json!({"hidden":true,"follow_profile_config":true,"close_on_disconnect":false,
+        "title":"Mobile","profile":"default","request_id":"mobile-hidden"});
+    let hidden = client.ok("session.create", params.clone()).await;
+    let sid = hidden["session_id"].as_str().unwrap();
+    let library = mercury_library::Library::open(root.path()).unwrap();
+    assert!(library.session(sid).unwrap().hidden);
+    assert_eq!(library.active_session().unwrap().unwrap().id, visible["session_id"]);
+    assert_eq!(client.ok("session.create", params.clone()).await["session_id"], sid);
+    let conflict = json!({"title":"Mobile","request_id":"mobile-hidden"});
+    assert!(client.call("session.create", conflict).await.get("error").is_some());
+    for extra in [json!({"yolo":true}), json!({"model":"override"}), json!({"hidden":false})] {
+        let mut invalid = params.clone();
+        invalid.as_object_mut().unwrap().remove("request_id");
+        invalid.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        assert!(client.call("session.create", invalid).await.get("error").is_some());
+    }
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }

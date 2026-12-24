@@ -22,6 +22,7 @@ mod wire;
 
 const HOST: &str = include_str!("host.py");
 const COMPAT: &str = include_str!("compat.py");
+const REGISTRATION_COMPAT: &str = include_str!("registration_compat.py");
 const VERSION: &str = env!("MERCURY_PYTHON_VERSION");
 
 fn main() {
@@ -115,6 +116,14 @@ fn start() {
 }
 
 fn helper(py: Python<'_>) -> PyResult<Bound<'_, PyModule>> {
+    let registration_code = CString::new(REGISTRATION_COMPAT)
+        .map_err(|error| PyValueError::new_err(error.to_string()))?;
+    let _registration_compat = PyModule::from_code(
+        py,
+        &registration_code,
+        c"mercury_registration_compat.py",
+        c"mercury_registration_compat",
+    )?;
     let code = CString::new(HOST).expect("host.py has no NUL");
     PyModule::from_code(py, &code, c"mercury_python_host.py", c"mercury_python_host")
 }

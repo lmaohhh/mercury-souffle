@@ -453,3 +453,29 @@ fn normal_tail_pairs_stay_in_order_and_a_missing_checkpoint_keeps_every_turn() {
         vec![ResponsePart::Checkpoint { item: item("B") }]
     );
 }
+
+#[test]
+fn checkpoint_replay_carries_timing_items_after_the_checkpoint() {
+    let owner = provider("fixture");
+    let mut body = initial();
+    body["input"] = json!([
+        {"type":"message","role":"user","content":"Original"},
+        {"type":"reasoning_deadline","id":"rd_1","deadline":"2026-12-20 12:00:00 UTC","reason":"activated"},
+        {"type":"reasoning_deadline","id":"rd_pre","deadline":"2026-12-20 12:00:00 UTC","reason":"updated"},
+        item("sealed"),
+        {"type":"reasoning_deadline","id":"rd_dup","deadline":"2026-12-20 12:00:00 UTC","reason":"updated"},
+        {"type":"reasoning_deadline","id":"rd_2","deadline":"2026-12-20 12:00:00 UTC","reason":"activated"},
+    ]);
+    let attempt = prepare(&owner, &mut body).unwrap();
+    let kinds: Vec<_> = attempt.wire["input"].as_array().unwrap().iter()
+        .map(|entry| (entry["type"].as_str().unwrap(), entry["id"].as_str().unwrap_or_default())).collect();
+    assert_eq!(kinds, [
+        ("compaction", "cp_123"),
+        ("reasoning_deadline", "rd_1"),
+        ("reasoning_deadline", "rd_pre"),
+        ("reasoning_deadline", "rd_dup"),
+        ("reasoning_deadline", "rd_2"),
+    ], "pre-checkpoint timing is kept after the checkpoint and a tail duplicate is not repeated");
+    assert_eq!(attempt.wire["input"][3]["id"], "rd_dup", "the tail copy stays after the carried copy");
+    assert_eq!(attempt.wire["input"][3]["reason"], "updated");
+}

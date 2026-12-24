@@ -166,6 +166,10 @@ impl Session {
         runtime: Option<&std::sync::Arc<crate::plugins::PluginRuntime>>,
         cancel: &CancellationToken, events: &Sender<Event>,
     ) {
+        // A durable delegation save that failed (a recovery rewrite on a full volume) is
+        // reported once, ahead of any continuation of this turn's children. A full event
+        // channel keeps it pending for a later turn instead of dropping it.
+        self.delegation.deliver_storage_warning(events);
         if interactive_native && self.settings.delegation.auto_resume
             && controls.hosted_lease_expires_at_ms.is_none() && let Some(runtime) = runtime
         {
@@ -501,9 +505,9 @@ async fn forward_child_events(
 ) {
     while let Ok(event) = rx.recv().await {
         match event {
-            Event::Approval { call, answer } => {
+            Event::Approval { call, answer, expires_ms } => {
                 if let Some(events) = &events {
-                    let _ = events.send(Event::Approval { call, answer }).await;
+                    let _ = events.send(Event::Approval { call, answer, expires_ms }).await;
                 } else {
                     let _ = answer.try_send(false);
                 }

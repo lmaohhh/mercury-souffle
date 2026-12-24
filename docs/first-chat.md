@@ -2,9 +2,19 @@
 
 [Mercury documentation](INDEX.md) · [简体中文](first-chat.zh-CN.md) · [繁體中文](first-chat.zh-TW.md)
 
+## Try the optional guide
+
+Choose **Start guide** on the Welcome screen to walk through asking a question or attaching a file. Send a real prompt at any point. Guide replies stay in their own panel and never become chat messages. **Skip guide** hides the panel and saves your place. Open Welcome from the command palette and choose **Resume guide** to continue, or **Replay guide** after finishing.
+
+Keyboard users can open Welcome from the command palette. Press **G** to start or resume. Reopen Welcome during the guide to choose **A** or **B** for a displayed reply, or **S** to skip. These keys work only inside Welcome.
+
+The Desktop `onboarding-guide` feature includes the stock plugin. It starts off for each profile. The plugin stores the current step in `plugin-data/onboarding/progress.json`. Builds without this feature retain normal setup and chat creation.
+
 ## Choose your language
 
 Choose **简体中文**, **繁體中文** or **English** on the welcome screen or under **Settings → Appearance → Interface language**. Changes take effect immediately. The choice stays in the current library’s `appearance-preferences.json`. **System default** follows `MERCURY_LANGUAGE` at startup, then the operating system. Use `zh-Hans` for Simplified Chinese, `zh-Hant` for Traditional Chinese or `en` for English. A saved explicit choice takes priority. Without a script, Chinese locales in Taiwan, Hong Kong and Macao select Traditional Chinese. Other Chinese locales select Simplified Chinese. Other languages fall back to English.
+
+On the welcome screen, use Left and Right to change the language, then press Enter to continue. Use Left and Right to switch between light, dark and system appearance. Press Backspace to return or Enter to finish. Esc closes an open custom color picker first, then the guide. On the returning user’s guide, keys 1 through 5 open the numbered destinations.
 
 Use your usual input method. If Chinese characters appear as boxes, install a Chinese font such as Noto Sans CJK SC or TC and restart Mercury. To find commands, search the command palette in Chinese or English. Type `/压缩` or `/壓縮` in the composer to find `/compress`, then select the command. Command names, API fields, file paths and your saved conversations stay unchanged. Model replies depend on the model. You can request a specific script in your message.
 
@@ -22,6 +32,8 @@ The interface language does not select a model region or change where your messa
 Long chats open at the latest exchange. Select **Show earlier messages** at the top to read back through the chat. **Show newer messages** moves forward a page and **Jump to latest** returns to the live reply. The window keeps a small section on screen while the full conversation stays saved.
 
 You can choose a different model or reasoning effort during a reply for your next message.
+
+Opening the model picker puts the keyboard in its search field, so you can type to filter the list straight away.
 
 The model picker keeps the list it last showed. Opening it draws that list immediately and, once the list is five minutes old, asks the selected provider once for a newer one without moving the current model, the search text or the keyboard focus. A gateway that reports a changed catalog (`model_catalog.changed`) makes an open picker re-read its list in place and marks a closed picker's list stale so the next open refreshes it; automatic refreshes leave the remote provider and route alone. An explicit refresh only sends a changed route, and saving a provider record the gateway already has announces nothing. A failed refresh keeps the cached rows, waits five minutes before the next open tries again, and the **Refresh** control asks again immediately. Mercury only asks the desktop's own provider connection, so opening the picker never dials a gateway or wakes another machine.
 
@@ -81,9 +93,21 @@ When a remote machine is connected, choose **All connected machines** in the sid
 
 **Refresh** updates the combined list. If a machine is unavailable, use **Retry** beside it while the other chats remain usable. **Stop** appears beside the running chat on its own machine. Choose **Back to this machine** to leave the combined view.
 
+## Branch into a different project
+
+In an idle local chat, send `/branch Other project` with the destination project's name or ID. Use `/branch` without a name to inherit the current workspace. The original chat keeps its transcript and folder.
+
+In the child, `/rewind 2` previews keeping the first two turns. Check the number of turns that will be removed before sending `/rewind confirm`. A changed chat needs a fresh preview. After reopening Desktop, select the saved terminal tab to reconnect in the branch workspace. If that terminal has expired, choose **New terminal** to replace its bookmark and start a new shell.
+
 ## Check which build a machine runs
 
 **Settings → About** lists this app's own build first, then every saved machine once, each with the version that machine reported for itself. A gateway is asked only while Mercury already holds a connection to it (for an SSH machine, only while its own tunnel is the one connected), so a machine that is asleep, offline or not connected reads **Version unknown** instead of being woken up to answer; connect to it, or choose **Check again**, to replace that with its version. A version that was never checked is never shown as up to date. Mercury updates only itself from this page — a gateway is updated on the machine it runs on.
+
+## Follow a remote routine result
+
+With a remote profile connected, open **Routines** to view that profile's Inbox. Select a result to mark it read. **Show run** looks up its run ID. **Open result chat** and **Routine chat** follow the result and source conversations on that gateway. **Load older results** expands the list. Use **Refresh** to pick up reads on another device or retry after reconnecting.
+
+An unavailable or unsupported remote Inbox displays an error. Named profiles on a shared stock gateway cannot open Inbox because its requests lack a profile selector. Switch back to the local profile for local routines.
 
 ## Follow what a tool did
 
@@ -106,9 +130,12 @@ When a turn reaches a tool requiring approval, Mercury shows **Approval required
 | Send from the focused composer | Enter | Return |
 | Insert a newline | Shift+Enter | Shift+Return |
 | Queue a message while a turn runs | Ctrl+Enter | Command+Return |
+| Send now, replacing the running reply (attachments included) | Alt+Enter | Option+Return |
 | Open a new session | Ctrl+N | Command+N |
 | Open the model picker | Ctrl+Shift+M | Command+Shift+M |
 | Open the command palette | Ctrl+K or Ctrl+P | Command+K or Command+P |
+
+To attach a file from a chat, open the command palette, type **Attach file**, and press Enter. Choose a file in the system dialog or press Esc to cancel. Your draft stays in the composer.
 
 In the palette, type **Routines** or **Star map** and press Enter to open that page. **Library** and **Artifacts** find the same page in either layout. You can also search for **Cron jobs** to open Routines.
 

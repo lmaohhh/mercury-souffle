@@ -21,8 +21,8 @@ const MAX_FENCE_HEADER: usize = 96;
 const NO_REPLY_PREFIX: &str = "m0n";
 const REPLY_PREFIX: &str = "m0r";
 const VOICE_PREFIX: &str = "m0v";
-// Generated Markdown uploads keep their own prefixes so caption-only echoes
-// cannot confirm the complete reply.
+// Generated Markdown uploads keep their own prefixes, so a gateway echo that
+// lost the file is not mistaken for a delivered reply.
 const MARKDOWN_NO_REPLY_PREFIX: &str = "m0m";
 const MARKDOWN_REPLY_PREFIX: &str = "m0q";
 
@@ -80,11 +80,7 @@ pub(super) fn nonce(delivery: &str, part: u32, reply: bool) -> String {
 }
 
 pub(super) fn markdown_nonce(delivery: &str, part: u32, reply: bool) -> String {
-    let prefix = if reply {
-        MARKDOWN_REPLY_PREFIX
-    } else {
-        MARKDOWN_NO_REPLY_PREFIX
-    };
+    let prefix = if reply { MARKDOWN_REPLY_PREFIX } else { MARKDOWN_NO_REPLY_PREFIX };
     let key = nonce(delivery, part, reply);
     format!("{prefix}{}", &key[NO_REPLY_PREFIX.len()..])
 }

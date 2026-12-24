@@ -880,7 +880,10 @@ async fn streamed_snapshot_and_replay_cover_every_delta_once() {
     let client = peer(true);
     let mut stream = TurnStream {
         first_tool_feedback: None, unattended: false, silence_eligible: false, hold: crate::reply_hold::ReplyHold::for_turn(false), approval_context: None, id: "turn".into(),
-        actor: EffectActor::operator(None), workspace: None,
+        identity: EffectIdentity {
+            profile: shared.profile_id.clone(), session: id.clone(), workspace: None,
+            actor: EffectActor::operator(None), execution_generation: 0, route_generation: Some(1),
+        },
         segment: 0, offset: 0, sealed: Default::default(), tools: Default::default(), results: Default::default(),
     };
     let cancel = CancellationToken::new();
@@ -1548,7 +1551,7 @@ async fn mobile_token_can_read_project_tree_but_cannot_change_profile_state() {
     let dir = tempfile::tempdir().unwrap();
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), Config::from_env())).await.unwrap();
     let mut principal = crate::permissions::Principal::full(gateway.shared.profile_id.clone(), "owner".into());
-    principal.stock_profile_ticket = true;
+    principal.socket_auth = Some(crate::permissions::SocketAuth::Ticket);
     let mobile = Peer { canonical: false, provider_admin: true, principal: Some(principal), ..peer(false) };
     let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &mobile).await;
     let session = gateway.shared.library.create_session(None, Some("Mobile fixture")).unwrap();

@@ -57,14 +57,33 @@ async fn check_summary_policy(budget: u64) {
         server.abort();
         return;
     }
+    // Usage is recorded before the worker publishes the summary. Stopping the owner
+    // in between cancels that work and forces inline compression after restart.
     let mut usage = Value::Null;
+    let mut saved = false;
     for _ in 0..100 {
         usage = a.request("session.usage", session.clone()).await.unwrap();
         if usage["prepared_summaries"] == 1 {
-            break;
+            let db = mercury_engine::db::open_current_read_only(root.path())
+                .unwrap()
+                .expect("the active profile has a database");
+            saved = db
+                .query_row(
+                    "SELECT body IS NOT NULL FROM conversation_prepared_summaries WHERE conversation = ?1",
+                    [format!("sessions/{id}")],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            if saved {
+                break;
+            }
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert!(
+        saved,
+        "prepared summary was not saved before restart: {usage}"
+    );
     assert_eq!(usage["prepared_summary_micros"], 8508, "{usage}");
     assert_eq!(usage["compressions"], 0);
     assert_eq!(requests.lock().unwrap().len(), 3);

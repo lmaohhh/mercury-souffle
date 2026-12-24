@@ -8,6 +8,62 @@ use super::chat_scroll::Direction;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
+mod remote_inbox {
+    use super::{Element, Fill, button, column, container, row, scrollable, text, tr};
+    use crate::remote::inbox::{Action, Inbox};
+
+    impl Inbox {
+        pub fn list(&self, current: bool) -> Element<'_, Action> {
+            let mut rows = column![button(tr("Refresh")).on_press(Action::Refresh)].spacing(8);
+            if current {
+                rows = rows.push(text(format!("{} · {}", tr("Inbox"), self.page.unread_count)).size(15));
+                for item in &self.page.items {
+                    let dot = if item.unread { "● " } else { "" };
+                    rows = rows.push(button(column![text(format!("{dot}{}", item.job_name)).size(14), text(&item.preview).size(12)].spacing(4))
+                        .width(Fill).on_press_maybe((!self.busy).then(|| Action::Read(self.request, item.id.clone()))));
+                }
+                if self.page.next_offset.is_some() {
+                    rows = rows.push(button(tr("Load older results")).on_press_maybe((!self.busy).then_some(Action::More(self.request))));
+                }
+            }
+            scrollable(rows).height(Fill).into()
+        }
+
+        pub fn detail(&self, current: bool) -> Element<'_, Action> {
+            let mut body = column![text(tr("Inbox")).size(22)].spacing(10);
+            if !current || self.error.is_some() {
+                body = body.push(text(tr("Remote Inbox unavailable"))).push(button(tr("Refresh")).on_press(Action::Refresh));
+                if current && let Some(reason) = &self.error { body = body.push(text(reason).size(13)); }
+            } else if self.busy {
+                body = body.push(text(tr("Loading Inbox...")));
+            } else if let Some(item) = self.item() {
+                let mut links = column![button(tr("Show run")).on_press(Action::Run(self.request))].spacing(6);
+                for (id, label) in [(&item.session_id, tr("Open result chat")), (&item.routine_session_id, tr("Routine chat"))] {
+                    if let Some(id) = id {
+                        links = links.push(button(label).on_press(Action::Chat(self.request, id.clone())));
+                    }
+                }
+                body = body.push(text(&item.job_name).size(18)).push(text(&item.delivered_at).size(12)).push(links);
+                if let Some(run) = &self.run {
+                    body = body.push(text(format!("{} · {}", item.run_id, run["status"].as_str().unwrap_or_default())))
+                        .push(text(run["finished_at"].as_str().unwrap_or_default()).size(12));
+                }
+                if let Some(error) = &self.run_error {
+                    body = body.push(text(format!("{} · {error}", item.run_id)));
+                }
+                body = body.push(text(&item.output).size(14));
+            } else {
+                body = body.push(text(if self.page.items.is_empty() { tr("No results yet") } else { tr("Select a result") }));
+            }
+            container(scrollable(body).height(Fill)).padding(16).width(Fill).height(Fill).into()
+        }
+
+        pub fn view(&self, current: bool) -> Element<'_, Action> {
+            row![container(self.list(current)).width(260), self.detail(current)].spacing(12).height(Fill).into()
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct Palette {
     pub background: Color, pub sidebar: Color, pub foreground: Color, pub secondary: Color,
@@ -150,6 +206,35 @@ impl Mercury {
             else if self.hud.window == Some(window) { self.hud_view() } else { self.view() };
         container(page).width(Fill).height(Fill).style(move |_| container::Style { background: Some(p.background.into()), ..Default::default() }).into()
     }
+    pub(super) fn has_local_jobs(&self) -> bool {
+        !self.remote_routines() && !self.scheduled.jobs().is_empty()
+    }
+
+    fn inbox_current(&self) -> bool {
+        self.inbox_connection().is_some_and(|c| self.scheduled.remote.matches(&c))
+    }
+
+    fn routine_list(&self, dark: bool) -> Element<'_, Message> {
+        if self.remote_routines() {
+            let list = self.scheduled.remote.list(self.inbox_current());
+            return self.page_panel_with(tr("Inbox"), None, None, None, list.map(|a| Message::Scheduled(scheduled::Action::Remote(a))));
+        }
+        self.page_panel(tr("Routines"),
+            ("add", tr("New routine"), self.scheduled.can_create().then_some(Message::Scheduled(scheduled::Action::New))),
+            self.scheduled.portal_list(dark).map(Message::Scheduled))
+    }
+
+    fn routine_stage(&self, portal: bool) -> Element<'_, Message> {
+        if self.remote_routines() {
+            let inbox = &self.scheduled.remote;
+            let current = self.inbox_current();
+            let stage = if portal { inbox.detail(current) } else { inbox.view(current) };
+            return stage.map(|a| Message::Scheduled(scheduled::Action::Remote(a)));
+        }
+        let stage = if portal { self.scheduled.portal_stage(self.dark) } else { self.scheduled.view() };
+        stage.map(Message::Scheduled)
+    }
+
     /// In the portal shell Routines and the agents overview are rail destinations: pages, not
     /// cards floating over the chat. The view and the reveal (`floating_surface`) both ask here.
     fn portal_page(&self) -> bool { self.artwork.is_some() && matches!(self.screen, Screen::Cron | Screen::Agents) }
@@ -172,7 +257,7 @@ impl Mercury {
         let portal_list_page = self.artwork.is_some() && matches!(self.screen, Screen::Profiles | Screen::Cron);
         let overlay = !portal_page && matches!(self.screen, Screen::Provider | Screen::Import | Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
         let body: Element<'_, _> = match self.screen {
-            Screen::Cron if portal_page => page_stage(self.scheduled.portal_stage(self.dark).map(Message::Scheduled)),
+            Screen::Cron if portal_page => page_stage(self.routine_stage(true)),
             Screen::Agents if portal_page => container(command_center::agents(self)).padding(Padding { top: 24.0, right: 28.0, bottom: 16.0, left: 28.0 }).height(Fill).into(),
             Screen::Tools => self.capabilities(),
             Screen::Messaging | Screen::Webhooks => {
@@ -218,9 +303,7 @@ impl Mercury {
             let stage = if !settings_page { main } else if self.screen == Screen::Import { settings::imports(self) } else { settings::provider(self) };
             // A list→detail page carries its list in the frame's leading panel, as Chats does.
             let page_panel = match self.screen {
-                Screen::Cron => Some(self.page_panel(tr("Routines"),
-                    ("add", tr("New routine"), self.scheduled.can_create().then_some(Message::Scheduled(scheduled::Action::New))),
-                    self.scheduled.portal_list(dark).map(Message::Scheduled))),
+                Screen::Cron => Some(self.routine_list(dark)),
                 Screen::Profiles => Some(self.page_panel(tr("Agents"), ("add", tr("New agent"), Some(Message::Profile(super::profiles::Action::New))), super::profiles::portal_list(self))),
                 Screen::Artifacts => Some(self.page_panel_with(tr("Library"), Some(self.artifacts.portal_summary()),
                     Some(super::artifacts::Artifacts::portal_search(dark).map(Message::Artifacts)), None, self.artifacts.portal_panel(dark).map(Message::Artifacts))),
@@ -250,7 +333,7 @@ impl Mercury {
             let card = match self.screen {
                 Screen::Provider => settings::provider(self), Screen::Import => settings::imports(self),
                 Screen::CommandCenter => command_center::view(self), Screen::Agents => command_center::agents(self),
-                Screen::Cron => self.scheduled.view().map(Message::Scheduled),
+                Screen::Cron => self.routine_stage(false),
                 Screen::Workspaces => self.workspaces(), _ => self.about(),
             };
             let scrim = self.reveal.scrim(0.22);
@@ -486,7 +569,7 @@ impl Mercury {
                 body = body.push(container(menu).padding([3, 10]));
             }
             // Cron jobs sit at the bottom of the list, as in the redesign; hidden while searching.
-            let chats = if self.search.trim().is_empty() && !self.scheduled.jobs().is_empty() { chats.push(self.cron_section()) } else { chats };
+            let chats = if self.search.trim().is_empty() && self.has_local_jobs() { chats.push(self.cron_section()) } else { chats };
             body = body.push(scrollable(container(chats).padding([0, 10])).height(Fill));
         }
         container(body.push(container(rail).padding([2, 12]))).width(SIDEBAR_WIDTH).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into()
@@ -595,8 +678,8 @@ impl Mercury {
         if sb.shows("gateway-health") {
             left = left.push(bar_item(if backend_ready { "pulse" } else { "warning" }, if backend_ready { tr("Backend ready") } else { tr("Backend unavailable") }.into(), tr("Backend"), Message::Statusbar(statusbar::Action::Backend), false, p));
         }
-        if sb.shows("workspace-cwd") && let Some(project) = self.chat_project() {
-            left = left.push(bar_item("folder-opened", project.name.clone(), tr("Change workspace"), Message::Navigate(Screen::Workspaces), false, p));
+        if sb.shows("workspace-cwd") && let Some((label, cwd)) = self.statusbar_workspace() {
+            left = left.push(bar_item("folder-opened", label, &cwd, Message::Navigate(Screen::Workspaces), false, p));
         }
         if sb.shows("agents") { left = left.push(bar_item("robot", tr("Agents").into(), tr("Open agents"), Message::Navigate(Screen::Agents), self.screen == Screen::Agents, p)); }
         if sb.shows("cron") { left = left.push(bar_item("watch", tr("Scheduled").into(), tr("Scheduled jobs"), Message::Navigate(Screen::Cron), self.screen == Screen::Cron, p)); }
@@ -647,6 +730,13 @@ impl Mercury {
     /// The provider settings the composer describes: a remote chat runs the gateway session's own
     /// model, not the one selected for this computer.
     pub(super) fn composer_config(&self) -> std::borrow::Cow<'_, Config> {
+        if let Some(channel) = self.channel_model() {
+            return std::borrow::Cow::Owned(Config {
+                model: channel.model.clone(),
+                kind: channel.provider_kind.unwrap_or(self.config.kind),
+                ..self.config.clone()
+            });
+        }
         match self.chat.remote_model.as_ref().filter(|_| self.chat.is_remote()) {
             Some(model) => std::borrow::Cow::Owned(Config {
                 model: model.clone(),
@@ -657,13 +747,27 @@ impl Mercury {
         }
     }
 
+    /// The channel route's own model, when the messaging chat this window opened overrides
+    /// the profile default. A local chat has no channel route to describe.
+    pub(super) fn channel_model(&self) -> Option<&chat_view::ChannelModel> {
+        self.chat.remote_channel.as_ref().filter(|_| self.chat.is_remote())
+    }
+
     pub(super) fn composer_options(&self) -> &mercury_engine::models::GenerationOptions {
         if self.chat.is_remote() { &self.chat.remote_options } else { &self.models.options }
     }
 
     pub(super) fn composer_model(&self) -> Option<std::borrow::Cow<'_, mercury_engine::models::Model>> {
         let config = self.composer_config();
-        self.models.model_for_group(&config.model, self.composer_options().provider_group.as_deref())
+        // A channel route's model is looked up in the group it was picked under, and an
+        // ungrouped pick stays ungrouped: the gateway cleared the group, so borrowing this
+        // window's group would hand the route capabilities it was not picked for. Only a chat
+        // with no channel route reads the profile's group.
+        let group = match self.channel_model() {
+            Some(channel) => channel.group.as_deref(),
+            None => self.composer_options().provider_group.as_deref(),
+        };
+        self.models.model_for_group(&config.model, group)
     }
 
     pub(super) fn context_window(&self) -> Option<u64> {
@@ -856,6 +960,9 @@ impl Mercury {
         let mut content = column![].height(Fill);
         if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
         content = content.extend(self.workspace_repair_bar());
+        #[cfg(feature = "onboarding-guide")]
+        // Keep the editor at the same child index when a delayed guide reply arrives.
+        { content = content.push(column![].extend(onboarding::guide_panel(self))); }
         let portal = self.artwork.is_some();
         // The redesign's new chat is the composer alone, centred on the artwork.
         let fresh = self.history.turns.is_empty() && !self.running;
@@ -913,8 +1020,13 @@ impl Mercury {
 
     pub(super) fn banner_view<'a>(&self, banner: &'a Banner) -> Element<'a, Message> {
         let p = palette(self.dark);
-        container(row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill),
-            icon_button("close", tr("Dismiss"), Message::Dismiss, p)].spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
+        let mut actions = row![text(&banner.text).size(12).color(if banner.error { hex(0xcf222e) } else { p.muted }).width(Fill)];
+        if let Some(undo) = crate::archive_undo::available(self) {
+            actions = actions.push(button(text(tr("Undo")).size(12))
+                .on_press(Message::UndoArchive(undo.token.clone())).style(quiet_button));
+        }
+        container(actions.push(icon_button("close", tr("Dismiss"), Message::Dismiss, p))
+            .spacing(10).align_y(Alignment::Center)).padding([8, 20]).width(Fill)
             .style(move |_| panel(p.background, 0.0, Some(p.border))).into()
     }
 
@@ -1151,45 +1263,51 @@ impl Mercury {
         status.push(text(label).size(12).color(p.muted)).push(Space::new().width(Fill))
             .push(button(text(tr("Cancel")).size(11)).on_press(Message::Voice(voice::Action::CancelRecord)).padding([3,6]).style(quiet_button)).into()
     }
+    /// The composer's model pill. A chat whose channel route overrides the profile names that
+    /// route's provider, so the model shown came from somewhere other than this window's picker.
+    fn model_pill<'a>(&'a self, label: &str, p: Palette) -> Element<'a, Message> {
+        let pill = button(row![text(label.to_owned()).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
+            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button);
+        match self.channel_model() {
+            Some(channel) => tooltip(pill, text(Self::channel_hint(channel)).size(11), tooltip::Position::Top).into(),
+            None => pill.into(),
+        }
+    }
+
+    /// The provider a channel route names on the composer's model pill.
+    pub(super) fn channel_hint(channel: &chat_view::ChannelModel) -> String {
+        crate::tr_format!("Channel route on {provider}", "渠道路由：{provider}", "通路路由：{provider}", provider = channel.provider)
+    }
+
+    /// A messaging chat keeps the name of a `/model` pick it can no longer run, so the composer
+    /// says why that name is not the profile's model.
+    fn channel_notice(&self, p: Palette) -> Option<Element<'_, Message>> {
+        let channel = self.channel_model()?;
+        if channel.available { return None; }
+        let reason = channel.reason.clone().unwrap_or_else(|| crate::tr_format!("This chat's saved model endpoint is unavailable.", "此聊天保存的模型端点已不可用。", "此聊天儲存的模型端點已無法使用。").into());
+        Some(row![icon("warning", 12, p.muted), text(reason).size(11).color(p.muted)].spacing(6).align_y(Alignment::Center).into())
+    }
+
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
+        let picking = self.picking_file();
         let slash_open = !slash::items(self).is_empty();
         let capturing_shortcut = self.shortcuts.is_capturing();
         let lines = self.composer.line_count().clamp(1, 7) as f32;
         let height = (lines * appearance::chat_size(18.0) + 8.0).clamp(26.0, appearance::chat_size(150.0));
         let editor = widget::text_editor(&self.composer).id(COMPOSER_ID).on_action(Message::Edit)
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
-            .key_binding(move |press| {
-                use keyboard::key::Named;
-                if !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
-                // While the slash popup is open it owns the arrows, Tab, Enter and Escape.
-                if slash_open && !press.modifiers.command() && !press.modifiers.shift() {
-                    match press.key {
-                        keyboard::Key::Named(Named::ArrowUp) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Up))),
-                        keyboard::Key::Named(Named::ArrowDown) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Down))),
-                        keyboard::Key::Named(Named::Tab | Named::Enter) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Accept))),
-                        keyboard::Key::Named(Named::Escape) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Dismiss))),
-                        _ => {}
-                    }
-                }
-                if capturing_shortcut || bindings.action_for_key(&press.key, press.physical_key, press.modifiers, true).is_some() { None }
-                else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() && press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::QueueResume)) }
-                else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && press.modifiers.command() { Some(text_editor::Binding::Custom(Message::QueueCurrent)) }
-                else if press.key == keyboard::Key::Named(keyboard::key::Named::Enter) && !press.modifiers.shift() { Some(text_editor::Binding::Custom(Message::Send)) }
-                else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
-                else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
-                else { text_editor::Binding::from_key_press(press) }
-            }).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
+            .key_binding(move |press| composer_binding(press, slash_open, capturing_shortcut, picking, &bindings)).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
         let has_payload = self.composer_has_payload();
-        let show_stop = self.running && !has_payload;
+        let show_stop = shows_stop(self.running, self.chat.submitting, has_payload);
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
         if show_stop { action = action.on_press(Message::Stop); }
         else if has_payload { action = action.on_press(Message::Send); }
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
-        let mut controls = row![button(row![text(short(model, 24)).size(12).color(p.muted), icon("chevron-down", 11, p.muted)].spacing(4).align_y(Alignment::Center))
-            .on_press(Message::Models(models::Action::Open)).padding([3, 7]).style(quiet_button)].spacing(4).align_y(Alignment::Center);
+        let pill = self.model_pill(&short(model, 24), p);
+        let mut controls = row![pill].spacing(4).align_y(Alignment::Center);
         if reasoning::supports(self) {
             controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press(Message::Reasoning(reasoning::Action::Open)).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
@@ -1197,7 +1315,7 @@ impl Mercury {
             controls = controls.push(icon_button(
                 "layers",
                 crate::tr_format!("Queue message · {}", "消息加入队列 · {}", "將訊息加入佇列 · {}", shortcuts::format_combo("mod+enter")),
-                Message::QueueCurrent,
+                Message::Submit(chat_view::Delivery::Queue),
                 p,
             ));
         }
@@ -1236,6 +1354,7 @@ impl Mercury {
         }
         if dictation_busy { dock=dock.push(self.dictation_status(p)); }
         if let Some(error)=&self.voice.error {dock=dock.push(text(error).size(11).color(p.muted));}
+        dock = dock.extend(self.channel_notice(p));
         if let Some(current) = &self.current {
             for entry in &self.chat.pending_queue {
                 let mut item = row![text(format!("{} · {}", entry.status, short(&entry.text, 100))).size(12).color(p.muted), Space::new().width(Fill)].spacing(6);
@@ -1551,78 +1670,8 @@ pub(super) fn cached_svg(source: String) -> iced::widget::svg::Handle {
 }
 
 #[cfg(test)]
-mod composer_focus_tests {
-    use super::*;
-    use iced::advanced::{
-        text::highlighter::PlainText,
-        widget::{Tree, operation::Focusable, tree::Tag},
-    };
-
-    type EditorState = text_editor::State<PlainText>;
-
-    fn editor_state(tree: &mut Tree) -> Option<&mut EditorState> {
-        if tree.tag == Tag::of::<EditorState>() {
-            return Some(tree.state.downcast_mut::<EditorState>());
-        }
-        tree.children.iter_mut().find_map(editor_state)
-    }
-
-    #[test]
-    fn the_same_chat_switches_from_a_starter_to_a_follow_up() {
-        assert_eq!(composer_placeholder(Some("chat-3"), true), "Give Mercury a task");
-        assert_eq!(composer_placeholder(Some("chat-3"), false), "Add more context");
-        assert_eq!(composer_placeholder(None, true), "Ask anything");
-    }
-
-    #[test]
-    fn only_the_focused_composer_handles_ime_commit_and_enter() {
-        crate::interaction_tests::isolated_ui_test(|| {
-            use iced::advanced::{clipboard, input_method, mouse, renderer::Headless, widget::operation::focusable};
-            use iced::keyboard::{Key, key::{Code, Named, Physical}};
-            use iced_runtime::{UserInterface, user_interface::Cache};
-
-            let (app, _boot) = Mercury::new();
-            let mut renderer = iced::futures::executor::block_on(
-                iced::Renderer::new(appearance::UI_FONT, 14.into(), Some("tiny-skia"))
-            ).unwrap();
-            let mut ui = UserInterface::build(app.composer_view(), iced::Size::new(900., 180.), Cache::new(), &mut renderer);
-            let events = [
-                iced::Event::InputMethod(input_method::Event::Commit("中文".into())),
-                iced::Event::Keyboard(keyboard::Event::KeyPressed {
-                    key: Key::Named(Named::Enter), modified_key: Key::Named(Named::Enter),
-                    physical_key: Physical::Code(Code::Enter), location: keyboard::Location::Standard,
-                    modifiers: keyboard::Modifiers::empty(), text: None, repeat: false,
-                }),
-            ];
-            for focused in [false, true] {
-                if focused {
-                    ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(COMPOSER_ID)));
-                }
-                let mut messages = Vec::new();
-                let _ = ui.update(&events, mouse::Cursor::Unavailable, &mut renderer, &mut clipboard::Null, &mut messages);
-                assert_eq!(messages.iter().any(|m| matches!(m, Message::Send)), focused);
-                assert_eq!(messages.iter().any(|m| matches!(m,
-                    Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(value))) if value.as_str() == "中文"
-                )), focused);
-            }
-        });
-    }
-
-    #[test]
-    fn opening_and_closing_the_composer_menu_keeps_keyboard_focus() {
-        crate::interaction_tests::isolated_ui_test(|| {
-            let (mut app, _boot) = Mercury::new();
-            let mut tree = Tree::new(app.composer_view().as_widget());
-            editor_state(&mut tree).unwrap().focus();
-            for menu_open in [true, false] {
-                let _ = app.update(Message::ComposerMenu);
-                assert_eq!(app.composer_menu, menu_open);
-                tree.diff(app.composer_view().as_widget());
-                assert!(editor_state(&mut tree).unwrap().is_focused());
-            }
-        });
-    }
-}
+#[path = "composer_focus_tests.rs"]
+mod composer_focus_tests;
 
 /// A user prompt: a full-width card in the classic shell; in portal, a right-aligned bubble
 /// that hugs its text up to most of the column, like the redesign's message-user.
@@ -1658,6 +1707,153 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
 #[cfg(test)]
 #[path = "tool_summary_view_tests.rs"]
 mod tool_summary_view_tests;
+
+/// The composer editor's key decision: the slash popup and the host's own shortcuts answer first,
+/// then Enter sends, queues, resumes or replaces, Insert pastes or copies, and every other key is
+/// the editor's own. The widget calls this for each press, so it is also what the tests drive.
+fn composer_binding(
+    press: text_editor::KeyPress,
+    slash_open: bool,
+    capturing_shortcut: bool,
+    picking: bool,
+    bindings: &shortcuts::Bindings,
+) -> Option<text_editor::Binding<Message>> {
+    use keyboard::key::Named;
+    if picking || !matches!(press.status, text_editor::Status::Focused { .. }) { return None; }
+    // While the slash popup is open it owns the arrows, Tab, Enter and Escape.
+    if slash_open && !press.modifiers.command() && !press.modifiers.shift() {
+        match press.key {
+            keyboard::Key::Named(Named::ArrowUp) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Up))),
+            keyboard::Key::Named(Named::ArrowDown) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Down))),
+            keyboard::Key::Named(Named::Tab | Named::Enter) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Accept))),
+            keyboard::Key::Named(Named::Escape) => return Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Dismiss))),
+            _ => {}
+        }
+    }
+    // A key the host owns — pressed while a shortcut is being captured, or carrying a binding —
+    // never reaches the composer's own Enter, Insert or native decision.
+    if capturing_shortcut || bindings.action_for_key(&press.key, press.physical_key, press.modifiers, true).is_some() { None }
+    else if let Some(message) = composer_enter(&press.key, press.modifiers) { Some(text_editor::Binding::Custom(message)) }
+    else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::SHIFT { Some(text_editor::Binding::Paste) }
+    else if matches!(press.status, text_editor::Status::Focused { .. }) && press.key == keyboard::Key::Named(Named::Insert) && press.modifiers == keyboard::Modifiers::CTRL { Some(text_editor::Binding::Copy) }
+    else { text_editor::Binding::from_key_press(press) }
+}
+
+/// What Enter does in the composer: Alt+Enter replaces the running reply with the draft,
+/// Command/Ctrl+Enter queues (Shift resumes the queue), and plain Enter sends. Shift on its
+/// own stays a newline for the editor, and every other key keeps its own binding.
+fn composer_enter(key: &keyboard::Key, modifiers: keyboard::Modifiers) -> Option<Message> {
+    if !matches!(key, keyboard::Key::Named(keyboard::key::Named::Enter)) {
+        return None;
+    }
+    if modifiers.alt() {
+        Some(Message::Submit(chat_view::Delivery::Interrupt))
+    } else if modifiers.command() && modifiers.shift() {
+        Some(Message::QueueResume)
+    } else if modifiers.command() {
+        Some(Message::Submit(chat_view::Delivery::Queue))
+    } else if modifiers.shift() {
+        None
+    } else {
+        Some(Message::Send)
+    }
+}
+
+/// One composer key press, focused, as the widget would report it.
+#[cfg(test)]
+fn composer_press(key: keyboard::Key, code: keyboard::key::Code, modifiers: keyboard::Modifiers) -> text_editor::KeyPress {
+    text_editor::KeyPress {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Code(code),
+        modifiers,
+        text: None,
+        status: text_editor::Status::Focused { is_hovered: false },
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn a_captured_or_bound_key_never_reaches_the_composer() {
+    use keyboard::{Modifiers, key::Named};
+    let bindings = shortcuts::Bindings::default();
+    let enter = || composer_press(keyboard::Key::Named(Named::Enter), keyboard::key::Code::Enter, Modifiers::empty());
+    let debug = |press: text_editor::KeyPress| format!("{:?}", composer_binding(press, false, false, false, &bindings));
+
+    // Capturing a shortcut owns every key, including the one the composer would send with.
+    assert_eq!(format!("{:?}", composer_binding(enter(), false, true, false, &bindings)), "None",
+        "a shortcut being captured swallows Enter");
+    // A key that already has a binding is the host's, so it never types into the composer.
+    let bound = composer_press(keyboard::Key::Character("k".into()), keyboard::key::Code::KeyK, Modifiers::COMMAND);
+    assert!(bindings.action_for_key(&bound.key, bound.physical_key, bound.modifiers, true).is_some(),
+        "test premise: mod+K is bound, and allowed inside the composer");
+    assert_eq!(format!("{:?}", composer_binding(bound, false, false, false, &bindings)), "None", "a bound shortcut is the host's");
+    // A file picker owns the keys while it is open.
+    assert_eq!(format!("{:?}", composer_binding(enter(), false, false, true, &bindings)), "None",
+        "a file picker swallows Enter");
+    // Control: with neither capture nor a binding, Enter is the composer's to send.
+    assert_eq!(debug(enter()), "Some(Custom(Send))");
+    // The slash popup still owns Enter while it is open.
+    assert_eq!(format!("{:?}", composer_binding(enter(), true, false, false, &bindings)), "Some(Custom(Slash))");
+}
+
+#[cfg(test)]
+#[test]
+fn the_slash_popup_owns_its_keys_and_insert_pastes_or_copies() {
+    use keyboard::{Key, Modifiers, key::{Code, Named}};
+    let bindings = shortcuts::Bindings::default();
+    let named = |key: Named, code: Code, modifiers: Modifiers| composer_press(Key::Named(key), code, modifiers);
+
+    // The open popup owns the arrows, Tab and Escape.
+    assert!(matches!(composer_binding(named(Named::ArrowUp, Code::ArrowUp, Modifiers::empty()), true, false, false, &bindings),
+        Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Up)))));
+    assert!(matches!(composer_binding(named(Named::ArrowDown, Code::ArrowDown, Modifiers::empty()), true, false, false, &bindings),
+        Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Down)))));
+    assert!(matches!(composer_binding(named(Named::Tab, Code::Tab, Modifiers::empty()), true, false, false, &bindings),
+        Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Accept)))));
+    assert!(matches!(composer_binding(named(Named::Escape, Code::Escape, Modifiers::empty()), true, false, false, &bindings),
+        Some(text_editor::Binding::Custom(Message::Slash(slash::Action::Dismiss)))));
+    // A Command chord is not the popup's: Enter still queues.
+    assert_eq!(format!("{:?}", composer_binding(named(Named::Enter, Code::Enter, Modifiers::COMMAND), true, false, false, &bindings)),
+        "Some(Custom(Submit(Queue)))");
+
+    // Shift+Enter is the editor's own newline, never a paste: only Insert pastes or copies.
+    assert!(matches!(composer_binding(named(Named::Enter, Code::Enter, Modifiers::SHIFT), false, false, false, &bindings),
+        Some(text_editor::Binding::Enter)));
+    assert!(matches!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::SHIFT), false, false, false, &bindings),
+        Some(text_editor::Binding::Paste)));
+    assert!(matches!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::CTRL), false, false, false, &bindings),
+        Some(text_editor::Binding::Copy)));
+    assert!(composer_binding(named(Named::Insert, Code::Insert, Modifiers::empty()), false, false, false, &bindings).is_none(),
+        "a plain Insert is neither a paste nor a copy");
+
+    // Command with an ordinary key stays the editor's own Select All, never a copy. `COMMAND` is
+    // Command on macOS and Ctrl elsewhere; the pinned iced_widget 0.14.2 reads a literal Ctrl+A as
+    // Home on macOS, so the chord has to be spelled the way the editor spells it.
+    assert!(matches!(composer_binding(composer_press(Key::Character("a".into()), Code::KeyA, Modifiers::COMMAND), false, false, false, &bindings),
+        Some(text_editor::Binding::SelectAll)));
+}
+
+/// A send awaiting acknowledgement can be cancelled, and a running reply with an empty
+/// composer can be stopped; a running reply with a draft offers Queue or Send now instead.
+pub(super) fn shows_stop(running: bool, submitting: bool, has_payload: bool) -> bool {
+    (submitting && !running) || (running && !has_payload)
+}
+
+#[cfg(test)]
+#[test]
+fn the_composers_enter_bindings_stay_apart() {
+    use keyboard::{Key, Modifiers, key::Named};
+    let enter = Key::Named(Named::Enter);
+    let debug = |key: &Key, modifiers: Modifiers| format!("{:?}", composer_enter(key, modifiers));
+    assert_eq!(debug(&enter, Modifiers::ALT), "Some(Submit(Interrupt))", "alt+enter replaces the reply");
+    // `COMMAND` is Command on macOS and Ctrl on Windows and Linux, which is what the handler reads.
+    assert_eq!(debug(&enter, Modifiers::COMMAND), "Some(Submit(Queue))");
+    assert_eq!(debug(&enter, Modifiers::COMMAND | Modifiers::SHIFT), "Some(QueueResume)");
+    assert_eq!(debug(&enter, Modifiers::SHIFT), "None", "shift+enter is a newline");
+    assert_eq!(debug(&enter, Modifiers::empty()), "Some(Send)");
+    assert_eq!(debug(&Key::Character("a".into()), Modifiers::ALT), "None", "other keys keep their binding");
+}
 
 #[cfg(test)]
 #[path = "transcript_tests.rs"]

@@ -4,10 +4,74 @@ use crate::owner;
 use anyhow::{Context, Result, ensure};
 use mercury_library::{Library, memory_plugin::MemoryPlugin};
 use reliquary_governance::{PolicyCatalog, ProfileId, ScopeId, VerifiedIdentity};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// A stock plugin owns the queue and its state transitions. The gateway
+/// alone creates sessions, selects routes, admits turns and reads receipts.
+#[derive(Clone, Copy)]
+pub struct WorkerPlugin {
+    pub enabled: fn(&Path) -> bool,
+    pub methods: &'static [&'static str],
+    /// Return only existing bindings to reconcile before this command.
+    pub pending: fn(&Path, &str, &str, &serde_json::Value) -> Result<Vec<(String, String)>>,
+    pub command: fn(&Path, &str, &str, serde_json::Value) -> Result<WorkerAction>,
+    /// Persist the session before its first submission. Only one caller may win.
+    pub bind: fn(&Path, &str, &str) -> Result<bool>,
+    pub record: fn(&Path, &str, WorkerReport) -> Result<serde_json::Value>,
+}
+
+pub enum WorkerAction {
+    Reply(serde_json::Value),
+    Dispatch(WorkerJob),
+}
+
+pub struct WorkerJob {
+    pub key: String,
+    pub title: String,
+    pub prompt: String,
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub session: Option<String>,
+    pub cancel: bool,
+}
+
+pub enum WorkerReport {
+    Receipt(serde_json::Value),
+    Uncertain,
+    Retryable,
+    ModelUnavailable,
+    /// The gateway refused the route before recording an admission.
+    RejectedRoute,
+}
 
 type InitializeTeams =
     fn(&Path, &str, VerifiedIdentity, ProfileId, ScopeId) -> Result<PolicyCatalog>;
+
+/// One rendered document page: the 1-based page number and the image file the
+/// document plugin wrote under the gateway's staging directory.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenderedPage {
+    pub page: u32,
+    pub path: PathBuf,
+}
+
+/// A static failure message from the document plugin. Renderer output and
+/// paths never reach error text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DocumentRenderError {
+    pub message: &'static str,
+}
+
+/// Rendering entry points supplied by the stock document plugin.
+#[derive(Clone, Copy)]
+pub struct DocumentPlugin {
+    /// Whether a PDF page renderer is available, checked without running a process.
+    pub available: fn() -> bool,
+    /// Render pages `first_page..=last_page` of `pdf` as PNG files under `dir`.
+    pub render:
+        fn(&Path, &Path, u32, u32, Duration) -> Result<Vec<RenderedPage>, DocumentRenderError>,
+}
 
 /// Policy storage entry points supplied by the stock Teams plugin.
 #[derive(Clone, Copy)]

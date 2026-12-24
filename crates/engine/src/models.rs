@@ -467,7 +467,7 @@ impl GenerationOptions {
         }
         if let Some(value) = &self.reasoning_effort {
             ensure!(
-                ["none", "minimal", "low", "medium", "high", "xhigh","max","ultra"].contains(&value.as_str()),
+                ["none", "minimal", "low", "medium", "high", "xhigh","max","ultra","persistent"].contains(&value.as_str()),
                 "Unsupported reasoning effort"
             );
         }
@@ -519,6 +519,14 @@ impl GenerationOptions {
         }
     }
 
+    /// Custom routes translate or clamp a fixed effort before sending it.
+    pub(crate) fn take_fixed_effort(&mut self) -> Option<String> {
+        match self.reasoning_effort.take() {
+            Some(value) if value == "persistent" => Some("max".into()),
+            selected => selected,
+        }
+    }
+
     pub(crate) fn apply(&self, body: &mut Value, anthropic: bool) -> Result<()> {
         self.validate()?;
         if self.fast && !anthropic{body["service_tier"]=json!("priority");}
@@ -543,7 +551,7 @@ impl GenerationOptions {
                 !anthropic,
                 "Native Anthropic reasoning configuration is not supported by this model control"
             );
-            let value=if value=="ultra"{"max"}else{value.as_str()};
+            let value=if value=="ultra"||value=="persistent"{"max"}else{value.as_str()};
             if self.reasoning_object && value=="none"{body["reasoning"]=json!({"enabled":false});}
             else if self.reasoning_object {
                 body["reasoning"] = json!({"effort":value});
@@ -560,7 +568,7 @@ impl GenerationOptions {
             body["max_output_tokens"] = json!(value);
         }
         if let Some(effort) = &self.reasoning_effort {
-            let effort = if effort == "ultra" { "max" } else { effort };
+            let effort = if effort == "ultra" || effort == "persistent" { "max" } else { effort };
             body["reasoning"] = json!({"effort": effort});
         }
         Ok(())

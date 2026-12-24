@@ -20,7 +20,7 @@ Attached native callers can replace a queued prompt, steer or redirect an active
 
 Mercury stores its catalog, turns, receipts and routines in `mercury.db`. A [manual import](crates/library/README.md#manual-hermes-import) copies a selected stock conversation from a read-only snapshot. [Reviewed profile import](crates/library/README.md#import-a-reviewed-profile) can also transfer project links, supported attachments, settings, notes, skills for review and paused routines. [Native backup restore](crates/library/src/native_backup.rs) creates detached chats with new IDs and keeps queued work as inactive recovery copies. A restored chat starts without the original gateway receipts.
 
-The [HTTP Runs API](crates/gateway/src/http_runs.rs) accepts submissions, approvals and clarifications. Follow a run by polling its snapshot with `last_sequence` and `replay_epoch`. Continuous HTTP event streaming and the stock OpenAI-compatible gateway routes remain [parity work](BACKEND_PARITY_PLAN.md#native-gateway-and-service-parity). The [signed-in landing page](crates/gateway/src/auth.rs) confirms identity. The browser workspace remains a separate deliverable.
+The [HTTP Runs API](crates/gateway/src/http_runs.rs) accepts submissions, approvals and clarifications. Follow a run by polling its snapshot with `last_sequence` and `replay_epoch`. Continuous HTTP event streaming and the stock OpenAI-compatible gateway routes remain [parity work](BACKEND_PARITY_PLAN.md#native-gateway-and-service-parity). The [signed-in landing page](crates/gateway/src/auth.rs) serves the browser workspace for profile choice, conversation history, chat turns, attachments, approvals, routines and Inbox access. See the [published gateway](crates/gateway/README.md#published-gateway) and its [verification rows](docs/verification.md).
 
 ## Gateway client checks, revision 1
 
@@ -49,14 +49,14 @@ A fresh connection resumed the same running session and pending prompt. Retrying
 The default gateway combines the [gateway](crates/gateway/src/lib.rs), [profile](crates/gateway/src/methods.rs), [Teams](crates/gateway/src/teams.rs), [roster](crates/gateway/src/roster_sessions.rs) and [governed memory](crates/gateway/src/governed_memory.rs) tables. This includes the Reliquary method `plugins.memory.source_read`. The four-table comparison at `e2fef0cd09` counted 209 distinct names before adding that conditional registration.
 
 <!-- gateway-inventory:begin -->
-Mercury declares **267** static methods in the default build. **179** match names in the pinned contract and **88** fall outside its two lists.
+Mercury declares **269** static methods in the default build. **180** match names in the pinned contract and **89** fall outside its two lists.
 
 | Stock list | Unique names | In Mercury's static tables | Absent |
 | --- | ---: | ---: | ---: |
-| `methods` | 265 | 154 | 111 |
+| `methods` | 265 | 155 | 110 |
 | `x-canonical-methods` | 54 | 41 | 13 |
 | In both | 25 | 16 | 9 |
-| Either list | 294 | 179 | 115 |
+| Either list | 294 | 180 | 114 |
 <!-- gateway-inventory:end -->
 
 The [Rust inventory check](docs/development.md#refresh-the-gateway-inventory) compares exact, case-sensitive names in the OpenRPC arrays with the compiled registrations. The last row counts each shared name once. A name match still requires validation of the payload, events, permissions, retries and side effects. [Full inventory](FEATURE_PARITY.md#gateway-contract-inventory)

@@ -1061,6 +1061,10 @@ async fn play_script(mut socket: WebSocket, script: Vec<Exchange>) {
                 }))).await.unwrap();
                 return;
             }
+            Exchange::Disconnect => {
+                socket.send(Message::Close(None)).await.unwrap();
+                return;
+            }
         }
     }
     // Keep the connection open so a watch without its expected result cannot
@@ -1955,7 +1959,8 @@ async fn interactive_chat_refreshes_on_gaps_and_keeps_only_current_approvals_and
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c == ":branch [title]" || c == ":complete [prefix]" || c == ":resolve ADMISSION")
+            .any(|c| c == ":branch [title]" || c == ":complete [prefix]" || c == ":resolve ADMISSION"),
+        "{help}"
     );
     assert_eq!(help["payload"]["items"], json!([]));
     for _ in 0..6 {
@@ -1969,6 +1974,254 @@ async fn interactive_chat_refreshes_on_gaps_and_keeps_only_current_approvals_and
         chat.record("type", "prompt.cancel").await?["payload"]["status"],
         "cancelled"
     );
+    chat.send(":quit\n").await?;
+    assert!(chat.finish().await?.status.success());
+    Ok(())
+}
+
+const MISSING_ARGUMENT: &str = "Unknown control or missing argument. Use :help";
+const NOT_UNKNOWN: &str = "Use an unknown admission ID from :status";
+
+/// A hard-killed owner reopens every started member of the turn as unknown,
+/// at one generation, and they hold the queue.
+fn script_unknown(generation: u64) -> Value {
+    let mut snapshot = script_running();
+    snapshot["running"] = json!(false);
+    snapshot["pending"] = json!([
+        {"admission_id":"lost","status":"unknown","execution_generation":generation},
+        {"admission_id":"also-lost","status":"unknown","execution_generation":generation},
+        {"admission_id":"queued","status":"queued","execution_generation":generation}
+    ]);
+    snapshot
+}
+
+fn script_settled(seq: u64) -> Value {
+    let mut snapshot = script_unknown(4);
+    snapshot["last_sequence"] = json!(seq);
+    snapshot["pending"] =
+        json!([{"admission_id":"queued","status":"started","execution_generation":5}]);
+    snapshot
+}
+
+fn script_resolution(id: &str, generation: u64) -> Exchange {
+    Exchange::Request(
+        "prompt.resolve_unknown",
+        json!({"session_id":"watched-session","admission_id":id,"execution_generation":generation}),
+        Ok(json!({"admission_id":id,"status":"terminal","outcome":"interrupted"})),
+    )
+}
+
+async fn chat_error(chat: &mut Process) -> Result<Value> {
+    Ok(chat.record("type", "chat.error").await?["payload"]["message"].clone())
+}
+
+#[tokio::test]
+async fn interactive_chat_resolves_only_a_current_unknown_admission_at_its_generation()
+-> Result<()> {
+    let dir = tempdir()?;
+    let args = ["--interactive", "--session", "watched-session"];
+    let inventory = json!({"methods":["rpc.discover","session.resume","prompt.resolve_unknown"]});
+    let script = vec![
+        Exchange::Request("rpc.discover", json!({}), Ok(inventory)),
+        script_resume(None, script_unknown(4), None),
+        // The second unknown member of the execution is resolvable too.
+        script_resolution("also-lost", 4),
+        script_resume(None, script_settled(11), None),
+        // Any request leaked by the refused repeat would fail this :status.
+        script_resume(None, script_settled(12), None),
+    ];
+    let mut command = scripted_chat(dir.path(), vec![script], &args).await?;
+    let mut chat = Process::with_input(&mut command, Stdio::piped())?;
+    chat.record("type", "session.resume").await?;
+    chat.send(":help\n:resolve\n:resolve queued\n:resolve missing\n:resolve also-lost\n").await?;
+    let help = chat.record("type", "chat.help").await?;
+    assert!(
+        help["payload"]["controls"].as_array().unwrap().iter().any(|c| c == ":resolve ADMISSION"),
+        "{help}"
+    );
+    assert_eq!(chat_error(&mut chat).await?, MISSING_ARGUMENT);
+    assert_eq!(chat_error(&mut chat).await?, NOT_UNKNOWN, "queued");
+    assert_eq!(chat_error(&mut chat).await?, NOT_UNKNOWN, "missing");
+    let resolved = chat.record("type", "prompt.resolve_unknown").await?;
+    assert_eq!(resolved["payload"]["admission_id"], "also-lost", "{resolved}");
+    assert_eq!(resolved["payload"]["outcome"], "interrupted", "{resolved}");
+    // The owner settled both members; its snapshot replaces the stale entries.
+    let refreshed = chat.record("type", "session.resume").await?;
+    assert_eq!(refreshed["seq"], 11, "{refreshed}");
+    chat.send(":resolve lost\n:resolve also-lost\n:resolve queued\n:status\n").await?;
+    assert_eq!(chat_error(&mut chat).await?, NOT_UNKNOWN, "settled sibling");
+    assert_eq!(chat_error(&mut chat).await?, NOT_UNKNOWN, "repeat");
+    // Only unknown admissions qualify; a started one is not resolvable.
+    assert_eq!(chat_error(&mut chat).await?, NOT_UNKNOWN, "started");
+    let healthy = chat.record("type", "session.resume").await?;
+    assert_eq!(healthy["seq"], 12, "{healthy}");
+    chat.send(":quit\n").await?;
+    assert!(chat.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_chat_forgets_unknown_admissions_settled_by_another_client() -> Result<()> {
+    let dir = tempdir()?;
+    let args = ["--interactive", "--session", "watched-session"];
+    let inventory = json!({"methods":["rpc.discover","session.resume","prompt.resolve_unknown"]});
+    let script = vec![
+        Exchange::Request("rpc.discover", json!({}), Ok(inventory)),
+        script_resume(None, script_unknown(4), None),
+        // Another client resolved the execution before this :status.
+        script_resume(None, script_settled(11), None),
+        // Any request leaked by a refused ID would fail this :status.
+        script_resume(None, script_settled(12), None),
+    ];
+    let mut command = scripted_chat(dir.path(), vec![script], &args).await?;
+    let mut chat = Process::with_input(&mut command, Stdio::piped())?;
+    chat.record("type", "session.resume").await?;
+    chat.send(":status\n:resolve lost\n:status\n").await?;
+    assert_eq!(chat.record("type", "session.resume").await?["seq"], 11);
+    assert_eq!(chat_error(&mut chat).await?, NOT_UNKNOWN);
+    assert_eq!(chat.record("type", "session.resume").await?["seq"], 12);
+    chat.send(":quit\n").await?;
+    assert!(chat.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_chat_forgets_resolved_admissions_when_the_refresh_fails() -> Result<()> {
+    let dir = tempdir()?;
+    let args = ["--interactive", "--session", "watched-session"];
+    let inventory = json!({"methods":["rpc.discover","session.resume","prompt.resolve_unknown"]});
+    let script = vec![
+        Exchange::Request("rpc.discover", json!({}), Ok(inventory)),
+        script_resume(None, script_unknown(4), None),
+        script_resolution("lost", 4),
+        Exchange::Request(
+            "session.resume",
+            json!({"session_id":"watched-session","omit_messages":false}),
+            Err(json!({"code":5000,"message":"fixture refresh failure"})),
+        ),
+        // Any request leaked by a refused repeat would fail this :status.
+        script_resume(None, script_settled(11), None),
+    ];
+    let mut command = scripted_chat(dir.path(), vec![script], &args).await?;
+    let mut chat = Process::with_input(&mut command, Stdio::piped())?;
+    chat.record("type", "session.resume").await?;
+    chat.send(":resolve lost\n").await?;
+    let resolved = chat.record("type", "prompt.resolve_unknown").await?;
+    assert_eq!(resolved["payload"]["outcome"], "interrupted", "{resolved}");
+    let failed = chat_error(&mut chat).await?;
+    assert!(failed.as_str().unwrap().contains("fixture refresh failure"), "{failed}");
+    // The resolution settled the execution, so its members are no longer
+    // resolvable even though no new snapshot arrived.
+    chat.send(":resolve lost\n:resolve also-lost\n:status\n").await?;
+    assert_eq!(chat_error(&mut chat).await?, NOT_UNKNOWN, "repeat");
+    assert_eq!(chat_error(&mut chat).await?, NOT_UNKNOWN, "sibling");
+    assert_eq!(chat.record("type", "session.resume").await?["seq"], 11);
+    chat.send(":quit\n").await?;
+    assert!(chat.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_chat_forgets_unknown_admissions_when_the_connection_drops() -> Result<()> {
+    let dir = tempdir()?;
+    let args = ["--interactive", "--session", "watched-session"];
+    let inventory = json!({"methods":["rpc.discover","session.resume","prompt.resolve_unknown"]});
+    let mut reopened = script_unknown(6);
+    reopened["last_sequence"] = json!(15);
+    let scripts = vec![
+        vec![
+            Exchange::Request("rpc.discover", json!({}), Ok(inventory.clone())),
+            script_resume(None, script_unknown(4), None),
+            Exchange::Disconnect,
+        ],
+        vec![
+            Exchange::Request("rpc.discover", json!({}), Ok(inventory)),
+            script_resume(None, reopened, None),
+            script_resolution("lost", 6),
+            script_resume(None, script_settled(16), None),
+        ],
+    ];
+    let mut command = scripted_chat(dir.path(), scripts, &args).await?;
+    let mut chat = Process::with_input(&mut command, Stdio::piped())?;
+    assert_eq!(chat.record("type", "session.resume").await?["seq"], 10);
+    chat.record("type", "chat.disconnected").await?;
+    chat.send(":resolve lost\n:reconnect\n").await?;
+    // The admission seen before the drop is no longer current.
+    assert_eq!(chat_error(&mut chat).await?, NOT_UNKNOWN);
+    assert_eq!(chat.record("type", "session.resume").await?["seq"], 15);
+    // After reconnecting, the new snapshot's generation is used.
+    chat.send(":resolve lost\n").await?;
+    let resolved = chat.record("type", "prompt.resolve_unknown").await?;
+    assert_eq!(resolved["payload"]["outcome"], "interrupted", "{resolved}");
+    assert_eq!(chat.record("type", "session.resume").await?["seq"], 16);
+    chat.send(":quit\n").await?;
+    assert!(chat.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_chat_keeps_unknown_admissions_when_the_owner_rejects_a_resolution()
+-> Result<()> {
+    let dir = tempdir()?;
+    let args = ["--interactive", "--session", "watched-session"];
+    let inventory = json!({"methods":["rpc.discover","session.resume","prompt.resolve_unknown"]});
+    let params =
+        json!({"session_id":"watched-session","admission_id":"lost","execution_generation":4});
+    let script = vec![
+        Exchange::Request("rpc.discover", json!({}), Ok(inventory)),
+        script_resume(None, script_unknown(4), None),
+        // A transient refusal settles nothing, so the retry needs no :status.
+        Exchange::Request(
+            "prompt.resolve_unknown",
+            params,
+            Err(json!({"code":5000,"message":"fixture resolution refused"})),
+        ),
+        script_resolution("lost", 4),
+        script_resume(None, script_settled(11), None),
+    ];
+    let mut command = scripted_chat(dir.path(), vec![script], &args).await?;
+    let mut chat = Process::with_input(&mut command, Stdio::piped())?;
+    chat.record("type", "session.resume").await?;
+    chat.send(":resolve lost\n").await?;
+    let refused = chat_error(&mut chat).await?;
+    assert!(refused.as_str().unwrap().contains("fixture resolution refused"), "{refused}");
+    chat.send(":resolve lost\n").await?;
+    let resolved = chat.record("type", "prompt.resolve_unknown").await?;
+    assert_eq!(resolved["payload"]["outcome"], "interrupted", "{resolved}");
+    assert_eq!(chat.record("type", "session.resume").await?["seq"], 11);
+    chat.send(":quit\n").await?;
+    assert!(chat.finish().await?.status.success());
+    Ok(())
+}
+
+#[tokio::test]
+async fn interactive_chat_trims_admission_ids_for_cancel_and_resolve() -> Result<()> {
+    let dir = tempdir()?;
+    let args = ["--interactive", "--session", "watched-session"];
+    let inventory = json!({"methods":["rpc.discover","session.resume","prompt.cancel","prompt.resolve_unknown"]});
+    let script = vec![
+        Exchange::Request("rpc.discover", json!({}), Ok(inventory)),
+        script_resume(None, script_unknown(4), None),
+        // Both requests carry the bare ID, not the padded input.
+        Exchange::Request(
+            "prompt.cancel",
+            json!({"session_id":"watched-session","admission_id":"queued"}),
+            Ok(json!({"status":"cancelled"})),
+        ),
+        script_resolution("lost", 4),
+        script_resume(None, script_settled(11), None),
+    ];
+    let mut command = scripted_chat(dir.path(), vec![script], &args).await?;
+    let mut chat = Process::with_input(&mut command, Stdio::piped())?;
+    chat.record("type", "session.resume").await?;
+    chat.send(":resolve   \n:cancel \t \n:cancel   queued  \n:resolve   lost  \n").await?;
+    assert_eq!(chat_error(&mut chat).await?, MISSING_ARGUMENT, "blank resolve");
+    assert_eq!(chat_error(&mut chat).await?, MISSING_ARGUMENT, "blank cancel");
+    let cancelled = chat.record("type", "prompt.cancel").await?;
+    assert_eq!(cancelled["payload"]["status"], "cancelled", "{cancelled}");
+    let resolved = chat.record("type", "prompt.resolve_unknown").await?;
+    assert_eq!(resolved["payload"]["admission_id"], "lost", "{resolved}");
+    assert_eq!(chat.record("type", "session.resume").await?["seq"], 11);
     chat.send(":quit\n").await?;
     assert!(chat.finish().await?.status.success());
     Ok(())

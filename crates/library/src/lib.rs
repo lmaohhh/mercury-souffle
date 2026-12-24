@@ -5,6 +5,7 @@
 //! [`Library::touch_session`] after a turn to refresh its title and activity time.
 mod bots;
 mod branches;
+pub mod distribution;
 mod catalog_snapshot;
 mod projects;
 pub mod webhooks;
@@ -32,6 +33,7 @@ pub use bots::{Bot, BotDeletion, Group, RegisteredBot, RosterAudience, BOT_CHAT_
 pub use lifecycle::{ArchiveFilter, DeletionArchive, DeletionGuard, GuardedDeletion, HistorySearchHit, HistorySearchPage, MemoryDeletionSource, SessionQuery, UnknownSearchProject};
 pub use native_backup::{NativeBackupPlan, NativeBackupSummary, NativeRestoreReport, NativeRestoreRequest, NativeRestoreTarget, inspect_native_backup};
 pub use storage::{ProfileStorage, StorageTally, expired_web_upload};
+pub use projects::{path_depth, path_within};
 
 use anyhow::{Context, Result, bail, ensure};
 use chrono::{SecondsFormat, Utc};
@@ -471,7 +473,19 @@ impl Library {
         request_key: Option<&str>,
         initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(project_id, title, request_key, true, initialize)
+        self.create_initialized(project_id, title, request_key, true, false, |row, workspace, _| initialize(row, workspace))
+    }
+
+    /// Publish a client session. Hidden sessions leave the active chat unchanged.
+    pub fn create_client_session(
+        &self,
+        project_id: Option<&str>,
+        title: &str,
+        request_key: Option<&str>,
+        hidden: bool,
+        initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
+    ) -> Result<SessionSummary> {
+        self.create_initialized(project_id, Some(title), request_key, !hidden, hidden, |row, workspace, _| initialize(row, workspace))
     }
 
     /// Create a durable, idempotent conversation for a background producer.
@@ -481,7 +495,24 @@ impl Library {
         request_key: &str,
         initialize: impl FnOnce(&SessionSummary) -> Result<()>,
     ) -> Result<SessionSummary> {
-        self.create_initialized(None, Some(title), Some(request_key), false, |summary, _| initialize(summary))
+        self.create_initialized(None, Some(title), Some(request_key), false, false, |summary, _, _| initialize(summary))
+    }
+
+    /// Initialize only a newly allocated directory under the catalog lock.
+    /// A retry must validate the existing owner metadata before using the session.
+    pub fn create_background_session_once(
+        &self,
+        title: &str,
+        request_key: &str,
+        initialize: impl FnOnce(&SessionSummary) -> Result<()>,
+    ) -> Result<SessionSummary> {
+        self.create_initialized(None, Some(title), Some(request_key), false, false, |summary, _, fresh| {
+            if !fresh { return Ok(()); }
+            initialize(summary).inspect_err(|_| {
+                // A rejected request may leave an empty directory. Never remove stored files.
+                let _ = fs::remove_dir(&summary.directory);
+            })
+        })
     }
 
     /// Fork `source_id` into a new chat in the same project, copying its saved
@@ -621,7 +652,8 @@ impl Library {
         title: Option<&str>,
         request_key: Option<&str>,
         activate: bool,
-        initialize: impl FnOnce(&SessionSummary, Option<&Path>) -> Result<()>,
+        hidden: bool,
+        initialize: impl FnOnce(&SessionSummary, Option<&Path>, bool) -> Result<()>,
     ) -> Result<SessionSummary> {
         let default_project = if activate && project_id.is_none() { self.default_project()? } else { None };
         let project_id=project_id.or_else(||default_project.as_ref().map(|p|p.id.as_str()));
@@ -639,6 +671,7 @@ impl Library {
                 return Ok(summary);
             }
             let mut record = self.new_record(project_id, title, SessionSource::Native);
+            record.hidden = hidden;
             if let Some(key) = request_key {
                 use std::fmt::Write;
                 let digest = ring::digest::digest(&ring::digest::SHA256,key.as_bytes());
@@ -647,17 +680,18 @@ impl Library {
                 record.id = id;
                 if let Some(existing) = catalog.sessions.iter().find(|existing| existing.id==record.id) {
                     let summary = self.summary(existing);
-                    initialize(&summary, workspace.as_deref())?;
+                    initialize(&summary, workspace.as_deref(), false)?;
                     return Ok(summary);
                 }
             }
-            let directory = if request_key.is_some() && self.root.join("sessions").join(&record.id).exists() {
+            let reuse = request_key.is_some() && self.root.join("sessions").join(&record.id).exists();
+            let directory = if reuse {
                 self.checked_directory(&record.id)?
             } else {
                 self.create_directory(&record.id)?
             };
             let summary = self.summary(&record);
-            initialize(&summary, workspace.as_deref())?;
+            initialize(&summary, workspace.as_deref(), !reuse)?;
             if !mercury_engine::has_conversation(&directory)? { mercury_engine::create_conversation(&directory, &History::default())?; }
             if activate {
                 catalog.active_session = Some(record.id.clone());

@@ -9,6 +9,7 @@ pub use channel_attachments::{ChannelAttachment, ChannelAttachments, MAX_CHANNEL
 pub use channel_context::{ChannelContext, ChannelContextSource, ChannelHistoryMessage, ChannelQuote};
 pub mod environment;
 pub mod language;
+pub mod text;
 pub mod herdr;
 mod history;
 pub mod native_root;
@@ -28,6 +29,7 @@ pub fn warlock_help(args: &Value) -> Value {
 pub use mercury_warlock_tools::tool_specs as warlock_tool_specs;
 pub use hosted_effects::HostedEffectUnconfirmed;
 pub mod db;
+pub mod storage_cause;
 mod file_lock;
 mod migration_files;
 mod mcp;
@@ -96,7 +98,7 @@ pub mod petgen;
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
 pub mod fallback;
-pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
+pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
 pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::{PromptSnapshot, Store};
 use std::sync::Arc;
@@ -114,7 +116,7 @@ pub enum Event {
     /// A provider-supplied readable reasoning summary; never the opaque replay payload.
     ReasoningSummary(String),
     Warning(String),
-    Approval { call: ToolCall, answer: Sender<bool> },
+    Approval { call: ToolCall, answer: Sender<bool>, expires_ms: i64 },
     Clarification { question: String, choices: Vec<String>, answer: Sender<String> },
     Correction { text: String },
     /// A delegated child agent changed state (Agents page spawn tree).
@@ -145,6 +147,8 @@ pub struct ExternalTool {
 
 #[derive(Default)]
 pub struct TurnControls {
+    /// Connections offered by the submitting local client for this turn only.
+    pub client_mcp: Vec<connector::ClientMcp>,
     pub corrections: Option<async_channel::Receiver<TurnCorrection>>,
     pub clarify: bool,
     pub channel_tools: bool,
@@ -619,6 +623,7 @@ impl Session {
             let required = fallback::RequiredCapabilities {
                 tools,
                 images: history_has_images,
+                pdf: false, // Check the actual replay after compaction and interrupted-call repair.
                 audio: self.sends_clip(skipped..self.history.turns.len()),
                 reasoning: options.requires_reasoning(),
                 structured_output: false,
@@ -916,7 +921,8 @@ impl Session {
             SessionInput::TextOnly if controls.restricted => "restricted",
             SessionInput::TextOnly => "text",
         };
-        let snapshot_key = prompt_snapshot::scope(&self.directory, &self.profile_root, scope);
+        let surface = connector::snapshot_surface(scope, &controls.client_mcp);
+        let snapshot_key = prompt_snapshot::scope(&self.directory, &self.profile_root, surface);
         let channel_attachments = channel_policy.and_then(|policy| policy.attachments.as_ref());
         let attachment_tool = allow_tools && channel_attachments.is_some()
             && self.settings.tool_enabled(channel_attachments::TOOL);
@@ -972,7 +978,7 @@ impl Session {
         };
         let mut memory_results = Vec::new();
         let mut python_results = Vec::new();
-        let mut mcp = Vec::new();
+        let mut mcp = connector::client_servers(&controls.client_mcp, &self.profile_root, native_contributions, allow_tools).await?;
         if allow_tools && self.settings.connect_profile_mcp() {
             match connector::connect_all(&self.profile_root).await {
                 Ok((connected, failed)) => {
@@ -1007,7 +1013,7 @@ impl Session {
             interactive_native && controls.hosted_lease_expires_at_ms.is_none(),
         ).await;
         let managed_skill_available = interactive_native && self.settings.skill_tools;
-        let memory_spec = allow_tools.then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
+        let memory_spec = (allow_tools && self.settings.memory_tool).then(|| self.memory.as_ref().and_then(|memory| memory.tool_spec())).flatten();
         let mut live = PromptSnapshot {
             system: String::new(), host_system: None, plugin_prompt: String::new(),
             plugin_references: Vec::new(), tools: Vec::new(), owners: Default::default(),
@@ -1038,9 +1044,7 @@ impl Session {
             if bot_dm {
                 prompt_snapshot::add_tools(&mut live, "bot-dm", [bot_relay::spec()]);
             }
-            if self.settings.memory_tool {
-                prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
-            }
+            prompt_snapshot::add_tools(&mut live, "notes", memory_spec.iter().cloned());
             if self.processes.is_some() && self.settings.terminal_tools {
                 prompt_snapshot::add_tools(&mut live, "processes", processes::specs(self.settings.checkpoints_enabled));
             }
@@ -1169,7 +1173,7 @@ impl Session {
         let snapshot = native_warlock::refresh_catalog(snapshot, &live, &provider.failed_credentials());
         let snapshot = refresh_pinned_terminal(snapshot, &live);
         let snapshot = refresh_pinned_code_execution(snapshot, &live);
-        let snapshot = prompt_snapshot::refresh_skill_access(
+        let snapshot = prompt_snapshot::refresh_profile_tools(
             snapshot, &live, memory_spec.as_ref(), &provider.failed_credentials(),
         );
         let system = snapshot.with_plugin_prompt(&snapshot.system);
@@ -1397,10 +1401,12 @@ impl Session {
                             advertised, continuation_route.as_deref(), events, controls.defer_history(),
                             controls.restricted, cancel,
                         ).await?;
+                        continue;
                     }
                     Err(error) if !streamed && provider::can_fallback(&error) => {
                         fallbacks.set_tools(!advertised.is_empty());
                         fallbacks.set_images(messages_have_images(&messages));
+                        fallbacks.set_pdf(provider::messages_have_pdf(&messages));
                         fallbacks.set_audio(fallback::sends_audio(&provider, &messages));
                         tried.insert(provider.route_identity());
                         let protected = provider.failed_credentials();
@@ -1466,7 +1472,7 @@ impl Session {
                     if let Entry::Assistant { continuation, .. } = entry
                         && continuation.as_ref().is_some_and(|saved| saved.route == route)
                     {
-                        history::ProviderContinuation::clear_reasoning(continuation);
+                        history::ProviderContinuation::clear_reasoning(continuation, true);
                     }
                 }
             }
@@ -1572,7 +1578,7 @@ impl Session {
                                     && !request_approval(call.clone(), events, self.settings.approval_timeout).await?
                                 {
                                     denied()
-                                } else if !attachments.authorized() || !tool_enabled_now(&self.profile_root, &call.name) {
+                                } else if !attachments.authorized() || enabled_tool_settings(&self.profile_root, &call.name).is_none() {
                                     (false, unavailable_tool().to_string())
                                 } else {
                                     attachment_reads.push((self.history.turns[index].entries.len(), read));
@@ -2152,6 +2158,10 @@ fn tool_enabled_now(profile: &Path, name: &str) -> bool {
     settings::ProfileSettings::load(profile).is_ok_and(|current| current.tool_enabled(name))
 }
 
+fn enabled_tool_settings(profile: &Path, name: &str) -> Option<settings::ProfileSettings> {
+    settings::ProfileSettings::load(profile).ok().filter(|current| current.tool_enabled(name))
+}
+
 fn pinned_tool_is_current(
     owner: Option<&str>, spec: Option<&Value>, live_owner: Option<&str>, live_spec: Option<&Value>,
 ) -> bool {
@@ -2223,7 +2233,7 @@ fn redact_system(system: &mut String, redact: bool, provider: &Config) {
 }
 
 async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, context: &tools::Context, processes: Option<&mut processes::Registry>, memory: Option<&mut memory::MemoryStore>, mcp: &mut [mcp::Mcp], settings: &settings::ProfileSettings, profile: &Path, contract: ToolContract<'_>) -> Result<(bool, Value)> {
-    if !tool_enabled_now(profile, &call.name) { return Ok((false, unavailable_tool())); }
+    if enabled_tool_settings(profile, &call.name).is_none() { return Ok((false, unavailable_tool())); }
     let args: Value = match serde_json::from_str(&call.arguments) {
         Ok(Value::Object(map)) => Value::Object(map),
         _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}))),
@@ -2240,7 +2250,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         {
             return Ok((false, denial_result()));
         }
-        if !tool_enabled_now(profile, &call.name) {
+        if enabled_tool_settings(profile, &call.name).is_none() {
             return Ok((false, unavailable_tool()));
         }
         let value = managed_skill_tool::invoke(profile, &args, contract.session_id)
@@ -2268,7 +2278,9 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
                 return Ok((false, denial_result()));
             }
         }
-        let Ok(current) = settings::ProfileSettings::load(profile) else { return Ok((false, unavailable_tool())); };
+        // Approval authorizes this call, not use of a tool the profile
+        // disabled while the interactive or delegated request was pending.
+        let Some(current) = enabled_tool_settings(profile, &call.name) else { return Ok((false, unavailable_tool())); };
         let _effect = hosted_effects::enter()?;
         registry.configure_output(&current);
         let result = registry.invoke(request, index, &call.id, checkpoint.map(|plan| (plan, context)))
@@ -2314,8 +2326,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     }
     // Local operations are bounded and replace each file atomically. Execute synchronously once
     // approved so cancelling the model future cannot detach an in-flight filesystem write.
-    let Ok(current) = settings::ProfileSettings::load(profile) else { return Ok((false, unavailable_tool())); };
-    if !current.tool_enabled(&call.name) { return Ok((false, unavailable_tool())); }
+    let Some(current) = enabled_tool_settings(profile, &call.name) else { return Ok((false, unavailable_tool())); };
     let mut value = match external {
         Some(mcp) => {
             if !mcp.current(profile, &current) || !mcp.matches_spec(&call.name, contract.spec)
@@ -2436,8 +2447,14 @@ fn messages_have_images(messages: &[Value]) -> bool {
 
 async fn request_approval(call: ToolCall, events: &Sender<Event>, timeout:u64) -> Result<bool> {
     let (answer, decision) = async_channel::bounded(1);
-    events.send(Event::Approval { call, answer }).await.context("Conversation window closed")?;
-    match tokio::time::timeout(Duration::from_secs(timeout), decision.recv()).await { Ok(decision)=>decision.context("Approval dialog closed"), Err(_)=>Ok(false) }
+    let duration = Duration::from_secs(timeout);
+    let expires_ms = chrono::Utc::now().timestamp_millis() + duration.as_millis() as i64;
+    let deadline = tokio::time::Instant::now() + duration;
+    events.send(Event::Approval { call, answer, expires_ms }).await.context("Conversation window closed")?;
+    match tokio::time::timeout_at(deadline, decision.recv()).await {
+        Ok(decision) => decision.context("Approval dialog closed"),
+        Err(_) => Ok(false),
+    }
 }
 fn denied() -> (bool, String) {
     (false, denial_result().to_string())

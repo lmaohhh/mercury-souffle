@@ -24,11 +24,15 @@ pub struct ProviderContinuation {
 }
 
 impl ProviderContinuation {
-    pub(crate) fn clear_reasoning(continuation: &mut Option<Self>) {
+    pub(crate) fn clear_reasoning(continuation: &mut Option<Self>, keep_timing: bool) {
+        use crate::provider::ResponsePart;
         if let Some(saved) = continuation {
             saved.reasoning_content.clear();
-            saved.parts.retain(|part| !matches!(part,
-                crate::provider::ResponsePart::Reasoning { .. } | crate::provider::ResponsePart::Checkpoint { .. }));
+            saved.parts.retain(|part| match part {
+                ResponsePart::Reasoning { .. } | ResponsePart::Checkpoint { .. } => false,
+                ResponsePart::Timing { .. } => keep_timing,
+                _ => true,
+            });
             if saved.parts.is_empty() { *continuation = None; }
         }
     }
@@ -100,7 +104,7 @@ impl Default for History {
 impl History {
     pub fn clear_provider_continuations(&mut self) {
         for entry in self.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
-            if let Entry::Assistant { continuation, .. } = entry { ProviderContinuation::clear_reasoning(continuation); }
+            if let Entry::Assistant { continuation, .. } = entry { ProviderContinuation::clear_reasoning(continuation, false); }
         }
     }
 

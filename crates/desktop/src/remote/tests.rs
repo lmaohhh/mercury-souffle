@@ -624,12 +624,14 @@ async fn every_profile_bound_call_names_its_profile() {
         token: "fixture".into(), binding: "fixture".into(), tls_ca: None, tls_pin: None,
     }, Config::default());
     for method in ["session.list", "session.create", "session.resume", "prompt.submit",
-        "approval.respond", "session.interrupt", "session.title", "file.attach", "session.history"] {
+        "approval.respond", "session.interrupt", "session.title", "file.attach", "session.history",
+        "groups.list", "groups.open", "groups.create", "groups.update", "groups.delete",
+        "bots.list", "bots.open"] {
         let mut params = json!({"session_id":"s"});
         conn.address_profile(method, &mut params);
         assert_eq!(params["profile"], "worker", "{method} must name its profile");
     }
-    for method in ["session.mutate", "session.context.refresh"] {
+    for method in ["session.mutate", "session.context.refresh", "groups.list_all"] {
         let mut params = json!({"session_id":"s"});
         conn.address_profile(method, &mut params);
         assert!(params.get("profile").is_none(), "{method} does not declare profile");
@@ -1285,6 +1287,35 @@ async fn a_terminal_page_never_needs_a_socket_or_returns_an_invalid_continuation
     assert_eq!(listing["sessions"], json!([{"id":"one"}]));
 }
 
+fn mixed_or_cycling_page(request: &Value, limit: u64) -> Value {
+    let params = &request["params"];
+    if params["query"] == "mixed" {
+        let (rows, next) = match params["cursor"].as_str() {
+            None => (json!([{"session_id":"A"}, {"title":"unusable"}, {"id":"x".repeat(257)}]), json!("more")),
+            Some("more") => {
+                assert_eq!(limit, 2);
+                (json!([{"id":"A"}, {"session_id":"B","id":"old"}]), json!("last"))
+            }
+            Some("last") => {
+                assert_eq!(limit, 1);
+                (json!([{"id":"C"}]), Value::Null)
+            }
+            _ => panic!("unexpected continuation"),
+        };
+        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":next}})
+    } else {
+        assert_eq!(params["picker"], true);
+        assert_eq!(params["include_hidden"], true);
+        let (rows, cursor) = match params["cursor"].as_str() {
+            None => (json!([{"id":"first"},{"id":"second"}]), "page-a"),
+            Some("page-a") => (json!([{"id":"second"},{"id":"third"}]), "page-b"),
+            Some("page-b") => (json!([{"id":"fourth"}]), "page-a"),
+            other => panic!("unexpected cursor {other:?}"),
+        };
+        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":cursor}})
+    }
+}
+
 #[tokio::test]
 async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
     use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
@@ -1302,16 +1333,8 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
                             "sessions":[{"id":"hit"}],"next_cursor":"10"}})
                     } else if request["method"] != "session.list" || params["scope"] != "stored" || !(1..=200).contains(&limit) {
                         json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":4001,"message":"invalid_params"}})
-                    } else if params["query"] == "cycle" {
-                        assert_eq!(params["picker"], true);
-                        assert_eq!(params["include_hidden"], true);
-                        let (rows, cursor) = match params["cursor"].as_str() {
-                            None => (json!([{"id":"first"},{"id":"second"}]), "page-a"),
-                            Some("page-a") => (json!([{"id":"second"},{"id":"third"}]), "page-b"),
-                            Some("page-b") => (json!([{"id":"fourth"}]), "page-a"),
-                            other => panic!("unexpected cursor {other:?}"),
-                        };
-                        json!({"jsonrpc":"2.0","id":request["id"],"result":{"sessions":rows,"next_cursor":cursor}})
+                    } else if matches!(params["query"].as_str(), Some("mixed" | "cycle")) {
+                        mixed_or_cycling_page(&request, limit)
                     } else if matches!(params["query"].as_str(), Some("shift" | "overlap" | "moving" | "empty")) {
                         let page = params["cursor"].as_str().unwrap_or("0").parse::<usize>().unwrap();
                         assert!(page < 6, "unbounded overlap");
@@ -1363,6 +1386,11 @@ async fn a_hosted_agent_lists_past_the_gateways_page_cap() {
     let cycle = agent.request("session.list", json!({"scope":"stored","query":"cycle","include_hidden":true,"limit":12})).await.unwrap();
     assert_eq!(ids(&cycle), ["first","second","third","fourth"]);
     assert!(cycle["next_cursor"].is_null(), "a cycle never becomes a continuation");
+    let mixed = agent.request("session.list", json!({"query":"mixed","limit":3})).await.unwrap();
+    let summaries = mixed["sessions"].as_array().unwrap().iter()
+        .map(|row| remote_summary(root.path(), "fixture", row).unwrap().id).collect::<Vec<_>>();
+    assert_eq!(summaries, ["A", "B", "C"]);
+    assert!(mixed["next_cursor"].is_null());
     let repeated = agent.request("session.list", json!({"query":"duplicate","limit":8})).await.unwrap();
     assert_eq!(ids(&repeated), ["same"]);
     assert!(repeated["next_cursor"].is_null());
@@ -1505,4 +1533,19 @@ async fn a_method_specific_deadline_reaches_the_exact_gateway_request() {
 
     connection.close();
     server.abort();
+}
+
+#[test]
+fn cache_removal_treats_absence_as_done_and_reports_other_failures() {
+    let home = tempfile::tempdir().unwrap();
+    let missing = home.path().join("missing");
+    assert_eq!(remove_cache(&missing), Ok(()), "a missing cache is already gone");
+    let file = home.path().join("cache-file");
+    std::fs::write(&file, b"not a directory").unwrap();
+    assert!(remove_cache(&file).is_err(), "a non-directory at the cache path is a failed purge");
+    assert!(file.exists(), "the failed path is left for the caller to report");
+    let cache = home.path().join("cache-dir");
+    std::fs::create_dir_all(cache.join("nested")).unwrap();
+    assert_eq!(remove_cache(&cache), Ok(()));
+    assert!(!cache.exists());
 }

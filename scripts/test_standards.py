@@ -230,10 +230,28 @@ class RustLayers(unittest.TestCase):
             self.assertEqual(json.loads(ratchet.read_text())["entries"], {key: 27})
             base = repo / "base"
             (base / RATCHET).parent.mkdir(parents=True)
+            pin = Path("scripts/fetch-warlock.sh")
+            for root in (repo, base):
+                (root / pin).parent.mkdir()
+                (root / pin).write_text("version=0.5.5\n")
+            deadline = time.monotonic() + 60
             for entries in ({}, {key: 26}):
                 (base / RATCHET).write_text(json.dumps({"version": 1, "entries": entries}))
                 with self.assertRaisesRegex(ValueError, "complexity ceilings"):
-                    check_ceilings(repo, base)
+                    check_ceilings(repo, base, "pitlord", snapshot, deadline)
+
+            # The old scorer ignored Rust's postfix ?. Only the base's 26 exits count.
+            (base / pin).write_text("version=0.5.3\n")
+            shutil.copytree(repo / "crates", base / "crates")
+            (base / "crates/engine/src/lib.rs").write_text(
+                "pub fn choose() -> Option<()> {\n" + "    Some(())?;\n" * 26 + "    Some(())\n}\n"
+            )
+            before = build_snapshot(base, "lexicon", "arcana", Path(os.environ["LEXICON_ADAPTERS"]), deadline)
+            check_ceilings(repo, base, "pitlord", before, deadline)
+            for entries in ({key: 28}, {key: 27, "crates/engine/src/lib.rs#added": 26}):
+                ratchet.write_text(json.dumps({"version": 1, "entries": entries}))
+                with self.assertRaisesRegex(ValueError, "complexity ceilings"):
+                    check_ceilings(repo, base, "pitlord", before, deadline)
 
 
 class CrateBoundaries(unittest.TestCase):
