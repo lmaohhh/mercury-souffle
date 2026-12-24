@@ -58,7 +58,7 @@ jobs:
           export PATH="/opt/zig:$PATH"
           test "$(zig version)" = 0.16.0
           pacman -Syu --noconfirm --needed \
-            base-devel ca-certificates clang cmake curl git imagemagick libxdo \
+            base-devel ca-certificates clang cmake curl git imagemagick \
             libxkbcommon libxkbcommon-x11 alsa-lib gtk3 webkit2gtk-4.1 \
             pkgconf python rustup xdotool xorg-server-xvfb xorg-xauth xorg-xdpyinfo
           rustup toolchain install stable --profile minimal --no-self-update
