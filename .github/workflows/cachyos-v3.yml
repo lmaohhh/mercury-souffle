@@ -6,9 +6,11 @@ on:
       - .github/workflows/cachyos-v3.yml
       - Cargo.toml
       - Cargo.lock
+      - RELIQUARY-NOTICE
       - assets/**
       - crates/**
       - packaging/**
+      - public/ds-assets/filler-bg0.jpg
       - vendor/**
   workflow_dispatch:
     inputs:
