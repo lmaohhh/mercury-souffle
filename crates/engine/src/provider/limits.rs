@@ -357,9 +357,9 @@ pub(super) fn classify(
     let status = size_code.then_some(413).or(status);
     let context = context_code || is_context_overflow(message);
     let malformed = malformed_code || is_malformed(message);
-    let limit = (!(context_code && status == Some(413) && !size_code))
-        .then(|| refused(status, message))
-        .flatten();
+    // Keep explicit byte/quota/rate evidence, but don't let a bare 413 override a context code.
+    let suppress_ambiguous_413 = context_code && status == Some(413) && !size_code;
+    let limit = refused(status, message, suppress_ambiguous_413);
     if is_non_compactable(message) {
         return Some(super::FailureKind::Rejection);
     }
@@ -385,7 +385,7 @@ pub(super) fn classify(
     malformed.then_some(super::FailureKind::Rejection)
 }
 
-fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
+fn refused(status: Option<u16>, message: &str, suppress_ambiguous_413: bool) -> Option<Limit> {
     let text = message.to_ascii_lowercase();
     match status {
         Some(413) if request_byte_quantity(&text) || byte_cap(&text) => Some(Limit::Bytes),
@@ -401,11 +401,11 @@ fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
         Some(413) if found(&TOKEN_CAP, &text) && !names_throttle(&text) && !names_quota(&text) => {
             Some(Limit::Tokens)
         }
-        Some(413) if names_throttle(&text) => Some(Limit::RateLimit),
-        Some(413) if found(&BYTES, &text) => Some(Limit::Bytes),
-        Some(413) if names_payload(&text) => Some(Limit::Bytes),
+        Some(413) if !suppress_ambiguous_413 && names_throttle(&text) => Some(Limit::RateLimit),
+        Some(413) if !suppress_ambiguous_413 && found(&BYTES, &text) => Some(Limit::Bytes),
+        Some(413) if !suppress_ambiguous_413 && names_payload(&text) => Some(Limit::Bytes),
         Some(413) if text.contains("input is too long") => Some(Limit::Tokens),
-        Some(413) => Some(Limit::Bytes),
+        Some(413) if !suppress_ambiguous_413 => Some(Limit::Bytes),
         Some(400) if byte_cap(&text) => Some(Limit::Bytes),
         Some(400)
             if names_payload(&text)

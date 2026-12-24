@@ -1869,6 +1869,11 @@ fn http_400_limit_matrix_keeps_context_body_and_rejection_paths_distinct() {
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "This model's maximum context length is 8192 tokens; try again later", FailureKind::Overflow),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "This model's maximum context length is 8192 tokens; quota exceeded for this account", FailureKind::Quota),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "This model's maximum context length is 8192 tokens; rate limit exceeded", FailureKind::RateLimit),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({"error":{"code":"context_length_exceeded"}}), "", FailureKind::Overflow),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({"error":{"code":"context_length_exceeded","message":"Try again later"}}), "Try again later", FailureKind::Overflow),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens; quota exceeded for this account"}}), "This model's maximum context length is 8192 tokens; quota exceeded for this account", FailureKind::Quota),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens; rate limit exceeded"}}), "This model's maximum context length is 8192 tokens; rate limit exceeded", FailureKind::RateLimit),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({"error":{"code":"context_length_exceeded","message":"Request body exceeds 1048576 bytes"}}), "Request body exceeds 1048576 bytes", FailureKind::BodyTooLarge),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "Input is too long (maximum 20 MB)", FailureKind::BodyTooLarge),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "Input is too long (maximum 20 MB)", FailureKind::BodyTooLarge),
         (None, Value::Null, "Input is too long (maximum 20 MB)", FailureKind::BodyTooLarge),
@@ -1933,6 +1938,15 @@ fn streamed_body_caps_use_the_same_compactable_classification() {
     assert_eq!(response.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Rejection);
     assert!(!crate::context::is_overflow(&response));
     assert_eq!(is_byte_cap(&response), Some(false));
+
+    let context_body = provider_error(&json!({"status":413,"error":{"code":"context_length_exceeded","message":"Request body exceeds 1048576 bytes"}}));
+    assert_eq!(context_body.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::BodyTooLarge);
+    assert!(crate::context::is_overflow(&context_body));
+    assert_eq!(is_byte_cap(&context_body), Some(true));
+
+    let context_quota = provider_error(&json!({"status":413,"error":{"code":"context_length_exceeded","message":"This model's maximum context length is 8192 tokens; quota exceeded for this account"}}));
+    assert_eq!(context_quota.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Quota);
+    assert!(!crate::context::is_overflow(&context_quota));
 
     let malformed = provider_error(&json!({"status":413,"error":{"code":"invalid_request_body"}}));
     assert_eq!(malformed.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Rejection);
