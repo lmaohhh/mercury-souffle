@@ -1867,6 +1867,8 @@ fn http_400_limit_matrix_keeps_context_body_and_rejection_paths_distinct() {
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "Request body exceeds 1048576 bytes; rate limit advice follows", FailureKind::BodyTooLarge),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "This model's maximum context length is 8192 tokens", FailureKind::Overflow),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "This model's maximum context length is 8192 tokens; try again later", FailureKind::Overflow),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "This model's maximum context length is 8192 tokens; quota exceeded for this account", FailureKind::Quota),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "This model's maximum context length is 8192 tokens; rate limit exceeded", FailureKind::RateLimit),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "Input is too long (maximum 20 MB)", FailureKind::BodyTooLarge),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "Input is too long (maximum 20 MB)", FailureKind::BodyTooLarge),
         (None, Value::Null, "Input is too long (maximum 20 MB)", FailureKind::BodyTooLarge),
@@ -1887,6 +1889,8 @@ fn http_400_limit_matrix_keeps_context_body_and_rejection_paths_distinct() {
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "field token limit is 100 tokens", FailureKind::Rejection),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "unsupported reasoning_effort", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "image dimensions exceed the maximum", FailureKind::Rejection),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "image is too big", FailureKind::Rejection),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "audio is too big", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "unsupported reasoning_effort", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "invalid encrypted reasoning content", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "invalid_request_body", FailureKind::Rejection),
@@ -1934,9 +1938,29 @@ fn streamed_body_caps_use_the_same_compactable_classification() {
     assert_eq!(malformed.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Rejection);
     assert!(!crate::context::is_overflow(&malformed));
 
-    let audio = provider_error(&json!({"status":413,"error":{"message":"audio payload too large"}}));
-    assert_eq!(audio.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Rejection);
+    let audio =
+        provider_error(&json!({"status":413,"error":{"message":"audio payload too large"}}));
+    assert_eq!(
+        audio.downcast_ref::<ProviderFailure>().unwrap().kind,
+        FailureKind::Rejection
+    );
     assert!(!crate::context::is_overflow(&audio));
+
+    let quota = provider_error(
+        &json!({"status":413,"error":{"message":"This model's maximum context length is 8192 tokens; quota exceeded for this account"}}),
+    );
+    assert_eq!(
+        quota.downcast_ref::<ProviderFailure>().unwrap().kind,
+        FailureKind::Quota
+    );
+    assert!(!crate::context::is_overflow(&quota));
+
+    let image = provider_error(&json!({"status":413,"error":{"message":"image is too big"}}));
+    assert_eq!(
+        image.downcast_ref::<ProviderFailure>().unwrap().kind,
+        FailureKind::Rejection
+    );
+    assert!(!crate::context::is_overflow(&image));
 }
 
 #[test]

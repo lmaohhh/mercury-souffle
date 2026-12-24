@@ -95,6 +95,14 @@ fn names_throttle(text: &str) -> bool {
     THROTTLES.iter().any(|throttle| text.contains(throttle)) || found(&TIMED_QUOTA, text)
 }
 
+/// Ignore generic retry advice when it accompanies an explicit context-capacity error.
+fn names_explicit_throttle(text: &str) -> bool {
+    THROTTLES
+        .iter()
+        .any(|throttle| *throttle != "try again" && text.contains(*throttle))
+        || found(&TIMED_QUOTA, text)
+}
+
 fn names_quota(text: &str) -> bool {
     [
         "quota",
@@ -219,6 +227,7 @@ fn component_size_error(text: &str, component: &str) -> bool {
             "size",
             "length",
             "large",
+            "big",
             "long",
             "exceed",
             "maximum",
@@ -383,15 +392,16 @@ fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
         Some(413) if found(&BYTES, &text) && text.contains("input is too long") => {
             Some(Limit::Bytes)
         }
+        Some(413) if names_explicit_throttle(&text) => Some(Limit::RateLimit),
+        Some(413) if names_quota(&text) => Some(Limit::Quota),
         Some(413) if explicit_context_limit(&text) && !found(&TIMED_QUOTA, &text) => {
             Some(Limit::Tokens)
         }
-        Some(413) if names_throttle(&text) => Some(Limit::RateLimit),
-        Some(413) if names_quota(&text) => Some(Limit::Quota),
         Some(413) if is_context_overflow(&text) => Some(Limit::Tokens),
         Some(413) if found(&TOKEN_CAP, &text) && !names_throttle(&text) && !names_quota(&text) => {
             Some(Limit::Tokens)
         }
+        Some(413) if names_throttle(&text) => Some(Limit::RateLimit),
         Some(413) if found(&BYTES, &text) => Some(Limit::Bytes),
         Some(413) if names_payload(&text) => Some(Limit::Bytes),
         Some(413) if text.contains("input is too long") => Some(Limit::Tokens),
