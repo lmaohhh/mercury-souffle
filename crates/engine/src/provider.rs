@@ -39,6 +39,7 @@ mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
 mod inference;
 mod dialing;
+mod limits;
 pub(crate) use responses_reasoning::clear_replay;
 mod responses_reasoning;
 
@@ -1167,6 +1168,8 @@ enum FailureKind {
     Transient,
     Rejection,
     Overflow,
+    /// Compact this request without lowering the learned token window.
+    BodyTooLarge,
     Permanent,
 }
 
@@ -1248,7 +1251,19 @@ pub(crate) fn failed_cooldown_identity(error: &anyhow::Error) -> Option<[u8; 32]
 }
 
 pub(crate) fn is_overflow(error: &anyhow::Error) -> Option<bool> {
-    error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::Overflow && !failure.committed)
+    error.downcast_ref::<ProviderFailure>().map(|failure| {
+        matches!(failure.kind, FailureKind::Overflow | FailureKind::BodyTooLarge) && !failure.committed
+    })
+}
+
+/// Whether the refusal was a whole-request byte cap rather than a token-window overflow.
+pub(crate) fn is_byte_cap(error: &anyhow::Error) -> Option<bool> {
+    error.downcast_ref::<ProviderFailure>().map(|failure| failure.kind == FailureKind::BodyTooLarge)
+}
+
+/// Keep the provider and context modules on the same explicit input-length vocabulary.
+pub(crate) fn is_context_overflow_text(message: &str) -> bool {
+    limits::is_context_overflow(message)
 }
 
 pub(crate) fn is_response_turn_limit(provider: &Provider, error: &anyhow::Error) -> bool {
@@ -1305,30 +1320,29 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
         return RateLimit;
     }
     let normalized = message.to_ascii_lowercase();
-    if authenticated && matches!(status, None | Some(400 | 403))
-        && (has_code(&["authentication_error", "invalid_token", "invalid_api_key", "expired_token", "token_expired",
-            "invalid_access_token", "expired_access_token", "token_revoked"])
-            || ["invalid_token", "invalid token", "expired token", "token has expired", "invalid api key",
-                "invalid access token", "access token expired"].iter().any(|text| normalized.contains(text))) {
+    let explicit_context_code = has_code(&[
+        "context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long",
+    ]);
+    let explicit_invalid_key = has_code(&["api_key_invalid"]) || limits::is_explicit_auth(&normalized);
+    if matches!(status, None | Some(400 | 403))
+        && (explicit_invalid_key || (authenticated
+            && (has_code(&["authentication_error", "invalid_token", "invalid_api_key", "expired_token", "token_expired",
+                "invalid_access_token", "expired_access_token", "token_revoked"])
+                || ["invalid_token", "invalid token", "expired token", "token has expired", "invalid api key",
+                    "invalid access token", "access token expired"].iter().any(|text| normalized.contains(text))))) {
         return Authentication;
     }
-    // A body larger than the provider accepts is an overflow, so compaction can trigger.
-    if status == Some(413)
-        || has_code(&["request_too_large", "payload_too_large", "content_too_large"]) {
-        return Overflow;
-    }
-    if has_code(&["context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long", "max_tokens_exceeded"])
-        || crate::context::is_overflow(&anyhow!("{message}"))
-    {
-        return Overflow;
-    }
-    if has_code(&[
+    let size_code = has_code(&["request_too_large", "payload_too_large", "content_too_large"]);
+    let malformed_code = has_code(&[
         "invalid_request_error", "unsupported_parameter", "unknown_parameter", "permission_error", "not_found_error",
         // Command Code routing/refusal codes: the endpoint or model cannot serve this request.
         "unsupported_model", "model_region_unavailable", "content_policy_refused", "upstream_refused",
         "cmd_zdr_no_providers",
-    ]) {
-        return Rejection;
+    ]);
+    if let Some(kind) = limits::classify(
+        status, &normalized, size_code, explicit_context_code, malformed_code,
+    ) {
+        return kind;
     }
     if matches!(status, Some(408 | 500..=599))
         || has_code(&[
