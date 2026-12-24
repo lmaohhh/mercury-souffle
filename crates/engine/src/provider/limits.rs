@@ -277,6 +277,7 @@ pub(crate) fn is_non_compactable(text: &str) -> bool {
             .any(|word| text.contains(word)))
         || [
             "image",
+            "audio",
             "media",
             "multimodal",
             "system",

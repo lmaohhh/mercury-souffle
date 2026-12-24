@@ -1334,7 +1334,7 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
     }
     let size_code = has_code(&["request_too_large", "payload_too_large", "content_too_large"]);
     let malformed_code = has_code(&[
-        "invalid_request_error", "unsupported_parameter", "unknown_parameter", "permission_error", "not_found_error",
+        "invalid_request_error", "invalid_request_body", "unsupported_parameter", "unknown_parameter", "permission_error", "not_found_error",
         // Command Code routing/refusal codes: the endpoint or model cannot serve this request.
         "unsupported_model", "model_region_unavailable", "content_policy_refused", "upstream_refused",
         "cmd_zdr_no_providers",
