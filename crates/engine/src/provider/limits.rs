@@ -31,7 +31,7 @@ const THROTTLES: &[&str] = &[
     "requests per minute",
     "tokens per minute",
     "requests per day",
-    "try again in",
+    "try again",
     "please retry after",
     "resource exhausted",
     "resource_exhausted",
@@ -188,6 +188,26 @@ pub(crate) fn is_context_overflow(text: &str) -> bool {
         || found(&TOKEN_CAP, text)
 }
 
+fn explicit_context_limit(text: &str) -> bool {
+    [
+        "requested input length",
+        "maximum input length",
+        "range of input length",
+        "max_seq_len",
+        "maximum allowed input length",
+        "context length",
+        "context_length",
+        "context window",
+        "context_window",
+        "maximum context",
+        "prompt is too long",
+        "input is too long",
+        "input token count",
+    ]
+    .iter()
+    .any(|needle| text.contains(needle))
+}
+
 fn component_size_error(text: &str, component: &str) -> bool {
     text.contains(component)
         && [
@@ -318,6 +338,12 @@ fn refused(status: Option<u16>, message: &str) -> Option<Limit> {
     let text = message.to_ascii_lowercase();
     match status {
         Some(413) if request_byte_quantity(&text) || byte_cap(&text) => Some(Limit::Bytes),
+        Some(413) if found(&BYTES, &text) && text.contains("input is too long") => {
+            Some(Limit::Bytes)
+        }
+        Some(413) if explicit_context_limit(&text) && !found(&TIMED_QUOTA, &text) => {
+            Some(Limit::Tokens)
+        }
         Some(413) if names_throttle(&text) => Some(Limit::RateLimit),
         Some(413) if names_quota(&text) => Some(Limit::Quota),
         Some(413) if is_context_overflow(&text) => Some(Limit::Tokens),
