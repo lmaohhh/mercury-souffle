@@ -16,7 +16,7 @@
 
 ## The Soufflé fork
 
-This repo keeps its own release line from [upstream Mercury](https://github.com/itsflownium/mercury-hermes-rust-rewrite). The practical difference is a fork-specific Windows installer that bundles the pinned x64 `cua-driver` `0.76.3` and builds for Zen 4; this repo also maintains focused Desktop slash-completion and local-search checks. The stable-release link below still points upstream; the CUA installer and test binary are published by Soufflé.
+This repo keeps its own release line from [upstream Mercury](https://github.com/itsflownium/mercury-hermes-rust-rewrite). The practical difference is a fork-specific Windows installer that bundles the pinned x64 `cua-driver` `0.76.3` and builds for Zen 4; this repo also maintains focused Desktop slash-completion and local-search checks. The stable-release link below still points upstream. The CUA installer and CachyOS test binary are fork-built and go through this repo's separately gated test-release workflow.
 
 <a name="mercury-vs-stock-hermes-desktop"></a>
 
@@ -46,7 +46,7 @@ Compared [Hermes Desktop 1.0.0](https://hermes-assets.nousresearch.com/releases/
 | macOS (Apple Silicon) | `Mercury-macOS.dmg` | `Mercury-macOS.zip` |
 | Linux (x86_64) | `Mercury-linux-amd64.deb` | `Mercury-linux-x86_64.tar.gz` |
 
-**Test build:** [CachyOS x86-64-v3 standalone executable](https://github.com/lmaohhh/mercury-souffle/releases/tag/souffle-test-0.4.0). It needs an x86-64-v3 CPU and the GTK 3/WebKitGTK 4.1 system libraries; it is one ELF, not the bundled Linux package. After downloading, run `chmod +x Mercury-linux-x86_64-v3`.
+**Test build:** The [Soufflé Releases page](https://github.com/lmaohhh/mercury-souffle/releases) is the download location for the `souffle-test-0.4.0` CachyOS x86-64-v3 standalone executable after its manually gated publisher succeeds. It needs an x86-64-v3 CPU and the GTK 3/WebKitGTK 4.1 system libraries; it is one ELF, not the bundled Linux package. After downloading, run `chmod +x Mercury-linux-x86_64-v3`.
 
 On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legacy ZIP uses the old app name. [Upgrade and recovery guide](docs/local-runtime.md#upgrade-an-existing-installation)
 

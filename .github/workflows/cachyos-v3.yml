@@ -192,7 +192,7 @@ jobs:
 
   publish-test-release:
     name: Publish the matched Windows and CachyOS test assets
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.windows_run_id != '' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'lmaohhh/mercury-souffle' && inputs.windows_run_id != '' }}
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -273,7 +273,7 @@ jobs:
 
           - Mercury-windows-AMD64-setup.exe is the Zen 4 Windows installer from CUA workflow run $WINDOWS_RUN_ID (source $WINDOWS_HEAD_SHA).
           - Mercury-linux-x86_64-v3 is one CachyOS x86-64-v3 desktop ELF built from $GITHUB_SHA. It requires an x86-64-v3 CPU plus the Linux GTK 3 and WebKitGTK 4.1 runtime libraries; it is not the bundled Linux package.
-          - The Windows build is an ancestor of this release source; the only intervening changes are README and workflow documentation.
+          - The Windows build is an ancestor of this release source; intervening changes add the CachyOS build/release workflow plus README and development documentation. Windows product/installer inputs are unchanged.
 
           Verify downloads with SHA256SUMS.
           EOF
