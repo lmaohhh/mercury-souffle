@@ -1868,14 +1868,20 @@ fn http_400_limit_matrix_keeps_context_body_and_rejection_paths_distinct() {
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "This model's maximum context length is 8192 tokens", FailureKind::Overflow),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "This model's maximum context length is 8192 tokens; try again later", FailureKind::Overflow),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "Input is too long (maximum 20 MB)", FailureKind::BodyTooLarge),
+        (Some(StatusCode::BAD_REQUEST), Value::Null, "Input is too long (maximum 20 MB)", FailureKind::BodyTooLarge),
+        (None, Value::Null, "Input is too long (maximum 20 MB)", FailureKind::BodyTooLarge),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "Quota exceeded: 6000 tokens/min", FailureKind::RateLimit),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "Try again later", FailureKind::RateLimit),
         (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "Quota exceeded for this account", FailureKind::Quota),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), json!({"error":{"code":"invalid_request_error"}}), "", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "response body exceeds 1048576 bytes", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "response content-length exceeds 1048576 bytes", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "response size exceeds 1048576 bytes", FailureKind::Rejection),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "output body exceeds 1048576 bytes", FailureKind::Rejection),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "completion size exceeds 1048576 bytes", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "tool result content is too large", FailureKind::Rejection),
-        (Some(StatusCode::BAD_REQUEST), Value::Null, "field token limit is 100 tokens", FailureKind::Rejection),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "field token limit is 100 tokens", FailureKind::Rejection),
+        (Some(StatusCode::PAYLOAD_TOO_LARGE), Value::Null, "unsupported reasoning_effort", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "image dimensions exceed the maximum", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "unsupported reasoning_effort", FailureKind::Rejection),
         (Some(StatusCode::BAD_REQUEST), Value::Null, "invalid encrypted reasoning content", FailureKind::Rejection),
@@ -1899,6 +1905,14 @@ fn http_400_limit_matrix_keeps_context_body_and_rejection_paths_distinct() {
     ] {
         assert_eq!(classify_failure(Some(StatusCode::BAD_REQUEST), &body, message, true), FailureKind::Authentication, "{body}");
     }
+    assert_eq!(
+        classify_failure(Some(StatusCode::PAYLOAD_TOO_LARGE), &json!({"error":{"code":"api_key_invalid"}}), "", true),
+        FailureKind::Authentication,
+    );
+    assert_eq!(
+        classify_failure(Some(StatusCode::PAYLOAD_TOO_LARGE), &Value::Null, "Incorrect API key provided", true),
+        FailureKind::Authentication,
+    );
 }
 
 #[test]

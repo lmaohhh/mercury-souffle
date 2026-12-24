@@ -56,7 +56,7 @@ static BYTE_SIZE_SUBJECT: LazyLock<Regex> = LazyLock::new(|| {
 });
 
 static OVERFLOW_VERB: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"exceed|too large|too big|payload is below").expect("overflow verb")
+    Regex::new(r"exceed|too large|too big|too long|payload is below").expect("overflow verb")
 });
 
 static TOKEN_CAP: LazyLock<Regex> = LazyLock::new(|| {
@@ -140,6 +140,12 @@ pub(crate) fn byte_cap(message: &str) -> bool {
         return false;
     }
     if request_byte_quantity(&text) {
+        return true;
+    }
+    // Some providers call a serialized input body an "input" rather than a request body.
+    // A byte unit makes this a body-cap signal; the bare input-too-long wording remains a
+    // token/context overflow below.
+    if found(&BYTES, &text) && text.contains("input is too long") {
         return true;
     }
     if found(&TOKEN_CAP, &text) {
@@ -240,6 +246,20 @@ pub(crate) fn is_non_compactable(text: &str) -> bool {
         "response content length",
         "response_size",
         "response_content_length",
+        "output body",
+        "output payload",
+        "output size",
+        "output content-length",
+        "output content length",
+        "output_size",
+        "output_content_length",
+        "completion body",
+        "completion payload",
+        "completion size",
+        "completion content-length",
+        "completion content length",
+        "completion_size",
+        "completion_content_length",
     ]
     .iter()
     .any(|needle| text.contains(needle))
@@ -255,21 +275,38 @@ pub(crate) fn is_non_compactable(text: &str) -> bool {
             ]
             .iter()
             .any(|word| text.contains(word)))
-        || ["image", "media", "multimodal"]
-            .iter()
-            .any(|component| component_size_error(text, component))
+        || [
+            "image",
+            "media",
+            "multimodal",
+            "system",
+            "output",
+            "completion",
+        ]
+        .iter()
+        .any(|component| component_size_error(text, component))
         || ["tool", "function", "tool_call"]
             .iter()
             .any(|component| component_size_error(text, component))
         || ["reasoning", "thinking"]
             .iter()
             .any(|component| component_size_error(text, component))
+        || [
+            "reasoning_effort",
+            "reasoning effort",
+            "thinking_budget",
+            "thinking budget",
+        ]
+        .iter()
+        .any(|needle| text.contains(needle))
         || text.contains("encrypted")
         || text.contains("page_size")
         || (text.contains("field")
-            && ["size", "length", "large", "long", "exceed"]
-                .iter()
-                .any(|word| text.contains(word)))
+            && [
+                "size", "length", "large", "long", "exceed", "maximum", "limit", "token",
+            ]
+            .iter()
+            .any(|word| text.contains(word)))
         || (text.contains("parameter")
             && ["size", "length", "page"]
                 .iter()
@@ -314,6 +351,11 @@ pub(super) fn classify(
         .then(|| refused(status, message))
         .flatten();
     if is_non_compactable(message) {
+        return Some(super::FailureKind::Rejection);
+    }
+    // A bare 413 is a byte-cap fallback, not evidence that an invalid request body can
+    // be repaired by shortening the conversation. Explicit byte codes/prose still win.
+    if malformed && !context && !size_code && status == Some(413) && !byte_cap(message) {
         return Some(super::FailureKind::Rejection);
     }
     if malformed && !context && limit.is_none() {

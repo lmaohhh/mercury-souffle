@@ -1276,7 +1276,7 @@ pub(crate) fn is_response_turn_limit(provider: &Provider, error: &anyhow::Error)
 /// An error a provider sent inside its stream. `event` is the whole event: the error is its
 /// `error` member when it has one, and the event itself otherwise. Fields beside `error` still
 /// count, because some proxies put the only usable code there.
-fn provider_error(event: &Value) -> anyhow::Error {
+pub(crate) fn provider_error(event: &Value) -> anyhow::Error {
     let error = event.get("error").filter(|error| !error.is_null()).unwrap_or(event);
     let parts = [error, event];
     let named = parts.iter().find_map(|part| {
@@ -1324,7 +1324,7 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
         "context_length_exceeded", "context_window_exceeded", "model_context_window_exceeded", "prompt_too_long",
     ]);
     let explicit_invalid_key = has_code(&["api_key_invalid"]) || limits::is_explicit_auth(&normalized);
-    if matches!(status, None | Some(400 | 403))
+    if matches!(status, None | Some(400 | 403 | 413))
         && (explicit_invalid_key || (authenticated
             && (has_code(&["authentication_error", "invalid_token", "invalid_api_key", "expired_token", "token_expired",
                 "invalid_access_token", "expired_access_token", "token_revoked"])
