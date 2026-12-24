@@ -1915,6 +1915,26 @@ fn http_400_limit_matrix_keeps_context_body_and_rejection_paths_distinct() {
     for (status, body, message, expected) in cases {
         assert_eq!(classify_failure(status, &body, message, true), expected, "{status:?}: {message}");
     }
+    for code in [
+        "response_too_large",
+        "output_too_large",
+        "image_too_large",
+        "audio_too_large",
+        "video_too_large",
+        "media_too_large",
+        "tool_result_too_large",
+        "system_prompt_too_large",
+        "reasoning_content_too_large",
+        "invalid_encrypted_reasoning_content",
+        "field_token_limit",
+    ] {
+        let body = json!({"error":{"code":code}});
+        assert_eq!(
+            classify_failure(Some(StatusCode::PAYLOAD_TOO_LARGE), &body, "", true),
+            FailureKind::Rejection,
+            "{code}",
+        );
+    }
     for (body, message) in [
         (json!({"error":{"message":"Incorrect API key provided"}}), "Incorrect API key provided"),
         (json!({"error":{"message":"API key not valid"}}), "API key not valid"),
@@ -1944,6 +1964,25 @@ fn streamed_body_caps_use_the_same_compactable_classification() {
     assert_eq!(response.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::Rejection);
     assert!(!crate::context::is_overflow(&response));
     assert_eq!(is_byte_cap(&response), Some(false));
+
+    let coded_audio =
+        provider_error(&json!({"status":413,"error":{"code":"audio_too_large"}}));
+    assert_eq!(
+        coded_audio.downcast_ref::<ProviderFailure>().unwrap().kind,
+        FailureKind::Rejection
+    );
+    assert!(!crate::context::is_overflow(&coded_audio));
+
+    let coded_response =
+        provider_error(&json!({"status":413,"error":{"code":"response_too_large"}}));
+    assert_eq!(
+        coded_response
+            .downcast_ref::<ProviderFailure>()
+            .unwrap()
+            .kind,
+        FailureKind::Rejection
+    );
+    assert!(!crate::context::is_overflow(&coded_response));
 
     let context_body = provider_error(&json!({"status":413,"error":{"code":"context_length_exceeded","message":"Request body exceeds 1048576 bytes"}}));
     assert_eq!(context_body.downcast_ref::<ProviderFailure>().unwrap().kind, FailureKind::BodyTooLarge);

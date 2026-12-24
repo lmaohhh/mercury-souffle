@@ -324,6 +324,48 @@ pub(crate) fn is_non_compactable(text: &str) -> bool {
                 .any(|word| text.contains(word)))
 }
 
+/// Structured size/component errors cannot be repaired by trimming conversation history.
+pub(crate) fn is_non_compactable_code(code: &str) -> bool {
+    let code = code.to_ascii_lowercase();
+    if code.contains("encrypted") {
+        return true;
+    }
+    let component = [
+        "response",
+        "output",
+        "completion",
+        "image",
+        "audio",
+        "video",
+        "media",
+        "tool",
+        "function",
+        "system",
+        "reasoning",
+        "thinking",
+        "field",
+    ]
+    .iter()
+    .any(|component| code.contains(component));
+    component
+        && [
+            "size",
+            "length",
+            "large",
+            "big",
+            "long",
+            "limit",
+            "token",
+            "exceed",
+            "overflow",
+            "invalid",
+            "unsupported",
+            "forbidden",
+        ]
+        .iter()
+        .any(|signal| code.contains(signal))
+}
+
 pub(crate) fn is_malformed(text: &str) -> bool {
     [
         "invalid_request_body",
@@ -354,11 +396,12 @@ pub(super) fn classify(
     size_code: bool,
     context_code: bool,
     malformed_code: bool,
+    non_compactable_code: bool,
 ) -> Option<super::FailureKind> {
     let status = size_code.then_some(413).or(status);
     let context = context_code || is_context_overflow(message);
     let malformed = malformed_code || is_malformed(message);
-    if is_non_compactable(message) {
+    if non_compactable_code || is_non_compactable(message) {
         return Some(super::FailureKind::Rejection);
     }
     // A structured whole-request size code outranks conflicting message wording.

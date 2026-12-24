@@ -1339,8 +1339,25 @@ fn classify_failure(status: Option<reqwest::StatusCode>, value: &Value, message:
         "unsupported_model", "model_region_unavailable", "content_policy_refused", "upstream_refused",
         "cmd_zdr_no_providers",
     ]);
+    let non_compactable_code = [value, &value["error"]]
+        .into_iter()
+        .flat_map(|part| {
+            [
+                part.as_str(),
+                part["code"].as_str(),
+                part["type"].as_str(),
+                part["status"].as_str(),
+            ]
+        })
+        .flatten()
+        .any(limits::is_non_compactable_code);
     if let Some(kind) = limits::classify(
-        status, &normalized, size_code, explicit_context_code, malformed_code,
+        status,
+        &normalized,
+        size_code,
+        explicit_context_code,
+        malformed_code,
+        non_compactable_code,
     ) {
         return kind;
     }
