@@ -126,8 +126,19 @@ try {
     $global:LASTEXITCODE = 0
     # The loader finds python3XX.dll and the VC runtime next to the executable.
     Get-ChildItem $prefix -File | Where-Object { $_.Name -match '^(python3\d*|vcruntime140(_1)?)\.dll$' } | Copy-Item -Destination $root
-    $reported = & (Join-Path $root "mercury-python-host.exe") --version
-    if ($LASTEXITCODE -ne 0 -or $reported -notmatch '\\Mercury\\python$') { throw "mercury-python-host does not run the bundled Python: $reported" }
+    $hostExe = Join-Path $root "mercury-python-host.exe"
+    $probeStdout = Join-Path $stage "mercury-python-host-version.stdout.txt"
+    $probeStderr = Join-Path $stage "mercury-python-host-version.stderr.txt"
+    $probe = Start-Process -FilePath $hostExe -ArgumentList "--version" -NoNewWindow -Wait -PassThru `
+        -RedirectStandardOutput $probeStdout -RedirectStandardError $probeStderr
+    $reported = if (Test-Path -LiteralPath $probeStdout) { Get-Content -LiteralPath $probeStdout -Raw } else { "" }
+    $probeError = if (Test-Path -LiteralPath $probeStderr) { Get-Content -LiteralPath $probeStderr -Raw } else { "" }
+    $reported = ([string]$reported).Trim()
+    $probeError = ([string]$probeError).Trim()
+    if ($probe.ExitCode -ne 0 -or $reported -notmatch '\\Mercury\\python$') {
+        throw "mercury-python-host bundled-Python probe failed (exit code $($probe.ExitCode)); stdout: $reported; stderr: $probeError"
+    }
+    Write-Host "Bundled Python probe: $reported"
     Copy-Item "assets/icon.ico" "$root/Mercury.ico"
     & $env:PYO3_PYTHON "scripts/reliquary-notices.py" stage "$root/Notices" "$root/Mercury.exe"
     if ($LASTEXITCODE -ne 0) { throw "Could not stage locked upstream licenses ($LASTEXITCODE)" }
