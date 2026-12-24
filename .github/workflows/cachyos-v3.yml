@@ -263,7 +263,7 @@ jobs:
           WINDOWS_RUN_ID: ${{ inputs.windows_run_id }}
         run: |
           set -euo pipefail
-          tag=souffle-test-0.4.0
+          tag=souffle-test-0.4.1
           if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$tag" >/dev/null 2>&1; then
             echo "::error::Tag $tag already exists; refusing to replace an existing release."; exit 1
           fi
@@ -275,14 +275,14 @@ jobs:
 
           - Mercury-windows-AMD64-setup.exe is the Zen 4 Windows installer from CUA workflow run $WINDOWS_RUN_ID (source $WINDOWS_HEAD_SHA).
           - Mercury-linux-x86_64-v3 is one CachyOS x86-64-v3 desktop ELF built from $GITHUB_SHA. It requires an x86-64-v3 CPU plus the Linux GTK 3 and WebKitGTK 4.1 runtime libraries; it is not the bundled Linux package.
-          - The Windows build is an ancestor of this release source; intervening changes add the CachyOS workflow, README/development docs, and one scoped naming-exception entry. Windows product/installer inputs are unchanged.
+          - The publisher validates source ancestry and rejects any intervening product or installer-input changes between the Windows run and this release source.
 
           Verify downloads with SHA256SUMS.
           EOF
           cd "$RUNNER_TEMP/release"
           gh release create "$tag" Mercury-linux-x86_64-v3 Mercury-windows-AMD64-setup.exe SHA256SUMS \
             --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
-            --title "Mercury 0.4.0 — CachyOS x86-64-v3 test build" \
+            --title "Mercury 0.4.1 — CachyOS x86-64-v3 test build" \
             --notes-file "$RUNNER_TEMP/release-notes.md"
           release_json=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag")
           jq -e --arg tag "$tag" '(.tag_name == $tag) and (.draft == false) and (.prerelease == true) and (([.assets[].name] | sort) == ["Mercury-linux-x86_64-v3", "Mercury-windows-AMD64-setup.exe", "SHA256SUMS"])' <<<"$release_json" >/dev/null
