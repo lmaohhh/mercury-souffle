@@ -78,8 +78,7 @@ jobs:
             return 0;
           }
 
-          #define REQUIRE(name, reg, bit) \\
-            do { if (require_feature((name), (reg), (bit))) return 1; } while (0)
+          #define REQUIRE(name, reg, bit) do { if (require_feature((name), (reg), (bit))) return 1; } while (0)
 
           int main(void) {
             unsigned int eax, ebx, ecx, edx;
