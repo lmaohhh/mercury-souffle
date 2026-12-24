@@ -228,7 +228,7 @@ jobs:
           if [[ -n "$changed" ]]; then
             while IFS= read -r path; do
               case "$path" in
-                .github/workflows/cachyos-v3.yml|README.md|docs/development.md) ;;
+                .github/workflows/cachyos-v3.yml|README.md|docs/development.md|tools/pitlord/naming-exceptions.json) ;;
                 *) echo "::error::The Windows build predates a product or packaging change: $path"; exit 1 ;;
               esac
             done <<<"$changed"
@@ -275,7 +275,7 @@ jobs:
 
           - Mercury-windows-AMD64-setup.exe is the Zen 4 Windows installer from CUA workflow run $WINDOWS_RUN_ID (source $WINDOWS_HEAD_SHA).
           - Mercury-linux-x86_64-v3 is one CachyOS x86-64-v3 desktop ELF built from $GITHUB_SHA. It requires an x86-64-v3 CPU plus the Linux GTK 3 and WebKitGTK 4.1 runtime libraries; it is not the bundled Linux package.
-          - The Windows build is an ancestor of this release source; intervening changes add the CachyOS build/release workflow plus README and development documentation. Windows product/installer inputs are unchanged.
+          - The Windows build is an ancestor of this release source; intervening changes add the CachyOS workflow, README/development docs, and one scoped naming-exception entry. Windows product/installer inputs are unchanged.
 
           Verify downloads with SHA256SUMS.
           EOF
