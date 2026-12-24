@@ -131,10 +131,16 @@ try {
     $probeStderr = Join-Path $stage "mercury-python-host-version.stderr.txt"
     $probe = Start-Process -FilePath $hostExe -ArgumentList "--version" -NoNewWindow -Wait -PassThru `
         -RedirectStandardOutput $probeStdout -RedirectStandardError $probeStderr
-    $reported = if (Test-Path -LiteralPath $probeStdout) { Get-Content -LiteralPath $probeStdout -Raw } else { "" }
-    $probeError = if (Test-Path -LiteralPath $probeStderr) { Get-Content -LiteralPath $probeStderr -Raw } else { "" }
-    $reported = ([string]$reported).Trim()
-    $probeError = ([string]$probeError).Trim()
+    $reported = [System.String]::Empty
+    if (Test-Path -LiteralPath $probeStdout) {
+        $reported = [System.IO.File]::ReadAllText($probeStdout)
+    }
+    $probeError = [System.String]::Empty
+    if (Test-Path -LiteralPath $probeStderr) {
+        $probeError = [System.IO.File]::ReadAllText($probeStderr)
+    }
+    $reported = $reported.Trim()
+    $probeError = $probeError.Trim()
     if ($probe.ExitCode -ne 0 -or $reported -notmatch '\\Mercury\\python$') {
         throw "mercury-python-host bundled-Python probe failed (exit code $($probe.ExitCode)); stdout: $reported; stderr: $probeError"
     }
