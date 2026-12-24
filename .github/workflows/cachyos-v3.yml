@@ -66,6 +66,11 @@ jobs:
           rust_host=$(rustc -vV | sed -n 's/^host: //p')
           test "$rust_host" = x86_64-unknown-linux-gnu
           cpu_flags=$(python -c 'import pathlib; print(next(line.split(":", 1)[1] for line in pathlib.Path("/proc/cpuinfo").read_text().splitlines() if line.startswith("flags")))')
+          # Linux exposes the LZCNT CPUID feature as `abm` in /proc/cpuinfo.
+          if [[ " $cpu_flags " == *" abm "* ]] && [[ " $cpu_flags " != *" lzcnt "* ]]; then
+            echo "Linux reports the LZCNT CPUID feature as abm."
+            cpu_flags+=" lzcnt"
+          fi
           for feature in avx avx2 bmi1 bmi2 f16c fma lzcnt movbe xsave sse3 ssse3 sse4_1 sse4_2 popcnt cx16 lahf_lm; do
             case " $cpu_flags " in *" $feature "*) ;; *) echo "Runner CPU lacks x86-64-v3 feature: $feature" >&2; exit 1 ;; esac
           done
