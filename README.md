@@ -14,6 +14,10 @@
 - **Talk instead of typing.** Dictate or start a voice conversation. On Windows and Linux, the built-in recognizer runs locally and can listen for a wake phrase you choose.
 - **Pick up a running terminal.** Mercury embeds [Herdr](https://herdr.dev/tui/), so you can close the desktop window and reconnect to the same shell when you reopen it.
 
+## The Soufflé fork
+
+This repo keeps its own release line from [upstream Mercury](https://github.com/itsflownium/mercury-hermes-rust-rewrite). The practical difference is a fork-specific Windows installer that bundles the pinned x64 `cua-driver` `0.76.3` and builds for Zen 4; this repo also maintains focused Desktop slash-completion and local-search checks. The stable-release link below still points upstream; the CUA installer and test binary are published by Soufflé.
+
 <a name="mercury-vs-stock-hermes-desktop"></a>
 
 ## Benchmarks
@@ -41,6 +45,8 @@ Compared [Hermes Desktop 1.0.0](https://hermes-assets.nousresearch.com/releases/
 | Windows (x64) | `Mercury-windows-AMD64-setup.exe` | `Mercury-windows-AMD64.zip` |
 | macOS (Apple Silicon) | `Mercury-macOS.dmg` | `Mercury-macOS.zip` |
 | Linux (x86_64) | `Mercury-linux-amd64.deb` | `Mercury-linux-x86_64.tar.gz` |
+
+**Test build:** [CachyOS x86-64-v3 standalone executable](https://github.com/lmaohhh/mercury-souffle/releases/tag/souffle-test-0.4.0). It needs an x86-64-v3 CPU and the GTK 3/WebKitGTK 4.1 system libraries; it is one ELF, not the bundled Linux package. After downloading, run `chmod +x Mercury-linux-x86_64-v3`.
 
 On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legacy ZIP uses the old app name. [Upgrade and recovery guide](docs/local-runtime.md#upgrade-an-existing-installation)
 
