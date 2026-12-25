@@ -138,3 +138,18 @@ async fn remote_inbox_preserves_local_controls_and_settles_local_work_after_swit
     app.connections.config.mode = connections::Mode::Local;
     assert!(app.remote_routines(), "the outgoing remote connection still owns the view");
 }
+
+/// The manual-trigger request is on disk the moment the trigger returns: only its durable flush
+/// runs on a thread of its own, so a retry or a restart reads back the same request id.
+#[tokio::test]
+async fn a_manual_trigger_reaches_the_requests_file_before_it_returns() {
+    if !in_isolated_profile() { return; }
+    let (mut app, _boot) = Mercury::new();
+    let root = app.library.as_ref().unwrap().root().to_owned();
+    app.scheduled = scheduled::Scheduled::new();
+    let _ = app.scheduled.reset(Some(root.clone()), None);
+    let id = app.scheduled.trigger_identity("daily-report").unwrap();
+    let requests: std::collections::BTreeMap<String, String> =
+        serde_json::from_slice(&std::fs::read(root.join("cron").join("manual-requests.json")).unwrap()).unwrap();
+    assert_eq!(requests.get("daily-report"), Some(&id));
+}

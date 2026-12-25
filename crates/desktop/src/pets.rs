@@ -30,17 +30,29 @@ fn entries(doc: &serde_json::Value) -> Vec<Entry> {
 
 #[derive(Debug, Clone)]
 pub(super) enum Action {
-    Open, Loaded(Result<Vec<Entry>, String>), Search(String), Adopt(String), Adopted(String, Result<(), String>), Use(Option<String>), Remove(String),
+    Open, Loaded(Result<Vec<Entry>, String>), Search(String), Adopt(String), Adopted(String, Result<::image::RgbaImage, String>), Use(Option<String>), Remove(String),
+    /// Sheets the gallery decoded off the UI thread, ready for their thumbnails and the cache.
+    Decoded(Vec<Decoded>),
     // AI generation (agent/pet/generate): describe → 4 drafts → pick → hatch.
-    GenConcept(String), GenStyle(String), GenName(String), GenDraft, Drafted(u64, Result<Vec<Vec<u8>>, String>), GenPick(usize), Hatch, HatchProgress(u64, usize, usize), Hatched(u64, Result<String, String>), GenReset,
+    GenConcept(String), GenStyle(String), GenName(String), GenDraft, Drafted(u64, Result<Vec<Vec<u8>>, String>), GenPick(usize), Hatch, HatchProgress(u64, usize, usize), Hatched(u64, Result<(String, ::image::RgbaImage), String>), GenReset,
 }
+
+/// One installed pet's sheet, decoded off the UI thread.
+#[derive(Debug, Clone)]
+pub(super) struct Decoded { slug: String, sheet: ::image::RgbaImage }
 
 #[derive(Default)]
 pub(super) struct State {
     manifest: Vec<Entry>, loading: bool, search: String, busy: Option<String>, error: Option<String>, notice: Option<String>,
-    installed: Vec<String>, thumbs: std::collections::BTreeMap<String, (image::Handle, String)>,
+    installed: Vec<String>, thumbs: std::collections::BTreeMap<String, (Option<image::Handle>, String)>,
     /// The active pet's decoded sheet: (slug, rgba, row names).
     sheet: Option<(String, ::image::RgbaImage, Vec<&'static str>)>,
+    /// Sprite sheets decoded off the UI thread, keyed by slug, so each is decoded once: the
+    /// gallery's thumbnails are cropped from them, and a pet switch takes its sheet from here
+    /// instead of decoding it again on the UI thread. A pet change drops what it invalidates.
+    sheets: std::collections::BTreeMap<String, ::image::RgbaImage>,
+    /// One gallery-wide sheet decode is in flight; the next open waits for it, not over it.
+    decoding: bool,
     generated: bool,
     frames: std::collections::BTreeMap<&'static str, Vec<image::Handle>>,
     hatchery: Gen,
@@ -80,10 +92,13 @@ fn pet_name(root: &Path, slug: &str) -> String {
     }
     slug.split('-').next().unwrap_or(slug).to_owned()
 }
+fn rows_of(sheet: &::image::RgbaImage) -> Vec<&'static str> {
+    if sheet.height() / FRAME_H >= CODEX_ROWS.len() as u32 { CODEX_ROWS.to_vec() } else { LEGACY_ROWS.to_vec() }
+}
 fn decode(path: &Path) -> Option<(::image::RgbaImage, Vec<&'static str>)> {
     let img = ::image::open(path).ok()?.to_rgba8();
-    let rows = img.height() / FRAME_H;
-    (img.width() >= FRAME_W && rows >= 1).then(|| (img, if rows as usize >= CODEX_ROWS.len() { CODEX_ROWS.to_vec() } else { LEGACY_ROWS.to_vec() }))
+    let rows = rows_of(&img);
+    (img.width() >= FRAME_W && img.height() / FRAME_H >= 1).then_some((img, rows))
 }
 fn crop(sheet: &::image::RgbaImage, row: u32, col: u32, scale: f32) -> image::Handle {
     let cell = ::image::imageops::crop_imm(sheet, col * FRAME_W, row * FRAME_H, FRAME_W, FRAME_H).to_image();
@@ -103,7 +118,14 @@ impl State {
     pub fn load_active(&mut self, root: &Path) {
         self.installed = installed(root);
         self.frames.clear();
-        self.sheet = active(root).and_then(|slug| { let (img, rows) = decode(&sheet_path(root, &slug)?)?; Some((slug, img, rows)) });
+        // The sheet the last active pet used goes back to the cache, so switching back to it never decodes again.
+        if let Some((slug, img, _)) = self.sheet.take() && self.installed.contains(&slug) { self.sheets.insert(slug, img); }
+        self.sheet = active(root).and_then(|slug| {
+            // A sheet the gallery already decoded off the UI thread is taken from the cache, not decoded again here.
+            let img = self.sheets.remove(&slug).or_else(|| sheet_path(root, &slug).and_then(|path| decode(&path).map(|(img, _)| img)))?;
+            let rows = rows_of(&img);
+            Some((slug, img, rows))
+        });
         self.generated = self.sheet.as_ref().and_then(|(slug, _, _)| std::fs::read(dir(root).join(slug).join("pet.json")).ok())
             .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
             .is_some_and(|meta| meta["generated"].as_bool() == Some(true));
@@ -142,24 +164,70 @@ async fn download(url: &str, max: usize) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+/// Names show at once: a pet whose sheet is already in memory (the active pet's, or one the
+/// gallery decoded before) has its thumbnail cropped from it, the rest get a name-only
+/// placeholder until the decode lands, and every sheet still missing is decoded once, off the
+/// UI thread, by one job for the whole gallery — which is handed back for the caller to run.
+fn decode_sheets(state: &mut State, root: &Path) -> Option<Task<Message>> {
+    let mut ready = Vec::new();
+    for slug in state.installed.clone() {
+        if state.thumbs.get(&slug).is_some_and(|(thumb, _)| thumb.is_some()) { continue; }
+        let name = state.thumbs.get(&slug).map_or_else(|| pet_name(root, &slug), |(_, name)| name.clone());
+        let sheet = state.sheets.get(&slug).or_else(|| state.sheet.as_ref().filter(|(active, _, _)| active == &slug).map(|(_, img, _)| img));
+        let thumb = sheet.map(|img| crop(img, 0, 0, 0.4));
+        ready.push((slug, (thumb, name)));
+    }
+    for (slug, thumb) in ready { state.thumbs.insert(slug, thumb); }
+    let pending: Vec<(String, PathBuf)> = state.installed.iter()
+        .filter(|slug| state.thumbs.get(*slug).is_none_or(|(thumb, _)| thumb.is_none()))
+        .cloned().filter_map(|slug| sheet_path(root, &slug).map(|path| (slug, path))).collect();
+    if pending.is_empty() || state.decoding { return None; }
+    state.decoding = true;
+    Some(Task::perform(async move {
+        tokio::task::spawn_blocking(move || pending.into_iter()
+            .filter_map(|(slug, path)| decode(&path).map(|(img, _)| Decoded { slug, sheet: img })).collect::<Vec<_>>()).await.unwrap_or_default()
+    }, |sheets| Message::Pet(Action::Decoded(sheets))))
+}
+
+/// The decode job's results land: each still-installed pet gets its thumbnail and its sheet
+/// cached, and a pet that meanwhile got a fresher sheet (a re-adopt) keeps that one instead.
+fn decoded_sheets(state: &mut State, decoded: Vec<Decoded>, root: &Path) {
+    state.decoding = false;
+    for found in decoded {
+        if !state.installed.contains(&found.slug) { continue; }
+        if state.thumbs.get(&found.slug).is_none_or(|(thumb, _)| thumb.is_none()) {
+            let name = state.thumbs.get(&found.slug).map_or_else(|| pet_name(root, &found.slug), |(_, name)| name.clone());
+            state.thumbs.insert(found.slug.clone(), (Some(crop(&found.sheet, 0, 0, 0.4)), name));
+        }
+        state.sheets.entry(found.slug).or_insert(found.sheet);
+    }
+}
+
+/// The gallery's manifest, fetched once per gallery lifetime.
+fn fetch_manifest(state: &mut State) -> Option<Task<Message>> {
+    if state.manifest.is_empty() && !state.loading {
+        state.loading = true; state.error = None;
+        return Some(Task::perform(async {
+            let bytes = download(MANIFEST, 20 * 1024 * 1024).await?;
+            let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+            Ok(entries(&doc))
+        }, |r| Message::Pet(Action::Loaded(r))));
+    }
+    None
+}
+
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let Some(root) = app.library.as_ref().map(|l| l.root().to_owned()) else { return Task::none() };
     let state = &mut app.pets;
     match action {
         Action::Open => {
             state.installed = installed(&root);
-            for slug in state.installed.clone() {
-                if !state.thumbs.contains_key(&slug) && let Some((img, _)) = sheet_path(&root, &slug).and_then(|p| decode(&p)) { let name = pet_name(&root, &slug); state.thumbs.insert(slug, (crop(&img, 0, 0, 0.4), name)); }
-            }
-            if state.manifest.is_empty() && !state.loading {
-                state.loading = true; state.error = None;
-                return Task::perform(async {
-                    let bytes = download(MANIFEST, 20 * 1024 * 1024).await?;
-                    let doc: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-                    Ok(entries(&doc))
-                }, |r| Message::Pet(Action::Loaded(r)));
-            }
+            let mut tasks = Vec::new();
+            if let Some(decode) = decode_sheets(state, &root) { tasks.push(decode); }
+            if let Some(load) = fetch_manifest(state) { tasks.push(load); }
+            if !tasks.is_empty() { return Task::batch(tasks); }
         }
+        Action::Decoded(decoded) => decoded_sheets(state, decoded, &root),
         Action::Loaded(result) => { state.loading = false; match result { Ok(list) => state.manifest = list, Err(e) => state.error = Some(crate::tr_format!("Could not load the pet gallery: {e}", "无法加载宠物图库：{e}", "無法載入寵物圖庫：{e}")) } }
         Action::Search(v) => state.search = v,
         Action::Adopt(slug) => {
@@ -175,12 +243,13 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
                 std::fs::write(target.join(format!("sprite.{ext}")), &sheet).map_err(|e| e.to_string())?;
                 if !entry.pet_json_url.is_empty() && let Ok(meta) = download(&entry.pet_json_url, 256 * 1024).await { let _ = std::fs::write(target.join("pet.json"), meta); }
-                Ok(())
+                // The sheet this pet was adopted with is the one it is shown with: no second decode.
+                Ok(decoded.to_rgba8())
             }, move |r| Message::Pet(Action::Adopted(slug.clone(), r)));
         }
         Action::Adopted(slug, result) => {
             state.busy = None;
-            match result { Ok(()) => { state.notice = Some(tr("Adopted. It's now your desktop pet.").into()); return update(app, Action::Use(Some(slug))); } Err(e) => state.error = Some(e) }
+            match result { Ok(sheet) => { state.notice = Some(tr("Adopted. It's now your desktop pet.").into()); state.sheets.insert(slug.clone(), sheet); return update(app, Action::Use(Some(slug))); } Err(e) => state.error = Some(e) }
         }
         Action::Use(slug) => {
             let _ = std::fs::create_dir_all(dir(&root));
@@ -237,7 +306,8 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                     sheet.save(target.join("sprite.png")).map_err(|e| e.to_string())?;
                     let meta = serde_json::json!({"id": slug, "displayName": display, "description": concept, "spritesheetPath": "sprite.png", "generated": true});
                     std::fs::write(target.join("pet.json"), serde_json::to_vec_pretty(&meta).unwrap_or_default()).map_err(|e| e.to_string())?;
-                    Ok(slug.clone())
+                    // The sheet just drawn is the one the pet is shown with: no second decode.
+                    Ok((slug.clone(), sheet))
                 }.await;
                 relay.abort();
                 let _ = out.send(Message::Pet(Action::Hatched(run, result))).await;
@@ -247,7 +317,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Hatched(run, result) if run == state.hatchery.run => {
             state.hatchery.busy = None;
             match result {
-                Ok(slug) => { state.hatchery = Gen { style: state.hatchery.style.clone(), ..Gen::default() }; state.notice = Some(tr("Your pet hatched! It's now your desktop pet.").into()); return update(app, Action::Use(Some(slug))); }
+                Ok((slug, sheet)) => { state.hatchery = Gen { style: state.hatchery.style.clone(), ..Gen::default() }; state.notice = Some(tr("Your pet hatched! It's now your desktop pet.").into()); state.sheets.insert(slug.clone(), sheet); return update(app, Action::Use(Some(slug))); }
                 Err(e) => state.error = Some(e),
             }
         }
@@ -256,6 +326,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             let _ = std::fs::remove_dir_all(dir(&root).join(&slug));
             if active(&root).as_deref() == Some(slug.as_str()) { let _ = std::fs::remove_file(dir(&root).join("active")); }
             state.thumbs.remove(&slug);
+            state.sheets.remove(&slug);
             state.load_active(&root);
         },
     }
@@ -278,7 +349,8 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
             let chosen = current.as_deref() == Some(slug.as_str());
             let mut card = column![].spacing(4).align_x(Alignment::Center).width(110);
             let label = if let Some((thumb, name)) = state.thumbs.get(slug) {
-                card = card.push(image(thumb.clone()).width(76).height(83));
+                // The name shows before the sheet is decoded; the thumbnail lands with it.
+                if let Some(thumb) = thumb { card = card.push(image(thumb.clone()).width(76).height(83)); }
                 name
             } else { slug };
             card = card.push(text(label).size(11));
@@ -474,6 +546,29 @@ mod tests {
         assert_eq!(state.frames_for("idle").len(), 6, "imported animation lengths are not inferred from pixels");
     }
 
+    #[test]
+    fn a_decoded_sheet_survives_pet_switches_without_decoding_again() {
+        let root = tempfile::tempdir().unwrap();
+        let target = dir(root.path()).join("switcher");
+        std::fs::create_dir_all(&target).unwrap();
+        let pose = ::image::RgbaImage::from_pixel(FRAME_W, FRAME_H, ::image::Rgba([20, 40, 200, 255]));
+        pose.save(target.join("sprite.png")).unwrap();
+        std::fs::write(dir(root.path()).join("active"), "switcher").unwrap();
+        // The sheet the gallery decoded off the UI thread is wider than the one on disk, so a
+        // cache hit is told apart from a re-decode by the width of the active pet's sheet.
+        let mut state = State::default();
+        state.sheets.insert("switcher".into(), ::image::RgbaImage::from_pixel(FRAME_W * 2, FRAME_H, ::image::Rgba([1, 2, 3, 4])));
+        state.load_active(root.path());
+        assert_eq!(state.sheet.as_ref().unwrap().1.width(), FRAME_W * 2, "the active pet takes the cached sheet, not the file's");
+        // Switching away puts the sheet back for the switch back.
+        std::fs::write(dir(root.path()).join("active"), "other").unwrap();
+        state.load_active(root.path());
+        assert!(state.sheet.is_none());
+        std::fs::write(dir(root.path()).join("active"), "switcher").unwrap();
+        state.load_active(root.path());
+        assert_eq!(state.sheet.as_ref().unwrap().1.width(), FRAME_W * 2, "switching back reuses the cached sheet");
+    }
+
     /// Network: fetch the gallery, adopt one pet's sheet, cut its frames.
     #[tokio::test] #[ignore = "downloads the live pet gallery"]
     async fn live_adopt_a_petdex_pet() {
@@ -517,6 +612,26 @@ mod gallery_tests {
             assert_eq!(duplicate.units(), 0);
             assert_eq!(app.pets.hatchery.run, run);
             assert_eq!(app.pets.hatchery.busy.as_deref(), Some("Hatching"));
+        });
+    }
+
+    #[test]
+    fn opening_the_gallery_leaves_the_sheet_decode_off_the_update_thread() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let folder = dir(app.library.as_ref().unwrap().root()).join("pet-654321");
+            std::fs::create_dir_all(&folder).unwrap();
+            ::image::RgbaImage::new(FRAME_W, FRAME_H).save(folder.join("sprite.png")).unwrap();
+            std::fs::write(folder.join("pet.json"), r#"{"displayName":"Little Fox"}"#).unwrap();
+            let fetch = app.update(Message::Navigate(crate::Screen::Pets));
+            assert!(fetch.units() > 0);
+            // The name shows at once; the thumbnail is decoded off the UI thread and lands with it.
+            assert_eq!(app.pets.thumbs["pet-654321"].1, "Little Fox");
+            assert!(app.pets.thumbs["pet-654321"].0.is_none(), "the sheet is decoded off the update thread");
+            let sheet = ::image::RgbaImage::from_pixel(FRAME_W, FRAME_H, ::image::Rgba([20, 40, 200, 255]));
+            let _ = update(&mut app, Action::Decoded(vec![Decoded { slug: "pet-654321".into(), sheet }]));
+            assert!(app.pets.thumbs["pet-654321"].0.is_some(), "the decoded sheet becomes the thumbnail");
+            assert!(app.pets.sheets.contains_key("pet-654321"), "the decoded sheet is cached for the pet that takes it");
         });
     }
 }
