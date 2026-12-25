@@ -754,7 +754,7 @@ fn load_profile_auth(
 }
 
 #[cfg(not(any(test, feature = "test-support")))]
-fn open_telegram_host(library: &Library, shutdown: CancellationToken) -> telegram_host::Host {
+fn open_telegram_host(library: &Library, shutdown: CancellationToken) -> Arc<telegram_host::Host> {
     telegram_host::Host::new(library.root(), shutdown)
 }
 
@@ -763,7 +763,7 @@ fn open_telegram_host(
     library: &Library,
     shutdown: CancellationToken,
     transport: Option<Arc<dyn mercury_telegram::Transport>>,
-) -> telegram_host::Host {
+) -> Arc<telegram_host::Host> {
     match transport {
         Some(transport) => telegram_host::Host::with_transport(library.root(), shutdown, transport),
         None => telegram_host::Host::new(library.root(), shutdown),
