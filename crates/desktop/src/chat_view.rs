@@ -192,6 +192,11 @@ impl View {
         self.pending.as_ref().map(|pending| (pending.id.as_str(), &pending.params))
     }
 
+    /// The active submission generation: a receipt settles a send only when it matches.
+    pub(super) fn submission_generation_for_test(&self) -> u64 {
+        self.submission_generation
+    }
+
     pub fn has_startup_provider(&self, provider: &Config) -> bool {
         self.connection.as_ref().is_some_and(|connection| connection.has_startup_provider(provider))
     }

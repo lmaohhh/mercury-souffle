@@ -234,7 +234,7 @@ fn worker_checks_current_eligibility_even_when_an_old_suggestion_remains() {
             assert_eq!(params["text"],
                 "Use the \"procedure\" skill (call skill_view with name \"catalog:example/procedure\" first), then: preserve punctuation!");
             let submission = submission.to_owned();
-            drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, submission, Ok(json!({})))));
+            drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation_for_test(), submission, Ok(json!({})))));
             assert!(app.composer.text().is_empty());
         });
     });
@@ -446,7 +446,7 @@ fn rejected_skill_keeps_text_files_and_retry_id_until_matching_acceptance() {
         assert_eq!(params["text"], "Use the \"procedure\" skill (call skill_view with name \"catalog:example/procedure\" first), then: keep this draft");
         let submission = submission.to_owned();
         assert_eq!(app.composer.text(), draft);
-        drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, submission.clone(), Err("fixture rejection".into()))));
+        drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation_for_test(), submission.clone(), Err("fixture rejection".into()))));
         assert!(!app.chat.submitting);
         assert_eq!(app.composer.text(), draft);
         assert_eq!(app.draft_files.files, vec![file.clone()]);
@@ -457,11 +457,11 @@ fn rejected_skill_keeps_text_files_and_retry_id_until_matching_acceptance() {
         let retry = app.slash.pending_dispatch.as_ref().unwrap().request_id;
         drop(resolve_pending_command(&mut app, retry));
         assert_eq!(app.chat.pending_submission_for_test().unwrap().0, submission.as_str());
-        drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation + 1, "other".into(), Ok(json!({})))));
+        drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation_for_test() + 1, "other".into(), Ok(json!({})))));
         assert!(app.chat.submitting, "a stale receipt must not settle this send");
         assert_eq!(app.composer.text(), draft);
         assert_eq!(app.draft_files.files, vec![file]);
-        drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, submission, Ok(json!({})))));
+        drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation_for_test(), submission, Ok(json!({})))));
         assert!(!app.chat.submitting);
         assert!(app.composer.text().is_empty());
         assert!(app.draft_files.files.is_empty());
@@ -484,7 +484,7 @@ fn skill_receipts_do_not_consume_newer_edits_or_restored_text() {
             assert_ne!(app.composer.text(), original);
             if restore { app.composer = text_editor::Content::with_text(&original); }
             let newer = app.composer.text();
-            drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, submission, Ok(json!({})))));
+            drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation_for_test(), submission, Ok(json!({})))));
             assert_eq!(app.composer.text(), newer);
             assert!(app.chat.pending_submission_for_test().is_none());
         }
@@ -519,7 +519,7 @@ fn composer_paste_retires_the_lookup_before_the_clipboard_read_runs() {
         let submission = app.chat.pending_submission_for_test().unwrap().0.to_owned();
         let newer_paste = app.update_inner(Message::PasteImageCheck(window));
         assert!(newer_paste.units() > 0);
-        drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, submission, Ok(json!({})))));
+        drop(app.gateway_update(remote::Update::Submitted(app.chat.submission_generation_for_test(), submission, Ok(json!({})))));
         assert_eq!(app.composer.text(), original, "the paste still owns its draft");
     });
 }
@@ -578,7 +578,7 @@ fn new_dispatch_queue_and_resend_supersede_the_previous_lookup() {
         reject_late_result(&mut app, first);
         assert_eq!(app.slash.pending_dispatch.as_ref().unwrap().request_id, second);
         app.running = true;
-        drop(app.update_inner(Message::Submit(chat_view::Delivery::Queue)));
+        drop(app.update_inner(Message::Submit(crate::chat_view::Delivery::Queue)));
         assert!(app.chat.submitting);
         assert!(app.slash.pending_dispatch.is_none());
         reject_late_result(&mut app, second);

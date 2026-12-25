@@ -20,7 +20,6 @@ const PHRASES: &[&str] = &[
     "model does not exist",
     "no such model",
     "unknown model",
-    "unsupported model",
     "no endpoints found that support tool use",
     "openrouter catalog",
     "is no longer free",
@@ -35,11 +34,18 @@ fn quoted() -> &'static Regex {
     })
 }
 
+/// "Unsupported model" names a missing model only when it names the model ("...: retired").
+/// The bare phrase is a request-shape rejection: Command Code's re-resolve keys on it.
+fn unsupported_named() -> &'static Regex {
+    static UNSUPPORTED_NAMED: OnceLock<Regex> = OnceLock::new();
+    UNSUPPORTED_NAMED.get_or_init(|| Regex::new(r#"\bunsupported model\s*:\s*\S"#).expect("unsupported-named pattern"))
+}
+
 /// True when a provider's error text says the endpoint does not have the requested model.
 pub(super) fn names_missing_model(message: &str) -> bool {
     let text = message.to_ascii_lowercase();
     !text.is_empty() && !text.contains("model parameter")
-        && (PHRASES.iter().any(|phrase| text.contains(phrase)) || quoted().is_match(&text))
+        && (PHRASES.iter().any(|phrase| text.contains(phrase)) || quoted().is_match(&text) || unsupported_named().is_match(&text))
 }
 
 #[cfg(test)]
