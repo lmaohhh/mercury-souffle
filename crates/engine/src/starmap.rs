@@ -28,18 +28,17 @@ fn related(doc: &str) -> Vec<String> {
 
 pub fn graph(root: &Path) -> Graph {
     let mut graph = Graph::default();
-    if let Ok(status) = crate::skill_catalog::status(root) {
+    // One store read for the whole map: a per-skill lookup re-parses the entire
+    // skill library once per star and froze the UI on real profiles.
+    if let Ok(docs) = crate::skill_catalog::enabled_documents(root) {
         let mut by_slug = BTreeMap::new();
-        let mut docs = vec![];
-        for id in status.installed.difference(&status.disabled) {
+        for (id, doc) in &docs {
             let parts: Vec<&str> = id.split('/').collect();
             let slug = parts.last().copied().unwrap_or(id).to_owned();
             let category = parts.iter().rev().nth(1).copied().unwrap_or("general").to_owned();
-            let doc = crate::skill_catalog::document(root, id).ok().flatten().unwrap_or_default();
-            let description: String = frontmatter(&doc, "description").unwrap_or_default().chars().take(240).collect();
+            let description: String = frontmatter(doc, "description").unwrap_or_default().chars().take(240).collect();
             by_slug.insert(slug.clone(), id.clone());
-            graph.nodes.push(Node { id: id.clone(), label: frontmatter(&doc, "name").unwrap_or(&slug).to_owned(), category, description });
-            docs.push((id.clone(), doc));
+            graph.nodes.push(Node { id: id.clone(), label: frontmatter(doc, "name").unwrap_or(&slug).to_owned(), category, description });
         }
         let mut seen = BTreeSet::new();
         for (id, doc) in &docs {
@@ -79,5 +78,36 @@ mod tests {
         assert_eq!(g.memory.len(), 2);
         assert!(!g.nodes.is_empty(), "built-in skills are on the map");
         assert!(g.clusters.iter().map(|c| c.1).sum::<usize>() == g.nodes.len());
+    }
+
+    #[test]
+    fn the_map_reads_the_whole_library_from_one_store() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("desktop-skills.json"),
+            serde_json::json!({
+                "installed": {
+                    "fixture/alpha": "---\nname: Alpha\ndescription: One star\nrelated_skills: [beta]\n---\n",
+                    "fixture/beta": "---\nname: Beta\n---\n"
+                },
+                "disabled": ["fixture/beta"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let docs = crate::skill_catalog::enabled_documents(dir.path()).unwrap();
+        let alpha = docs
+            .iter()
+            .find(|(id, _)| id == "fixture/alpha")
+            .expect("the enabled stored skill is on the map");
+        assert!(alpha.1.contains("name: Alpha"));
+        assert!(docs.iter().all(|(id, _)| id != "fixture/beta"), "a disabled skill is not read");
+        assert!(docs.iter().any(|(id, _)| crate::skill_catalog::is_builtin(id)), "built-in skills are on the map");
+
+        let g = graph(dir.path());
+        assert!(g.nodes.iter().any(|n| n.id == "fixture/alpha" && n.label == "Alpha" && n.description == "One star"));
+        assert!(g.nodes.iter().all(|n| n.id != "fixture/beta"), "a disabled skill is not a star");
+        // With beta disabled, alpha's related link points nowhere and forms no edge.
+        assert!(g.edges.is_empty());
     }
 }

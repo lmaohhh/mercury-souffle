@@ -291,6 +291,17 @@ pub(crate) fn fingerprint(bytes: &[u8]) -> String {
     ring::digest::digest(&ring::digest::SHA256, bytes).as_ref().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Every enabled skill's document in a single store read: building a whole map must not
+/// re-read and re-parse the library once per skill (the star map froze the UI that way).
+pub fn enabled_documents(root: &Path) -> Result<Vec<(String, String)>> {
+    let owners = owners(root);
+    let store = read(root)?;
+    let status = state(&store, &owners);
+    Ok(status.installed.difference(&status.disabled)
+        .map(|id| (id.clone(), workspace::document(&store, id).cloned().unwrap_or_default()))
+        .collect())
+}
+
 /// Visible installed catalog and plugin documents, with content revisions.
 pub fn installed_skills(root: &Path) -> Result<Vec<crate::managed_skills::SkillUse>> {
     use crate::managed_skills::{SkillSource, SkillUse};
