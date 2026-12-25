@@ -36,7 +36,8 @@ impl Leader {
     fn complete(self, result: &Outcome) {
         let _ = self.sender.send(Some(result.clone()));
         let mut inflight = self.state.inner.lock().unwrap();
-        if inflight.get(&self.key).is_some_and(|entry| entry.ptr_eq(&self.shared)) {
+        let current = inflight.get(&self.key).and_then(|entry| entry.upgrade());
+        if current.is_some_and(|entry| Arc::ptr_eq(&entry, &self.shared)) {
             inflight.remove(&self.key);
         }
     }
@@ -90,7 +91,7 @@ impl ResumeFetches {
                     }
                     // The leader's resume was cancelled: loop and fetch afresh so this waiter
                     // is never dropped.
-                    Err(()) => {}
+                    Err(_) => {}
                 },
             }
         }
