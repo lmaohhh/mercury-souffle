@@ -2840,7 +2840,7 @@ impl Provider {
             let has_compact_attempt = compact.is_some();
             let wire = self.prepare_request_wire(body, &mut compact, replay, &scope, &credential)?;
             let attempt = self
-                .send_request_attempt(endpoint, wire, accept, timeout, &credential, format, &scope, rejected_reasoning, has_compact_attempt, &mut emit)
+                .send_request_attempt(endpoint, wire, accept, timeout, &credential.key, format, &scope, rejected_reasoning, has_compact_attempt, &mut emit)
                 .await;
             let error = match attempt {
                 Ok(output) => return Ok((output, scope)),
@@ -2929,16 +2929,16 @@ impl Provider {
         wire: &Value,
         accept: &'static str,
         timeout: Option<Duration>,
-        credential: &RequestCredential,
+        credential_key: &str,
         format: RequestFormat,
         scope: &str,
         rejected_reasoning: bool,
         has_compact_attempt: bool,
         mut emit: &mut impl FnMut(&str) -> Result<()>,
     ) -> Result<ModelResponse> {
-        let mut request = self.post(endpoint, wire, accept, &credential.key);
+        let mut request = self.post(endpoint, wire, accept, credential_key);
         if let Some(timeout) = timeout { request = request.timeout(timeout); }
-        let response = Self::send_request(request, !credential.key.trim().is_empty(), self.config.kind).await?;
+        let response = Self::send_request(request, !credential_key.trim().is_empty(), self.config.kind).await?;
         match format {
             RequestFormat::Json { limit } => Ok(ModelResponse::Json(Self::read_json(response, limit).await?)),
             RequestFormat::Stream { keep_items, cache_refresh, .. } => {
