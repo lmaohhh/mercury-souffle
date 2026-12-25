@@ -112,10 +112,13 @@ enum Phase {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request { Lazy, Reopen, Refresh }
 
-/// Cached @file:/@folder: completion listings, keyed by directory: the popup re-renders every
-/// frame and each keystroke only filters a cached listing, so a directory is read once per
-/// change. Its own mtime invalidates the entry, because creating, removing or renaming an entry
-/// updates the directory. Interior mutability: the redraw paths only get `&Mercury`.
+/// Cached @file:/@folder: completion listings, keyed by directory: while the popup stays open
+/// it re-renders every frame and each keystroke only filters a cached listing, so a directory
+/// is read once per popup session. Mid-session an entry is invalidated by its directory's own
+/// mtime (creating, removing or renaming an entry updates the directory), but the popup closing
+/// drops the whole cache: a write landing in the same filesystem clock tick as the cached read
+/// leaves that mtime unchanged, so only a fresh read can show a reopened popup the directory's
+/// current state. Interior mutability: the redraw paths only get `&Mercury`.
 #[derive(Default)]
 struct Listings(std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Listing>>);
 
@@ -123,7 +126,7 @@ struct Listings(std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, L
 /// shows them: folders first, then files, each alphabetical.
 struct Listing { modified: Option<std::time::SystemTime>, entries: Vec<(String, bool)> }
 
-/// The directories one chat's browsing keeps; a chat change clears them with the rest.
+/// The directories one popup session keeps; closing the popup clears them, like a chat change.
 const LISTINGS_KEPT: usize = 32;
 
 #[derive(Default)]
@@ -259,10 +262,20 @@ impl State {
 
     pub(super) fn cancel_pending_dispatch(&mut self) { self.pending_dispatch = None; }
 
-    pub(super) fn draft_changed(&mut self) {
+    pub(super) fn draft_changed(&mut self, text: &str) {
         if self.pending_dispatch.as_ref().is_some_and(|pending| pending.draft.is_some()) {
             self.cancel_pending_dispatch();
         }
+        // A draft without a reference token closes the reference popup, so its listings drop.
+        if reference_token(text.trim_end_matches('\n')).is_none() { self.references_closed(); }
+    }
+
+    /// The reference popup closed — picked from, dismissed, or its typed token ended — so the
+    /// cached listings are dropped: a write landing in the same filesystem clock tick as a
+    /// cached read leaves the directory's mtime unchanged, so a reopened popup must re-read
+    /// the directory instead of trusting that mtime to have moved.
+    pub(super) fn references_closed(&mut self) {
+        self.listings.0.get_mut().expect("a closed popup clears its own listings").clear();
     }
 
     pub(super) fn begin_skill_request(&mut self, connection: Arc<super::remote::Connection>, session_id: Option<String>, command: String, from_composer: bool) -> Result<String, &'static str> {
@@ -493,8 +506,9 @@ fn reference_items(app: &Mercury, line: &str) -> Option<Vec<Item>> {
 }
 
 /// The directory's entries that match the typed prefix, at most 30: folders first, then files,
-/// each alphabetical. The listing is cached between keystrokes and popup redraws — only the
-/// directory's own mtime (updated by any create, remove or rename inside it) re-reads it.
+/// each alphabetical. The listing is cached while the popup stays open — the directory's own
+/// mtime (updated by any create, remove or rename inside it) re-reads it mid-session, and the
+/// popup closing drops it, so an open always reads the current directory.
 fn matching_entries(state: &State, dir: &std::path::Path, matches: impl Fn(&(String, bool)) -> bool) -> Option<Vec<(String, bool)>> {
     let modified = std::fs::metadata(dir).and_then(|data| data.modified()).ok();
     let mut listings = state.listings.0.lock().unwrap();
@@ -643,10 +657,17 @@ fn update_picker(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::Up => app.slash.index = (app.slash.index + list.len() - 1) % list.len(),
         Action::Down => app.slash.index = (app.slash.index + 1) % list.len(),
-        Action::Dismiss => app.slash.dismissed_for = Some(app.composer.text().trim_end().to_owned()),
+        Action::Dismiss => {
+            app.slash.references_closed();
+            app.slash.dismissed_for = Some(app.composer.text().trim_end().to_owned())
+        }
         Action::Pick(i) => { app.slash.index = i; return update(app, Action::Accept); }
         Action::Accept => {
             let item = &list[app.slash.index.min(list.len() - 1)];
+            // Any pick ends the session that filled the cache — a file or command pick closes
+            // the popup and a folder pick moves it to another directory — so the next query
+            // reads the directories afresh instead of trusting an mtime that never changed.
+            app.slash.references_closed();
             if item.group == "References" {
                 let text = app.composer.text();
                 let line = text.trim_end_matches('\n');
