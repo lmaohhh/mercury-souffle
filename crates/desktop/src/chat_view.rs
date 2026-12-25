@@ -707,12 +707,8 @@ impl Mercury {
                 attachments::DraftFiles::default()
             }
         };
-        // One catalog read serves the whole open when the archive hint needs one: the
-        // selection write below cannot change what the hint filters by, so the snapshot
-        // taken here answers it there instead of parsing again after the write.
-        let catalog = (!remote && self.needs_archive_hint())
-            .then(|| self.cached_catalog())
-            .flatten();
+        // One catalog read serves the whole open when the archive hint needs one.
+        let catalog = self.catalog_for_hint(remote);
         if let Some(library) = &self.library {
             match &conn.route {
                 remote::Route::Local => {

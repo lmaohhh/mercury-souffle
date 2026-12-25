@@ -36,6 +36,10 @@ pub(crate) enum Message {
     Imported(Box<Result<ImportReport, String>>),
     OpenImported,
     Clear,
+    /// The session-catalog look Mercury spawned (an import completion or the
+    /// first look) coming back off the blocking pool. Mercury intercepts this
+    /// before the panel sees it.
+    CatalogReloaded(crate::session_catalog::CatalogLook, Result<crate::session_catalog::CatalogFound, String>),
 }
 
 // Do not log user history, file paths, or transcript contents through diagnostics.
@@ -52,6 +56,7 @@ impl fmt::Debug for Message {
             Self::Imported(_) => "ConversationImported",
             Self::OpenImported => "OpenImportedConversation",
             Self::Clear => "ClearImportSource",
+            Self::CatalogReloaded(..) => "CatalogReloaded",
         })
     }
 }
@@ -204,7 +209,9 @@ impl ImportPanel {
             | Message::Browse
             | Message::Load
             | Message::Import(_)
-            | Message::Clear => {}
+            | Message::Clear
+            // Catalog reloads are intercepted by Mercury::import_message.
+            | Message::CatalogReloaded(..) => {}
         }
         (Task::none(), None)
     }

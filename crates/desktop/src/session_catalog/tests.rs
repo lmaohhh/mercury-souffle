@@ -533,7 +533,7 @@ fn an_outdated_catalog_reply_is_dropped() {
             first: false,
         };
         let found = read_catalog_look(&library, &stale);
-        let _ = app.update(Message::CatalogReloaded(stale, found));
+        let _ = app.update(crate::Message::Import(crate::imports::Message::CatalogReloaded(stale, found)));
         assert!(
             app.sessions.is_empty(),
             "the outdated reply refreshed nothing"

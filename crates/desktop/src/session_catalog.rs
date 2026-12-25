@@ -102,7 +102,7 @@ impl CatalogCache {
 
 /// One off-thread catalog look, asked for by the sync tick or a finished import.
 #[derive(Clone)]
-pub(super) struct CatalogLook {
+pub(crate) struct CatalogLook {
     generation: u64,
     root: std::path::PathBuf,
     identity: Option<String>,
@@ -114,7 +114,7 @@ pub(super) struct CatalogLook {
 
 /// What a look found: the revision it stopped at, with a fresh snapshot when it moved.
 #[derive(Clone)]
-pub(super) struct CatalogFound {
+pub(crate) struct CatalogFound {
     revision: Option<i64>,
     snapshot: Option<std::sync::Arc<CatalogSnapshot>>,
 }
@@ -405,6 +405,14 @@ impl Mercury {
         catalog.active_session()
     }
 
+    /// One catalog read serves the whole open when the archive hint needs one: the
+    /// selection write in the chat open cannot change what the hint filters by, so
+    /// the snapshot taken here answers it there instead of parsing again after the
+    /// write.
+    fn catalog_for_hint(&mut self, remote: bool) -> Option<std::sync::Arc<CatalogSnapshot>> {
+        (!remote && self.needs_archive_hint()).then(|| self.cached_catalog()).flatten()
+    }
+
     /// Whether the empty visible list should advertise its archived chats. `pub(super)` for
     /// the chat open's one-read archive hint.
     pub(super) fn needs_archive_hint(&self) -> bool {
@@ -545,6 +553,22 @@ impl Mercury {
         self.spawn_catalog_look(true)
     }
 
+    /// Run one import-panel action. The catalog look Mercury spawned — an
+    /// import completion or the first look — routes back through here to
+    /// apply the refreshed snapshot off the UI thread.
+    pub(super) fn import_message(&mut self, action: crate::imports::Message) -> Task<Message> {
+        // Typing and filtering in the import panel never change the catalog; a finished
+        // copy does, and its refresh leaves the UI thread with it.
+        if let crate::imports::Message::CatalogReloaded(look, found) = action {
+            return self.catalog_reloaded(look, found);
+        }
+        let copied = matches!(&action, crate::imports::Message::Imported(report) if report.is_ok());
+        let (task, selected) = self.imports.update(action, self.library.clone(), self.project.as_ref().map(|p| p.id.clone()));
+        if let Some(selected) = selected && !self.running { self.open_chat(selected); }
+        if !copied { return task.map(Message::Import); }
+        Task::batch([task.map(Message::Import), self.reload_catalog_after_import()])
+    }
+
     /// An import that just copied a conversation asks for the same look, always refreshing.
     pub(super) fn reload_catalog_after_import(&mut self) -> Task<Message> {
         self.spawn_catalog_look(false)
@@ -579,7 +603,7 @@ impl Mercury {
                         .await
                         .map_err(|error| format!("{error:#}"))?
                 },
-                move |found| Message::CatalogReloaded(reply, found),
+                move |found| crate::Message::Import(crate::imports::Message::CatalogReloaded(reply, found)),
             )
         }
     }

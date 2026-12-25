@@ -549,7 +549,6 @@ enum Message {
     Edit(text_editor::Action), Send, Stop,
     GatewayListing(chat_view::listing::Event),
     LocalSearchFinished(session_catalog::LocalSearchRequest, Result<session_catalog::LocalSearchResult, String>),
-    CatalogReloaded(session_catalog::CatalogLook, Result<session_catalog::CatalogFound, String>),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
     Goal(chat_view::approval_mode::goal::Action),
@@ -616,7 +615,7 @@ impl Message {
 impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", Self::CatalogReloaded(..) => "CatalogReloaded", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
+            Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
             Self::GatewayListing(_) => "GatewayListing",
             Self::MachineChats(_) => "MachineChats",
             Self::ApprovalResult(_) => "ApprovalResult",
@@ -2346,15 +2345,7 @@ impl Mercury {
                 return self.local_gateway.update(action, profile, self.config.clone()).map(Message::LocalGateway);
             }
             Message::Git(action) => return self.git.update(action).map(Message::Git),
-            Message::Import(action) => {
-                // Typing and filtering in the import panel never change the catalog; a finished
-                // copy does, and its refresh leaves the UI thread with it.
-                let copied = matches!(&action, imports::Message::Imported(report) if report.is_ok());
-                let (task, selected) = self.imports.update(action, self.library.clone(), self.project.as_ref().map(|p| p.id.clone()));
-                if let Some(selected) = selected && !self.running { self.open_chat(selected); }
-                if !copied { return task.map(Message::Import); }
-                return Task::batch([task.map(Message::Import), self.reload_catalog_after_import()]);
-            }
+            Message::Import(action) => return self.import_message(action),
             Message::ProjectDiscovery(action) => {
                 let (task, selected) = self.project_discovery.update(action, self.projects.clone());
                 let mut tasks = vec![task.map(Message::ProjectDiscovery)];
@@ -2539,7 +2530,6 @@ impl Mercury {
                 }
             }
             Message::SyncTick => return sync::tick(self),
-            Message::CatalogReloaded(look, found) => return self.catalog_reloaded(look, found),
             #[cfg(feature = "ui-test")]
             Message::HudTestInput => {
                 #[cfg(target_os = "macos")]
