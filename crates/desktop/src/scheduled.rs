@@ -359,8 +359,8 @@ impl Scheduled {
         } else { requests.entry(job.to_owned()).or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone() };
         let mut temp = tempfile::NamedTempFile::new_in(&root).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut temp, &requests).map_err(|e| e.to_string())?;
-        temp.persist(&path).map_err(|e| e.to_string())?;
-        // The data is in the file now; only the durable flush is slow, so it runs on its own thread.
+        // Windows can deny replacing the file while the previous trigger's flush thread still holds its handle, so the rename retries a few times before it gives up; once it lands the data is in the file, and only the durable flush is slow, so it runs on its own thread.
+        'persisted: { for _ in 0..4 { if let Err(failed) = temp.persist(&path) { if matches!((failed.error.raw_os_error(), cfg!(windows)), (Some(5 | 32 | 33), true)) { std::thread::sleep(Duration::from_millis(25)); temp = failed.file; } else { return Err(failed.to_string()) } } else { break 'persisted } } temp.persist(&path).map_err(|e| e.to_string())?; }
         let _ = std::thread::Builder::new().name("manual-req-fsync".into()).spawn(move || { let _ = std::fs::OpenOptions::new().write(true).open(&path).and_then(|file| file.sync_all()); });
         Ok(id)
     }
