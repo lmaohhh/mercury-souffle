@@ -195,6 +195,81 @@ fn apply_status(app: &mut Mercury, root: Option<&std::path::Path>, status: skill
     if let Some(root) = root { super::slash::skills_updated(&mut app.slash, root, &state.status); }
 }
 
+/// Count the skills per source and category once the catalog has loaded.
+fn loaded_facets(state: &mut State) {
+    state.loaded = true;
+    let mut sources = std::collections::BTreeMap::<&str, usize>::new();
+    let mut categories = std::collections::BTreeMap::<&str, usize>::new();
+    for e in skill_catalog::entries() { *sources.entry(&e.source).or_default() += 1; *categories.entry(&e.category).or_default() += 1; }
+    let mut sources: Vec<_> = sources.into_iter().collect(); sources.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut categories: Vec<_> = categories.into_iter().collect(); categories.sort_by(|a, b| b.1.cmp(&a.1));
+    let official = sources.iter().filter(|(s, _)| skill_catalog::is_official(s)).map(|(_, n)| n).sum();
+    state.sources = std::iter::once(all("All sources")).chain(std::iter::once(facet("Official", official)))
+        .chain(sources.iter().map(|(s, n)| facet(s, *n))).collect();
+    state.categories = std::iter::once(all("All categories")).chain(categories.iter().map(|(c, n)| facet(c, *n))).collect();
+}
+
+/// Publish the outcome of one skill install: refresh the store status, the
+/// slash commands and the cached document.
+fn installed_result(
+    app: &mut Mercury,
+    root: Option<&std::path::Path>,
+    id: String,
+    result: Result<skill_catalog::Status, String>,
+) {
+    let state = &mut app.capabilities;
+    state.installing.remove(&id);
+    let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
+    match result {
+        Ok(status) => {
+            state.status = status;
+            if let Some(root) = root { super::slash::skills_updated(&mut app.slash, root, &state.status); }
+            state.notice = Some(crate::tr_format!("Installed {name}. Mercury can use it in your next message.", "已安装 {name}。Mercury 可在下一条消息中使用它。", "已安裝 {name}。Mercury 可在下一則訊息中使用它。"));
+            if state.detail.as_deref() == Some(id.as_str()) {
+                state.document = root.and_then(|r| skill_catalog::document(r, &id).ok().flatten());
+                state.document_id = Some(id.clone());
+            }
+        }
+        Err(e) => state.error = Some(crate::tr_format!("Could not install {name}: {e}", "无法安装 {name}。{e}", "無法安裝 {name}。{e}")),
+    }
+}
+
+/// Start installing one skill off the UI thread, or None when nothing to do.
+fn install_skill(state: &mut State, root: std::path::PathBuf, id: String) -> Option<Task<Message>> {
+    if !state.installing.insert(id.clone()) { return None; }
+    // An install replaces this skill's document: drop the cached copy.
+    if state.document_id.as_deref() == Some(id.as_str()) { state.document = None; state.document_id = None; }
+    state.notice = None; state.error = None;
+    let key = id.clone();
+    Some(Task::perform(async move { skill_catalog::install(&root, &key).await.map_err(|e| format!("{e:#}")) },
+        move |r| Message::Capability(Action::Installed(id.clone(), r))))
+}
+
+/// Publish a status read off disk into the store view.
+fn status_ready(app: &mut Mercury, root: Option<&std::path::Path>, result: Result<skill_catalog::Status, String>) {
+    match result {
+        Ok(status) => apply_status(app, root, status),
+        Err(e) => app.capabilities.error = Some(crate::tr_format!("Could not read installed skills: {e}", "无法读取已安装的技能。{e}", "無法讀取已安裝的技能。{e}")),
+    }
+}
+
+/// Build the editable form for one plugin from its config schema, keeping
+/// secret fields blank.
+fn open_plugin_form(state: &mut State, root: &std::path::Path, name: String) {
+    let values = mercury_engine::plugins::config(root, &name);
+    state.plugin_form = mercury_engine::plugins::config_schema(root, &name).into_iter()
+        .map(|f| {
+            let v = if f.secret {
+                String::new()
+            } else {
+                values.get(&f.key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).unwrap_or(f.default)
+            };
+            (f.key, v)
+        }).collect();
+    state.plugin_clear_secrets.clear();
+    state.plugin_detail = Some(name); state.error = None; state.notice = None;
+}
+
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
     let review_root = root.as_deref().filter(|_| review::local_root(app).is_some());
@@ -215,25 +290,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Loaded(result) => {
             state.loading = false;
             match result {
-                Ok(_) => {
-                    state.loaded = true;
-                    let mut sources = std::collections::BTreeMap::<&str, usize>::new();
-                    let mut categories = std::collections::BTreeMap::<&str, usize>::new();
-                    for e in skill_catalog::entries() { *sources.entry(&e.source).or_default() += 1; *categories.entry(&e.category).or_default() += 1; }
-                    let mut sources: Vec<_> = sources.into_iter().collect(); sources.sort_by(|a, b| b.1.cmp(&a.1));
-                    let mut categories: Vec<_> = categories.into_iter().collect(); categories.sort_by(|a, b| b.1.cmp(&a.1));
-                    let official = sources.iter().filter(|(s, _)| skill_catalog::is_official(s)).map(|(_, n)| n).sum();
-                    state.sources = std::iter::once(all("All sources")).chain(std::iter::once(facet("Official", official)))
-                        .chain(sources.iter().map(|(s, n)| facet(s, *n))).collect();
-                    state.categories = std::iter::once(all("All categories")).chain(categories.iter().map(|(c, n)| facet(c, *n))).collect();
-                }
+                Ok(_) => loaded_facets(state),
                 Err(e) => state.error = Some(crate::tr_format!("Could not load the skills catalog: {e}", "无法加载技能目录。{e}", "無法載入技能目錄。{e}")),
             }
         }
-        Action::StatusReady(result) => match result {
-            Ok(status) => apply_status(app, root.as_deref(), status),
-            Err(e) => state.error = Some(crate::tr_format!("Could not read installed skills: {e}", "无法读取已安装的技能。{e}", "無法讀取已安裝的技能。{e}")),
-        },
+        Action::StatusReady(result) => status_ready(app, root.as_deref(), result),
         Action::Source(f) => { state.source = f.value; reset_paging(state); }
         Action::Category(f) => { state.category = f.value; reset_paging(state); }
         Action::InstalledOnly(on) => { state.installed_only = on; reset_paging(state); }
@@ -256,23 +317,9 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::CloseDetail => { state.detail = None; }
         Action::Install(id) => {
             let Some(root) = root else { return Task::none() };
-            if !state.installing.insert(id.clone()) { return Task::none(); }
-            // An install replaces this skill's document: drop the cached copy.
-            if state.document_id.as_deref() == Some(id.as_str()) { state.document = None; state.document_id = None; }
-            state.notice = None; state.error = None;
-            let key = id.clone();
-            return Task::perform(async move { skill_catalog::install(&root, &key).await.map_err(|e| format!("{e:#}")) },
-                move |r| Message::Capability(Action::Installed(id.clone(), r)));
+            return install_skill(state, root, id).unwrap_or_else(|| Task::none());
         }
-        Action::Installed(id, result) => {
-            state.installing.remove(&id);
-            let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
-            match result {
-                Ok(status) => { state.status = status; if let Some(root) = root.as_deref() { super::slash::skills_updated(&mut app.slash, root, &state.status); } state.notice = Some(crate::tr_format!("Installed {name}. Mercury can use it in your next message.", "已安装 {name}。Mercury 可在下一条消息中使用它。", "已安裝 {name}。Mercury 可在下一則訊息中使用它。"));
-                    if state.detail.as_deref() == Some(id.as_str()) { state.document = root.as_ref().and_then(|r| skill_catalog::document(r, &id).ok().flatten()); state.document_id = Some(id.clone()); } }
-                Err(e) => state.error = Some(crate::tr_format!("Could not install {name}: {e}", "无法安装 {name}。{e}", "無法安裝 {name}。{e}")),
-            }
-        }
+        Action::Installed(id, result) => installed_result(app, root.as_deref(), id, result),
         Action::Enable(id, on) => {
             let Some(root) = root else { return Task::none() };
             match skill_catalog::enable(&root, &id, on) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, &root, &state.status); }, Err(e) => state.error = Some(format!("{e:#}")) }
@@ -301,18 +348,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::PluginCategory(f) => { state.plugin_category = f.value; state.limit = PAGE; }
         Action::PluginsInstalledOnly(on) => { state.plugins_installed_only = on; state.limit = PAGE; }
         Action::PluginOpen(name) => if let Some(root) = &root {
-            let values = mercury_engine::plugins::config(root, &name);
-            state.plugin_form = mercury_engine::plugins::config_schema(root, &name).into_iter()
-                .map(|f| {
-                    let v = if f.secret {
-                        String::new()
-                    } else {
-                        values.get(&f.key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).unwrap_or(f.default)
-                    };
-                    (f.key, v)
-                }).collect();
-            state.plugin_clear_secrets.clear();
-            state.plugin_detail = Some(name); state.error = None; state.notice = None;
+            open_plugin_form(state, root, name);
         },
         Action::PluginClose => { state.plugin_detail = None; state.plugin_form.clear(); state.plugin_clear_secrets.clear(); }
         Action::PluginField(key, value) => {
