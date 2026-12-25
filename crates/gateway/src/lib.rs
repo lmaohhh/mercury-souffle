@@ -580,7 +580,17 @@ impl Gateway {
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = mercury_engine::cron::Store::open_gateway(library.root())?;
         let address = control_address(bound);
-        let auth = load_profile_auth(&library, &config, bound, address, &mount)?;
+        let auth = load_profile_auth(
+            &library,
+            &config.token,
+            bound,
+            address,
+            config.allow_remote,
+            config.teams_plugin,
+            &mount,
+            #[cfg(test)]
+            config.oauth_fixture.as_deref(),
+        )?;
         let shutdown = CancellationToken::new();
         let profile_released = CancellationToken::new();
         #[cfg(not(any(test, feature = "test-support")))]
@@ -729,19 +739,22 @@ fn control_address(bound: SocketAddr) -> SocketAddr {
 
 fn load_profile_auth(
     library: &Library,
-    config: &GatewayConfig,
+    token: &str,
     bound: SocketAddr,
     address: SocketAddr,
+    allow_remote: bool,
+    teams_plugin: Option<stock_plugins::TeamsPlugin>,
     mount: &str,
+    #[cfg(test)] oauth_fixture: Option<&str>,
 ) -> Result<auth::Auth> {
     let mut auth = auth::Auth::load(
         library.root(),
-        &config.token,
+        token,
         address,
-        config.allow_remote,
-        config.teams_plugin,
+        allow_remote,
+        teams_plugin,
         #[cfg(test)]
-        config.oauth_fixture.as_deref(),
+        oauth_fixture,
     )?;
     if !mount.is_empty() {
         auth.use_local_origin();
