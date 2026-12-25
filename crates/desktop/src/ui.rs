@@ -1488,9 +1488,11 @@ impl Mercury {
 
     fn about(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
-        let data = Session::default_dir().map(|p| p.display().to_string()).unwrap_or_default();
+        // The window's agent and its data directory are cached with the profile list: resolving
+        // them probes the native root, which this card used to do every redraw.
+        let data = self.profiles.current_dir();
         container(container(column![row![text(tr("About Mercury")).size(20).font(medium()), Space::new().width(Fill), icon_button("close", tr("Close"), Message::Navigate(Screen::Chat), p)].align_y(Alignment::Center),
-            text(format!("Mercury {}", crate::updates::current())).size(13), text(crate::tr_format!("Local profile: {}", "本地配置文件：{}", "本機設定檔：{}", super::profiles::current_name())).size(13),
+            text(format!("Mercury {}", crate::updates::current())).size(13), text(crate::tr_format!("Local profile: {}", "本地配置文件：{}", "本機設定檔：{}", self.profiles.current_name())).size(13),
             text(data).size(11).font(Font::MONOSPACE).color(p.muted),
             button(text(tr("Import sessions")).size(12)).on_press(Message::Navigate(Screen::Import)).padding([7, 10]).style(outline_button),
         ].spacing(18)).padding(26).width(600).style(move |_| panel(p.background, 9.0, Some(p.border)))).center_x(Fill).center_y(Fill).height(Fill).into()

@@ -879,8 +879,9 @@ impl Mercury {
             app.screen = Screen::Provider; app.settings_view = settings::View::Accounts;
             initial.push(Task::done(Message::PortalStart));
         }
-        // The sidebar's machine card lists every agent on this device.
-        let _ = profiles::update(&mut app, profiles::Action::Refresh);
+        // The sidebar's machine card lists every agent on this device. The window opens with the
+        // list already read; every later reload stays off the update thread.
+        profiles::initial_scan(&mut app);
         initial.append(&mut app.chat.tasks);
         let (free_tier, claim) = free_tier::boot(&app.config);
         app.free_tier = free_tier;
@@ -2044,7 +2045,10 @@ impl Mercury {
                 if screen==Screen::Provider { self.portal_connected=portal::is_available(); }
                 self.rename = None; self.attach_menu = false; self.layout_menu = false;
                 if screen == Screen::Webhooks { let _ = webhooks::update(self, webhooks::Action::Refresh); }
-                if screen == Screen::Profiles { let _ = profiles::update(self, profiles::Action::Refresh); }
+                // The Agents page reads its list from the profile cache; opening it re-reads the
+                // registry off the update thread, so no Profiles action scans inline.
+                let mut profiles_reload = Task::none();
+                if screen == Screen::Profiles { profiles_reload = profiles::update(self, profiles::Action::Refresh); }
                 if screen == Screen::Starmap { let _ = starmap::update(self, starmap::Action::Refresh); }
                 if screen == Screen::Files {
                     self.screen = Screen::Chat;
@@ -2078,6 +2082,9 @@ impl Mercury {
                 if screen == Screen::Artifacts {
                     return self.artifacts.refresh(self.library.clone(), self.current.clone().map(|summary| (summary, self.history.clone()))).map(Message::Artifacts);
                 }
+                // Screens without their own load above fell through to nothing; the Agents page
+                // carries its off-thread profile reload instead.
+                return profiles_reload;
             }
             Message::ChoosePortal(portal) if !self.running => {
                 return self.models_update(models::Action::Preset(if portal {models::Preset::Nous} else {models::Preset::OpenRouter}));
@@ -2221,12 +2228,29 @@ impl Mercury {
             Message::DismissArchiveResults => self.archive_results = None,
             Message::OpenPluginPage(page) => {
                 let p = ui::palette(self.dark);
-                match Session::default_dir().map_err(|error| error.to_string())
-                    .and_then(|data| plugin_pages::build(&data, &page, [p.background, p.foreground, p.muted, p.border]))
-                {
-                    Ok(file) => { self.plugin_page = Some((page.id, file)); self.screen = Screen::PluginPage; }
-                    Err(error) => self.error(error),
-                }
+                let colors = [p.background, p.foreground, p.muted, p.border];
+                // An unchanged plugin and theme reopens the file it already rendered: no read, no
+                // rewrite, no write. Building reads a multi-hundred-KB plugin source, rewrites it
+                // and writes the page: that runs off the UI thread, and what it built (the file,
+                // or the failure) is cached for the next open — which just re-opens this message.
+                let id = page.id.clone();
+                return plugin_pages::cached(&page, colors).map_or_else(
+                    || Task::perform(async move {
+                        let for_build = page.clone();
+                        let built = tokio::task::spawn_blocking(move || {
+                            Session::default_dir().map_err(|error| error.to_string())
+                                .and_then(|data| plugin_pages::build(&data, &for_build, colors))
+                        }).await.unwrap_or_else(|error| Err(error.to_string()));
+                        plugin_pages::remember(&page, colors, built);
+                        page
+                    }, |page| Message::OpenPluginPage(page)),
+                    |built| {
+                        let built = built.map_err(|error| self.error(error));
+                        self.plugin_page = built.ok().map(|file| (id, file));
+                        self.screen = Screen::PluginPage;
+                        Task::none()
+                    },
+                );
             }
             Message::Updates(action) => return updates::update(self, action),
             Message::MachineVersions(action) => return machine_versions::update(self, action),

@@ -104,7 +104,7 @@ fn map_profile_create_error(error: std::io::Error) -> anyhow::Error {
 
 fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile {
     let prefs: serde_json::Value = fs::read(path.join("desktop-preferences.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let skill_count = mercury_engine::skill_catalog::status(path).map(|s| s.installed.difference(&s.disabled).count()).unwrap_or(0);
+    let skill_count = mercury_engine::skill_catalog::visible_count(path).unwrap_or(0);
     let sessions = crate::session_count(path);
     // A deletion that did not finish is shown as the profile it still is on disk, marked: its
     // remaining files are here, and treating it as a normal profile would start it back up.
@@ -198,6 +198,19 @@ impl Library {
     pub fn current_profile(&self) -> Profile {
         let name = name_for_home(self.root());
         describe(name, self.root(), name == "default", false)
+    }
+
+    /// One profile exactly as [`Library::profiles`] would list it: a page that caches the list
+    /// refreshes the single row the user opened without rescanning every profile.
+    pub fn profile(&self, name: &str) -> Result<Profile> {
+        if name == "default" { return Ok(describe("default", self.root(), true, false)); }
+        ensure!(valid_name(name), "Lowercase letters, digits, hyphens and underscores. Must start with a letter or digit.");
+        let path = self.profiles_dir().join(name);
+        // The row stays listed while an unfinished deletion's record names it, even once its
+        // folder is gone, exactly as the full scan keeps it.
+        if !path.is_dir() && !delete_incomplete_in(self.root(), name) { bail!("No profile named {name}"); }
+        let is_bot = self.bots().map(|bots| bots.iter().any(|bot| bot.name == name)).unwrap_or(false);
+        Ok(describe(name, &path, false, is_bot))
     }
 
     pub fn profile_path(&self, name: &str) -> Result<PathBuf> {

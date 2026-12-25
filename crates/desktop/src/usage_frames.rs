@@ -312,6 +312,9 @@ pub(super) struct State {
     last_frame: Option<Instant>,
     journal: Journal,
     sending: bool,
+    /// An open-day save is being written off the UI thread; the counts it carries wait for it
+    /// instead of being merged twice.
+    writing: bool,
 }
 
 impl State {
@@ -476,6 +479,59 @@ impl State {
         finished
     }
 
+    /// Write the open day down synchronously (the close path does); the minute beat runs the same
+    /// write off the UI thread, through `beat`, `Save::write` and `State::saved`.
+    fn save(&mut self, now: DateTime<Utc>) {
+        if let Some(save) = self.prepare_save(now) { self.saved(save.write()) }
+    }
+
+    /// The minute beat for the UI thread: the same head as `tick`, but the open day's save is
+    /// handed back to run off the thread (with `Save::write`) and applied when it lands (with
+    /// `State::saved`). `None` when there is nothing to write — or while the previous beat's
+    /// save is still in flight, in which case its counts carry to the next beat instead of
+    /// being merged twice.
+    fn beat(&mut self, now: DateTime<Utc>, visible: bool) -> Option<Save> {
+        if !self.sharing {
+            return None;
+        }
+        let finished = self.advance(now, visible);
+        if let Some(day) = finished {
+            self.freeze(day);
+        }
+        self.prepare_save(now)
+    }
+
+    /// Prepare the open day's save: the snapshot is the open day as this window measured it,
+    /// the fresh counts are what goes beyond what it already wrote.
+    fn prepare_save(&mut self, now: DateTime<Utc>) -> Option<Save> {
+        let scope = self.scope.clone()?;
+        if self.writing { return None; }
+        let snapshot = self.live.clone();
+        if snapshot.day != now.date_naive().to_string() || snapshot.is_empty() {
+            return None;
+        }
+        let fresh = snapshot.on_top_of(&self.written);
+        self.writing = true;
+        Some(Save { scope, snapshot, fresh })
+    }
+
+    /// Apply a save that ran: keep the journal, mark the snapshot's counts written, and drop
+    /// the whole scope if consent was withdrawn while it was in flight.
+    fn saved(&mut self, saved: Saved) {
+        self.writing = false;
+        match saved {
+            Saved::Wrote { journal, snapshot, persisted } => {
+                self.journal = journal;
+                if persisted {
+                    // Only the counts this edit actually put in the journal are written off.
+                    self.written = snapshot;
+                }
+            }
+            Saved::Withdrawn => self.revoke(),
+            Saved::Refused => {}
+        }
+    }
+
     /// Freeze a finished day and clear the open slot it came from, in one durable step. The slot holds
     /// what every window saved, so the finished day is that slot plus the counts this window measured on
     /// top of what it wrote; a window that freezes second finds the slot gone and adds only its own
@@ -498,19 +554,24 @@ impl State {
             Err(_) => {}
         }
     }
+}
 
-    /// Write the day still being collected down. The open slot is shared, so this merges the counts this
-    /// window has not written yet into whatever another window already saved there instead of replacing
-    /// it: one window's checkpoint never drops another window's measurements.
-    fn save(&mut self, now: DateTime<Utc>) {
-        let Some(scope) = self.scope.clone() else { return };
-        let day = self.live.clone();
-        if day.day != now.date_naive().to_string() || day.is_empty() {
-            return;
-        }
-        let fresh = day.on_top_of(&self.written);
-        let stable = day.day.clone();
-        match change_shared(&scope, |journal| {
+/// One open-day save, prepared on the UI thread and written off it: the snapshot is the open
+/// day as this window measured it, the fresh counts are what goes beyond what it already wrote.
+struct Save {
+    scope: PathBuf,
+    snapshot: Day,
+    fresh: Day,
+}
+
+impl Save {
+    /// Merge this window's new counts into the shared open slot, under the journal's lock.
+    /// The open slot is shared, so this merges the counts this window has not written yet into
+    /// whatever another window already saved there instead of replacing it: one window's
+    /// checkpoint never drops another window's measurements.
+    fn write(self) -> Saved {
+        let stable = self.snapshot.day.clone();
+        match change_shared(&self.scope, |journal| {
             let kept = journal.take_open(&stable);
             if kept.is_none() && journal.today.is_some() {
                 // The slot belongs to another day, which its own window is collecting: keep it. This
@@ -519,21 +580,27 @@ impl State {
                 return false;
             }
             let day_open = kept.unwrap_or_else(|| Day { day: stable.clone(), ..Day::default() });
-            journal.today = Some(day_open.plus(&fresh)).filter(|open| !open.is_empty());
+            journal.today = Some(day_open.plus(&self.fresh)).filter(|open| !open.is_empty());
             true
         }) {
-            Ok(Some((journal, persisted))) => {
-                self.journal = journal;
-                if persisted {
-                    // Only the counts this edit actually put in the journal are written off.
-                    self.written = day;
-                }
-            }
-            Ok(None) => self.revoke(),
-            Err(_) => {}
+            Ok(Some((journal, persisted))) => Saved::Wrote { journal, snapshot: self.snapshot, persisted },
+            Ok(None) => Saved::Withdrawn,
+            Err(_) => Saved::Refused,
         }
     }
+}
 
+/// An open-day save that ran, ready to apply on the UI thread.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) enum Saved {
+    Wrote { journal: Journal, snapshot: Day, persisted: bool },
+    /// Consent was withdrawn between preparing and writing: the whole scope is dropped.
+    Withdrawn,
+    /// The write was refused; the counts stay unmarked and merge into the next save.
+    Refused,
+}
+
+impl State {
     /// Claim the oldest finished day, so exactly one window sends it.
     pub(super) fn claim(&mut self, now: DateTime<Utc>) -> Option<(Day, String)> {
         if !self.sharing {
@@ -594,6 +661,8 @@ pub(super) enum Action {
     /// The hourly beat: report finished days, apart from the daily activity package.
     Deliver,
     Sent { day: String, attempt: String, result: Result<(), String> },
+    /// An open-day journal save that ran off the UI thread, ready to apply.
+    Written(Saved),
 }
 
 /// Only while this profile shares, and only for the main window: the HUD, quick entry and pet windows
@@ -631,15 +700,26 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> iced::Task<Message> {
         }
         Action::Tick => {
             let visible = !app.minimized;
-            app.usage_frames.tick(now, visible);
+            // The open day's journal write is a durable one under the shared settings lock: the
+            // beat's bookkeeping runs on the UI thread, but the write runs off it (once per beat,
+            // on the same minute cadence) and is applied when it lands.
+            let mut tasks = Vec::new();
+            if let Some(save) = app.usage_frames.beat(now, visible) {
+                tasks.push(iced::Task::perform(
+                    async move { tokio::task::spawn_blocking(move || save.write()).await.unwrap_or(Saved::Refused) },
+                    |written| Message::UsageFrames(Action::Written(written)),
+                ));
+            }
             // The window reports minimization where the platform supports it; re-read it on the beat so
             // a minimized interval is never credited as foreground time.
             if let Some(main) = app.webview.window {
                 app.visibility_revision += 1;
                 let revision = app.visibility_revision;
-                return iced::window::is_minimized(main).map(move |minimized| Message::WindowMinimized(revision, minimized));
+                tasks.push(iced::window::is_minimized(main).map(move |minimized| Message::WindowMinimized(revision, minimized)));
             }
+            if !tasks.is_empty() { return iced::Task::batch(tasks); }
         }
+        Action::Written(written) => app.usage_frames.saved(written),
         Action::Deliver => {
             if app.usage_frames.sending || cfg!(test) {
                 return iced::Task::none();
@@ -1006,6 +1086,27 @@ mod tests {
         assert_eq!(bodies.len(), 2, "{bodies:?}");
         assert_eq!(bodies[0]["schema_version"], "hermes.shared_metrics.v4");
         assert_eq!(bodies[1]["schema_version"], "hermes.shared_metrics.v3");
+    }
+
+    #[test]
+    fn the_minute_beat_writes_the_open_day_off_the_update_thread() {
+        let (_dir, path) = scope(Some("shared"));
+        let mut state = State::open(Some(path.clone()), at("2026-12-05T10:00:00Z"));
+        let (started, seen) = frame(120);
+        state.observe(at("2026-12-05T10:00:01Z"), true, started, seen);
+        let save = state.beat(at("2026-12-05T10:01:00Z"), true).expect("a minute of new counts is prepared");
+        // While the write is in flight the next beat must not prepare a second one over the same
+        // baseline: its counts carry to the beat after the write lands.
+        assert!(state.beat(at("2026-12-05T10:02:00Z"), true).is_none(), "a save still in flight holds the next one back");
+        state.saved(save.write());
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.today.as_ref().and_then(|day| day.frames.get("100ms_to_250ms")), Some(&1));
+        assert_eq!(journal.today.as_ref().map(|day| day.visible_ms), Some(60_000), "the prepared write lands the open day");
+        // After the write lands, the counts measured meanwhile are prepared as new.
+        let next = state.beat(at("2026-12-05T10:03:00Z"), true).expect("counts measured meanwhile are new");
+        state.saved(next.write());
+        let journal = read(&journal_path(&path));
+        assert_eq!(journal.today.as_ref().map(|day| day.visible_ms), Some(180_000), "the carried counts merge once, not twice");
     }
 
     #[test]
