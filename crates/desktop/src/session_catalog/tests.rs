@@ -435,3 +435,207 @@ async fn local_search_rejects_a_pending_profile_query_reply() {
         2
     );
 }
+
+#[test]
+fn repeated_refreshes_share_one_catalog_parse_until_the_revision_moves() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let row = saved(&library, None, "Shared read");
+        let (mut app, _) = Mercury::new();
+        assert!(app.sessions.iter().any(|s| s.id == row.id));
+        let startup = app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed);
+        app.refresh_sessions();
+        app.refresh_command_center();
+        app.refresh_archived_availability();
+        assert_eq!(
+            app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed),
+            startup,
+            "unchanged refreshes reuse the one cached snapshot"
+        );
+        // A change from another window is still picked up: the revision check sees it move.
+        library.rename_session(&row.id, "Renamed elsewhere").unwrap();
+        app.refresh_sessions();
+        assert!(
+            app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed) > startup,
+            "a moved revision re-reads the catalog"
+        );
+        assert!(app.sessions.iter().any(|s| s.title == "Renamed elsewhere"));
+    });
+}
+
+#[test]
+fn the_sync_tick_applies_another_window_s_write_off_the_ui_thread() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let row = saved(&library, None, "Made here");
+        let (mut app, _) = Mercury::new();
+        let startup = app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed);
+        library.rename_session(&row.id, "Renamed elsewhere").unwrap();
+        let _ = app.update(Message::SyncTick);
+        assert!(
+            app.sessions
+                .iter()
+                .any(|s| s.id == row.id && s.title == "Renamed elsewhere"),
+            "the tick reloads the other window's write"
+        );
+        assert_eq!(
+            app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed),
+            startup,
+            "the tick's parse leaves the UI thread"
+        );
+        let _ = app.update(Message::SyncTick);
+        assert_eq!(
+            app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed),
+            startup,
+            "an unchanged tick reads nothing new"
+        );
+    });
+}
+
+#[test]
+fn the_sync_tick_skips_while_one_look_is_still_out() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let row = saved(&library, None, "Present");
+        let (mut app, _) = Mercury::new();
+        let startup = app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed);
+        library.rename_session(&row.id, "Renamed elsewhere").unwrap();
+        // A look is already out: this tick does not start another.
+        app.catalog.reloading = true;
+        let _ = app.update(Message::SyncTick);
+        assert!(
+            app.sessions.iter().all(|s| s.title != "Renamed elsewhere"),
+            "the skipped tick applied nothing"
+        );
+        assert_eq!(
+            app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed),
+            startup
+        );
+    });
+}
+
+#[test]
+fn an_outdated_catalog_reply_is_dropped() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let row = saved(&library, None, "Present");
+        let (mut app, _) = Mercury::new();
+        let known = app.catalog.revision;
+        let _ = app.update(Message::SyncTick);
+        library.rename_session(&row.id, "Renamed elsewhere").unwrap();
+        app.sessions.clear();
+        // A reply from an older look is dropped: only the newest look may land.
+        let stale = CatalogLook {
+            generation: 0,
+            root: library.root().to_owned(),
+            identity: library.identity().map(str::to_owned),
+            known,
+            first: false,
+        };
+        let found = read_catalog_look(&library, &stale);
+        let _ = app.update(crate::Message::Import(crate::imports::Message::CatalogReloaded(stale, found)));
+        assert!(
+            app.sessions.is_empty(),
+            "the outdated reply refreshed nothing"
+        );
+    });
+}
+
+#[test]
+fn import_typing_reads_nothing_and_a_finished_copy_refreshes_once() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let (mut app, _) = Mercury::new();
+        let before = app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed);
+        let _ = app.update(Message::Import(imports::Message::PathChanged(
+            "/history/state.db".into(),
+        )));
+        let _ = app.update(Message::Import(imports::Message::Search("match".into())));
+        let _ = app.update(Message::Import(imports::Message::Loaded(Err(
+            "fixture".into(),
+        ))));
+        let _ = app.update(Message::Import(imports::Message::Clear));
+        assert_eq!(
+            app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "typing, filtering and clearing in the panel read no catalog"
+        );
+        // A finished copy, as the panel's worker would report one.
+        let made = saved(&library, None, "Copied chat");
+        let report = mercury_library::ImportReport {
+            session: made,
+            imported_messages: 1,
+            archive_path: std::path::PathBuf::from("fixture-upstream.db"),
+            already_imported: false,
+            warnings: vec![],
+        };
+        let _ = app.update(Message::Import(imports::Message::Imported(Box::new(
+            Ok(report),
+        ))));
+        assert!(app.sessions.iter().any(|s| s.title == "Copied chat"));
+        assert_eq!(
+            app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "the finished copy's refresh reuses the off-thread look"
+        );
+    });
+}
+
+#[test]
+fn the_sessions_settings_page_reads_the_archive_from_the_shared_snapshot() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let archived = saved(&library, None, "Archived marker");
+        library.set_archived(&archived.id, true).unwrap();
+        let (mut app, _) = Mercury::new();
+        let before = app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed);
+        app.settings_view = settings::View::Sessions;
+        let _ = app.update(Message::ProfileSetting(profile_settings::Action::Maintain));
+        assert!(
+            app.profile_settings
+                .archive
+                .iter()
+                .any(|s| s.id == archived.id),
+            "the Sessions page lists the archive"
+        );
+        assert_eq!(
+            app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "the archive list reuses the cached snapshot"
+        );
+        // Another settings page never reads the archive.
+        app.profile_settings.archive.clear();
+        app.settings_view = settings::View::Chat;
+        let _ = app.update(Message::ProfileSetting(profile_settings::Action::Maintain));
+        assert!(
+            app.profile_settings.archive.is_empty(),
+            "another settings page lists no archive"
+        );
+    });
+}
+
+#[test]
+fn opening_a_chat_reads_the_catalog_once_for_selection_and_hint() {
+    isolated_ui_test(|| {
+        let library = Library::open_default().unwrap();
+        let archived = saved(&library, None, "Archived marker");
+        library.set_archived(&archived.id, true).unwrap();
+        let draft = library.create_session(None, Some("Unsent draft")).unwrap();
+        let (mut app, _) = Mercury::new();
+        // The visible list is empty, so the archive hint consults the catalog.
+        assert!(app.sessions.is_empty());
+        assert!(app.has_archived_sessions);
+        let before = app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed);
+        app.open_chat(draft.clone());
+        assert_eq!(app.current.as_ref().unwrap().id, draft.id);
+        assert!(
+            app.has_archived_sessions,
+            "the open draft leaves the empty-list hint"
+        );
+        assert_eq!(
+            app.catalog.loads.load(std::sync::atomic::Ordering::Relaxed),
+            before,
+            "the open's selection and hint reuse one snapshot"
+        );
+    });
+}

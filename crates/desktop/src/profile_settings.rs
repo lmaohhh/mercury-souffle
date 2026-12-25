@@ -6,7 +6,7 @@ use super::{Mercury, Message, settings::View, ui};
 use mercury_engine::settings::{MemoryProvider, PERSONALITIES, ProfileSettings};
 #[cfg(feature = "reliquary")]
 use mercury_reliquary_plugin::{EmbeddingNormalization, HostedEmbeddingSettings, HostedModelRoute, HostedSwitchboardConfig, ModelSlot};
-use mercury_library::{ArchiveFilter,Library,SessionQuery,SessionSource,SessionSummary};
+use mercury_library::{ArchiveFilter,CatalogSnapshot,Library,SessionQuery,SessionSource,SessionSummary};
 use iced::{Alignment, Element, Fill, Task, widget::{button,column,container,pick_list,row,text_input,Space}};
 use std::{collections::BTreeMap,path::{Path,PathBuf},process::Child};
 #[cfg(target_os = "macos")]
@@ -231,8 +231,9 @@ impl State {
         self.switchboard_embedding_dirty = false;
     }
 
-    pub fn archived(&mut self,lib:&Library){
-        match lib.list_sessions(&SessionQuery{archive:ArchiveFilter::Archived,..Default::default()}){
+    /// The archive list from the one shared catalog snapshot the sidebar also reads.
+    pub fn archived(&mut self,catalog:&CatalogSnapshot){
+        match catalog.list_sessions(&SessionQuery{archive:ArchiveFilter::Archived,..Default::default()}){
             Ok(archive)=>self.archive=archive,Err(e)=>self.feedback=Some(Err(e.to_string())),
         }
     }
@@ -502,13 +503,13 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                     ).await
                 },|result|Message::ProfileSetting(Action::MaintainDone(result)));
             }
-            if app.settings_view==View::Sessions{state.archived(&lib);}
             app.refresh_sessions();
+            app.refresh_archived_settings();
         }
         Action::MaintainDone(result)=>{
             if let Err(error)=result{state.feedback=Some(Err(error));}
-            if app.settings_view==View::Sessions{state.archived(&lib);}
             app.refresh_sessions();
+            app.refresh_archived_settings();
         }
         Action::Restore(id)=>{
             if lib.session(&id).is_ok_and(|summary|summary.source==SessionSource::Native) {
@@ -523,14 +524,14 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                 },move|result|Message::ProfileSetting(Action::RestoreDone(message_id,result)));
             }
             state.feedback=Some(lib.set_archived(&id,false).map(|_|tr("Session restored").into()).map_err(|e|e.to_string()));
-            state.archived(&lib);app.refresh_sessions();
+            app.refresh_sessions();app.refresh_archived_settings();
         }
         Action::RestoreDone(id,result)=>{
             let succeeded=result.is_ok();
             state.feedback=Some(result.map(|_|tr("Session restored").into()));
             if succeeded && let Ok(summary)=lib.session(&id)
                 && app.current.as_ref().is_some_and(|current|current.id==id) { app.current=Some(summary); }
-            state.archived(&lib);app.refresh_sessions();
+            app.refresh_sessions();app.refresh_archived_settings();
         }
         Action::Delete(id)=>state.delete=Some(id),
         Action::CancelDelete=>state.delete=None,
@@ -550,11 +551,11 @@ fn update_other(app:&mut Mercury,action:Action)->Task<Message>{
                 let pending=lib.pending_memory_deletions().is_ok_and(|pending|pending.contains(&id));
                 deleted_message(pending).into()
             }));
-            state.archived(&lib);app.refresh_sessions();
+            app.refresh_sessions();app.refresh_archived_settings();
         },
         Action::DeleteDone(_id,result)=>{
             state.feedback=Some(result.map(|reply|deleted_message(reply["memory_synced"]==false).into()));
-            state.archived(&lib);app.refresh_sessions();
+            app.refresh_sessions();app.refresh_archived_settings();
         }
     }
     Task::none()

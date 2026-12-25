@@ -1,4 +1,5 @@
-//! All local lists for one refresh come from the same validated catalog.
+//! All local lists for one refresh come from the same validated catalog, and one cached
+//! snapshot serves every read until the catalog's revision moves.
 use super::*;
 use mercury_library::CatalogSnapshot;
 
@@ -37,6 +38,107 @@ pub(super) struct LocalSearchResult {
     sessions: Result<Vec<SessionSummary>, String>,
     has_archived: bool,
     command_sessions: Option<Result<Vec<SessionSummary>, String>>,
+}
+
+/// One cached view of the catalog behind every list, count and hint in the UI. The revision is
+/// the last one this window observed; the snapshot answers every read until the revision
+/// moves, so a burst of refreshes shares one parse. A generation guards off-thread reloads:
+/// only the newest look at the same library is applied.
+#[derive(Default)]
+pub(super) struct CatalogCache {
+    snapshot: Option<std::sync::Arc<CatalogSnapshot>>,
+    /// The revision `snapshot` was taken at, read before its parse so the cache never claims a
+    /// newer catalog than it holds.
+    revision: Option<i64>,
+    root: Option<std::path::PathBuf>,
+    /// Bumped by every off-thread look; a reply that no longer matches is dropped.
+    generation: u64,
+    /// A look is in flight; the sync tick skips its next look until the reply lands.
+    reloading: bool,
+    #[cfg(test)]
+    loads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl CatalogCache {
+    /// The cached snapshot while it still describes this library's catalog.
+    fn current(&self, library: &Library) -> Option<std::sync::Arc<CatalogSnapshot>> {
+        let cached = self.snapshot.as_ref()?;
+        (self.root.as_deref() == Some(library.root())
+            && library.catalog_revision() == self.revision)
+            .then(|| cached.clone())
+    }
+
+    /// Cache one freshly parsed snapshot and share it.
+    fn remember(
+        &mut self,
+        library: &Library,
+        revision: Option<i64>,
+        snapshot: CatalogSnapshot,
+    ) -> std::sync::Arc<CatalogSnapshot> {
+        #[cfg(test)]
+        self.loads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let snapshot = std::sync::Arc::new(snapshot);
+        self.root = Some(library.root().to_owned());
+        self.revision = revision;
+        self.snapshot = Some(snapshot.clone());
+        snapshot
+    }
+
+    /// Keep a reload's find, unless the UI has since read something at least as new.
+    fn accept(
+        &mut self,
+        library: &Library,
+        revision: Option<i64>,
+        snapshot: std::sync::Arc<CatalogSnapshot>,
+    ) {
+        if revision >= self.revision {
+            self.root = Some(library.root().to_owned());
+            self.revision = revision;
+            self.snapshot = Some(snapshot);
+        }
+    }
+}
+
+/// One off-thread catalog look, asked for by the sync tick or a finished import.
+#[derive(Clone)]
+pub(crate) struct CatalogLook {
+    generation: u64,
+    root: std::path::PathBuf,
+    identity: Option<String>,
+    /// The revision the look started from.
+    known: Option<i64>,
+    /// The tick's first look records the revision without refreshing: startup just listed.
+    first: bool,
+}
+
+/// What a look found: the revision it stopped at, with a fresh snapshot when it moved.
+#[derive(Clone)]
+pub(crate) struct CatalogFound {
+    revision: Option<i64>,
+    snapshot: Option<std::sync::Arc<CatalogSnapshot>>,
+}
+
+/// The look's worker: one revision check, then a parse only when the revision moved. The
+/// revision is read before the parse, so the cache it fills never claims a newer catalog than
+/// it holds.
+fn read_catalog_look(library: &Library, look: &CatalogLook) -> Result<CatalogFound, String> {
+    let revision = library.catalog_revision();
+    if revision == look.known {
+        return Ok(CatalogFound {
+            revision,
+            snapshot: None,
+        });
+    }
+    let snapshot = std::sync::Arc::new(
+        library
+            .catalog_snapshot()
+            .map_err(|error| format!("{error:#}"))?,
+    );
+    Ok(CatalogFound {
+        revision,
+        snapshot: Some(snapshot),
+    })
 }
 
 impl Mercury {
@@ -219,18 +321,39 @@ fn load_local_search(
 }
 
 impl Mercury {
-    fn read_catalog(&mut self) -> Option<CatalogSnapshot> {
-        match self.library.as_ref()?.catalog_snapshot() {
-            Ok(catalog) => Some(catalog),
-            Err(error) => {
+    /// One read through the shared snapshot: a revision check, then the cached view while the
+    /// catalog has not changed it, or one parse when something has. `None` means no library
+    /// is open.
+    fn load_catalog(&mut self) -> Option<Result<std::sync::Arc<CatalogSnapshot>, String>> {
+        let library = self.library.clone()?;
+        if let Some(cached) = self.catalog.current(&library) {
+            return Some(Ok(cached));
+        }
+        let revision = library.catalog_revision();
+        match library.catalog_snapshot() {
+            Ok(snapshot) => Some(Ok(self.catalog.remember(&library, revision, snapshot))),
+            Err(error) => Some(Err(format!("{error:#}"))),
+        }
+    }
+
+    fn read_catalog(&mut self) -> Option<std::sync::Arc<CatalogSnapshot>> {
+        match self.load_catalog() {
+            Some(Ok(catalog)) => Some(catalog),
+            Some(Err(error)) => {
                 self.error(crate::tr_format!(
-                    "Could not list chats: {error:#}",
-                    "无法列出聊天：{error:#}",
-                    "無法列出聊天：{error:#}"
+                    "Could not list chats: {error}",
+                    "无法列出聊天：{error}",
+                    "無法列出聊天：{error}"
                 ));
                 None
             }
+            None => None,
         }
+    }
+
+    /// The catalog for read-only hints: a failed read is simply absent, never an error banner.
+    pub(super) fn cached_catalog(&mut self) -> Option<std::sync::Arc<CatalogSnapshot>> {
+        self.load_catalog().and_then(Result::ok)
     }
 
     pub(super) fn startup_catalog(&mut self, requested: Option<&str>) -> Option<SessionSummary> {
@@ -282,7 +405,17 @@ impl Mercury {
         catalog.active_session()
     }
 
-    fn needs_archive_hint(&self) -> bool {
+    /// One catalog read serves the whole open when the archive hint needs one: the
+    /// selection write in the chat open cannot change what the hint filters by, so
+    /// the snapshot taken here answers it there instead of parsing again after the
+    /// write.
+    pub(super) fn catalog_for_hint(&mut self, remote: bool) -> Option<std::sync::Arc<CatalogSnapshot>> {
+        (!remote && self.needs_archive_hint()).then(|| self.cached_catalog()).flatten()
+    }
+
+    /// Whether the empty visible list should advertise its archived chats. `pub(super)` for
+    /// the chat open's one-read archive hint.
+    pub(super) fn needs_archive_hint(&self) -> bool {
         self.connections.config.mode == connections::Mode::Local
             && self.archive_filter == ArchiveFilter::Active
             && self.sessions.iter().all(|s| !self.visible_session(s))
@@ -300,12 +433,23 @@ impl Mercury {
     }
 
     pub(super) fn refresh_archived_availability(&mut self) {
+        self.refresh_archived_availability_with(None);
+    }
+
+    /// The archive hint, answered by a snapshot an open already took when it has one: the
+    /// selection write cannot change what the hint filters by, so its earlier read is the
+    /// answer a second one would give, without another parse.
+    pub(super) fn refresh_archived_availability_with(
+        &mut self,
+        catalog: Option<std::sync::Arc<CatalogSnapshot>>,
+    ) {
         self.has_archived_sessions = self.needs_archive_hint()
-            && self
-                .library
-                .as_ref()
-                .and_then(|lib| lib.catalog_snapshot().ok())
-                .is_some_and(|catalog| self.has_archived(&catalog));
+            && match catalog {
+                Some(catalog) => self.has_archived(&catalog),
+                None => self
+                    .cached_catalog()
+                    .is_some_and(|catalog| self.has_archived(&catalog)),
+            };
     }
 
     pub(super) fn refresh_sessions(&mut self) {
@@ -354,19 +498,16 @@ impl Mercury {
             self.command_error = None;
             return;
         }
-        let Some(library) = &self.library else {
-            self.command_error = Some(tr("Local library is unavailable").into());
-            return;
-        };
-        match library.catalog_snapshot() {
-            Ok(catalog) => self.command_sessions_from(&catalog),
-            Err(error) => {
-                self.command_error = Some(crate::tr_format!(
-                    "Could not list local sessions: {error:#}",
-                    "无法列出本地会话：{error:#}",
-                    "無法列出本機工作階段：{error:#}"
-                ))
-            }
+        // One shared snapshot serves the command center's list and its counts; the sidebar
+        // refresh that usually precedes this navigation already paid for it.
+        match self.load_catalog() {
+            Some(Ok(catalog)) => self.command_sessions_from(&catalog),
+            Some(Err(error)) => self.command_error = Some(crate::tr_format!(
+                "Could not list local sessions: {error}",
+                "无法列出本地会话：{error}",
+                "無法列出本機工作階段：{error}"
+            )),
+            None => self.command_error = Some(tr("Local library is unavailable").into()),
         }
     }
 
@@ -387,6 +528,124 @@ impl Mercury {
                 ))
             }
         }
+    }
+
+    /// The settings Sessions page lists the archive from the same shared snapshot the sidebar
+    /// reads: one revision check, no parse while nothing changed.
+    pub(super) fn refresh_archived_settings(&mut self) {
+        if self.settings_view != settings::View::Sessions {
+            return;
+        }
+        match self.load_catalog() {
+            Some(Ok(catalog)) => self.profile_settings.archived(&catalog),
+            Some(Err(error)) => self.profile_settings.feedback = Some(Err(error)),
+            None => {}
+        }
+    }
+
+    /// The 2-second sync tick's look at the catalog, off the UI thread: the revision check
+    /// opens the profile database, which a writer in another window can hold briefly. One
+    /// look runs at a time; its reply applies what it found.
+    pub(super) fn tick_catalog(&mut self) -> Task<Message> {
+        if self.catalog.reloading {
+            return Task::none();
+        }
+        self.spawn_catalog_look(true)
+    }
+
+    /// Run one import-panel action. The catalog look Mercury spawned — an
+    /// import completion or the first look — routes back through here to
+    /// apply the refreshed snapshot off the UI thread.
+    pub(super) fn import_message(&mut self, action: crate::imports::Message) -> Task<Message> {
+        // Typing and filtering in the import panel never change the catalog; a finished
+        // copy does, and its refresh leaves the UI thread with it.
+        if let crate::imports::Message::CatalogReloaded(look, found) = action {
+            return self.catalog_reloaded(look, found);
+        }
+        let copied = matches!(&action, crate::imports::Message::Imported(report) if report.is_ok());
+        let (task, selected) = self.imports.update(action, self.library.clone(), self.project.as_ref().map(|p| p.id.clone()));
+        if let Some(selected) = selected && !self.running { self.open_chat(selected); }
+        if !copied { return task.map(Message::Import); }
+        Task::batch([task.map(Message::Import), self.reload_catalog_after_import()])
+    }
+
+    /// An import that just copied a conversation asks for the same look, always refreshing.
+    pub(super) fn reload_catalog_after_import(&mut self) -> Task<Message> {
+        self.spawn_catalog_look(false)
+    }
+
+    fn spawn_catalog_look(&mut self, first_look: bool) -> Task<Message> {
+        let Some(library) = self.library.clone() else {
+            return Task::none();
+        };
+        self.catalog.reloading = true;
+        self.catalog.generation = self.catalog.generation.wrapping_add(1);
+        let look = CatalogLook {
+            generation: self.catalog.generation,
+            root: library.root().to_owned(),
+            identity: library.identity().map(str::to_owned),
+            known: self.catalog.revision,
+            first: first_look && self.catalog.revision.is_none(),
+        };
+        #[cfg(test)]
+        {
+            // Tests drive the sync tick and the import panel directly and assert inline, so
+            // the same look completes here instead of on the task runner.
+            let found = read_catalog_look(&library, &look);
+            return self.catalog_reloaded(look, found);
+        }
+        #[cfg(not(test))]
+        {
+            let reply = look.clone();
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || read_catalog_look(&library, &look))
+                        .await
+                        .map_err(|error| format!("{error:#}"))?
+                },
+                move |found| crate::Message::Import(crate::imports::Message::CatalogReloaded(reply, found)),
+            )
+        }
+    }
+
+    /// Apply one landed catalog look: only the newest look at the same library is applied.
+    pub(super) fn catalog_reloaded(
+        &mut self,
+        look: CatalogLook,
+        found: Result<CatalogFound, String>,
+    ) -> Task<Message> {
+        self.catalog.reloading = false;
+        let same_library = self.library.as_ref().is_some_and(|library| {
+            library.root() == look.root && library.identity() == look.identity.as_deref()
+        });
+        if look.generation != self.catalog.generation || !same_library {
+            return Task::none();
+        }
+        let found = match found {
+            Ok(found) => found,
+            Err(error) => {
+                self.error(crate::tr_format!(
+                    "Could not list chats: {error}",
+                    "无法列出聊天：{error}",
+                    "無法列出聊天：{error}"
+                ));
+                return Task::none();
+            }
+        };
+        // Nothing moved: keep the recorded revision and refresh nothing.
+        let Some(snapshot) = found.snapshot else {
+            return Task::none();
+        };
+        if found.revision >= self.catalog.revision
+            && let Some(library) = self.library.as_ref()
+        {
+            self.catalog.accept(library, found.revision, snapshot);
+        }
+        // The rename box is open only while its own save flow refreshes the list.
+        if !look.first && self.rename.is_none() {
+            self.refresh_sessions();
+        }
+        Task::none()
     }
 }
 

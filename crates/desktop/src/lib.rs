@@ -703,7 +703,7 @@ struct Mercury {
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
     hud: hud::State,
-    sync: sync::State,
+    catalog: session_catalog::CatalogCache,
     /// A window opened with `--open-session`: it keeps no tab list and runs no background services.
     secondary: bool,
     /// The notice a previous unexpected exit left, shown once the window is usable.
@@ -767,7 +767,7 @@ impl Mercury {
             draft_outbox: attachments::DraftOutbox::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), catalog: session_catalog::CatalogCache::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(),
@@ -2362,12 +2362,7 @@ impl Mercury {
                 return self.local_gateway.update(action, profile, self.config.clone()).map(Message::LocalGateway);
             }
             Message::Git(action) => return self.git.update(action).map(Message::Git),
-            Message::Import(action) => {
-                let (task, selected) = self.imports.update(action, self.library.clone(), self.project.as_ref().map(|p| p.id.clone()));
-                self.refresh_sessions();
-                if let Some(selected) = selected && !self.running { self.open_chat(selected); }
-                return task.map(Message::Import);
-            }
+            Message::Import(action) => return self.import_message(action),
             Message::ProjectDiscovery(action) => {
                 let (task, selected) = self.project_discovery.update(action, self.projects.clone());
                 let mut tasks = vec![task.map(Message::ProjectDiscovery)];
@@ -2551,7 +2546,7 @@ impl Mercury {
                     Err(e) => self.error(crate::tr_format!("Could not open a new window: {e}", "无法打开新窗口：{e}", "無法開啟新視窗：{e}")),
                 }
             }
-            Message::SyncTick => sync::tick(self),
+            Message::SyncTick => return sync::tick(self),
             #[cfg(feature = "ui-test")]
             Message::HudTestInput => {
                 #[cfg(target_os = "macos")]
@@ -2615,8 +2610,10 @@ impl Mercury {
                 self.shortcuts.cancel_capture();
                 self.settings_navigation_open = false;
                 if view==settings::View::Vault { self.profile_settings.feedback=None; self.settings_view=view; self.screen=Screen::Provider; return vault::update(self,vault::Message::Refresh); }
-                if view==settings::View::Sessions && let Some(lib)=&self.library {self.profile_settings.archived(lib);}
-                self.profile_settings.feedback=None; self.settings_view = view; self.screen = Screen::Provider;
+                self.settings_view = view; self.screen = Screen::Provider;
+                // The Sessions page's archive list reads the one shared catalog snapshot.
+                if view==settings::View::Sessions { self.refresh_archived_settings(); }
+                self.profile_settings.feedback=None;
                 if view==settings::View::Accounts { return accounts::sign_in::refresh(self, None); }
                 if view==settings::View::Safety{return checkpoint_ui::update(self,checkpoint_ui::Action::Refresh);}
                 if view==settings::View::Billing{return billing::update(self,billing::Action::Refresh);}
