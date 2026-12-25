@@ -73,7 +73,10 @@ fn owners(root: &Path) -> Vec<crate::plugins::Installed> {
         .collect()
 }
 
-fn state(store: &Store, owners: &[crate::plugins::Installed]) -> Status {
+/// The store's own view of enablement: built-in documents plus installed ones,
+/// minus the saved disable flags and a conflicting optional copy. The plugin
+/// index is never read here, so an owner cannot gate anything in this view.
+fn store_view(store: &Store) -> Status {
     let installed: BTreeSet<String> = DOCUMENTS.keys()
         .filter(|id| is_builtin(id))
         .cloned()
@@ -83,7 +86,12 @@ fn state(store: &Store, owners: &[crate::plugins::Installed]) -> Status {
     if workspace::conflict(store) {
         disabled.insert(WORKSPACE_ID.into());
     }
-    for id in &installed {
+    Status { disabled, installed }
+}
+
+fn state(store: &Store, owners: &[crate::plugins::Installed]) -> Status {
+    let mut view = store_view(store);
+    for id in &view.installed {
         if let Some(rest) = id.strip_prefix("plugin/") {
             let declared = rest.split_once('/').is_some_and(|(name, skill)| {
                 !name.is_empty() && !skill.is_empty() && owners.iter().any(|owner| {
@@ -91,11 +99,11 @@ fn state(store: &Store, owners: &[crate::plugins::Installed]) -> Status {
                 })
             });
             if !declared {
-                disabled.insert(id.clone());
+                view.disabled.insert(id.clone());
             }
         }
     }
-    Status { disabled, installed }
+    view
 }
 
 /// Combine bounded workspace discovery, the existing catalog, and profile-owned
@@ -158,6 +166,15 @@ pub fn status(root: &Path) -> Result<Status> {
     Ok(state(&read(root)?, &owners))
 }
 
+/// Enabled skill count for the profiles screen: one store read, no plugin
+/// index or provenance scan. A plugin skill whose owner is missing still
+/// counts until that plugin's documents are removed, so this can exceed the
+/// `status()` view by an orphaned plugin's skills.
+pub fn visible_count(root: &Path) -> Result<usize> {
+    let view = store_view(&read(root)?);
+    Ok(view.installed.difference(&view.disabled).count())
+}
+
 fn lock_store(root: &Path) -> Result<fs::File> {
     let guard = fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(root.join("desktop-skills.lock"))?;
@@ -213,6 +230,26 @@ pub fn enable(root: &Path, id: &str, on: bool) -> Result<Status> {
             workspace::clear_disabled(s, id);
         } else {
             s.disabled.insert(saved);
+        }
+        Ok(())
+    })
+}
+/// Flip many skills in one lock, read and write cycle. The Tools page applies
+/// whole sets at once, and one full-store rewrite per id froze the UI there.
+/// An unknown or conflicted id fails the whole batch with the same message a
+/// single `enable` call would have surfaced, before anything is written.
+pub fn enable_batch(root: &Path, ids: &[String], on: bool) -> Result<Status> {
+    modify(root, |s| {
+        for id in ids {
+            let id = workspace::canonical(id);
+            let saved = workspace::storage_key(s, id).to_owned();
+            ensure!(is_builtin(id) || s.installed.contains_key(&saved), "Install this skill first");
+            if on {
+                workspace::check_edit(s, id)?;
+                workspace::clear_disabled(s, id);
+            } else {
+                s.disabled.insert(saved);
+            }
         }
         Ok(())
     })
@@ -587,5 +624,66 @@ mod tests{
         let empty = tempfile::tempdir().unwrap();
         commit_plugin_enable(empty.path(), &[], || Ok(())).unwrap();
         assert!(!empty.path().join("desktop-skills.lock").exists());
+    }
+
+    #[test]
+    fn enable_batch_matches_one_enable_call_per_id() {
+        let doc = "---\nname: sample\ndescription: fixture\n---\nInstructions";
+        let all = [APPLE_NOTES, "plugin/kit/first", "ordinary/local/standalone"];
+        let setup = |root: &Path| {
+            put_documents(root, "", all.iter().map(|id| (id.to_string(), doc.to_string())).collect()).unwrap();
+            enable(root, all[1], false).unwrap();
+            enable(root, all[2], false).unwrap();
+        };
+        let stepped = tempfile::tempdir().unwrap();
+        setup(stepped.path());
+        let batched = tempfile::tempdir().unwrap();
+        setup(batched.path());
+        let mut last = None;
+        for id in all {
+            last = Some(enable(stepped.path(), id, true).unwrap());
+        }
+        let flipped = enable_batch(batched.path(), &all.iter().map(|id| id.to_string()).collect::<Vec<_>>(), true).unwrap();
+        let last = last.unwrap();
+        assert_eq!(flipped.installed, last.installed);
+        assert_eq!(flipped.disabled, last.disabled);
+        assert_eq!(
+            fs::read(stepped.path().join("desktop-skills.json")).unwrap(),
+            fs::read(batched.path().join("desktop-skills.json")).unwrap()
+        );
+    }
+
+    #[test]
+    fn enable_batch_fails_on_unknown_ids_without_a_partial_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let known = "ordinary/local/known".to_string();
+        put_documents(root, "", vec![(known.clone(), "doc".into())]).unwrap();
+        let missing = "ordinary/local/missing".to_string();
+        let before = fs::read(root.join("desktop-skills.json")).unwrap();
+        let single = enable(root, &missing, false).map(|_| ()).unwrap_err();
+        let batch = enable_batch(root, &[known.clone(), missing], false).map(|_| ()).unwrap_err();
+        assert_eq!(format!("{single:#}"), format!("{batch:#}"));
+        assert_eq!(before, fs::read(root.join("desktop-skills.json")).unwrap());
+        assert!(!read(root).unwrap().disabled.contains(&known));
+    }
+
+    #[test]
+    fn visible_count_reads_the_store_without_the_plugin_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let builtins = DOCUMENTS.keys().filter(|id| is_builtin(id)).count();
+        assert_eq!(visible_count(root).unwrap(), builtins);
+        let orphan = "plugin/kit/orphan".to_string();
+        let standalone = "ordinary/local/standalone".to_string();
+        put_documents(root, "", vec![(orphan.clone(), "a".into()), (standalone.clone(), "b".into())]).unwrap();
+        // No plugin owner index exists, so status() hides the orphaned plugin
+        // skill while the count keeps it: the profiles screen only needs a count.
+        assert_eq!(visible_count(root).unwrap(), builtins + 2);
+        let effective = status(root).unwrap();
+        assert_eq!(effective.installed.difference(&effective.disabled).count(), builtins + 1);
+        enable(root, &standalone, false).unwrap();
+        enable(root, APPLE_NOTES, false).unwrap();
+        assert_eq!(visible_count(root).unwrap(), builtins);
     }
 }

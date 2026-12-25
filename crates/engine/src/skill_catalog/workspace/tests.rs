@@ -215,3 +215,61 @@ async fn conflicting_local_copies_require_review_and_related_guidance_mentions_s
         );
     }
 }
+
+#[test]
+fn a_batch_treats_the_alias_like_one_enable_call() {
+    let home = tempdir().unwrap();
+    let root = home.path();
+    let other = "ordinary/local/other";
+    let mut store = Store::default();
+    store.installed.insert(PREVIOUS.to_string(), "previous".into());
+    store.installed.insert(other.into(), "other".into());
+    store.disabled.insert(PREVIOUS.to_string());
+    write(root, &store).unwrap();
+    enable_batch(root, &[WORKSPACE_ID.into(), other.into()], true).unwrap();
+    let stored = read(root).unwrap();
+    assert!(stored.disabled.is_empty());
+    assert_eq!(stored.installed, store.installed);
+    enable_batch(root, &[WORKSPACE_ID.into()], false).unwrap();
+    let stored = read(root).unwrap();
+    assert!(stored.disabled.contains(PREVIOUS.as_str()) && !stored.disabled.contains(other));
+}
+
+#[test]
+fn a_batch_stops_at_a_conflicted_copy_without_touching_the_store() {
+    let home = tempdir().unwrap();
+    let root = home.path();
+    let other = "ordinary/local/other".to_string();
+    let mut store = Store::default();
+    store.installed.insert(PREVIOUS.to_string(), "previous".into());
+    store.installed.insert(WORKSPACE_ID.into(), "new".into());
+    store.installed.insert(other.clone(), "other".into());
+    write(root, &store).unwrap();
+    let before = fs::read(root.join("desktop-skills.json")).unwrap();
+    let single = enable(root, WORKSPACE_ID, true).map(|_| ()).unwrap_err();
+    let batch = enable_batch(root, &[other, WORKSPACE_ID.into()], true).map(|_| ()).unwrap_err();
+    assert_eq!(format!("{single:#}"), format!("{batch:#}"));
+    assert_eq!(before, fs::read(root.join("desktop-skills.json")).unwrap());
+}
+
+#[test]
+fn visible_count_applies_the_workspace_alias_and_conflict_rules() {
+    let home = tempdir().unwrap();
+    let root = home.path();
+    let builtins = DOCUMENTS.keys().filter(|id| is_builtin(id)).count();
+    let mut store = Store::default();
+    store.installed.insert(PREVIOUS.to_string(), "previous".into());
+    write(root, &store).unwrap();
+    let effective = status(root).unwrap();
+    assert_eq!(
+        visible_count(root).unwrap(),
+        effective.installed.difference(&effective.disabled).count()
+    );
+    assert_eq!(visible_count(root).unwrap(), builtins + 1);
+    store.installed.insert(WORKSPACE_ID.into(), "new".into());
+    write(root, &store).unwrap();
+    assert_eq!(visible_count(root).unwrap(), builtins);
+    store.disabled.insert(PREVIOUS.to_string());
+    write(root, &store).unwrap();
+    assert_eq!(visible_count(root).unwrap(), builtins);
+}

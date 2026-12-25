@@ -602,113 +602,125 @@ fn parse(name: &str, args: &Value, context: &Context) -> Result<Operation> {
             let _: EmptyArgs = decode(args)?;
             Ok(Operation::Clock)
         }
-        "list_directory" | "list_files" => {
-            let args: ListArgs = decode(args)?;
-            ensure!(
-                (1..=MAX_RESULTS).contains(&args.limit),
-                "limit must be between 1 and {MAX_RESULTS}"
-            );
-            Ok(Operation::List {
-                path: relative_path(context, &args.path)?,
-                limit: args.limit,
-            })
-        }
-        "read_file" => {
-            let args: ReadArgs = decode(args)?;
-            check_pagination(args.offset, args.limit)?;
-            Ok(Operation::Read {
-                path: relative_path(context, &args.path)?,
-                offset: args.offset,
-                limit: args.limit,
-            })
-        }
-        "search_files" => {
-            let args: SearchArgs = decode(args)?;
-            ensure!(
-                !args.pattern.is_empty()
-                    && args.pattern.len() <= 512
-                    && !args.pattern.contains(['\n', '\r', '\0']),
-                "pattern must be a nonempty single-line string of at most 512 bytes"
-            );
-            ensure!(
-                matches!(args.target.as_str(), "content" | "files"),
-                "target must be content or files"
-            );
-            ensure!(
-                (1..=MAX_RESULTS).contains(&args.limit),
-                "limit must be between 1 and {MAX_RESULTS}"
-            );
-            ensure!(args.offset <= 10_000, "offset must be at most 10000");
-            if let Some(glob) = &args.file_glob {
-                ensure!(
-                    !glob.is_empty() && glob.len() <= 512 && !glob.contains(['\n', '\r', '\0']),
-                    "file_glob must contain 1 to 512 bytes"
-                );
-            }
-            let path = relative_path(context, &args.path)?;
-            Ok(Operation::Search { path, args })
-        }
+        "list_directory" | "list_files" => parse_list(args, context),
+        "read_file" => parse_read(args, context),
+        "search_files" => parse_search(args, context),
         "web_search" => Ok(Operation::WebSearch(exa::parse_search(args)?)),
         "web_extract" => Ok(Operation::WebExtract(exa::parse_extract(args)?)),
-        "write_file" => {
-            let args: WriteArgs = decode(args)?;
-            ensure!(
-                args.content.len() <= MAX_WRITE_BYTES,
-                "content exceeds the 64 KiB write limit"
-            );
-            ensure!(
-                !args.content.contains('\0'),
-                "Only UTF-8 text without NUL bytes can be written"
-            );
-            let path = relative_path(context, &args.path)?;
-            ensure!(path != Path::new("."), "Destination must name a file");
-            Ok(Operation::Write {
-                path,
-                content: args.content,
-            })
-        }
+        "write_file" => parse_write(args, context),
         "patch" => Ok(Operation::Patch(patch_targets(context, args)?)),
-        "skills_list" | "list_skills" => {
-            let args: SkillsArgs = decode(args)?;
-            if let Some(category) = &args.category {
-                ensure!(
-                    !category.is_empty()
-                        && category.len() <= 128
-                        && !category.chars().any(char::is_control),
-                    "category must contain 1 to 128 printable bytes"
-                );
-            }
-            Ok(Operation::Skills {
-                category: args.category,
-            })
-        }
-        "skill_view" | "read_skill" => {
-            let args: SkillArgs = decode(args)?;
-            ensure!(
-                !args.name.trim().is_empty()
-                    && args.name.len() <= MAX_PATH_BYTES
-                    && !args.name.chars().any(char::is_control),
-                "name must be a nonempty skill name or ID"
-            );
-            // IDs are paths but declared skill names can contain spaces/colons.
-            ensure!(
-                !Path::new(&args.name).is_absolute()
-                    && !Path::new(&args.name)
-                        .components()
-                        .any(|c| matches!(c, Component::ParentDir)),
-                "Skill names must refer to the workspace"
-            );
-            check_pagination(args.offset, args.limit)?;
-            let file_path = args.file_path.map(|path| local_path(&path)).transpose()?;
-            Ok(Operation::Skill {
-                name: args.name,
-                file_path,
-                offset: args.offset,
-                limit: args.limit,
-            })
-        }
+        "skills_list" | "list_skills" => parse_skills(args),
+        "skill_view" | "read_skill" => parse_skill(args),
         _ => bail!("Unknown tool: {name}"),
     }
+}
+
+fn parse_list(args: &Value, context: &Context) -> Result<Operation> {
+    let args: ListArgs = decode(args)?;
+    ensure!(
+        (1..=MAX_RESULTS).contains(&args.limit),
+        "limit must be between 1 and {MAX_RESULTS}"
+    );
+    Ok(Operation::List {
+        path: relative_path(context, &args.path)?,
+        limit: args.limit,
+    })
+}
+
+fn parse_read(args: &Value, context: &Context) -> Result<Operation> {
+    let args: ReadArgs = decode(args)?;
+    check_pagination(args.offset, args.limit)?;
+    Ok(Operation::Read {
+        path: relative_path(context, &args.path)?,
+        offset: args.offset,
+        limit: args.limit,
+    })
+}
+
+fn parse_search(args: &Value, context: &Context) -> Result<Operation> {
+    let args: SearchArgs = decode(args)?;
+    ensure!(
+        !args.pattern.is_empty()
+            && args.pattern.len() <= 512
+            && !args.pattern.contains(['\n', '\r', '\0']),
+        "pattern must be a nonempty single-line string of at most 512 bytes"
+    );
+    ensure!(
+        matches!(args.target.as_str(), "content" | "files"),
+        "target must be content or files"
+    );
+    ensure!(
+        (1..=MAX_RESULTS).contains(&args.limit),
+        "limit must be between 1 and {MAX_RESULTS}"
+    );
+    ensure!(args.offset <= 10_000, "offset must be at most 10000");
+    if let Some(glob) = &args.file_glob {
+        ensure!(
+            !glob.is_empty() && glob.len() <= 512 && !glob.contains(['\n', '\r', '\0']),
+            "file_glob must contain 1 to 512 bytes"
+        );
+    }
+    let path = relative_path(context, &args.path)?;
+    Ok(Operation::Search { path, args })
+}
+
+fn parse_write(args: &Value, context: &Context) -> Result<Operation> {
+    let args: WriteArgs = decode(args)?;
+    ensure!(
+        args.content.len() <= MAX_WRITE_BYTES,
+        "content exceeds the 64 KiB write limit"
+    );
+    ensure!(
+        !args.content.contains('\0'),
+        "Only UTF-8 text without NUL bytes can be written"
+    );
+    let path = relative_path(context, &args.path)?;
+    ensure!(path != Path::new("."), "Destination must name a file");
+    Ok(Operation::Write {
+        path,
+        content: args.content,
+    })
+}
+
+fn parse_skills(args: &Value) -> Result<Operation> {
+    let args: SkillsArgs = decode(args)?;
+    if let Some(category) = &args.category {
+        ensure!(
+            !category.is_empty()
+                && category.len() <= 128
+                && !category.chars().any(char::is_control),
+            "category must contain 1 to 128 printable bytes"
+        );
+    }
+    Ok(Operation::Skills {
+        category: args.category,
+    })
+}
+
+fn parse_skill(args: &Value) -> Result<Operation> {
+    let args: SkillArgs = decode(args)?;
+    ensure!(
+        !args.name.trim().is_empty()
+            && args.name.len() <= MAX_PATH_BYTES
+            && !args.name.chars().any(char::is_control),
+        "name must be a nonempty skill name or ID"
+    );
+    // IDs are paths but declared skill names can contain spaces/colons.
+    ensure!(
+        !Path::new(&args.name).is_absolute()
+            && !Path::new(&args.name)
+                .components()
+                .any(|c| matches!(c, Component::ParentDir)),
+        "Skill names must refer to the workspace"
+    );
+    check_pagination(args.offset, args.limit)?;
+    let file_path = args.file_path.map(|path| local_path(&path)).transpose()?;
+    Ok(Operation::Skill {
+        name: args.name,
+        file_path,
+        offset: args.offset,
+        limit: args.limit,
+    })
 }
 
 fn check_pagination(offset: usize, limit: usize) -> Result<()> {
