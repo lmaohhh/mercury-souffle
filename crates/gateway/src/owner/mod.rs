@@ -41,8 +41,17 @@ impl Drop for ProfileLock {
 }
 
 pub(super) fn try_profile_lock(root: &Path) -> Result<Option<ProfileLock>> {
-    let _renames = lock_profile_renames(root)?;
-    Ok(try_local_owner_lock(root)?.map(ProfileLock))
+    let acquired = (|| -> Result<Option<ProfileLock>> {
+        let _renames = lock_profile_renames(root)?;
+        Ok(try_local_owner_lock(root)?.map(ProfileLock))
+    })();
+    acquired.map_err(|error| {
+        let message = mercury_engine::storage_cause::refused(
+            "Could not lock this profile's gateway owner",
+            &error,
+        );
+        error.context(message)
+    })
 }
 
 /// Serialize startup with profile moves. The file is outside the directory
@@ -83,13 +92,23 @@ pub(super) fn advance_authority_epoch(root: &Path) -> Result<u64> {
     };
     let epoch = previous.checked_add(1).filter(|epoch| *epoch <= (1_u64 << 53) - 1)
         .context("Gateway authority epoch exhausted")?;
-    let mut file = tempfile::NamedTempFile::new_in(root)?;
-    writeln!(file, "{epoch}")?;
-    file.as_file().sync_all()?;
-    file.persist(&path).context("Could not publish gateway authority epoch")?;
+    let mut file = tempfile::NamedTempFile::new_in(root).map_err(epoch_write_error)?;
+    writeln!(file, "{epoch}").map_err(epoch_write_error)?;
+    file.as_file().sync_all().map_err(epoch_write_error)?;
+    file.persist(&path).map_err(epoch_write_error)?;
     #[cfg(unix)]
-    File::open(root)?.sync_all()?;
+    File::open(root)?.sync_all().map_err(epoch_write_error)?;
     Ok(epoch)
+}
+
+/// Name the write that did not land and, through the shared classification (#677), its cause.
+fn epoch_write_error(error: impl Into<anyhow::Error>) -> anyhow::Error {
+    let error = error.into();
+    let message = mercury_engine::storage_cause::refused(
+        "Could not write the gateway authority epoch",
+        &error,
+    );
+    error.context(message)
 }
 
 #[derive(Debug, Clone)]
@@ -776,7 +795,9 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                             .context("invalid peer session")?;
                         let generation = params["generation"].as_u64().context("invalid peer generation")?;
                         let _operation = shared.admit_operation().map_err(|error| anyhow::Error::msg(error.message))?;
-                        let route = shared.peer_route_grant(session_id, generation, verb == "rust.hosted-room-ticket").await?;
+                        let route = shared.peer_route_grant(session_id, generation, verb == "rust.hosted-room-ticket")
+                            .await.map_err(|error| anyhow::anyhow!("{}: {}",
+                                error.data["reason"].as_str().unwrap_or("unavailable"), error.message))?;
                         let ticket = shared.tickets.issue_scoped(crate::permissions::Principal::peer(shared.profile_id.clone(), route))
                             .context("too_many_tickets")?;
                         Ok(ticket_reply(ticket))
@@ -1087,5 +1108,118 @@ mod tests {
         stop.cancel();
         serve.await.unwrap();
         gateway.shutdown().await.unwrap();
+    }
+
+    /// The committed epoch stays readable while a write cannot land, like a volume with no room:
+    /// on Unix the folder refuses the temporary file, and on Windows a reader refuses replacement.
+    struct BlockedEpoch {
+        #[cfg(unix)]
+        root: PathBuf,
+        #[cfg(windows)]
+        reader: File,
+    }
+
+    fn block_epoch_write(root: &Path) -> BlockedEpoch {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let reader = OpenOptions::new()
+                .read(true)
+                .share_mode(1)
+                .open(root.join("gateway-authority-epoch"))
+                .unwrap();
+            BlockedEpoch { reader }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o555)).unwrap();
+            BlockedEpoch { root: root.to_owned() }
+        }
+    }
+
+    impl BlockedEpoch {
+        fn release(self) {
+            #[cfg(windows)]
+            drop(self.reader);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&self.root, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_epoch_write_keeps_the_committed_epoch_and_a_retry_advances_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::write(root.join("gateway-authority-epoch"), "7\n").unwrap();
+        let blocked = block_epoch_write(root);
+        for _ in 0..2 {
+            let error = advance_authority_epoch(root).unwrap_err();
+            let message = format!("{error:#}");
+            assert!(
+                message.contains("Could not write the gateway authority epoch"),
+                "{message}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(root.join("gateway-authority-epoch")).unwrap(),
+                "7\n",
+                "the last committed epoch stays readable while its write fails"
+            );
+        }
+        blocked.release();
+        assert_eq!(advance_authority_epoch(root).unwrap(), 8);
+        assert_eq!(
+            std::fs::read_to_string(root.join("gateway-authority-epoch")).unwrap(),
+            "8\n"
+        );
+    }
+
+    #[test]
+    fn a_leftover_owner_lock_is_retaken_and_a_live_owner_is_not_displaced() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        // A previous owner left the file behind; it holds no lock any more.
+        std::fs::write(root.join("gateway-owner.lock"), b"").unwrap();
+        let held = try_profile_lock(root).unwrap().unwrap();
+        assert!(try_profile_lock(root).unwrap().is_none(), "a live owner was displaced");
+        drop(held);
+        assert!(
+            try_local_owner_lock(root).unwrap().is_some(),
+            "the leftover lock file must be taken once no owner holds it"
+        );
+    }
+
+    #[test]
+    fn a_profile_lock_that_cannot_be_created_names_the_lock_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        std::fs::create_dir(root.join("gateway-owner.lock")).unwrap();
+        let Err(error) = try_profile_lock(root) else {
+            panic!("a lock path that is a directory cannot be locked");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("Could not lock this profile's gateway owner"), "{message}");
+    }
+
+    #[test]
+    fn a_rename_lock_that_cannot_be_created_names_the_lock_operation() {
+        let directory = tempfile::tempdir().unwrap();
+        let profiles = directory.path().join("profiles");
+        let root = profiles.join("alpha");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir(profiles.join(".gateway-profile-renames.lock")).unwrap();
+        let Err(error) = try_profile_lock(&root) else {
+            panic!("a rename lock path that is a directory cannot be locked");
+        };
+        let message = format!("{error:#}");
+        assert!(message.contains("Could not lock this profile's gateway owner"), "{message}");
+        assert!(
+            message.contains("Check that this profile's folder is writable.")
+                || message.contains("Check this profile's storage access."),
+            "{message}"
+        );
     }
 }

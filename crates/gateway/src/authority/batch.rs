@@ -146,7 +146,7 @@ impl Authority {
         let mut attachments = head.attachments.clone();
         for (index, member) in self.receipts.iter().enumerate().skip(head_index + 1) {
             // The route generation is part of the scope, so a moved route already ends it.
-            if member.status != "queued" {
+            if member.status != "queued" || member.replacement {
                 break;
             }
             let Some((member_scope, sender)) = Self::drain_key(member) else { break };
@@ -161,7 +161,7 @@ impl Authority {
                     let sender = (actor, ordinary, pinned, login, python);
                     let joined = result
                         .as_ref()
-                        .is_none_or(|(_, submitter)| Self::mixes_with_prompt(native, submitter.as_ref()));
+                        .is_none_or(|(result, submitter)| Self::mixes_with_prompt(native, &sender.0, result, submitter.as_ref()));
                     if prompt.as_ref().is_some_and(|first| first != &sender) || !joined {
                         break;
                     }
@@ -170,11 +170,11 @@ impl Authority {
                 DrainSender::Result { actor, submitter } => {
                     // A worked-out answer from a member is that member's, not the
                     // operator's: it keeps its own turn in either order.
-                    let joined = Self::mixes_with_prompt(native, submitter.as_ref());
+                    let joined = prompt.as_ref().is_none_or(|(prompt, ..)| {
+                        Self::mixes_with_prompt(native, prompt, &actor, submitter.as_ref())
+                    });
                     let sender = (actor, submitter);
-                    if result.as_ref().is_some_and(|first| first != &sender)
-                        || (prompt.is_some() && !joined)
-                    {
+                    if result.as_ref().is_some_and(|first| first != &sender) || !joined {
                         break;
                     }
                     result = Some(sender);
@@ -204,13 +204,16 @@ impl Authority {
     /// them. Even there the result must be the operator's own coordinated one: a
     /// delegated result that speaks for a member is that member's answer, and permission
     /// to use the chat does not make them the actor whose prompt it would join.
-    fn mixes_with_prompt(native: bool, submitter: Option<&Submitter>) -> bool {
-        native && submitter.is_none()
+    fn mixes_with_prompt(native: bool, prompt: &EffectActor, result: &EffectActor, submitter: Option<&Submitter>) -> bool {
+        native && submitter.is_none() && (prompt == result
+            || matches!((prompt, result), (EffectActor::Operator { .. }, EffectActor::Producer { .. })))
     }
 
     /// The scope and sender of a queued receipt, or `None` when it is a boundary of its own.
     fn drain_key(receipt: &Receipt) -> Option<(DrainScope, DrainSender)> {
         if receipt.status != "queued"
+            // Tools lent by an editor belong only to that submission.
+            || receipt.client_turn.is_some()
             || receipt.peer_admission.is_some()
             || receipt.loop_occurrence.is_some()
             || receipt.channel.is_some()
@@ -229,13 +232,13 @@ impl Authority {
             governed: receipt.governed_memory.is_some(),
             unattended: receipt.unattended,
         };
-        if matches!(actor, EffectActor::Producer { .. }) {
-            // A scheduled run or a webhook delivery keeps its own execution: its provider
-            // binding, delivery receipt and unattended policy belong to that run.
+        if Self::produced(receipt) {
+            // Scheduled runs and webhook deliveries have individual receipts.
+            // Each inbound request also needs its own answer and usage.
             let own_execution = receipt
                 .input_id
                 .as_deref()
-                .is_none_or(|id| id.starts_with("cron:") || id.starts_with("webhook:"));
+                .is_none_or(|id| id.starts_with("cron:") || id.starts_with("webhook:") || id.starts_with("inbound:"));
             if receipt.model_route_pinned == Some(true) || own_execution {
                 return None;
             }
@@ -263,11 +266,11 @@ impl Authority {
 
     /// Whether this receipt carries a produced result rather than user input.
     ///
-    /// The admission recorded the actor from the credential that submitted the work, so
-    /// provenance is trusted. `unattended` is a delivery policy, not provenance, and
+    /// Background RPCs carry the caller's actor. Only background admissions record
+    /// a route pin decision, even when unpinned. `unattended` is a delivery policy, not provenance, and
     /// `prompt.background` admits a result with it false.
     fn produced(receipt: &Receipt) -> bool {
-        matches!(receipt.actor, Some(EffectActor::Producer { .. }))
+        receipt.model_route_pinned.is_some() || matches!(receipt.actor, Some(EffectActor::Producer { .. }))
     }
 
     /// The label a member carries when the turn mixes produced results with user input.

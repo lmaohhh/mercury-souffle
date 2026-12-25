@@ -2,10 +2,28 @@
 //! rebuild visible text and tool calls from the transcript.
 use super::{MAX_REPLY_BYTES, response_text};
 use crate::history::ProviderContinuation;
+use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 const REASONING_ORDER: &str = "_responses_reasoning_order";
+pub(super) const PERSISTENT_EFFORT: &str = "persistent";
+const PERSISTENT_MODEL: &str = "gpt-6.3-astra";
+const PERSISTENT_DEADLINE: &str = "24h";
+
+/// Public Responses persistent timing items. Timing ids are required even with
+/// `store: false`, so the field whitelist and required ids are validated both on
+/// capture and when a saved transcript is replayed.
+const TIMING_FIELDS: [(&str, &[&str], &[&str]); 4] = [
+    ("reasoning_deadline", &["id", "deadline", "reason"], &["id", "deadline"]),
+    ("current_time_reminder", &["id", "current_time"], &["id", "current_time"]),
+    ("clock_call", &["id", "call_id", "status"], &["id", "call_id"]),
+    ("clock_call_output", &["id", "call_id", "output", "status"], &["id", "call_id"]),
+];
+
+pub(super) fn expired_message() -> String {
+    "The reasoning deadline expired. Start a new turn to continue (reasoning_deadline_exceeded).".to_owned()
+}
 
 /// A provider may wrap an incomplete response in response.done. Stop before
 /// recording output or releasing calls. Retrying would start another budget.
@@ -15,16 +33,86 @@ pub(super) fn check_deadline(event: &Value) -> anyhow::Result<()> {
         item["incomplete_details"]["reason"] == EXPIRED
             || item["error"]["code"] == EXPIRED || item["code"] == EXPIRED
     });
-    anyhow::ensure!(!expired, "The reasoning deadline expired. Start a new turn to continue ({EXPIRED}).");
+    anyhow::ensure!(!expired, "{}", expired_message());
+    Ok(())
+}
+
+pub(super) fn persistent_model(model: &str) -> bool {
+    let model = model.trim().to_ascii_lowercase();
+    let bare = model.rsplit('/').next().unwrap_or_default();
+    bare.strip_suffix("-900k").unwrap_or(bare) == PERSISTENT_MODEL
+}
+
+pub(super) fn is_timing(item: &Value) -> bool {
+    item["type"].as_str().is_some_and(|kind| TIMING_FIELDS.iter().any(|(name, _, _)| *name == kind))
+}
+
+pub(super) fn timing_item(item: &Value) -> Option<Value> {
+    let kind = item["type"].as_str()?;
+    let (_, allowed, required) = TIMING_FIELDS.iter().find(|(name, _, _)| *name == kind)?;
+    let mut clean = serde_json::Map::new();
+    clean.insert("type".into(), json!(kind));
+    for field in *allowed {
+        if let Some(value) = item.get(*field).and_then(Value::as_str).filter(|value| !value.is_empty()) {
+            clean.insert((*field).into(), json!(value));
+        }
+    }
+    required.iter().all(|field| clean.contains_key(*field)).then_some(Value::Object(clean))
+}
+
+pub(super) fn timing_items(items: &[Value]) -> Vec<Value> {
+    items.iter().filter_map(timing_item).collect()
+}
+
+pub(super) fn persistent_reasoning() -> Value {
+    json!({"experimental":{"persistent":{"deadline":PERSISTENT_DEADLINE}},"summary":"auto"})
+}
+
+/// Finalize the public Responses persistent shape for an opted-in turn: keep
+/// fixed effort unset, request encrypted reasoning, and add the hosted clock.
+pub(super) fn enable_persistent(body: &mut Value) -> anyhow::Result<()> {
+    body["reasoning"] = persistent_reasoning();
+    body["include"] = json!(["reasoning.encrypted_content"]);
+    body["parallel_tool_calls"] = json!(true);
+    body["tool_choice"] = json!("auto");
+    let tools = body["tools"].as_array_mut().context("Persistent reasoning requires tools")?;
+    if !tools.iter().any(|tool| tool["type"] == "clock") {
+        tools.push(json!({"type":"clock"}));
+    }
+    Ok(())
+}
+
+pub(super) fn parse_deadline(raw: &str) -> Option<i64> {
+    if let Ok(deadline) = chrono::DateTime::parse_from_rfc3339(raw) {
+        return Some(deadline.timestamp());
+    }
+    chrono::NaiveDateTime::parse_from_str(raw, "%Y-%m-%d %H:%M:%S UTC").ok()
+        .map(|deadline| deadline.and_utc().timestamp())
+}
+
+pub(super) fn latest_deadline(input: &[Value]) -> Option<i64> {
+    let item = input.iter().rev().find(|item| item["type"] == "reasoning_deadline")?;
+    parse_deadline(item["deadline"].as_str()?)
+}
+
+pub(super) fn check_input_deadline(input: &Value, now: i64) -> Result<(), super::ProviderFailure> {
+    if input.as_array().and_then(|input| latest_deadline(input)).is_some_and(|deadline| now >= deadline) {
+        return Err(super::ProviderFailure::new(super::FailureKind::Permanent, expired_message()));
+    }
     Ok(())
 }
 
 pub(crate) fn clear_replay(messages: &mut [Value]) {
+    strip_timing_replay(messages);
+    clear_opaque_replay(messages);
+}
+
+pub(crate) fn clear_opaque_replay(messages: &mut [Value]) {
     for message in messages {
         if let Some(fields) = message.as_object_mut() {
             fields.remove("reasoning_content");
             if let Some(order) = fields.get_mut(REASONING_ORDER).and_then(Value::as_array_mut) {
-                order.retain(|part| part["kind"] != "reasoning" && part["kind"] != "checkpoint");
+                order.retain(|part| !matches!(part["kind"].as_str(), Some("reasoning" | "checkpoint")));
             }
         }
     }
@@ -57,6 +145,7 @@ pub(crate) enum Part {
     Call { id: String },
     Reasoning { item: Value },
     Checkpoint { item: Value },
+    Timing { item: Value },
 }
 
 pub(super) fn capture(scope: &str, output: Vec<Value>) -> Option<ProviderContinuation> {
@@ -64,8 +153,15 @@ pub(super) fn capture(scope: &str, output: Vec<Value>) -> Option<ProviderContinu
     let mut bytes = 0;
     let mut has_phase = false;
     let mut checkpoint = None;
+    let mut has_timing = false;
     for item in output {
         match item["type"].as_str() {
+            Some(kind) if TIMING_FIELDS.iter().any(|(name, _, _)| *name == kind) => {
+                if let Some(clean) = timing_item(&item) {
+                    has_timing = true;
+                    parts.push(Part::Timing { item: clean });
+                }
+            }
             Some("compaction") => {
                 if let Some(item) = super::checkpoints::validated(&item) {
                     if let Some(index) = checkpoint {
@@ -100,15 +196,19 @@ pub(super) fn capture(scope: &str, output: Vec<Value>) -> Option<ProviderContinu
             _ => {}
         }
     }
-    (bytes > 0 || has_phase || checkpoint.is_some()).then(|| ProviderContinuation {
+    (bytes > 0 || has_phase || checkpoint.is_some() || has_timing).then(|| ProviderContinuation {
         route: scope.to_owned(),
         reasoning_content: String::new(),
         parts,
     })
 }
 
-pub(super) fn attach(message: &mut Value, parts: &[Part], include_reasoning: bool) {
-    let parts: Vec<_> = parts.iter().filter(|part| include_reasoning || !matches!(part, Part::Reasoning { .. } | Part::Checkpoint { .. })).collect();
+pub(super) fn attach(message: &mut Value, parts: &[Part], include_reasoning: bool, include_timing: bool) {
+    let parts: Vec<_> = parts.iter().filter(|part| match part {
+        Part::Reasoning { .. } | Part::Checkpoint { .. } => include_reasoning,
+        Part::Timing { .. } => include_reasoning && include_timing,
+        _ => true,
+    }).collect();
     if !parts.is_empty() {
         // Split before request redaction so each message's text can change length
         // without invalidating the saved phase boundaries.
@@ -174,6 +274,14 @@ fn message_phase(item: &Value) -> Option<&str> {
     item["phase"].as_str().filter(|phase| matches!(*phase, "commentary" | "final_answer"))
 }
 
+pub(super) fn strip_timing_replay(messages: &mut [Value]) {
+    for message in messages {
+        if let Some(order) = message.get_mut(REASONING_ORDER).and_then(Value::as_array_mut) {
+            order.retain(|part| part["kind"] != "timing");
+        }
+    }
+}
+
 pub(super) fn append_assistant(input: &mut Vec<Value>, message: &Value) {
     let texts: Vec<Value> = match &message["content"] {
         Value::String(text) => vec![json!({"text":text})],
@@ -214,6 +322,7 @@ pub(super) fn append_assistant(input: &mut Vec<Value>, message: &Value) {
                     input.push(item.clone());
                 }
             }
+            Some("timing") => input.extend(timing_item(&part["item"])),
             _ => {}
         }
     }
@@ -272,7 +381,7 @@ mod tests {
             ("legacy", vec![Part::Text], json!("legacy")),
         ] {
             let mut message = json!({"content":text});
-            attach(&mut message, &parts, true);
+            attach(&mut message, &parts, true, true);
             assert_eq!(message["content"], expected);
         }
     }
@@ -288,7 +397,7 @@ mod tests {
             let saved = capture("route", output).unwrap();
             let saved: ProviderContinuation = serde_json::from_value(json!(saved)).unwrap();
             let mut message = json!({"role":"assistant","content":"Checking. Done."});
-            attach(&mut message, &saved.parts, true);
+            attach(&mut message, &saved.parts, true, true);
             let mut replay = Vec::new();
             append_assistant(&mut replay, &message);
             assert_eq!(replay, [
@@ -308,7 +417,7 @@ mod tests {
         let mut message = json!({"role":"assistant","content":"Checking.","tool_calls":[{
             "id":"c1","function":{"name":"read_file","arguments":"{}"}
         }]});
-        attach(&mut message, &saved.parts, true);
+        attach(&mut message, &saved.parts, true, true);
         let mut replay = Vec::new();
         append_assistant(&mut replay, &message);
         assert_eq!(replay, [reasoning, output_message("commentary", "Checking."), call.clone()]);
@@ -369,7 +478,7 @@ mod tests {
             output_message("final_answer", "完成"),
         ]).unwrap();
         let mut messages = vec![json!({"role":"assistant","content":"private-value 完成"})];
-        attach(&mut messages[0], &saved.parts, true);
+        attach(&mut messages[0], &saved.parts, true, true);
         crate::privacy::redact_known_credentials(&mut messages, &["private-value"]);
         let mut replay = Vec::new();
         append_assistant(&mut replay, &messages[0]);

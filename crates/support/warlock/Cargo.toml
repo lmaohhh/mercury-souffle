@@ -6,8 +6,8 @@ publish = false
 
 [dependencies]
 serde_json = "1"
-# Warlock v0.5.3
-warlock-operations = { git = "https://github.com/Lokee86/warlock-toolchain.git", rev = "278b34d9ad0df536dab24220005024678337cf2c" }
+# Warlock v0.5.5
+warlock-operations = { git = "https://github.com/Lokee86/warlock-toolchain.git", rev = "5a16d20e0b4d1753599a1c37e49425bb0e653959" }
 anyhow.workspace = true
 tokio.workspace = true
 process-wrap = { version = "11.0.0", default-features = false, features = ["tokio1", "creation-flags", "job-object", "kill-on-drop", "process-group"] }

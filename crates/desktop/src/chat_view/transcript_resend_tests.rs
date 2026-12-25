@@ -77,7 +77,7 @@ fn image_submission_uses_only_the_selected_route_verdict() {
                 let result = tokio::time::timeout(std::time::Duration::from_secs(10), async {
                     while let Some(action) = stream.next().await {
                         if let iced_runtime::Action::Output(message) = action
-                            && let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message
+                            && let Message::Gateway(_, remote::Update::Submitted(_, _, result)) = &message
                         {
                             let result = result.clone();
                             let _ = app.update(message);
@@ -255,6 +255,17 @@ fn stock_chat_lists_use_local_search_and_report_errors_after_connecting() {
             assert_eq!(app.sessions.len(), 4);
             assert!(app.sessions.iter().any(|row| row.id == "missing"));
 
+            let mixed = json!({"sessions":[
+                {"session_id":"stored","id":"alias","workspace":"/project"},
+                {"session_id":"second","workspace":"","cwd":"/nested"},
+                {"session_id":"","id":"broken","cwd":"/stale"}
+            ]});
+            let _ = app.gateway_update(remote::Update::Listed(Ok(mixed)));
+            assert_eq!(app.sessions.iter().map(|row| row.id.as_str()).collect::<Vec<_>>(), ["stored", "second"]);
+            assert_eq!(app.chat.remote_workspaces.len(), 2);
+            assert_eq!(app.chat.remote_workspaces["stored"], "/project");
+            assert_eq!(app.chat.remote_workspaces["second"], "/nested");
+
             let native = remote::Connection::new(root, remote::Route::Remote {
                 profile: None,
                 origin, stock_base: None, token: "native-fixture".into(),
@@ -376,7 +387,8 @@ fn reply_pause_events_follow_the_gateway_and_drop_with_the_chat() {
         assert!(app.chat.pending.is_some(), "a held message survives the gateway restart");
         app.chat.pause = Default::default();
         let _ = app.gateway_update(remote::Update::Offline("gone".into()));
-        assert!(app.chat.pending.is_none());
+        assert_eq!(app.chat.pending.as_ref().map(|p| p.id.as_str()), Some("held"),
+            "an uncertain admission keeps its identity across the drop, paused or not");
 
         let group = mercury_library::RosterAudience::Group { group_id: "g1".into() };
         app.open_gateway_chat(summary.clone());
@@ -546,7 +558,7 @@ fn a_resend_reply_after_a_gateway_switch_cannot_settle_the_new_chat() {
         app.run_id = app.run_id.wrapping_add(1);
         app.chat.pending = Some(PendingSubmission { id: id.clone(), params: json!({}), origin: Origin::Composer, skill_draft: None });
         app.composer = text_editor::Content::with_text("new draft");
-        let _ = app.update(Message::Gateway(epoch, remote::Update::Submitted(id.clone(), Ok(json!({})))));
+        let _ = app.update(Message::Gateway(epoch, remote::Update::Submitted(app.chat.submission_generation, id.clone(), Ok(json!({})))));
         assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(id.as_str()),
             "the old gateway's reply does not settle the new chat's submission");
         assert_eq!(app.composer.text(), "new draft");
@@ -639,7 +651,7 @@ fn resends_the_original_turn_with_its_attachments_and_preserves_the_composer() {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 while let Some(action) = stream.next().await {
                     if let iced_runtime::Action::Output(message) = action {
-                        if let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message {
+                        if let Message::Gateway(_, remote::Update::Submitted(_, _, result)) = &message {
                             let response = result.as_ref().expect("fixture gateway accepts the resend");
                             admission = response["admission_id"].as_str().map(str::to_owned);
                         }
@@ -684,7 +696,7 @@ fn resends_the_original_turn_with_its_attachments_and_preserves_the_composer() {
             tokio::time::timeout(std::time::Duration::from_secs(10), async {
                 while let Some(action) = stream.next().await {
                     if let iced_runtime::Action::Output(message) = action {
-                        if let Message::Gateway(_, remote::Update::Submitted(_, result)) = &message {
+                        if let Message::Gateway(_, remote::Update::Submitted(_, _, result)) = &message {
                             failure = result.clone().err();
                         }
                         let _ = app.update(message);

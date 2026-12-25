@@ -23,6 +23,7 @@ mod methods;
 mod permissions;
 mod cua;
 mod peer_routes;
+pub use peer_routes::peer_adapter;
 pub use permissions::{SessionGrant, SessionOperation};
 pub use peer_routes::{HostedRoomLease, PeerIdentity, SessionRoute};
 use permissions::{EffectActor, EffectIdentity, Principal, Refusal};
@@ -39,7 +40,9 @@ pub use tls::TlsConfig;
 
 mod auth;
 mod http_runs;
-mod rest;
+#[cfg(test)]
+mod report_fixture;
+pub mod rest;
 mod run_projection;
 mod teams;
 mod roster_sessions;
@@ -146,6 +149,7 @@ pub const METHODS: &[&str] = &[
     "room.handoff",
     "peer.submit",
     "peer.result",
+    "peer.cancel",
     "session.resume",
     "session.activate",
     "session.branch",
@@ -263,7 +267,11 @@ pub struct GatewayConfig {
     pub adapters: Vec<messaging::AdapterConfig>,
     pub stock_adapters: Vec<messaging::StockAdapter>,
     pub teams_plugin: Option<stock_plugins::TeamsPlugin>,
+    pub inbound_adapter: Option<rest::inbound::Adapter>,
+    pub worker_plugin: Option<stock_plugins::WorkerPlugin>,
+    pub document_plugin: Option<stock_plugins::DocumentPlugin>,
     pub optimization_plugin: Option<OptimizationPlugin>,
+    pub peer_adapter: Option<peer_adapter::Loader>,
     pub messaging_audio: Option<Arc<dyn messaging::AudioService>>,
     #[cfg(any(test, feature = "test-support"))]
     telegram_transport: Option<Arc<dyn mercury_telegram::Transport>>,
@@ -292,7 +300,11 @@ impl GatewayConfig {
             adapters: Vec::new(),
             stock_adapters: Vec::new(),
             teams_plugin: None,
+            inbound_adapter: None,
+            worker_plugin: None,
+            document_plugin: None,
             optimization_plugin: None,
+            peer_adapter: None,
             messaging_audio: None,
             #[cfg(any(test, feature = "test-support"))]
             telegram_transport: None,
@@ -623,6 +635,13 @@ impl Gateway {
             route: provider_route,
             source: provider_source,
         }));
+        let adapter = match config.peer_adapter {
+            Some(load) => {
+                let scheme = if tls_enabled { "https" } else { "http" };
+                load(library.root(), &format!("{scheme}://{address}{mount}"))?
+            }
+            None => peer_adapter::Adapter::default(),
+        };
         let shared = Arc::new(Shared {
             _owner_lock: owner_lock,
             _signal_profile_release: profile_released.clone().drop_guard(),
@@ -640,6 +659,9 @@ impl Gateway {
             library,
             provider,
             optimization_plugin: config.optimization_plugin,
+            worker_plugin: config.worker_plugin,
+            forward: adapter.forward,
+            document_plugin: config.document_plugin,
             token: config.token,
             address,
             listen: bound,
@@ -722,7 +744,8 @@ impl Gateway {
             shared.memory.wake.notify_one();
         }
         readiness::Readiness::start(&shared).await;
-        let router = profile_router(shared.clone());
+        let router = profile_router(shared.clone(), config.inbound_adapter)
+            .merge(adapter.routes.with_state(peer_adapter::PeerOwner(shared.clone())));
         let services = shared.clone();
         let services_task = tokio::spawn(async move {
             services.shutdown.cancelled().await;
@@ -765,7 +788,7 @@ async fn serve_listener(listener: TcpListener, router: Router, stop: Cancellatio
         .context("Gateway listener failed")
 }
 
-fn profile_router(shared: Arc<Shared>) -> Router {
+fn profile_router(shared: Arc<Shared>, adapter: Option<rest::inbound::Adapter>) -> Router {
     Router::new()
             .route("/health", get(health))
             .route("/", get(auth::landing))
@@ -795,6 +818,7 @@ fn profile_router(shared: Arc<Shared>) -> Router {
             .route("/api/sessions/{session_id}/messages", get(rest::history))
             .route("/api/sessions/{session_id}/messages/{message_id}", get(rest::history))
             .merge(http_runs::routes())
+            .merge(rest::inbound::mount(&shared, adapter))
             .route("/api/ws", get(upgrade))
             .route("/api/webapp/socket-ticket", post(terminal::ticket))
             .route("/api/host-terminal", get(terminal::upgrade))
@@ -867,7 +891,10 @@ struct ListFilter {
 pub use mercury_engine::prompt_cache::OptimizationPlugin;
 
 struct Shared {
+    forward: Option<peer_adapter::Forward>,
     optimization_plugin: Option<OptimizationPlugin>,
+    worker_plugin: Option<stock_plugins::WorkerPlugin>,
+    document_plugin: Option<stock_plugins::DocumentPlugin>,
     authority_epoch: u64,
     hosted_rooms: bool,
     profile_id: String,
@@ -961,10 +988,41 @@ struct Peer {
     provider_admin: bool,
 }
 
+use socket_events::client_mcp::ClientTurn;
+
+fn client_mcp_enabled(peer: &Peer) -> bool {
+    peer.canonical && peer.local_native && peer.member.is_none() && !peer.scoped()
+}
+
+fn client_scope(
+    peer: Option<&Peer>,
+    params: &Value,
+    submission: Option<&str>,
+) -> Result<Option<ClientTurn>, RpcError> {
+    let Some(config) = params.get("client_mcp") else {
+        return Ok(None);
+    };
+    let peer = peer
+        .filter(|p| client_mcp_enabled(p))
+        .ok_or_else(|| RpcError::invalid("Client tools need a private local owner"))?;
+    let session = required_string(params, "session_id")?;
+    let submission =
+        submission.ok_or_else(|| RpcError::invalid("Client tools need a submission_id"))?;
+    if params["queued"] == true {
+        return Err(RpcError::invalid("Client tools cannot be queued"));
+    }
+    socket_events::client_mcp::bind(&peer.events, &peer.stop, session, submission, config)
+        .map(Some).map_err(RpcError::invalid)
+}
+
 impl Peer {
     fn stock_profile_reader(&self) -> bool {
+        self.legacy_owner(permissions::SocketAuth::Ticket)
+    }
+
+    fn legacy_owner(&self, auth: permissions::SocketAuth) -> bool {
         !self.canonical && self.provider_admin && !self.scoped() && self.member.is_none()
-            && self.principal.as_ref().is_some_and(|p| p.stock_profile_ticket)
+            && self.principal.as_ref().is_some_and(|p| p.socket_auth == Some(auth))
     }
 
     fn grant(&self) -> Option<&SessionGrant> {
@@ -1102,14 +1160,33 @@ impl Settings {
     }
     fn read_for_open(dir: &Path, id: &str) -> Result<Self> {
         let mut settings = Self::read(dir)?;
+        settings.relocate_workspace(dir, id);
+        Ok(settings)
+    }
+    fn relocate_workspace(&mut self, dir: &Path, id: &str) -> Option<PathBuf> {
         // A chat's own workspace moves with its profile folder (a profile rename moves the whole
         // folder), so a saved absolute path to it is rebased onto where the chat is now.
-        if settings.cwd.as_ref().is_some_and(|cwd| {
-            cwd.is_absolute() && !cwd.exists() && cwd.ends_with(Path::new("sessions").join(id).join("workspace"))
-        }) {
-            settings.cwd = Some(dir.join("workspace"));
+        let cwd = self.cwd.as_ref().or_else(|| self.shell_policy.as_ref().map(|policy| &policy.cwd))?;
+        if self.source == "scheduled" || !cwd.is_absolute() || cwd.exists()
+            || !cwd.ends_with(Path::new("sessions").join(id).join("workspace"))
+        {
+            return None;
         }
-        Ok(settings)
+        let destination = dir.join("workspace");
+        // A pinned path needs evidence that the chat directory itself moved.
+        if self.cwd_explicit && (!destination.is_dir() || cwd.parent().is_some_and(Path::exists)) {
+            return None;
+        }
+        if cwd == &destination {
+            return None;
+        }
+        // The shell policy is evidence for old receipts only. Preserve a default
+        // cwd so the engine creates the chat directory on first open.
+        let previous = cwd.clone();
+        if self.cwd.is_some() {
+            self.cwd = Some(destination);
+        }
+        Some(previous)
     }
 
     /// Use the same precedence before and after acquiring the session writer.
@@ -1314,10 +1391,15 @@ impl View {
     }
 
     fn queued_claim_failure(&self) -> Option<&Value> {
+        self.failed_queue_head()?;
+        self.queued_claim_failure.as_ref()
+    }
+
+    fn failed_queue_head(&self) -> Option<&Receipt> {
         let failure = self.queued_claim_failure.as_ref()?;
-        let head = self.authority.receipts.iter().find(|receipt| receipt.status != "terminal")?;
+        let head = self.authority.next_receipt()?;
         (!self.running && self.authority.route.is_native() && self.authority.route.matches_receipt(head)
-            && head.status == "queued" && failure["admission_id"] == head.id.as_str()).then_some(failure)
+            && head.status == "queued" && failure["admission_id"] == head.id.as_str()).then_some(head)
     }
 
     fn clear_claim_failure_for(&mut self, admission: &str) {
@@ -1341,6 +1423,7 @@ impl View {
 }
 
 struct Clarification {
+    identity: EffectIdentity,
     payload: Value,
     expires_ms: i64,
     answer: async_channel::Sender<String>,
@@ -1374,13 +1457,6 @@ impl Approval {
     fn tool_is_live(&self) -> bool {
         matches!(&self.action, ApprovalAction::Tool(answer) if !answer.is_closed())
             && self.expires_ms > chrono::Utc::now().timestamp_millis()
-    }
-
-    /// Whether this approval belongs to the given actor and turn.
-    fn settles(&self, settler: &EffectActor, profile: &str, session: &str, generation: u64) -> bool {
-        self.identity.as_ref().is_none_or(|identity| {
-            identity.admit_settlement(settler, profile, session, generation).is_ok()
-        })
     }
 
     fn decline(&self) {
@@ -1679,7 +1755,8 @@ impl Shared {
             }
             RpcError::internal(error)
         })?;
-        let mut settings = Settings::read_for_open(&dir, id).map_err(RpcError::internal)?;
+        let mut settings = Settings::read(&dir).map_err(RpcError::internal)?;
+        let relocated_from = settings.relocate_workspace(&dir, id);
         let changed = || provider_catalog::changed_provider(settings.model.clone().unwrap_or_default());
         let mut config = match &settings.model_endpoint {
             Some(selection) => selection.load(self.library.root(), &self.provider())
@@ -1756,7 +1833,7 @@ impl Shared {
         }
         let history = engine.history().clone();
         let writer = engine.writer();
-        let authority = Authority::recover(&writer, &dir, &settings, history.turns.len(), self.hosted_rooms).map_err(RpcError::internal)?;
+        let authority = Authority::recover(&writer, &dir, &settings, relocated_from.as_deref(), history.turns.len(), self.hosted_rooms).map_err(RpcError::internal)?;
         let process_epoch = authority.source_rewinds.iter().rev().find_map(|rewind| rewind.process_epoch()).unwrap_or(0);
         engine.set_process_rewind_epoch(process_epoch);
         let generation = authority.generation.max(history.turns.len() as u64).max(settings.execution_generation);
@@ -1919,20 +1996,15 @@ impl Shared {
     }
 
     fn session_info(&self, summary: &SessionSummary, settings: &Settings, config: &Config, view: &View) -> Value {
-        let endpoint = settings.model_endpoint.as_ref().and_then(|endpoint| endpoint.id.as_deref());
-        let group = settings.generation_options.provider_group.as_deref();
-        let provider = match (endpoint, group) {
-            (Some(id), Some(group)) => format!("{id}-{group}"),
-            (Some(id), None) => id.to_owned(),
-            (None, Some(group)) if config.kind == mercury_engine::ProviderKind::CliProxyApi => {
-                format!("cpa-current-{group}")
-            }
-            _ => provider_label(config).to_owned(),
-        };
+        let provider = provider_name(
+            config,
+            settings.model_endpoint.as_ref().and_then(|endpoint| endpoint.id.as_deref()),
+            settings.generation_options.provider_group.as_deref(),
+        );
         let provider_changed = config.cliproxyapi.as_ref()
             .and_then(|options| options.imported.as_ref())
             .and_then(|profile| profile.error.as_deref()) == Some(provider_catalog::PROVIDER_CHANGED);
-        json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
+        let mut info = json!({ "desktop_protocol":PROTOCOL,"version":concat!(env!("CARGO_PKG_VERSION"),"-rust"),
             "model":config.model,"provider":provider,"provider_kind":config.kind,"profile_id":self.profile_id,"profile_name":self.profile_name,
             "title":summary.title,"source":settings.source,"stored_session_id":summary.id,"hidden":summary.hidden,"archived":summary.archived,
             "project_id":summary.project_id,"generation_options":settings.generation_options,"cwd":settings.cwd.as_ref().map(|p|p.to_string_lossy().to_string()).unwrap_or_default(),
@@ -1945,7 +2017,15 @@ impl Shared {
             } else if config.api_key.is_empty() && config.base_url.contains("openrouter.ai") {
                 Some("Set MERCURY_API_KEY or OPENROUTER_API_KEY before starting the gateway")
             } else { None }
-        })
+        });
+        // A messaging chat's own route can override the profile's model, so a viewer that
+        // opened the chat reads what its next turn runs instead of the profile default.
+        if let Some(route) = settings.channel_route.as_deref()
+            && let Some(model) = self.messaging.channel_model(self, route)
+        {
+            info["channel_model"] = model;
+        }
+        info
     }
 
     fn snapshot(&self, session: &LiveSession, peer: &Peer, omit: bool) -> Value {
@@ -2031,9 +2111,13 @@ impl Shared {
     fn allows_method(&self, peer: &Peer, method: &str) -> bool {
         if peer.peer_route().is_some() {
             return permissions::handshake(method)
-                || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result");
+                || matches!(method, "rpc.discover" | "runtime.describe" | "peer.submit" | "peer.result" | "peer.cancel");
         }
-        if matches!(method, "peer.submit" | "peer.result") {
+        if method == "a2a.forward" {
+            return self.forward.is_some() && peer.canonical && peer.local_native
+                && !peer.scoped() && peer.member.is_none();
+        }
+        if matches!(method, "peer.submit" | "peer.result" | "peer.cancel") {
             return false;
         }
         if matches!(method, "delegation.list" | "delegation.cancel") {
@@ -2050,8 +2134,61 @@ impl Shared {
             })
     }
 
+    fn discover(&self, peer: &Peer) -> Value {
+        let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
+        let methods: Vec<_> = static_methods()
+            .filter(|method| self.discovers_static_method(method))
+            .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
+            .chain(self.forward.as_ref().map(|_| "a2a.forward"))
+            .map(str::to_owned)
+            .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
+            .chain(self.worker_methods(peer).iter().copied().map(str::to_owned))
+            .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
+        let mut result = json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
+            "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]});
+        if methods.iter().any(|method| method == "pdf.attach") {
+            result["pdf.attach"] = json!({"max_inline_bytes":methods::PDF_INLINE_MAX_BYTES,
+                "max_path_bytes":methods::PDF_MAX_BYTES});
+        }
+        result
+    }
+
     fn discovers_static_method(&self, method: &str) -> bool {
-        self.auth.teams.installed() || !teams::METHODS.contains(&method)
+        (self.auth.teams.installed() || !teams::METHODS.contains(&method))
+            && (method != "pdf.attach"
+                || self.document_plugin.is_some_and(|plugin| (plugin.available)()))
+    }
+
+    async fn worker_or_profile_method(
+        self: &Arc<Self>,
+        method: &str,
+        params: &Value,
+        peer: &Peer,
+    ) -> RpcResult {
+        match self.worker_plugin.filter(|p| p.methods.contains(&method)) {
+            Some(plugin) => self.worker_plugin_method(plugin, method, params, peer).await,
+            None => self.profile_method(method, params, peer).await,
+        }
+    }
+
+    async fn submit(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        let scope = client_scope(Some(peer), params, params["submission_id"].as_str())?;
+        self.submit_chat(params, Some(peer), peer.verified_identity.clone(), scope).await
+    }
+
+    fn check_rpc_profile(&self, method: &str, params: &Value) -> Result<(), RpcError> {
+        let label = optional_string(params, "profile")?;
+        let explicit = optional_string(params, "profile_id")?;
+        let nested = optional_string(&params["ref"], "profile_id")?;
+        // Relay and worker RPCs use profile fields as delivery targets or claim
+        // identities. Their handlers validate those fields, not this routing gate.
+        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle" | "worker.register" | "worker.adopt" | "worker.persist")
+            && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
+                || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
+        {
+            return Err(RpcError::new(4001, "unsupported_profile", "This gateway serves a different profile"));
+        }
+        Ok(())
     }
 
     async fn dispatch(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
@@ -2079,22 +2216,7 @@ impl Shared {
                 return Err(denied());
             }
         }
-        let label = optional_string(params, "profile")?;
-        let explicit = optional_string(params, "profile_id")?;
-        let nested = optional_string(&params["ref"], "profile_id")?;
-        // bot_relay.deliver names its target profile and bot_delivery.list its
-        // sender profile; bot_relay.cancel/settle name the target home the
-        // receipt lives under. None is this gateway's routing label, so the
-        // label check would refuse every cross-profile relay call before its
-        // handler resolves the name (unknown names still answer 4092 there).
-        // `worker.*` likewise names its serving profile as a claim field;
-        // the handler answers `profile_mismatch` for a foreign profile.
-        if !matches!(method, "bot_relay.deliver" | "bot_delivery.list" | "bot_relay.cancel" | "bot_relay.settle" | "worker.register" | "worker.adopt" | "worker.persist")
-            && (label.is_some_and(|p| p != self.profile_name && p != self.profile_id)
-                || [explicit, nested].into_iter().flatten().any(|p| p != self.profile_id))
-        {
-            return Err(RpcError::new(4001, "unsupported_profile", "This gateway serves a different profile"));
-        }
+        self.check_rpc_profile(method, params)?;
         let scoped_action = peer.scoped()
             && matches!(operation, Some(SessionOperation::Submit | SessionOperation::Control));
         let scoped_peer = scoped_action.then(|| Peer { allow_unattached: true, ..peer.clone() });
@@ -2118,18 +2240,9 @@ impl Shared {
                 }
                 Ok(result)
             },
-            "rpc.discover" => {
-                let protocols = if peer.scoped() { vec![PROTOCOL] } else { vec!["legacy", PROTOCOL] };
-                let methods: Vec<_> = static_methods()
-                    .filter(|method| self.discovers_static_method(method))
-                    .filter(|method| peer.member.is_none_or(|actor| self.member_discovers(&actor, method)))
-                    .map(str::to_owned)
-                    .chain(self.messaging.stock_methods().into_iter().filter(|_| peer.member.is_none()))
-                    .filter(|method| peer.advertises(method)).filter(|method| self.allows_method(peer, method)).collect();
-                Ok(json!({"implementation":"mercury","version":env!("CARGO_PKG_VERSION"),"protocols":protocols,
-                    "methods":methods,"limitations":["one running turn per session","event replay is bounded to the current process"]}))
-            }
+            "rpc.discover" => Ok(self.discover(peer)),
             "gateway.capabilities" => Ok(json!({"per_session_exclusive_submit":true,
+                "client_mcp":client_mcp_enabled(peer),
                 "hosted_room_execution":self.can_execute_hosted_rooms(peer).await})),
             "client.capabilities" => Ok(
                 json!({"server_requests":[],"declines_not_shown":false,"canonical_clarify_batch":false}),
@@ -2166,6 +2279,13 @@ impl Shared {
             }
             "peer.submit" => self.submit_peer(params, peer.peer_route().ok_or_else(denied)?).await,
             "peer.result" => self.peer_result(params, peer.peer_route().ok_or_else(denied)?).await,
+            "peer.cancel" => self.cancel_peer(params, peer.peer_route().ok_or_else(denied)?).await,
+            "a2a.forward" => {
+                let forward = self.forward.as_ref().ok_or_else(denied)?;
+                forward(params).await.map_err(|_| RpcError::new(
+                    4001, "a2a_forward_failed", "The configured peer could not complete the request",
+                ))
+            }
             "session.route" => self.session_route_rpc(params).await,
             "session.handoff" => self.handoff_route(params).await,
             "room.handoff" => self.handoff_hosted_room(params).await,
@@ -2563,7 +2683,7 @@ impl Shared {
             "session.account_usage" => self.account_usage(params).await,
             _ => {
                 let Some((adapter, operation)) = self.messaging.stock_method(method) else {
-                    return self.profile_method(method, params, peer).await;
+                    return Box::pin(self.worker_or_profile_method(method, params, peer)).await;
                 };
                 if operation == "list" {
                     let connections = self.messaging.stock_connections(adapter).await.map_err(RpcError::internal)?;
@@ -2808,7 +2928,24 @@ impl Shared {
         Ok(json!({"lines":lines,"nous_lines":[],"nous_route":nous_route,"nous_usage":Value::Null}))
     }
 
-    async fn create(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+    fn hidden_mobile_chat(params: &Value, peer: &Peer) -> Result<bool, RpcError> {
+        let flag = |name: &str| match &params[name] {
+            Value::Null => Ok(false),
+            Value::Bool(value) => Ok(*value),
+            _ => Err(RpcError::invalid(format!("{name} must be boolean"))),
+        };
+        let hidden = flag("hidden")?;
+        let follow = flag("follow_profile_config")?;
+        if !hidden && !follow { return Ok(false); }
+        if !hidden || !follow || !peer.legacy_owner(permissions::SocketAuth::DirectLocalToken)
+            || ["model", "provider", "generation_options", "reasoning_effort"].iter().any(|key| !params[*key].is_null())
+        {
+            return Err(RpcError::unsupported("Only hidden mobile chats using profile defaults are supported"));
+        }
+        Ok(true)
+    }
+
+    fn validate_create_options(params: &Value, peer: &Peer) -> Result<bool, RpcError> {
         reject_options(
             params,
             &[
@@ -2827,9 +2964,7 @@ impl Shared {
             ],
         )?;
         for name in [
-            "hidden",
             "room_plumbing",
-            "follow_profile_config",
             "yolo",
             "safe_mode",
             "ignore_rules",
@@ -2852,6 +2987,11 @@ impl Shared {
                 "Service tier selection is not implemented by this provider runtime",
             ));
         }
+        Self::hidden_mobile_chat(params, peer)
+    }
+
+    async fn create(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+        let hidden = Self::validate_create_options(params, peer)?;
         let provider_name = optional_string(params, "provider")?.unwrap_or_default();
         let mut provider = self.select_model_provider(provider_name, peer.local_native)?;
         let title = optional_string(params, "title")?
@@ -2875,12 +3015,8 @@ impl Shared {
                 Ok(path)
             })
             .transpose()?;
-        let source = optional_string(params, "source")?.unwrap_or(if peer.canonical {
-            "gui"
-        } else {
-            "desktop"
-        });
-        if peer.member.is_some() && !matches!(source, "gui" | "desktop" | "webui" | "cli" | "tui") {
+        let source = creation::canonical_source(optional_string(params, "source")?.unwrap_or("gui"));
+        if peer.member.is_some() && !matches!(source, "gui" | "cli" | "tui") {
             return Err(teams::denied());
         }
         if source.len() > 64 {
@@ -2929,12 +3065,20 @@ impl Shared {
         } else if options.provider_group.is_some() {
             return Err(RpcError::invalid("Provider groups require CLIProxyAPI"));
         }
+        // A hidden client chat resolves the profile route on open. Persisting a
+        // named endpoint or an unbound group would pin the old profile choice.
+        if hidden {
+            provider.endpoint = None;
+            provider.group = None;
+            options.provider_group = None;
+        }
         let mut creation = json!({"title":title,"model":model,"cwd":cwd,"source":source});
         if let Some(endpoint) = &provider.endpoint { creation["provider"] = json!(endpoint); }
         if let Some(project) = project { creation["project_id"] = json!(project); }
         if params.get("generation_options").is_some() || params.get("reasoning_effort").is_some() || provider.group.is_some() {
             creation["generation_options"] = json!(options);
         }
+        if hidden { creation["hidden"] = json!(true); }
         let fingerprint = creation.to_string();
         // One admission lock covers durable lookup and creation, including reconnect retries.
         let mut creates = self.creates.lock().await;
@@ -2977,7 +3121,7 @@ impl Shared {
             let local_backend = (peer.local_native && matches!(source, "cli" | "tui" | "gui"))
                 .then(|| shell_exec::backend(self.library.root()));
             let summary = self.member_create_publication(peer.member, project, || {
-                self.library.create_initialized_session_with_workspace(project, Some(title), key.as_deref(), |summary, project_workspace| {
+                self.library.create_client_session(project, title, key.as_deref(), hidden, |summary, project_workspace| {
                 if summary.directory.join("gateway.json").exists() {
                     let existing = Settings::read(&summary.directory)?;
                     if let Some(conflict) = catalog::commit_conflict(&existing, &prepared) {
@@ -3370,6 +3514,7 @@ impl Shared {
                 .find(|r| r.id == admission_id)
                 .cloned()
                 .ok_or_else(|| RpcError::new(4004, "not_found", "Admission is not retained"))?;
+            receipt.check_controller(peer)?;
             if receipt.status == "terminal" {
                 return Ok(receipt.value(&self.profile_id, &id, self.authority_epoch, false));
             }
@@ -3398,7 +3543,7 @@ impl Shared {
                 drop(view);
                 self.scheduler_notify.notify_one();
                 self.emit(&session,"session.info",self.info(&session));
-                if let Err(error) = self.start_next(session.clone()) {
+                if let Err(error) = self.start_next_for(session.clone(), Some(peer)) {
                     self.emit(&session,"error",json!({"message":error.to_string()}));
                 }
                 return Ok(result);
@@ -3425,6 +3570,14 @@ impl Shared {
             }
         }
         let interrupted = view.running;
+        if interrupted && !admission {
+            Self::check_active_controller(&view, peer)?;
+            // A session interrupt also parks queued work; a scoped actor may not
+            // park a different actor's admissions as a side effect.
+            for queued in view.authority.receipts.iter().filter(|r| r.status == "queued") {
+                queued.check_controller(peer)?;
+            }
+        }
         self.member_session_publication(peer.member, &summary, &[action], || {
             Self::stop_active_turn(&session, &mut view, !admission)
         })?;
@@ -3489,6 +3642,7 @@ impl Shared {
         let mut resolved = 0;
         let mut identity = Vec::new();
         {
+            let settings = lock(&session.settings);
             let mut view = lock(&session.view);
             peer.check_native_route(&view)?;
             if peer.canonical {
@@ -3519,11 +3673,16 @@ impl Shared {
                 // "The pending approval" means this actor's live tool approval; a draft
                 // review and another actor's request are answered only by id.
                 live_tool_approvals(&view.approvals)
-                    .find(|(_, approval)| approval.settles(&settler, &self.profile_id, &session_id, view.generation))
+                    .find(|(_, approval)| approval.identity.as_ref().is_some_and(|identity| {
+                        self.check_prompt_identity(&session_id, &view, settings.cwd.as_deref(), identity, &settler).is_ok()
+                    }))
                     .map(|(id, _)| id.clone()).into_iter().collect()
             };
             for id in ids {
-                if self.answer_tool_approval(&session, &session_id, &mut view, &id, choice == "once", &settler)? {
+                if self.answer_tool_approval(
+                    &session, &session_id, &mut view, settings.cwd.as_deref(),
+                    &id, choice == "once", &settler, || Ok(()),
+                )? {
                     resolved += 1;
                     continue;
                 }
@@ -3991,6 +4150,7 @@ impl Shared {
         let member_ids: Vec<String> = members.iter().map(|member| member.id.clone()).collect();
         let governed = self.governed_memory_selected().unwrap_or(true);
         let restricted = admission.member_turn.is_some() || governed;
+        let _client_watch = admission.client_turn.as_ref().map(|scope| scope.watch(cancel.clone()));
         let summary = lock(&session.summary).clone();
         let id = summary.id.clone();
         if !self.can_run_member(&admission, &summary) {
@@ -4038,6 +4198,7 @@ impl Shared {
             });
         }
         let mut controls = mercury_engine::TurnControls {
+            client_mcp: admission.client_turn.as_ref().map(|s| s.tools.clone()).unwrap_or_default(),
             restricted,
             unattended: admission.unattended,
             corrections: lock(&session.view).corrections.as_ref().map(|(_, receiver)| receiver.clone()),
@@ -4094,9 +4255,13 @@ impl Shared {
         // A manual routine run is still automation: nobody is chatting with it.
         let silence_eligible = unattended
             || admission.input_id.as_deref().is_some_and(|id| id.starts_with("cron:"));
+        let mut identity = admission.effect_identity(&self.profile_id, &id);
+        // Older receipts predate workspace binding.
+        identity.workspace = identity.workspace.or_else(|| {
+            lock(&session.settings).cwd.as_ref().map(|path| path.to_string_lossy().into_owned())
+        });
         let mut stream = TurnStream {
-            actor: admission.actor.clone().unwrap_or_else(|| EffectActor::producer("recovered")),
-            workspace: admission.workspace.clone(),
+            identity,
             first_tool_feedback: admission.channel.as_mut()
                 .and_then(|channel| channel.first_tool_feedback.take())
                 .map(|feedback| (feedback, feedback_stop.clone())),
@@ -4391,20 +4556,7 @@ impl Shared {
             let questions: Vec<_> = std::mem::take(&mut view.clarifications).into_keys().collect();
             self.messaging.close_requests(&id, &questions);
             view.corrections = None;
-            // The turn's tool approvals end with it. A draft review outlives it until answered or expired.
-            let (reviews, approvals): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut view.approvals)
-                .into_iter()
-                .partition(|(_, approval)| matches!(approval.action, ApprovalAction::Identity { .. }));
-            view.approvals = reviews;
-            for approval in approvals.values() {
-                approval.timeout.cancel();
-                approval.decline();
-            }
-            let cancelled: Vec<_> = approvals.into_keys().collect();
-            if !cancelled.is_empty() {
-                self.emit_locked(&session, &id, &mut view, "approval.cancelled",
-                    json!({"session_id":id,"stored_session_id":id,"reason":payload["status"],"cancelled_count":cancelled.len(),"request_ids":cancelled}));
-            }
+            self.end_tool_approvals(&session, &id, &mut view, &payload["status"]);
             self.skill_curator.note_activity();
             view.running = false;
             view.cancel = None;
@@ -4558,6 +4710,7 @@ impl Shared {
                 let payload = json!({"kind":"clarification","request_id":request,"execution_generation":view.generation,
                     "question":question,"choices":choices});
                 view.clarifications.insert(request, Clarification {
+                    identity: stream.identity.clone(),
                     payload:payload.clone(), expires_ms:chrono::Utc::now().timestamp_millis() + 300_000, answer,
                 });
                 self.emit_locked(session, &id, &mut view, "clarify.request", payload);
@@ -4596,10 +4749,10 @@ impl Shared {
                                 }
                             }
                             Entry::Tool {
-                                id, name, result, ..
+                                id, name, result, approved, ..
                             } => {
                                 if stream.results.insert(id.clone()) {
-                                    self.emit(session,"tool.complete",json!({"tool_id":id,"name":name,"result":serde_json::from_str::<Value>(result).unwrap_or_else(|_|json!(result)),"result_text":result}));
+                                    self.emit(session,"tool.complete",json!({"tool_id":id,"name":name,"approved":approved,"result":serde_json::from_str::<Value>(result).unwrap_or_else(|_|json!(result)),"result_text":result}));
                                 }
                             }
                         }
@@ -4608,16 +4761,25 @@ impl Shared {
                 self.settle_snapshot(session, stream, history.turns.last());
                 lock(&session.view).history = history;
             }
-            Event::Approval { call, answer } => {
+            Event::Approval { call, answer, expires_ms } => {
                 if stream.unattended { let _ = answer.try_send(false); return; }
                 let tool = messaging::tool_key(&call.name, &call.arguments).ok();
                 if let (Some(context), Some(tool)) = (&stream.approval_context, &tool)
                     && context.authorized(tool)
                 {
-                    let _ = answer.try_send(true);
+                    // The channel authorized reuse for this tool. The admitting
+                    // turn must still own the current route and workspace.
+                    let id = lock(&session.summary).id.clone();
+                    let settings = lock(&session.settings);
+                    let view = lock(&session.view);
+                    let allowed = self.check_prompt_identity(
+                        &id, &view, settings.cwd.as_deref(), &stream.identity, &EffectActor::operator(None),
+                    ).is_ok();
+                    let _ = answer.try_send(allowed);
                     return;
                 }
-                let expires_ms = chrono::Utc::now().timestamp_millis() + 300_000;
+                let remaining = (expires_ms - chrono::Utc::now().timestamp_millis()).max(0) as u64;
+                let deadline = tokio::time::Instant::now() + Duration::from_millis(remaining);
                 let id = new_id();
                 let timeout = CancellationToken::new();
                 let mut command = format!("{}({})", call.name, call.arguments);
@@ -4628,20 +4790,9 @@ impl Shared {
                 let session_id = lock(&session.summary).id.clone();
                 {
                     let mut view = lock(&session.view);
-                    let identity = view.authority.receipts.iter()
-                        .find(|receipt| receipt.id == stream.id)
-                        .and_then(|receipt| receipt.effect_identity(&self.profile_id, &session_id, view.authority.route.generation))
-                        .unwrap_or_else(|| EffectIdentity {
-                            profile: self.profile_id.clone(),
-                            session: session_id.clone(),
-                            workspace: stream.workspace.clone(),
-                            actor: stream.actor.clone(),
-                            execution_generation: view.generation,
-                            route_generation: Some(view.authority.route.generation),
-                        });
                     let payload = json!({"kind":"approval","prompt_id":id,"request_id":id,"execution_generation":view.generation,
-                        "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,
-                        "command":command,"description":"Approve this Rust tool call once?","timeout_s":300});
+                        "choices":["once","deny"],"allow_session":false,"allow_permanent":false,"tool_name":call.name,"tool_id":call.id,
+                        "command":command,"description":"Approve this Rust tool call once?","timeout_s":remaining.div_ceil(1000)});
                     view.approvals.insert(
                         id.clone(),
                         Approval {
@@ -4650,7 +4801,7 @@ impl Shared {
                             tool,
                             expires_ms,
                             timeout: timeout.clone(),
-                            identity: Some(identity),
+                            identity: Some(stream.identity.clone()),
                         },
                     );
                     self.emit_locked(session, &session_id, &mut view, "approval.request", payload);
@@ -4664,23 +4815,14 @@ impl Shared {
                     tokio::select! {
                         _=timeout.cancelled()=>return,
                         _=cancel.cancelled()=>return,
-                        _=tokio::time::sleep(Duration::from_secs(300))=>{},
+                        _=tokio::time::sleep_until(deadline)=>{},
                     }
-                    let mut view = lock(&session.view);
-                    if let Some(approval) = view.approvals.remove(&id) {
-                        approval.decline();
-                        shared.emit_locked(
-                            &session,
-                            &session_id,
-                            &mut view,
-                            "approval.settled",
-                            json!({"prompt_id":id,"request_id":id,"status":"expired"}),
-                        );
-                    }
+                    shared.expire_tool_approval(&session, &session_id, &mut lock(&session.view), &id);
                 });
             }
         }
     }
+
 }
 
 enum HostedTurnUncertainty {
@@ -4696,9 +4838,8 @@ struct TurnStream {
     silence_eligible: bool,
     /// Withholds a silence-eligible reply until its silence verdict is known.
     hold: ReplyHold,
-    /// Carried from the admission so each approval names the actor that asked.
-    actor: EffectActor,
-    workspace: Option<String>,
+    /// Freeze the admitting actor and route for the lifetime of this turn.
+    identity: EffectIdentity,
     approval_context: Option<messaging::ToolApprovalContext>,
     id: String,
     segment: u64,
@@ -4765,6 +4906,19 @@ fn reject_options(params: &Value, names: &[&str]) -> std::result::Result<(), Rpc
         }
     }
     Ok(())
+}
+
+/// The provider label a session reports: an endpoint's id with the group it was chosen in,
+/// the profile's provider otherwise.
+fn provider_name(config: &Config, endpoint: Option<&str>, group: Option<&str>) -> String {
+    match (endpoint, group) {
+        (Some(id), Some(group)) => format!("{id}-{group}"),
+        (Some(id), None) => id.to_owned(),
+        (None, Some(group)) if config.kind == mercury_engine::ProviderKind::CliProxyApi => {
+            format!("cpa-current-{group}")
+        }
+        _ => provider_label(config).to_owned(),
+    }
 }
 
 fn provider_label(config: &Config) -> &'static str {
@@ -5309,7 +5463,8 @@ async fn serve_socket(shared: Arc<Shared>, socket: WebSocket, canonical: bool, t
     let stop = shared.shutdown.child_token();
     let mut principal = ticket.and_then(auth::Ticket::principal)
         .unwrap_or_else(|| Principal::full(shared.profile_id.clone(), "legacy".into()));
-    principal.stock_profile_ticket = ticket.is_some();
+    // The upgrade accepts a ticketless connection only after local token validation.
+    principal.socket_auth = Some(ticket.map_or(permissions::SocketAuth::DirectLocalToken, |_| permissions::SocketAuth::Ticket));
     let peer = Peer {
         id: new_id(),
         events: Arc::default(),
@@ -5586,7 +5741,7 @@ async fn socket_reply(
         ),
         Ok(frame) => {
             let id = frame.get("id").cloned().unwrap_or(Value::Null);
-            if frame.get("id").is_none() && frame.get("method").is_none() {
+            if peer.events.consume_client_reply(&frame) {
                 return None;
             }
             if frame["jsonrpc"] != "2.0"
@@ -5660,67 +5815,7 @@ async fn socket_reply(
 mod socket_tests;
 
 #[cfg(test)]
-mod scoped_projection_tests {
-    use super::*;
-
-    #[test]
-    fn identity_event_is_opaque_for_scoped_readers_at_the_same_sequence() {
-        let identity = json!({"type":"approval.request", "seq":17, "session_id":"s",
-            "replay_epoch":"epoch", "payload":{"tool_name":"ego_identity", "identity_draft":{"text":"private"}}});
-        let projected = project_event(&identity, true);
-        assert_eq!(projected["type"], "event.redacted");
-        assert!(projected["payload"].is_null());
-        assert_eq!(projected["seq"], 17);
-        assert_eq!(projected["replay_epoch"], "epoch");
-        assert_eq!(project_event(&identity, false), identity);
-        let marker_only = json!({"type":"approval.request", "seq":18, "payload":{"identity_draft":"private"}});
-        assert_eq!(project_event(&marker_only, true)["type"], "event.redacted");
-        let ordinary = json!({"type":"approval.request", "seq":19, "payload":{"tool_name":"terminal"}});
-        assert_eq!(project_event(&ordinary, true), ordinary);
-    }
-
-    #[test]
-    fn message_count_matches_transcript_row_count() {
-        let empty = History::default();
-        assert_eq!(message_count(&empty), 0);
-        assert_eq!(message_count(&empty), transcript("sid", &empty, None).len());
-
-        let mut single_prompt = History::default();
-        single_prompt.turns.push(mercury_engine::Turn {
-            prompt: "hello".into(),
-            attachments: Vec::new(),
-            context: String::new(),
-            model: "test".into(),
-            entries: Vec::new(),
-            status: mercury_engine::Status::Complete,
-            message_times: Vec::new(),
-        });
-        assert_eq!(message_count(&single_prompt), 1);
-        assert_eq!(message_count(&single_prompt), transcript("sid", &single_prompt, None).len());
-
-        let mut multi = single_prompt.clone();
-        multi.turns.push(mercury_engine::Turn {
-            prompt: "next".into(),
-            attachments: Vec::new(),
-            context: String::new(),
-            model: "test".into(),
-            entries: vec![
-                Entry::Assistant { text: "reply".into(), calls: Vec::new(), continuation: None },
-                Entry::Tool {
-                    id: "call-1".into(),
-                    name: "echo".into(),
-                    result: "ok".into(),
-                    approved: true,
-                    content: None,
-                },
-            ],
-            status: mercury_engine::Status::Complete,
-            message_times: Vec::new(),
-        });
-        assert_eq!(message_count(&multi), 4);
-        assert_eq!(message_count(&multi), transcript("sid", &multi, None).len());
-    }
-}
+mod scoped_projection_tests;
 
 #[cfg(test)]
 fn install_python_fixture(root: &Path, mut record: mercury_engine::plugins::Installed) {

@@ -348,3 +348,66 @@ fn editing_the_prefix_with_the_original_timestamp_invalidates_totals_before_appe
     assert_eq!(summary(dir.path()).unwrap().total.input, 89);
     assert_eq!(read(dir.path()).unwrap()[0].usage.input, 7);
 }
+
+/// The committed usage log stays readable while a new append cannot open it for writing, like a
+/// volume with no room left: on Unix the file is read-only, on Windows a reader refuses the write.
+struct NoRoom {
+    #[cfg(unix)]
+    path: std::path::PathBuf,
+    #[cfg(windows)]
+    reader: fs::File,
+}
+
+fn no_room(dir: &std::path::Path) -> NoRoom {
+    let path = dir.join(LEDGER);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+        NoRoom { reader }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        NoRoom { path }
+    }
+}
+
+impl NoRoom {
+    fn release(self) {
+        #[cfg(windows)]
+        drop(self.reader);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_failed_log_append_keeps_committed_usage_readable_and_a_retry_adds_one_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let first = record(0, 10, 4);
+    append(dir.path(), &first).unwrap();
+    let committed = fs::read(dir.path().join(LEDGER)).unwrap();
+    let blocked = no_room(dir.path());
+    let second = record(1, 7, 2);
+    // Repeated failures never cost a committed record: the log still reads back exactly what
+    // was written, and the file is untouched while its open fails.
+    for _ in 0..2 {
+        assert!(append(dir.path(), &second).is_err());
+        assert_eq!(fs::read(dir.path().join(LEDGER)).unwrap(), committed);
+        assert_eq!(read(dir.path()).unwrap(), vec![first.clone()]);
+        assert_eq!(summary(dir.path()).unwrap().total.input, 10);
+    }
+    blocked.release();
+    append(dir.path(), &second).unwrap();
+    assert_eq!(read(dir.path()).unwrap(), vec![first, second]);
+    assert_eq!(summary(dir.path()).unwrap().total.input, 17);
+}

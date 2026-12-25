@@ -1,6 +1,66 @@
 //! Scan durable queues on a worker before admitting recovered work on the gateway runtime.
 use super::*;
 
+impl Receipt {
+    // A legacy Teams key identifies member work but cannot prove its grant.
+    fn unverified_member_background(&self) -> bool {
+        !self.internal_background && self.submitter.is_none() && self.member_turn.is_none()
+            && matches!(&self.actor, Some(EffectActor::Producer { class }) if class == "delegated")
+            && self.input_id.as_deref().is_some_and(|id| id.starts_with("teams:"))
+    }
+
+    fn restore_workspace(&mut self, dir: &Path, relocated_from: Option<&Path>) -> bool {
+        let saved = self.workspace.as_deref().map(Path::new);
+        // Before the marker existed, only the old path moved by session settings is evidence.
+        let moved = relocated_from.is_some() && saved == relocated_from;
+        if (self.session_workspace || moved) && !session_workspace(saved, dir) {
+            self.workspace = Some(dir.join("workspace").to_string_lossy().into_owned());
+            self.session_workspace = true;
+            return true;
+        }
+        false
+    }
+}
+
+impl View {
+    /// A new submission can wait behind a failed claim, but cannot retry it.
+    pub(super) fn can_claim_on_submit(&self, settings: &Settings) -> Result<bool, RpcError> {
+        if let Some(head) = self.failed_queue_head() {
+            if !head.matches_workspace(settings) {
+                return Err(stale_workspace(self));
+            }
+            return Ok(false);
+        }
+        Ok(!self.running)
+    }
+}
+
+impl Authority {
+    // Group children have their own keys. Their original Teams key belongs to
+    // the round root, which may already be terminal when recovery starts.
+    pub(super) fn unverified_background(&self, receipt: &Receipt) -> bool {
+        receipt.unverified_member_background() || receipt.group.as_ref().is_some_and(|member| {
+            !member.first && self.round_receipts(&member.round).next().is_some_and(Receipt::unverified_member_background)
+        })
+    }
+
+    pub(super) fn restore_queue_bindings(&mut self, dir: &Path, relocated_from: Option<&Path>) -> bool {
+        let mut changed = false;
+        for index in 0..self.receipts.len() {
+            let receipt = &self.receipts[index];
+            if !matches!(receipt.status.as_str(), "queued" | "parked") {
+                continue;
+            }
+            if receipt.status == "queued" && self.unverified_background(receipt) {
+                self.receipts[index].status = "parked".into();
+                changed = true;
+            }
+            changed |= self.receipts[index].restore_workspace(dir, relocated_from);
+        }
+        changed
+    }
+}
+
 impl Shared {
     pub(crate) async fn recover_queued(self: &Arc<Self>) -> Result<()> {
         for (id, inspection) in inspect_queues(self.library.clone(), self.hosted_rooms).await? {
@@ -54,11 +114,7 @@ fn needs_recovery(directory: &Path, hosted_rooms: bool) -> Result<bool> {
     else {
         return Ok(false);
     };
-    let Some(head) = authority
-        .receipts
-        .iter()
-        .find(|receipt| receipt.status != "terminal")
-    else {
+    let Some(head) = authority.next_receipt() else {
         return Ok(false);
     };
     if authority
@@ -156,15 +212,18 @@ impl Shared {
                 .ok_or_else(|| RpcError::new(4001, "untrusted_submitter", "A member submission needs a verified sign-in"))?
                 .identity()
                 .clone();
-            (
-                format!("teams:{}:{submission_id}", actor.member()),
-                Some(Submitter { member: actor.member().to_string(), identity }),
-            )
+            let input_id = format!("teams:{}:{submission_id}", actor.member());
+            if input_id.len() > 256 {
+                return Err(RpcError::invalid("Invalid background submission"));
+            }
+            (input_id, Some(Submitter { member: actor.member().to_string(), identity }))
         } else {
             (submission_id.clone(), None)
         };
         let receipt = self
-            .submit_background(session, text, input_id, false, None, submitter)
+            .admit(session, text, Vec::new(), Some(input_id), true, &Default::default(), AdmissionOrigin::Background {
+                unattended: false, scheduled_route: None, submitter, client: Some(peer),
+            }, None)
             .await?;
         let mut result = if peer.canonical {
             receipt
@@ -176,11 +235,20 @@ impl Shared {
     }
 
     pub(crate) async fn submit_background(self: &Arc<Self>, session: Arc<LiveSession>, text: String, submission_id: String, unattended: bool, scheduled_route: Option<&provider_catalog::Selection>, submitter: Option<Submitter>) -> RpcResult {
-        if text.trim().is_empty() || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
+        self.submit_background_attachments(session, text, Vec::new(), submission_id, unattended, scheduled_route, submitter).await
+    }
+
+    pub(crate) async fn submit_background_attachments(
+        self: &Arc<Self>, session: Arc<LiveSession>, text: String, attachments: Vec<Attachment>,
+        submission_id: String, unattended: bool, scheduled_route: Option<&provider_catalog::Selection>,
+        submitter: Option<Submitter>,
+    ) -> RpcResult {
+        Attachment::validate_set(&attachments).map_err(|error| RpcError::invalid(error.to_string()))?;
+        if (text.trim().is_empty() && attachments.is_empty()) || text.len() > MAX_PROMPT_BYTES || submission_id.is_empty() || submission_id.len() > 256 {
             return Err(RpcError::invalid("Invalid background submission"));
         }
-        let origin = AdmissionOrigin::Background { unattended, scheduled_route, submitter };
-        self.admit(session, text, Vec::new(), Some(submission_id), true, origin, None).await
+        let origin = AdmissionOrigin::Background { unattended, scheduled_route, submitter, client: None };
+        self.admit(session, text, attachments, Some(submission_id), true, &Default::default(), origin, None).await
     }
 
     /// Whether a submission's trusted submitter still holds this conversation.

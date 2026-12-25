@@ -8,6 +8,14 @@
 use mercury_engine::models::GenerationOptions;
 use serde_json::Value;
 
+/// Older clients and saved creation receipts use both names for the GUI.
+pub(super) fn canonical_source(source: &str) -> &str {
+    match source {
+        "desktop" | "webui" => "gui",
+        other => other,
+    }
+}
+
 /// Every field a creation fingerprint carries, in the sorted order a refusal
 /// lists them. A difference outside this set is reported as `request`.
 const FIELDS: [&str; 7] = [
@@ -60,6 +68,9 @@ fn normalized(mut request: Value, model: Option<&str>) -> Value {
     let Some(fields) = request.as_object_mut() else {
         return request;
     };
+    if let Some(Value::String(source)) = fields.get_mut("source") {
+        *source = canonical_source(source).to_owned();
+    }
     for field in FIELDS.iter().filter(|field| **field != "generation_options") {
         if fields.get(*field).is_none_or(Value::is_null) {
             fields.insert((*field).into(), Value::Null);
@@ -100,6 +111,15 @@ mod tests {
     fn an_unchanged_request_names_nothing() {
         let request = json!({"title":"Alpha","model":"fixture-model","source":"gui"});
         assert_eq!(fields(request.clone(), request), Vec::<String>::new());
+    }
+
+    #[test]
+    fn old_desktop_receipts_match_gui_retries_but_keep_other_sources_distinct() {
+        for alias in ["desktop", "webui"] {
+            let saved = json!({"source":alias});
+            assert!(fields(saved.clone(), json!({"source":"gui"})).is_empty());
+            assert_eq!(fields(saved, json!({"source":"cli"})), ["source"]);
+        }
     }
 
     #[test]

@@ -1955,7 +1955,8 @@ async fn interactive_chat_refreshes_on_gaps_and_keeps_only_current_approvals_and
             .as_array()
             .unwrap()
             .iter()
-            .any(|c| c == ":branch [title]" || c == ":complete [prefix]" || c == ":resolve ADMISSION")
+            .any(|c| c == ":branch [title]" || c == ":complete [prefix]" || c == ":resolve ADMISSION"),
+        "{help}"
     );
     assert_eq!(help["payload"]["items"], json!([]));
     for _ in 0..6 {

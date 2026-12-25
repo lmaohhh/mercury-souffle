@@ -36,6 +36,9 @@ struct State {
     steer_senders: BTreeMap<String, async_channel::Sender<crate::TurnCorrection>>,
     running: BTreeSet<String>,
     closed: bool,
+    /// A failed durable write to report once on the next turn, such as a recovery rewrite that
+    /// could not land on a full disk. The last committed file still holds the rows it read.
+    storage_warning: Option<String>,
     /// The spawn-pause flag and its wakeup, held behind an `Arc` so a
     /// child ledger can adopt its parent's handle instead of copying
     /// the value once at child start (see `adopt_paused_from`).
@@ -74,17 +77,41 @@ impl DelegationControls {
             progress.updated_at = super::now();
             recovered = true;
         }
-        if recovered {
-            persist(&path, &records)?;
+        let mut storage_warning = None;
+        if recovered && let Err(error) = persist(&path, &records) {
+            // The rows read are complete and already recovered in memory: a failed rewrite must not
+            // stop the conversation opening. The next turn reports the save that did not land.
+            storage_warning = Some(crate::storage_cause::refused(
+                "Could not save the recovered conversation delegations",
+                &error,
+            ));
         }
         Ok(Self(Arc::new(Ledger {
             path,
             state: Mutex::new(State {
                 records,
+                storage_warning,
                 ..State::default()
             }),
             changed: Notify::new(),
         })))
+    }
+
+    /// The one report of a failed durable delegation save, taken once by the next turn.
+    pub fn take_storage_warning(&self) -> Option<String> {
+        self.0.state.lock().unwrap().storage_warning.take()
+    }
+
+    /// Deliver the one report of a failed durable delegation save when the bounded event channel
+    /// has room, keeping it pending otherwise so a full channel never loses it.
+    pub fn deliver_storage_warning(&self, events: &async_channel::Sender<crate::Event>) {
+        let mut state = self.0.state.lock().unwrap();
+        let Some(warning) = state.storage_warning.clone() else {
+            return;
+        };
+        if events.try_send(crate::Event::Warning(warning)).is_ok() {
+            state.storage_warning = None;
+        }
     }
 
     pub fn list(&self, id: Option<&str>) -> Vec<Progress> {
@@ -451,13 +478,15 @@ fn persist(path: &Path, records: &BTreeMap<String, Progress>) -> Result<()> {
     let parent = path
         .parent()
         .context("Conversation delegation file has no directory")?;
-    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
-    serde_json::to_writer(&mut temporary, records)?;
-    temporary.write_all(b"\n")?;
-    temporary.as_file().sync_all()?;
-    crate::history::persist_with_retry(temporary, path)
-        .context("Could not save conversation delegations")?;
-    Ok(())
+    (|| -> Result<()> {
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        serde_json::to_writer(&mut temporary, records)?;
+        temporary.write_all(b"\n")?;
+        temporary.as_file().sync_all()?;
+        crate::history::persist_with_retry(temporary, path)?;
+        Ok(())
+    })()
+    .context("Could not save conversation delegations")
 }
 
 #[tokio::test]
@@ -806,4 +835,106 @@ fn an_unreadable_delegation_ledger_cannot_be_treated_as_empty() {
     #[cfg(not(unix))]
     fs::create_dir(&path).unwrap();
     assert!(DelegationControls::open(directory.path()).is_err());
+}
+
+#[tokio::test]
+async fn a_failed_checkpoint_save_keeps_the_committed_rows_and_a_retry_admits_once() {
+    use crate::subagents::tests::no_room;
+
+    let directory = tempfile::tempdir().unwrap();
+    let controls = DelegationControls::open(directory.path()).unwrap();
+    let first = Progress {
+        id: "first".into(),
+        role: "default".into(),
+        status: "queued".into(),
+        ..Default::default()
+    };
+    controls
+        .enqueue(std::slice::from_ref(&first), &CancellationToken::new())
+        .unwrap();
+    let committed = fs::read(directory.path().join("delegations.json")).unwrap();
+
+    let blocked = no_room(directory.path());
+    let second = Progress {
+        id: "second".into(),
+        role: "default".into(),
+        status: "queued".into(),
+        ..Default::default()
+    };
+    // A failed checkpoint save is reported as that save, and the child it refused is not half
+    // admitted: repeated failures leave no record or slot behind, and the retry admits it once.
+    for _ in 0..2 {
+        let error = controls
+            .enqueue(std::slice::from_ref(&second), &CancellationToken::new())
+            .unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Could not save conversation delegations"),
+            "{error:#}"
+        );
+        assert_eq!(controls.list(None), vec![first.clone()]);
+        assert_eq!(
+            fs::read(directory.path().join("delegations.json")).unwrap(),
+            committed,
+            "the last committed checkpoint stays readable byte for byte"
+        );
+    }
+
+    blocked.release();
+    controls
+        .enqueue(std::slice::from_ref(&second), &CancellationToken::new())
+        .unwrap();
+    let reopened = DelegationControls::open(directory.path()).unwrap();
+    let ids: Vec<_> = reopened.list(None).into_iter().map(|row| row.id).collect();
+    assert_eq!(ids, ["first", "second"], "the retried save admits the child once");
+}
+
+#[tokio::test]
+async fn a_failed_recovery_rewrite_opens_the_conversation_and_reports_it_once() {
+    use crate::subagents::tests::no_room;
+
+    let directory = tempfile::tempdir().unwrap();
+    let controls = DelegationControls::open(directory.path()).unwrap();
+    let mut row = Progress {
+        id: "first".into(),
+        delegation_id: "batch".into(),
+        role: "default".into(),
+        status: "queued".into(),
+        background: true,
+        ..Default::default()
+    };
+    let token = controls
+        .enqueue(std::slice::from_ref(&row), &CancellationToken::new())
+        .unwrap()
+        .remove(0);
+    assert!(controls.start(&mut row, 1, &token).await.unwrap());
+    controls.bind(&mut row, [3; 32]).unwrap();
+    drop(controls);
+    let committed = fs::read(directory.path().join("delegations.json")).unwrap();
+
+    let blocked = no_room(directory.path());
+    // The committed row is recovered in memory even though its rewrite cannot land: the
+    // conversation opens and the next turn reports the save that did not happen.
+    let recovered = DelegationControls::open(directory.path()).unwrap();
+    let rows = recovered.list(None);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].status, "interrupted");
+    assert_eq!(crate::subagents::outcome(&rows[0])["stopped"], false);
+    let warning = recovered.take_storage_warning().unwrap();
+    assert!(
+        warning.starts_with("Could not save the recovered conversation delegations."),
+        "{warning}"
+    );
+    assert!(recovered.take_storage_warning().is_none(), "the failed save is reported once");
+    assert_eq!(
+        fs::read(directory.path().join("delegations.json")).unwrap(),
+        committed,
+        "the last committed checkpoint stays readable while its rewrite fails"
+    );
+
+    blocked.release();
+    let healed = DelegationControls::open(directory.path()).unwrap();
+    assert_eq!(healed.list(None)[0].status, "interrupted");
+    assert!(healed.take_storage_warning().is_none(), "a saved recovery needs no warning");
+    let on_disk = fs::read_to_string(directory.path().join("delegations.json")).unwrap();
+    assert!(!on_disk.contains("\"running\""), "{on_disk}");
 }

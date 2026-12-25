@@ -101,7 +101,7 @@ impl Provider {
                 .is_some_and(|a| !a.matches(scope, credential))
         {
             let required = attempt.take().is_some_and(|attempt| attempt.required());
-            self.discard_wire_continuation(body);
+            self.discard_wire_continuation(body, false);
             if required {
                 return Err(RefitRequired::CredentialChanged);
             }
@@ -260,6 +260,7 @@ fn shortened(input: &[Value]) -> Option<Vec<Value>> {
         return None;
     }
     let mut wire = vec![checkpoint];
+    let timing = super::responses_reasoning::timing_items(&input[..index]);
     if !missing.is_empty() {
         let mut carry = Vec::new();
         for item in input[..index].iter().rev() {
@@ -277,6 +278,15 @@ fn shortened(input: &[Value]) -> Option<Vec<Value>> {
             return None;
         }
         wire.extend(carry.into_iter().rev());
+    }
+    let mut seen: HashSet<(String, String)> = tail.iter().filter_map(|item| Some((
+        item["type"].as_str()?.to_owned(), item["id"].as_str()?.to_owned(),
+    ))).collect();
+    for item in timing {
+        let key = (item["type"].as_str().unwrap_or_default().to_owned(), item["id"].as_str().unwrap_or_default().to_owned());
+        if seen.insert(key) {
+            wire.push(item);
+        }
     }
     wire.extend_from_slice(tail);
     Some(wire)

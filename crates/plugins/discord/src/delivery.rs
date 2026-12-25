@@ -107,6 +107,10 @@ pub(crate) async fn observe_create(
     if is_voice_nonce(key) && !voice_note::accepted_note(dispatch) {
         return Ok(());
     }
+    // A caption without its file is not evidence that the reply was delivered.
+    if is_markdown_nonce(key) && caption_only(dispatch) {
+        return Ok(());
+    }
     let Some(id) = own_message(dispatch, bot_id, channel) else {
         return Ok(());
     };
@@ -335,8 +339,8 @@ async fn publish_edit(
     Ok(confirmed(target, false))
 }
 
-/// Removes a caption that was published without its file. Failed or slow cleanup
-/// never holds back the complete ordered text alternative.
+/// Removes a caption that was published without its file. The complete text
+/// follows either way, so a failed or slow cleanup is ignored.
 async fn delete_caption_only(client: &Rest<'_>, channel: &str, id: &str) {
     let request = client.bot(Method::DELETE, &["channels", channel, "messages", id]);
     let _ = tokio::time::timeout(
@@ -868,6 +872,12 @@ fn legacy_markdown_operation(
             ))
         })
         .map_err(|_| GatewayError::TemporarilyUnavailable)
+}
+
+fn caption_only(body: &Value) -> bool {
+    body["attachments"]
+        .as_array()
+        .is_some_and(|items| items.is_empty())
 }
 
 struct Rest<'a> {

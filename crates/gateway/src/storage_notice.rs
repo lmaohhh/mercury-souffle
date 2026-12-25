@@ -5,84 +5,9 @@
 //! come back without it. Both the machine-readable code and the recovery guidance live here so the
 //! gateway's error frame, its logs and native clients agree on what happened.
 
-/// Why a durable write failed, in terms a person can act on.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Cause {
-    DiskFull,
-    Locked,
-    ReadOnly,
-    Corrupt,
-    Unavailable,
-}
-
-impl Cause {
-    /// Stable identifier a client may key its own UI on.
-    pub(super) fn code(self) -> &'static str {
-        match self {
-            Self::DiskFull => "disk_full",
-            Self::Locked => "storage_locked",
-            Self::ReadOnly => "storage_readonly",
-            Self::Corrupt => "storage_corrupt",
-            Self::Unavailable => "storage_unavailable",
-        }
-    }
-
-    /// What the reader can do about it. Never promises that the reply can be recovered.
-    fn action(self) -> &'static str {
-        match self {
-            Self::DiskFull => "Free disk space on the profile volume.",
-            Self::Locked => "Wait for the other process using this profile.",
-            Self::ReadOnly => "Check that this profile's folder is writable.",
-            Self::Corrupt => "Check the profile database for damage before continuing.",
-            Self::Unavailable => "Check this profile's storage access.",
-        }
-    }
-}
-
-/// Classify a failed conversation commit. Storage errors arrive wrapped in context, so the whole
-/// chain is read; an error nothing recognizes stays `Unavailable` rather than claiming a cause.
-pub(super) fn cause(error: &anyhow::Error) -> Cause {
-    use rusqlite::ErrorCode;
-    use std::io::ErrorKind;
-
-    if let Some(io) = error.downcast_ref::<std::io::Error>() {
-        match io.kind() {
-            ErrorKind::StorageFull => return Cause::DiskFull,
-            ErrorKind::PermissionDenied | ErrorKind::ReadOnlyFilesystem => return Cause::ReadOnly,
-            ErrorKind::WouldBlock => return Cause::Locked,
-            _ => {}
-        }
-    }
-    if let Some(code) = error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code()) {
-        match code {
-            ErrorCode::DiskFull => return Cause::DiskFull,
-            ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => return Cause::Locked,
-            ErrorCode::ReadOnly | ErrorCode::PermissionDenied => return Cause::ReadOnly,
-            ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase => return Cause::Corrupt,
-            _ => {}
-        }
-    }
-    // An outer context may include arbitrary folder names such as "blocked".
-    let text = error.root_cause().to_string().to_ascii_lowercase();
-    if text.contains("is locked") {
-        return Cause::Locked;
-    }
-    if text.contains("no space")
-        || (text.contains("disk") && text.contains("full"))
-        || text.contains("sqlite_full")
-        || text.contains("disk quota exceeded")
-        || text.contains("edquot")
-    {
-        return Cause::DiskFull;
-    }
-    if text.contains("readonly") || text.contains("read-only") || text.contains("permission denied") {
-        return Cause::ReadOnly;
-    }
-    if text.contains("malformed") || text.contains("not a database") {
-        return Cause::Corrupt;
-    }
-    Cause::Unavailable
-}
+/// The shared cause classification (#677) lives in the engine so its own failed writes report the
+/// same cause; this gateway notice re-exports it for every streamed reply and catalog warning.
+pub(super) use mercury_engine::storage_cause::{Cause, cause};
 
 /// What a client shows for a reply that streamed but could not be saved.
 pub(super) fn unsaved_warning(cause: Cause) -> String {

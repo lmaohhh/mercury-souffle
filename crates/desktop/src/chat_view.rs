@@ -3,6 +3,8 @@ use super::*;
 use serde_json::{Value, json};
 
 pub(super) mod approval_mode;
+pub(crate) mod submission;
+pub(crate) use self::submission::{Delivery, Origin, PendingSubmission, kept_target, retry_interrupt, retry_shape};
 pub(super) mod listing;
 pub(super) mod machines;
 #[cfg(test)]
@@ -55,6 +57,39 @@ fn has_workspace(path: &str) -> bool {
     !path.trim().is_empty()
 }
 
+/// The model a messaging chat's own channel route resolves, from the gateway's
+/// `channel_model` projection. A chat whose route pins a model or picked one with `/model`
+/// runs that instead of the profile default, and a viewer that only opened the chat labels
+/// its composer from this.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ChannelModel {
+    pub model: String,
+    pub provider: String,
+    pub provider_kind: Option<mercury_engine::ProviderKind>,
+    /// The provider group the route's model was picked under: capabilities follow the group.
+    pub group: Option<String>,
+    /// `pinned` for an operator's room model, `selected` for the chat's own `/model` pick.
+    pub source: String,
+    /// False when the saved pick no longer loads: `reason` then says what to ask for.
+    pub available: bool,
+    pub reason: Option<String>,
+}
+
+impl ChannelModel {
+    /// A projection that names no model carries nothing a composer can show.
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            model: value["model"].as_str().filter(|model| !model.is_empty())?.to_owned(),
+            provider: value["provider"].as_str().unwrap_or_default().to_owned(),
+            provider_kind: serde_json::from_value(value["provider_kind"].clone()).ok(),
+            group: value["group"].as_str().filter(|group| !group.is_empty()).map(str::to_owned),
+            source: value["source"].as_str().unwrap_or_default().to_owned(),
+            available: value["available"].as_bool().unwrap_or(false),
+            reason: value["reason"].as_str().map(str::to_owned),
+        })
+    }
+}
+
 #[derive(Default)]
 pub(super) struct View {
     pub(super) connection: Option<Arc<remote::Connection>>,
@@ -62,6 +97,7 @@ pub(super) struct View {
     pub(super) goal: approval_mode::goal::State,
     listing_revision: u64,
     recovery: Option<listing::recovery::Repair>,
+    workspace_label: Option<(listing::recovery::Request, listing::workspace_label::Label)>,
     sid: Option<String>,
     pub detach: Option<CancellationToken>,
     pub ready: bool,
@@ -77,14 +113,22 @@ pub(super) struct View {
     /// The turn the open chat is on. A terminal frame older than this one is stale.
     pub generation: u64,
     pub pending_queue: Vec<Queued>,
+    /// The admission the gateway reports as started: the turn an interrupt would replace.
+    pub(super) active_admission: Option<String>,
     pending: Option<PendingSubmission>,
     pub submitting: bool,
+    /// Cancels a send still waiting for the gateway's acknowledgement.
+    submitting_cancel: Option<CancellationToken>,
+    /// Identifies the active submission so a late completion or cancellation cannot settle a retry.
+    submission_generation: u64,
     pub settings_explicit: bool,
     pub(super) held: super::settings_hold::Held,
     /// The model the remote session runs, from its last snapshot; local settings do not apply to it.
     pub remote_model: Option<String>,
     pub remote_provider_kind: Option<mercury_engine::ProviderKind>,
     pub remote_options: mercury_engine::models::GenerationOptions,
+    /// The open messaging chat's own route model, when its channel overrides the profile.
+    pub remote_channel: Option<ChannelModel>,
     settings_revision: u64,
     creating: bool,
     create_params: Option<Value>,
@@ -148,6 +192,11 @@ impl View {
         self.pending.as_ref().map(|pending| (pending.id.as_str(), &pending.params))
     }
 
+    /// The active submission generation: a receipt settles a send only when it matches.
+    pub(super) fn submission_generation_for_test(&self) -> u64 {
+        self.submission_generation
+    }
+
     pub fn has_startup_provider(&self, provider: &Config) -> bool {
         self.connection.as_ref().is_some_and(|connection| connection.has_startup_provider(provider))
     }
@@ -156,29 +205,33 @@ impl View {
 /// Who sent a submission: it decides what acceptance is allowed to touch. A composer send
 /// consumes the draft, a Quick Entry capture stays retryable when refused, and a transcript
 /// resend owns neither the draft nor a capture.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) enum Origin {
-    Composer,
-    QuickEntry,
-    Transcript,
+/// Only a running ordinary send joins the queue: an idle send runs now, and a replacement replaces
+/// the turn it names instead of waiting behind it.
+fn queue_flag(running: bool, interrupt: Option<&str>) -> bool {
+    running && interrupt.is_none()
 }
 
-struct PendingSubmission {
-    id: String,
-    params: Value,
-    origin: Origin,
-    // Local only: a resolved skill sends an expanded prompt, not the user's slash command.
-    skill_draft: Option<super::slash::ComposerDraft>,
+fn remove_client_fields(params: &mut Value) {
+    let object = params.as_object_mut().expect("submission params are an object");
+    object.remove("client_model");
+    object.remove("client_options");
+    object.remove("client_provider");
 }
 
-impl PendingSubmission {
-    fn matches_composer(&self, app: &Mercury) -> bool {
-        match &self.skill_draft {
-            Some(draft) => draft.current(app),
-            None => self.params["text"].as_str() == Some(app.composer.text().trim()),
+enum SendOutcome {
+    Finished(u64, String, Result<Value, String>),
+    Cancelled(u64),
+}
+
+impl SendOutcome {
+    fn into_update(self) -> remote::Update {
+        match self {
+            SendOutcome::Finished(generation, id, result) => remote::Update::Submitted(generation, id, result),
+            SendOutcome::Cancelled(generation) => remote::Update::SubmissionCancelled(generation),
         }
     }
 }
+
 
 impl Mercury {
     /// A Quick Entry retry sends its capture under the submission it was first sent with, even
@@ -243,7 +296,8 @@ impl Mercury {
         }
         if withdrawn && let (Some(library), Some(key)) = (&self.library, route.view_key()) {
             let path = remote::cache(&library.root().join("gateway-views"), &key);
-            if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound {
+            self.draft_outbox.retire_under(&path);
+            if let Err(error) = remote::remove_cache(&path) {
                 self.error(crate::tr_format!("Could not remove the revoked gateway cache: {error}", "无法删除已撤销访问权限的网关缓存：{error}", "無法刪除已撤銷存取權限的閘道快取：{error}"));
             }
         }
@@ -405,6 +459,7 @@ impl Mercury {
             if self.connections.config.mode != connections::Mode::Local {
                 self.chat.scope = summary.project_id.clone();
                 self.chat.scopes_available = self.chat.scope.is_some();
+                self.chat.roster_audience = summary.roster_audience.clone();
             }
             self.open_gateway_chat(summary);
         } else {
@@ -523,6 +578,24 @@ impl Mercury {
         if let Some(request_id)=pending.request_id.as_deref(){self.slash.attach_skill_request(request_id,session_id);}
         dispatch_plugin_command(pending.connection,session_id.to_owned(),pending.epoch,pending.name,pending.args,pending.request_id)
     }
+    pub(super) fn open_inbox_chat(&mut self, conn: &remote::Connection, id: &str, page: &Value) {
+        let (Some(library), Some(key)) = (&self.library, conn.route.view_key()) else { return };
+        let (audience, scopes) = scope_flags(page);
+        let Some(row) = page["sessions"].as_array().into_iter().flatten()
+            .find(|row| remote::listed_session_id(row) == Some(id))
+            .filter(|row| !audience || remote::in_project_scope(row, row["project_id"].as_str()))
+        else { self.error(tr("Routine chat unavailable")); return };
+        let Some(chat) = remote::remote_summary(library.root(), &key, row) else { return };
+        self.chat.audience_available = audience;
+        self.chat.scopes_available = scopes;
+        if scopes && let Some(id) = &chat.project_id
+            && !self.chat.remote_projects.iter().any(|(known, _)| known == id) {
+            self.chat.remote_projects.push((id.clone(), crate::tr_format!("Project {}", "项目 {}", "專案 {}", id.chars().take(8).collect::<String>())));
+        }
+        let _ = self.select_gateway_scope(chat.project_id.clone());
+        self.open_gateway_chat(chat);
+    }
+
     pub fn find_chat(&self, id: &str) -> Option<SessionSummary> {
         if let Some(remote::Route::Remote { .. }) = self.chat.connection.as_ref().map(|conn| &conn.route) {
             return self.sessions.iter().find(|summary| summary.id == id).cloned().or_else(|| {
@@ -570,10 +643,7 @@ impl Mercury {
             self.screen = Screen::Chat;
             return;
         }
-        if let Err(e) = self.save_draft() {
-            self.error(e);
-            return;
-        }
+        self.remember_draft();
         if let Err(e) = std::fs::create_dir_all(&summary.directory) {
             self.error(crate::tr_format!("Could not open the draft folder: {e}", "无法打开草稿文件夹：{e}", "無法開啟草稿資料夾：{e}"));
             return;
@@ -607,6 +677,7 @@ impl Mercury {
         self.chat.terminal_status = None;
         self.chat.pause = Default::default();
         self.chat.submitting = false;
+        self.chat.submitting_cancel = None;
         self.chat.pending = None;
         self.chat.creating = false;
         self.chat.create_params = None;
@@ -627,7 +698,7 @@ impl Mercury {
         self.chat_anchor = None;
         self.pending_scroll_restore = false;
         let remote = matches!(&conn.route, remote::Route::Remote { .. });
-        let draft = if remote { String::new() } else { std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap_or_default() };
+        let draft = if remote { String::new() } else { self.saved_or_pending_draft(&summary.directory) };
         self.composer = text_editor::Content::with_text(&draft);
         self.draft_files = match if remote { Ok(attachments::DraftFiles::default()) } else { attachments::DraftFiles::load(&summary.directory) } {
             Ok(files) => files,
@@ -672,6 +743,7 @@ impl Mercury {
         self.chat.detach = Some(detach.clone());
         self.chat.sid = Some(sid.clone());
         self.chat.recovery = None;
+        self.chat.workspace_label = None;
         self.chat.tasks.push(self.inspect_workspace().map(listing::workspace));
         self.chat.tasks.push(conn.watch(sid, self.run_id, detach, self.stream_mode.subscribe()));
         self.list_gateway_chats();
@@ -692,6 +764,18 @@ impl Mercury {
         self.approvals.clear(); self.subagents.clear(); self.rebuild_markdown(); self.terminal.clear_context(); self.slash.invalidate();
         self.open_gateway_chat(summary);
     }
+    pub(super) fn open_remote_roster_on_profile(&mut self, profile: &str, summary: SessionSummary) {
+        if self.running || self.draft_files.pending > 0 {
+            self.note(tr("Wait for the current work before switching chats."));
+            return;
+        }
+        if !self.connections.stock_profiles.iter().any(|candidate| candidate.name == profile) {
+            return;
+        }
+        if let Err(error) = self.save_draft() { self.error(error); return; }
+        self.connections.select_agent(profile);
+        self.route_to_chat(Some(summary));
+    }
     pub(super) fn close_deleted_roster(&mut self) {
         let directory=self.current.as_ref().map(|current|current.directory.clone());
         if let Some(detach)=self.chat.detach.take(){detach.cancel();}
@@ -703,7 +787,8 @@ impl Mercury {
         self.current=None;self.session=None;self.sessions.clear();self.tabs=tabs::State::default();self.history=History::default();
         self.composer=text_editor::Content::new();self.draft_files=attachments::DraftFiles::default();self.approvals.clear();self.subagents.clear();
         self.running=false;self.stopping=false;self.rebuild_markdown();self.terminal.clear_context();self.slash.invalidate();
-        if let Some(directory)=directory && let Err(error)=std::fs::remove_dir_all(directory) && error.kind()!=std::io::ErrorKind::NotFound {self.error(crate::tr_format!("Could not remove the deleted chat cache: {error}", "无法清除已删除聊天的缓存：{error}", "無法清除已刪除聊天的快取：{error}"));}
+        if let Some(directory)=&directory { self.draft_outbox.retire_under(directory); }
+        if let Some(directory)=directory && let Err(error)=remote::remove_cache(&directory) {self.error(crate::tr_format!("Could not remove the deleted chat cache: {error}", "无法清除已删除聊天的缓存：{error}", "無法清除已刪除聊天的快取：{error}"));}
         self.list_gateway_chats();
     }
     pub fn create_gateway_chat(&mut self) {
@@ -800,8 +885,13 @@ impl Mercury {
             move |result| Message::CatalogSessionChanged(epoch, message_id, archived, result),
         ))
     }
+    /// Stop cancels a send still waiting for its acknowledgement; otherwise it interrupts the reply.
     pub fn interrupt_gateway(&mut self) -> Task<Message> {
-        if !self.running || !self.chat.ready {
+        if !self.running {
+            self.cancel_pending_submission();
+            return Task::none();
+        }
+        if !self.chat.ready {
             return Task::none();
         }
         self.stopping = true;
@@ -809,6 +899,37 @@ impl Mercury {
             "session.interrupt",
             json!({"execution_generation":self.chat.generation}),
         )
+    }
+    /// Stop only cancels the local wait: a prompt the gateway already received may still run, so
+    /// the outcome is reported as unconfirmed and the text and submission stay available to retry.
+    pub(super) fn cancel_pending_submission(&mut self) -> bool {
+        if !self.chat.submitting { return false; }
+        if let Some(cancel) = self.chat.submitting_cancel.as_ref() { cancel.cancel(); }
+        self.chat.submitting = false;
+        self.note(tr("Stopped waiting for the reply. The request may still have been sent."));
+        if let Some(id) = self.chat.pending.as_ref().map(|pending| pending.id.clone()) {
+            self.keep_capture_for_retry(&id);
+        }
+        true
+    }
+    /// Keep a rejected or unconfirmed Quick Entry capture so reopening the window offers it for
+    /// retry, in the chat and gateway it was sent to, under the same submission identity.
+    fn keep_capture_for_retry(&mut self, id: &str) -> bool {
+        let Some(pending) = self.chat.pending.as_ref()
+            .filter(|pending| pending.id == id && pending.origin == Origin::QuickEntry) else {
+            return false;
+        };
+        let Some(prompt) = pending.params["text"].as_str().map(str::to_owned) else {
+            return false;
+        };
+        let retry = quick_entry::Retry {
+            prompt,
+            route: self.chat.connection.as_ref().map(|connection| connection.route.clone()),
+            session: self.current.as_ref().map(|current| current.id.clone()),
+            submission: Some((pending.id.clone(), pending.params.clone())),
+        };
+        self.quick_entry.keep_for_retry(retry);
+        true
     }
     pub fn change_pending(&self, sid: String, id: String, action: QueueAction) -> Task<Message> {
         if self.current.as_ref().is_none_or(|c| c.id != sid) || !self.chat.ready {
@@ -856,7 +977,7 @@ impl Mercury {
     pub(super) fn submit_gateway_prompt(&mut self, prompt: String, from_composer: bool) -> Task<Message> {
         let origin = if from_composer { Origin::Composer } else { Origin::QuickEntry };
         let files = if from_composer { self.draft_files.files.clone() } else { Vec::new() };
-        self.submit_gateway_message(prompt, files, origin, None)
+        self.submit_gateway_message(prompt, files, origin, None, None)
     }
 
     pub(super) fn submit_skill_prompt(&mut self, prompt: String, draft: super::slash::ComposerDraft) -> Task<Message> {
@@ -866,7 +987,29 @@ impl Mercury {
             self.note(crate::tr_format!("Sign in, then submit the skill command again.", "请登录后重新提交技能命令。", "請登入後重新提交技能命令。"));
             return Task::none();
         }
-        self.submit_gateway_message(prompt, self.draft_files.files.clone(), Origin::Composer, Some(draft))
+        self.submit_gateway_message(prompt, self.draft_files.files.clone(), Origin::Composer, Some(draft), None)
+    }
+
+    /// The composer's explicit interrupt: the reply keeps streaming until the gateway has
+    /// stored this send, which then runs ahead of the waiting queue as a turn of its own.
+    pub(super) fn submit_gateway_interrupt(&mut self, prompt: String) -> Task<Message> {
+        // The admission carries only finished files, so a loading one would be left behind.
+        if self.draft_files.pending > 0 {
+            self.note(tr("Wait for the attachment to finish before queueing."));
+            return Task::none();
+        }
+        // A stock gateway has no interrupting admission: Send now is refused, never queued.
+        if self.chat.connection.as_ref().is_some_and(|conn| conn.is_stock()) {
+            self.note(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message."));
+            return Task::none();
+        }
+        let target = self.chat.active_admission.clone().filter(|_| self.running);
+        if self.running && target.is_none() {
+            self.note(tr("This reply cannot be interrupted. Wait for it to finish, or queue the message."));
+            return Task::none();
+        }
+        let files = self.draft_files.files.clone();
+        self.submit_gateway_message(prompt, files, Origin::Composer, None, target)
     }
 
     /// Replay a turn from the transcript with its own prompt and attachments. It never reads the
@@ -884,7 +1027,7 @@ impl Mercury {
             self.error(refusal);
             return Task::none();
         }
-        self.submit_gateway_message(prompt, files, Origin::Transcript, None)
+        self.submit_gateway_message(prompt, files, Origin::Transcript, None, None)
     }
 
     /// The first attached original this profile can no longer read, named for the user. A resend
@@ -903,12 +1046,15 @@ impl Mercury {
 
     /// Submit `prompt` with exactly `files` on behalf of `origin`. A composer send reads the
     /// draft; a transcript resend hands over the old turn's own references.
-    fn submit_gateway_message(
+    pub(super) fn submit_gateway_message(
         &mut self, prompt: String, files: Vec<mercury_engine::Attachment>, origin: Origin,
-        skill_draft: Option<super::slash::ComposerDraft>,
+        skill_draft: Option<super::slash::ComposerDraft>, interrupt: Option<String>,
     ) -> Task<Message> {
         self.slash.cancel_pending_dispatch();
         if self.chat.submitting {
+            return Task::none();
+        }
+        if self.slash.history_busy == Some(self.run_id) {
             return Task::none();
         }
         if !self.chat.ready && !self.chat.pause.active() {
@@ -949,24 +1095,37 @@ impl Mercury {
             params["client_options"] = json!(options);
             params["client_provider"] = json!(provider.base_url);
         }
-        let id = self
-            .chat
-            .pending
-            .as_ref()
-            .filter(|pending| pending.params == params && pending.origin == origin)
-            .map(|pending| pending.id.clone())
+        // An idle retry of an uncertain interrupt goes back out as that interrupt, naming its target.
+        let interrupt = interrupt.or_else(|| {
+            retry_interrupt(self.chat.pending.as_ref(), &params, origin, self.running, conn.is_stock())
+        });
+        // A retry keeps the turn its interrupted submission named: replaying that receipt must
+        // never stop the turn which replaced it.
+        let interrupt = interrupt.map(|target| kept_target(self.chat.pending.as_ref(), &params, origin, &target));
+        if let Some(target) = &interrupt {
+            params["interrupt_admission_id"] = json!(target);
+        }
+        // The same draft switching how it is sent would reuse the uncertain submission's identity,
+        // and the gateway would replay the original action instead of the new one. Keep the
+        // original submission and its files: the user retries that action, or edits the prompt.
+        let retry = self.chat.pending.as_ref().filter(|pending| pending.same_submission(&params, origin));
+        if retry.is_some_and(|pending| pending.interrupts() != interrupt.is_some()) {
+            self.note(tr("Your last message is still being confirmed. Retry it, or edit it to send something new."));
+            return Task::none();
+        }
+        let id = retry.map(|pending| pending.id.clone())
             .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         self.chat.pending = Some(PendingSubmission { id: id.clone(), params: params.clone(), origin, skill_draft });
         self.chat.submitting = true;
+        self.chat.submission_generation = self.chat.submission_generation.wrapping_add(1);
+        let generation = self.chat.submission_generation;
+        let cancel = CancellationToken::new();
+        self.chat.submitting_cancel = Some(cancel.clone());
         let selection = conn.select_settings();
         let sid = sid.clone();
-        if local {
-            params.as_object_mut().unwrap().remove("client_model");
-            params.as_object_mut().unwrap().remove("client_options");
-            params.as_object_mut().unwrap().remove("client_provider");
-        }
+        remove_client_fields(&mut params);
         params["submission_id"] = json!(id);
-        if self.running {
+        if queue_flag(self.running, interrupt.as_deref()) {
             params["queued"] = json!(true);
         }
         let directory = current.directory.clone();
@@ -977,6 +1136,9 @@ impl Mercury {
         let epoch = self.run_id;
         Task::perform(
             async move {
+                tokio::select! {
+                    _ = cancel.cancelled() => SendOutcome::Cancelled(generation),
+                    outcome = async {
                 let result = async {
                 if let Some(hold) = hold { hold.await?; }
                 if matches!(&conn.route, remote::Route::Remote { .. }) && !files.is_empty() {
@@ -1020,9 +1182,11 @@ impl Mercury {
                     conn.request("prompt.submit", params).await
                 }
             }.await;
-                (id, result)
+                SendOutcome::Finished(generation, id, result)
+                    } => outcome,
+                }
             },
-            move |(id, result)| Message::Gateway(epoch, remote::Update::Submitted(id, result)),
+            move |outcome| Message::Gateway(epoch, outcome.into_update()),
         )
     }
     fn append_streamed_text(&mut self, frames: &[Value]) {
@@ -1084,11 +1248,11 @@ impl Mercury {
                 if withdrawn && let Some(route) = self.chat.connection.as_ref().map(|c| c.route.clone()) {
                     if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
                 }
+                let mut cache_error = None;
                 if withdrawn && let (Some(library), Some(key)) = (&self.library, self.chat.connection.as_ref().and_then(|c| c.route.view_key())) {
                     let path = remote::cache(&library.root().join("gateway-views"), &key);
-                    if let Err(error) = std::fs::remove_dir_all(path) && error.kind() != std::io::ErrorKind::NotFound {
-                        self.error(crate::tr_format!("Could not remove the revoked gateway cache: {error}", "无法删除已撤销访问权限的网关缓存：{error}", "無法刪除已撤銷存取權限的閘道快取：{error}"));
-                    }
+                    self.draft_outbox.retire_under(&path);
+                    if let Err(error) = remote::remove_cache(&path) { cache_error = Some(error); }
                 }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 self.run_id = self.run_id.wrapping_add(1);
@@ -1112,6 +1276,10 @@ impl Mercury {
                         self.note(tr("Gateway permissions changed. Select an available chat."));
                     }
                     self.list_gateway_chats();
+                }
+                if let Some(error) = cache_error {
+                    let notice = self.banner.as_ref().map(|banner| banner.text.clone()).unwrap_or_default();
+                    self.error(crate::tr_format!("{notice} Could not remove the gateway cache: {error}", "{notice} 无法清除网关缓存：{error}", "{notice} 無法清除閘道快取：{error}"));
                 }
             }
             Update::HeldProviderPushed(result) => match result {
@@ -1211,9 +1379,9 @@ impl Mercury {
                         .collect();
                     self.chat.remote_workspaces = match stock {
                         true => rows["sessions"].as_array().into_iter().flatten()
-                            .filter_map(|row| Some((row["id"].as_str()?.to_owned(),
-                                row["workspace"].as_str().or_else(|| row["cwd"].as_str())?.to_owned())))
-                            .filter(|(_, workspace)| has_workspace(workspace))
+                            .filter_map(|row| Some((remote::listed_session_id(row)?.to_owned(),
+                                [row["workspace"].as_str(), row["cwd"].as_str()].into_iter()
+                                    .flatten().find(|path| has_workspace(path))?.to_owned())))
                             .collect(),
                         false => Default::default(),
                     };
@@ -1266,16 +1434,8 @@ impl Mercury {
                 Err(error) if self.chat.connected() => self.error(error),
                 Err(_) => {}
             },
-            Update::Projects(result) => {
-                if let Ok(rows) = result {
-                    for row in rows["projects"].as_array().into_iter().flatten() {
-                        if let (Some(id), Some(name)) = (row["id"].as_str(), row["name"].as_str()) {
-                            if let Some(project) = self.chat.remote_projects.iter_mut().find(|(known, _)| known == id) { project.1 = name.into(); }
-                            else { self.chat.remote_projects.push((id.into(), name.into())); }
-                        }
-                    }
-                }
-            }
+            Update::Projects(result) => self.apply_projects(result),
+            Update::SubmissionCancelled(generation) => self.cancelled_submission(generation),
             Update::Snapshot { fields: snapshot, history } => {
                 let was_running = self.running;
                 let was_ready = self.chat.ready;
@@ -1294,6 +1454,7 @@ impl Mercury {
                         .filter(|model| !model.is_empty()).map(str::to_owned);
                     self.chat.remote_provider_kind = serde_json::from_value(snapshot["info"]["provider_kind"].clone()).ok();
                     self.chat.remote_options = serde_json::from_value(snapshot["info"]["generation_options"].clone()).unwrap_or_default();
+                    self.chat.remote_channel = ChannelModel::parse(&snapshot["info"]["channel_model"]);
                 }
                 let mut keep_typed = false;
                 if !self.chat.draft_loaded && matches!(self.chat.connection.as_ref().map(|c| &c.route), Some(remote::Route::Remote { .. })) {
@@ -1301,7 +1462,7 @@ impl Mercury {
                     // autosave skipped it, so it stays and is saved now.
                     let typed = !self.composer.text().trim().is_empty();
                     if let Some(current) = &self.current && !typed {
-                        let draft = std::fs::read_to_string(current.directory.join("draft.txt")).unwrap_or_default();
+                        let draft = self.saved_or_pending_draft(&current.directory);
                         self.composer = text_editor::Content::with_text(&draft);
                         self.advance_draft_epoch();
                     }
@@ -1323,6 +1484,7 @@ impl Mercury {
                 self.chat.approval.snapshot(self.chat.sid.as_deref(), &snapshot);
                 self.chat.ready = true;
                 if keep_typed && let Err(error) = self.save_draft() { self.error(error); }
+                self.draft_outbox.retry();
                 if !was_ready { self.list_gateway_chats(); }
                 if !was_ready && self.bots.roster && self.chat.is_remote() {
                     let task=super::bots::update_remote(self,super::bots::Action::RemoteRefresh); self.chat.tasks.push(task);
@@ -1335,6 +1497,11 @@ impl Mercury {
                 self.running = snapshot["running"].as_bool().unwrap_or(false);
                 self.chat.pause.snapshot(self.chat.generation, self.running);
                 let pending = snapshot["pending"].as_array().into_iter().flatten();
+                self.chat.active_admission = pending
+                    .clone()
+                    .find(|row| row["status"] == "started")
+                    .and_then(|row| row["admission_id"].as_str())
+                    .map(str::to_owned);
                 self.chat.pending_queue = pending
                     .clone()
                     .filter_map(|p| {
@@ -1504,7 +1671,14 @@ impl Mercury {
                     self.history = History::default(); self.rebuild_markdown(); self.chat.thinking.clear();
                     self.approvals.clear(); self.subagents.clear(); self.sessions.clear();
                     self.chat.pending_queue.clear(); self.chat.pending_plugin=None; self.chat.quick_prompt=None;
-                    if !self.chat.pause.active() { self.chat.pending=None; self.chat.submitting=false; }
+                    if !self.chat.pause.active() {
+                        // The gateway replays an admission by its submission identity, so an
+                        // uncertain send keeps that identity across the reconnect: the restored
+                        // draft replays the same admission, and switching its delivery is still
+                        // refused as a mode switch.
+                        self.chat.submitting = false;
+                        self.chat.submitting_cancel = None;
+                    }
                     self.composer = text_editor::Content::new(); self.draft_files = attachments::DraftFiles::default();
                     self.advance_draft_epoch();
                     self.tabs = tabs::State::default();
@@ -1537,55 +1711,56 @@ impl Mercury {
                     self.error(e);
                 }
             }
-            Update::Submitted(id, result) => {
-                // An earlier receipt must never unlock or consume a later submission.
-                if self.chat.pending.as_ref().is_some_and(|pending| pending.id != id) {
-                    return Task::none();
-                }
-                self.chat.submitting = false;
-                let capture = self.chat.pending.as_ref().filter(|pending| pending.origin == Origin::QuickEntry)
-                    .and_then(|pending| Some((pending.params["text"].as_str()?.to_owned(), pending.id.clone(), pending.params.clone())));
-                if let Err(e) = result {
-                    // Quick Entry closed when it sent; offer the capture there again.
-                    if let Some((prompt, id, params)) = capture {
-                        self.quick_entry.keep_for_retry(quick_entry::Retry {
-                            prompt,
-                            route: self.chat.connection.as_ref().map(|connection| connection.route.clone()),
-                            session: self.current.as_ref().map(|current| current.id.clone()),
-                            submission: Some((id, params)),
-                        });
-                    }
-                    self.error(e);
-                    return Task::none();
-                }
-                if capture.is_some() { self.quick_entry.delivered(); }
-                if let Some(pending) = self.chat.pending.take() {
-                    let same_files = pending.params
-                        .get("attachments")
-                        .cloned()
-                        .unwrap_or_else(|| json!([]))
-                        == json!(self.draft_files.files);
-                    if pending.origin == Origin::Composer
-                        && pending.matches_composer(self)
-                        && same_files
-                    {
-                        self.composer = text_editor::Content::new();
-                        self.clear_draft_files();
-                        self.advance_draft_epoch();
-                        if let Err(e) = self.save_draft() {
-                            self.error(e);
-                        }
-                    }
-                    self.fresh_draft = false;
-                    if let Some(current) = &self.current {
-                        self.tabs.committed(&current.id);
-                    }
-                    self.save_tabs();
-                    followup = self.follow_submission();
+            Update::Submitted(generation, id, result) => return self.submitted_update(generation, id, result),
+        }
+        followup
+    }
+    /// A submission result settles only the submission that started it. A cancelled send's late
+    /// completion or failure must leave a newer submission's state, draft and banner alone.
+    fn submitted_update(&mut self, generation: u64, id: String, result: Result<Value, String>) -> Task<Message> {
+        if generation != self.chat.submission_generation { return Task::none(); }
+        self.chat.submitting = false;
+        self.chat.submitting_cancel = None;
+        if let Err(e) = result {
+            // Quick Entry closed when it sent; offer the capture there again.
+            self.keep_capture_for_retry(&id);
+            self.error(e);
+            return Task::none();
+        }
+        let capture = self.chat.pending.as_ref().is_some_and(|pending| pending.id == id && pending.origin == Origin::QuickEntry);
+        if capture { self.quick_entry.delivered(); }
+        let Some(pending) = self.chat.pending.take() else { return Task::none(); };
+        if pending.id != id { return Task::none(); }
+        let same_files = pending.params.get("attachments").cloned().unwrap_or_else(|| json!([])) == json!(self.draft_files.files);
+        if pending.origin == Origin::Composer && pending.matches_composer(self) && same_files {
+            self.composer = text_editor::Content::new();
+            self.clear_draft_files();
+            self.advance_draft_epoch();
+            if let Err(e) = self.save_draft() {
+                self.error(e);
+            }
+        }
+        self.fresh_draft = false;
+        if let Some(current) = &self.current {
+            self.tabs.committed(&current.id);
+        }
+        self.save_tabs();
+        self.follow_submission()
+    }
+    fn apply_projects(&mut self, result: Result<Value, String>) {
+        if let Ok(rows) = result {
+            for row in rows["projects"].as_array().into_iter().flatten() {
+                if let (Some(id), Some(name)) = (row["id"].as_str(), row["name"].as_str()) {
+                    if let Some(project) = self.chat.remote_projects.iter_mut().find(|(known, _)| known == id) { project.1 = name.into(); }
+                    else { self.chat.remote_projects.push((id.into(), name.into())); }
                 }
             }
         }
-        followup
+    }
+    fn cancelled_submission(&mut self, generation: u64) {
+        if generation == self.chat.submission_generation {
+            self.chat.submitting_cancel = None;
+        }
     }
 }
 
@@ -1610,37 +1785,7 @@ mod transcript_resend_tests;
 mod remote_settings_tests;
 
 #[cfg(test)]
-#[test]
-fn project_scopes_need_the_audience_surface() {
-    let flags = |audience: bool, projects: bool| scope_flags(&json!({
-        "audience_available": audience, "project_scope_available": projects
-    }));
-    assert_eq!(flags(true, true), (true, true));
-    assert_eq!(flags(true, false), (true, false));
-    assert_eq!(flags(false, true), (false, false), "projects ride the audience surface");
-    assert_eq!(flags(false, false), (false, false));
-}
-
-#[cfg(test)]
-#[test]
-fn a_draft_belongs_to_an_empty_local_session_only() {
-    assert!(draft_after_open(true, false), "an empty local session is a draft");
-    assert!(!draft_after_open(true, true), "a remote chat exists on the backend, so it is no draft");
-    assert!(!draft_after_open(false, false), "a chat with turns is no draft");
-
-    assert!(still_draft(true, true, false), "nothing said yet, nothing running");
-    assert!(!still_draft(false, true, false), "it was not a draft");
-    assert!(!still_draft(true, false, false), "it has turns now");
-    assert!(!still_draft(true, true, true), "a running turn is not a draft");
-}
-
-#[cfg(test)]
-#[test]
-fn a_workspace_group_needs_a_named_path() {
-    assert!(has_workspace("/srv/alpha"));
-    assert!(!has_workspace(""));
-    assert!(!has_workspace("   "));
-}
+mod interrupt_send_tests;
 
 #[cfg(test)]
 mod thinking_tests;
@@ -1681,38 +1826,6 @@ fn append_polled_attachment(params: &mut Value, upload: &Value, name: &str) {
 
 #[cfg(test)]
 mod open_and_attach_tests;
-
-#[cfg(test)]
-mod kept_row_tests {
-    use super::*;
-
-    fn summary(root: &std::path::Path, id: &str) -> SessionSummary {
-        remote::remote_summary(root, "fixture", &json!({"id": id, "title": id})).unwrap()
-    }
-
-    #[test]
-    fn a_listing_that_omits_the_open_chat_keeps_its_row_place_and_folder() {
-        let root = tempfile::tempdir().unwrap();
-        let rows = vec![summary(root.path(), "a"), summary(root.path(), "b"), summary(root.path(), "open")];
-        let mut workspaces = std::collections::HashMap::new();
-        workspaces.insert("open".to_owned(), "/srv/data".to_owned());
-        let open = summary(root.path(), "open");
-        let (row, index, workspace) = keep_open_row(Some(&open), &rows, &workspaces).unwrap();
-        assert_eq!((row.id.as_str(), index, workspace.as_deref()), ("open", 2, Some("/srv/data")),
-            "the row comes back where it was, in the folder it was in");
-
-        let page = vec![summary(root.path(), "a"), summary(root.path(), "b")];
-        let (row, index, workspace) = keep_open_row(Some(&open), &page, &workspaces).unwrap();
-        assert_eq!((row.id.as_str(), index), ("open", 0));
-        assert_eq!(workspace.as_deref(), Some("/srv/data"));
-
-        assert!(keep_open_row(None, &rows, &workspaces).is_none(), "no open chat, nothing to keep");
-        let mut roster = summary(root.path(), "group");
-        roster.roster_audience = Some(mercury_library::RosterAudience::Group { group_id: "g1".into() });
-        assert!(keep_open_row(Some(&roster), &rows, &workspaces).is_none(),
-            "a roster chat belongs to its roster list, not the general one");
-    }
-}
 
 use approval_mode::goal::{Action, Op, Reply, Request, now_ms};
 

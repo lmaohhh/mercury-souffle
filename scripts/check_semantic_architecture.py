@@ -153,11 +153,31 @@ def build_snapshot(repo: Path, lexicon: str, arcana: str, adapters: Path, deadli
     return arcana_state / "snapshots" / digest
 
 
-def check_ceilings(repo: Path, base: Path) -> None:
+def rescored_ceilings(pitlord: str, base: Path, before: Path, deadline: float) -> dict[str, int]:
+    # Only the unchanged base can supply exceptions when switching to syntax-aware scoring.
+    with tempfile.TemporaryDirectory() as directory:
+        seed = Path(directory) / "complexity.json"
+        run([pitlord, "scan", "--repo", str(base), "--snapshot", str(before), "--path-prefix", "crates",
+             "--analyzers", "cyclomatic-complexity", "--ratchet", str(seed), "--ratchet-seed"], base, deadline)
+        entries = json.loads(seed.read_text(encoding="utf-8"))["entries"]
+    ceilings = {}
+    for entry in entries.values():
+        if entry["metric"] > 25 and not entry["symbol"].startswith("closure@"):
+            key = f'{entry["path"]}#{entry["symbol"]}'
+            ceilings[key] = max(ceilings.get(key, 0), entry["metric"])
+    return ceilings
+
+
+def check_ceilings(repo: Path, base: Path, pitlord: str, before: Path, deadline: float) -> None:
     # Only the initial adoption has no ratchet on the base branch.
     if not (base / RATCHET).is_file():
         return
-    previous = json.loads((base / RATCHET).read_text(encoding="utf-8"))["entries"]
+    pin = Path("scripts/fetch-warlock.sh")
+    if ("version=0.5.3" in (base / pin).read_text(encoding="utf-8").splitlines()
+            and "version=0.5.5" in (repo / pin).read_text(encoding="utf-8").splitlines()):
+        previous = rescored_ceilings(pitlord, base, before, deadline)
+    else:
+        previous = json.loads((base / RATCHET).read_text(encoding="utf-8"))["entries"]
     current = json.loads((repo / RATCHET).read_text(encoding="utf-8"))["entries"]
     raised = [key for key, value in current.items() if key not in previous or value > previous[key]]
     if raised:
@@ -197,12 +217,13 @@ def main() -> int:
         lexicon = executable(args.lexicon, "lexicon")
         arcana = executable(args.arcana, "arcana")
         base = args.base_repo.resolve(strict=True) if args.base_repo else None
-        if base:
-            if base == repo:
-                raise ValueError("Use a separate base checkout for the layer comparison")
-            check_ceilings(repo, base)
+        if base == repo:
+            raise ValueError("Use a separate base checkout for the layer comparison")
         print(run([pitlord, "validate", "--policy", str(policy)], repo, deadline), end="")
         adapters = args.adapters.resolve(strict=True)
+        if base:
+            before = build_snapshot(base, lexicon, arcana, adapters, deadline)
+            check_ceilings(repo, base, pitlord, before, deadline)
         snapshot = build_snapshot(repo, lexicon, arcana, adapters, deadline)
         common = ["--repo", str(repo)]
         graph_args = [*common, "--snapshot", str(snapshot)]
@@ -214,7 +235,6 @@ def main() -> int:
             check.append("--no-tighten")
         print(run(check, repo, deadline), end="")
         if base:
-            before = build_snapshot(base, lexicon, arcana, adapters, deadline)
             print(run([pitlord, "diff", "--full", *common, "--policy", str(policy.with_name("layers.json")),
                        "--before-snapshot", str(before), "--after-snapshot", str(snapshot)], repo, deadline), end="")
             check_scan_regressions(pitlord, base, before, repo, snapshot, deadline)

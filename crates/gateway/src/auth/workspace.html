@@ -1,0 +1,1008 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Conversations · Mercury</title>
+<style nonce="__NONCE__">
+:root { color-scheme: light dark; font: 1rem/1.55 system-ui, sans-serif; --line:color-mix(in srgb,CanvasText 18%,Canvas); --active:light-dark(#e4eafe,#253462) }
+[hidden] { display:none !important }
+body { margin:auto; max-width:78rem; padding:1rem }
+header, main { display:flex; gap:1rem; justify-content:space-between }
+header { align-items:center; padding-bottom:1rem; border-bottom:1px solid var(--line) }
+#profile-settings { align-items:center; gap:.4rem }
+#profile-summary { margin:.4rem 0 0; color:GrayText }
+nav { width:17rem; flex:none }
+#inbox { margin-block:1rem }
+#inbox summary { cursor:pointer; font-weight:bold; padding-block:.5rem }
+#new-routine { max-width:38rem; margin-bottom:1rem }
+#routine-fields { border:0; margin:0; padding:0; min-width:0 }
+#routine-fields label { display:block; margin-bottom:.75rem }
+#routine-fields input, #routine-fields textarea { display:block; width:100%; box-sizing:border-box; font:inherit; color:inherit; background:Canvas; border:1px solid GrayText; border-radius:.4rem; padding:.5rem }
+#routine-status { overflow-wrap:anywhere }
+#results { display:grid; gap:.4rem; max-height:30vh; overflow:auto; margin-bottom:.5rem }
+#results button { text-align:left }
+#result p { white-space:pre-wrap }
+section { flex:1; min-width:0; padding-inline:1rem }
+h1,h2 { font-size:1.18rem; margin:1rem 0 }
+button { color:inherit; background:Canvas; border:1px solid var(--line); border-radius:.5rem; padding:.55rem .85rem; font:inherit; cursor:pointer }
+button:hover, [aria-current=true] { background:var(--active) }
+textarea { display:block; box-sizing:border-box; width:100%; padding:.75rem; font:inherit; margin:.45rem 0; border:1px solid var(--line); border-radius:.5rem; resize:vertical }
+#live { white-space:pre-wrap; overflow-wrap:anywhere }
+button:disabled { opacity:.6; cursor:wait }
+#chats button { display:block; text-align:left; width:100%; margin-bottom:.35rem; border-color:transparent }
+button,h2,article { overflow-wrap:anywhere }
+article { border-bottom:1px solid var(--line); padding-block:1rem }
+article p { white-space:pre-wrap; margin:.35rem 0 }
+#controls { display:grid; gap:.5rem; margin-bottom:1rem }
+.control { border:1px solid var(--line); border-radius:.5rem; padding:.75rem }
+.control pre { white-space:pre-wrap; overflow-wrap:anywhere; margin:.4rem 0; font:inherit }
+.control textarea { margin:.35rem 0 }
+#pending { margin:.35rem 0; padding-left:1.2rem }
+#pending li { overflow-wrap:anywhere }
+#file { display:block; margin:.35rem 0 }
+@media(max-width:44rem){ main{display:block} nav{width:auto} section{padding:0} #chats{max-height:32vh;overflow:auto} }
+</style>
+<header><strong>Mercury</strong>
+<span id="profile-settings" hidden><label for="profile">Profile</label><select id="profile"></select></span>
+<form id="logout" method="post" action="auth/logout"><button>Sign out</button></form></header>
+<p id="profile-summary"></p>
+<details id="inbox">
+<summary>Routines Inbox</summary>
+<details id="new-routine" hidden>
+<summary>New Inbox routine</summary>
+<form id="routine-form" data-scope="__INBOX_SCOPE__" autocomplete="off" method="post">
+<fieldset id="routine-fields">
+<label>Name<input id="routine-name" required maxlength="240" placeholder="Morning summary"></label>
+<label>Prompt<textarea id="routine-prompt" required rows="3" maxlength="65536"></textarea></label>
+<label>Schedule (UTC)<input id="routine-schedule" required maxlength="512" value="in 5m" aria-describedby="schedule-help"></label>
+<p id="schedule-help">Use <code>in 5m</code> for one run or <code>0 9 * * *</code> for every day at 09:00 UTC. Recurring routines continue until paused in Desktop.</p>
+<p>Results go to this profile’s Inbox.</p>
+</fieldset>
+<button id="save-routine" type="submit">Create routine</button>
+<p id="routine-status" role="status"></p>
+</form>
+</details>
+<button id="refresh-inbox">Refresh Inbox</button>
+<p id="inbox-notice" role="status"></p>
+<div id="results"></div>
+<button id="older-results" hidden>Older results</button>
+<article id="result"></article>
+</details>
+<main>
+<nav aria-label="Conversation history">
+<h1>Conversations</h1>
+<button id="new" hidden>New conversation</button>
+<button id="refresh">Refresh</button>
+<p id="notice" role="status"></p>
+<div id="chats"></div>
+<button id="more" hidden>More conversations</button>
+</nav>
+<section aria-labelledby="title">
+<h2 id="title" tabindex="-1">Select a conversation</h2>
+<p id="status" role="status"></p>
+<button id="earlier" hidden>Earlier messages</button>
+<div id="messages"></div>
+<p id="live"></p>
+<p id="receipt" role="status"></p>
+<div id="controls" aria-live="polite"></div>
+<form id="compose" hidden>
+<label for="prompt">Message</label>
+<textarea id="prompt" rows="3"></textarea>
+<label for="file">Attach file</label>
+<input id="file" type="file" multiple>
+<ul id="pending" aria-label="Files to send"></ul>
+<button id="send" disabled>Send</button>
+</form>
+</section>
+</main>
+<script nonce="__NONCE__">
+'use strict';
+const el = id => document.getElementById(id);
+const base = location.pathname.replace(/\/?$/, '/');
+el('logout').action = base + 'auth/logout';
+let revision = 0, offset = 0, selected, cursor;
+const known = new Map();
+let profiles = [], activeProfile = '', profilesReady = false;
+let creation, canSend = false;
+const drafts = new Map();
+function draftKey(profile, id) { return profile + '\n' + id; }
+function chatDraft(profile, id) {
+  const key = draftKey(profile, id);
+  if (!drafts.has(key)) drafts.set(key, {id, profile, text:'', attachments:[]});
+  return drafts.get(key);
+}
+function reset() {
+  creation = null;
+  canSend = false;
+  el('new').hidden = true;
+  profiles = [];
+  activeProfile = '';
+  profilesReady = false;
+  el('profile').replaceChildren();
+  el('profile-settings').hidden = true;
+  el('profile-summary').textContent = '';
+  for (const chat of drafts.values()) chat.run?.stream?.close();
+  drafts.clear();
+  resetList();
+}
+function resetList() {
+  ++revision;
+  selected = cursor = null;
+  display();
+  offset = 0;
+  known.clear();
+  clearInbox();
+  el('controls').replaceChildren();
+  el('controls').dataset.signature = '';
+  el('more').hidden = el('earlier').hidden = true;
+  el('chats').replaceChildren();
+  el('messages').replaceChildren();
+  el('title').textContent = 'Select a conversation';
+  el('status').textContent = '';
+}
+function updateProfileSummary() {
+  const chosen = profiles.find(profile => profile.name === activeProfile);
+  el('profile-summary').textContent = chosen ? [chosen.name, chosen.model, chosen.provider].filter(Boolean).join(' · ') : '';
+}
+function updateProfilePicker() {
+  el('profile-settings').hidden = !profilesReady || !profiles.length || !canSend;
+}
+function updateNewButton() {
+  el('new').hidden = !canSend || !profilesReady;
+}
+function withProfile(path, profile = activeProfile) {
+  if (!profile) return path;
+  return path + (path.includes('?') ? '&' : '?') + 'profile=' + encodeURIComponent(profile);
+}
+function adoptFallbackDrafts(profile) {
+  if (!profile) return;
+  for (const [key, chat] of [...drafts]) {
+    if (chat.profile !== '') continue;
+    const target = draftKey(profile, chat.id);
+    if (drafts.has(target)) continue;
+    drafts.delete(key);
+    chat.profile = profile;
+    if (chat.run) chat.run.profile = profile;
+    drafts.set(target, chat);
+    if (selected?.state === chat) selected.profile = profile;
+  }
+}
+async function loadProfiles() {
+  const generation = revision;
+  profilesReady = false;
+  updateNewButton();
+  updateProfilePicker();
+  display();
+  try {
+    const response = await fetch(base + 'api/profiles', {mode:'same-origin', cache:'no-store', signal:AbortSignal.timeout(15000)});
+    if (generation !== revision) return false;
+    if (response.ok) {
+      const data = await response.json();
+      if (generation !== revision) return false;
+      const rows = Array.isArray(data?.profiles) ? data.profiles.filter(profile => profile && typeof profile.name === 'string' && profile.name) : [];
+      const provisional = activeProfile;
+      profiles = rows;
+      if (!profiles.some(profile => profile.name === activeProfile)) {
+        activeProfile = (profiles.find(profile => profile.is_default) || profiles[0])?.name || '';
+      }
+      if (!provisional && activeProfile) adoptFallbackDrafts(activeProfile);
+      const select = el('profile');
+      select.replaceChildren(...profiles.map(profile => {
+        const option = document.createElement('option');
+        option.value = profile.name;
+        option.textContent = profile.display_name || profile.name;
+        return option;
+      }));
+      select.value = activeProfile;
+    }
+  } catch { /* The configured profile still serves when listing fails. */ }
+  if (generation !== revision) return false;
+  profilesReady = true;
+  updateNewButton();
+  updateProfilePicker();
+  updateProfileSummary();
+  display();
+  return true;
+}
+el('profile').onchange = () => {
+  activeProfile = el('profile').value;
+  updateProfileSummary();
+  resetList();
+  loadIdentity();
+  list();
+};
+async function loadIdentity() {
+  const generation = revision;
+  try {
+    const response = await fetch(base + 'api/auth/me', {mode:'same-origin', cache:'no-store'});
+    if (!response.ok) return;
+    const identity = await response.json();
+    if (generation !== revision) return;
+    canSend = !!identity.user_id && identity.member_id == null;
+    updateNewButton();
+    updateProfilePicker();
+    display();
+  } catch { /* History is still available when identity lookup fails. */ }
+}
+function draftSignature(chat) {
+  return JSON.stringify({
+    text:chat.text,
+    attachments:(chat.attachments || []).map(item => ({name:item.name, path:item.path || null}))
+  });
+}
+function display() {
+  const chat = selected?.state;
+  el('compose').hidden = !chat || !canSend || !profilesReady;
+  el('live').textContent = chat?.preview || '';
+  el('receipt').textContent = chat?.notice || '';
+  renderControls(chat);
+  renderAttachments(chat);
+  if (!chat) { el('prompt').value = ''; return; }
+  if (el('prompt').value !== chat.text) el('prompt').value = chat.text;
+  el('prompt').readOnly = !!chat.sending || !profilesReady;
+  el('send').disabled = !profilesReady || !!chat.sending || !!chat.run || (!chat.text.trim() && !(chat.attachments || []).length);
+  el('send').textContent = chat.retry?.signature === draftSignature(chat) ? 'Retry' : 'Send';
+}
+function post(body, headers = {}) {
+  return {method:'POST', headers:{'Content-Type':'application/json', ...headers},
+    body:JSON.stringify(body), signal:AbortSignal.timeout(30000)};
+}
+function action(label, click) {
+  const button = document.createElement('button');
+  button.textContent = label;
+  button.onclick = click;
+  return button;
+}
+el('new').onclick = async () => {
+  if (!canSend || !profilesReady || el('new').disabled) return;
+  const previous = selected;
+  const profile = activeProfile, generation = revision;
+  const current = () => generation === revision;
+  creation ??= crypto.randomUUID();
+  const key = creation;
+  el('new').disabled = true;
+  try {
+    const chat = await read(withProfile('', profile), () => key === creation && current(),
+      post({title:'New conversation'}, {'Idempotency-Key':key}));
+    if (key !== creation || !current()) return;
+    if (!chat.id) throw Error();
+    creation = null;
+    el('notice').textContent = '';
+    const button = addChat(chat, true);
+    if (previous === selected) { button.click(); el('prompt').focus(); }
+  } catch {
+    if (key === creation && current()) el('notice').textContent = 'Could not create conversation. Retry New conversation.';
+  } finally {
+    el('new').disabled = false;
+  }
+};
+el('prompt').oninput = event => {
+  selected.state.text = event.target.value;
+  display();
+};
+el('file').onchange = () => {
+  const chat = selected?.state;
+  if (!chat || !canSend || chat.sending || chat.run) return;
+  chat.attachments ??= [];
+  for (const file of el('file').files) chat.attachments.push({name:file.name, file, path:null});
+  el('file').value = '';
+  display();
+};
+function renderAttachments(chat) {
+  const items = chat?.attachments || [];
+  el('pending').replaceChildren(...items.map((item, index) => {
+    const row = document.createElement('li');
+    row.textContent = item.name + (item.path ? ' · ready' : '');
+    if (chat && canSend && !chat.sending) {
+      row.append(' ', action('Remove', () => {
+        chat.attachments.splice(index, 1);
+        display();
+      }));
+    }
+    return row;
+  }));
+  el('file').disabled = !chat || !canSend || !!chat.sending || !!chat.run;
+}
+async function attachStaged(sessionId, name, staged, profile) {
+  const ticketResponse = await fetch(base + withProfile('api/auth/ws-ticket', profile), {
+    method:'POST', mode:'same-origin', cache:'no-store', signal:AbortSignal.timeout(15000)
+  });
+  if (!ticketResponse.ok) throw Error('upload');
+  const {ticket} = await ticketResponse.json();
+  if (!ticket) throw Error('upload');
+  const url = new URL(base + withProfile('api/ws?native_dial=1', profile), location.origin);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(url, ['hermes-gateway-v1', 'hermes-gateway-ticket.' + ticket]);
+    const timer = setTimeout(() => done(null, Error('upload')), 30000);
+    const pending = new Map();
+    let next = 0, settled = false;
+    function done(value, error) {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.close();
+      if (error) reject(error); else resolve(value);
+    }
+    function call(method, params) {
+      return new Promise((resolveCall, rejectCall) => {
+        const id = ++next;
+        pending.set(id, {resolveCall, rejectCall});
+        socket.send(JSON.stringify({jsonrpc:'2.0', id, method, params}));
+      });
+    }
+    socket.onclose = () => done(null, Error('upload'));
+    socket.onerror = () => done(null, Error('upload'));
+    socket.onmessage = async event => {
+      try {
+        const frame = JSON.parse(event.data);
+        if (frame.params?.type === 'gateway.ready') {
+          await call('session.resume', {session_id:sessionId});
+          const attached = await call('file.attach', {session_id:sessionId, name, staged_upload:staged});
+          if (!attached?.path) throw Error('upload');
+          done(attached.path, null);
+          return;
+        }
+        const waiting = frame.id && pending.get(frame.id);
+        if (waiting) {
+          pending.delete(frame.id);
+          if (frame.error) waiting.rejectCall(Error('upload'));
+          else waiting.resolveCall(frame.result);
+        }
+      } catch (error) { done(null, error); }
+    };
+  });
+}
+async function stageAttachments(chat, profile, current) {
+  for (const item of chat.attachments || []) {
+    if (item.path) continue;
+    if (!current()) return;
+    const form = new FormData();
+    form.append('file', item.file, item.name);
+    const response = await fetch(base + withProfile('api/chat/file-upload?session_id=' + encodeURIComponent(chat.id), profile), {
+      method:'POST', mode:'same-origin', cache:'no-store', body:form, signal:AbortSignal.timeout(60000)
+    });
+    if (!current()) return;
+    if (!response.ok) throw Object.assign(Error('upload'), {status:response.status});
+    const data = await response.json();
+    if (!current()) return;
+    if (!data?.staged_upload) throw Error('upload');
+    const attached = await attachStaged(chat.id, item.name, data.staged_upload, profile);
+    if (!current()) return;
+    item.path = attached;
+  }
+}
+function promptId(prompt) {
+  return prompt?.prompt_id || prompt?.request_id;
+}
+function rememberPrompt(run, prompt, kind) {
+  const id = promptId(prompt);
+  if (!id) return;
+  run.pending.set(id, {...prompt, id, kind:prompt?.kind || kind});
+}
+function pendingNotice(run) {
+  const first = run.pending.keys().next().value;
+  if (!first) return '';
+  return run.pending.get(first).kind === 'clarification' ? 'Waiting for your answer.' : 'Waiting for your approval.';
+}
+function controlsSignature(chat) {
+  if (!canSend || !chat?.run?.pending) return '';
+  return [...chat.run.pending.values()]
+    .map(prompt => [prompt.id, prompt.kind, prompt.sending ? 1 : 0, prompt.error || ''].join(':'))
+    .join('|');
+}
+function renderControls(chat) {
+  const panel = el('controls');
+  const signature = controlsSignature(chat);
+  if (panel.dataset.signature === signature) return;
+  panel.dataset.signature = signature;
+  panel.replaceChildren();
+  if (!canSend || !chat?.run?.pending) return;
+  for (const prompt of chat.run.pending.values()) {
+    const card = document.createElement('div');
+    card.className = 'control';
+    card.dataset.promptKind = prompt.kind;
+    const error = document.createElement('p');
+    error.setAttribute('role', 'alert');
+    error.textContent = prompt.error || '';
+    if (prompt.kind === 'clarification') {
+      const heading = document.createElement('strong');
+      heading.textContent = 'Mercury needs an answer';
+      const question = document.createElement('p');
+      question.textContent = prompt.question || '';
+      const label = document.createElement('label');
+      label.textContent = 'Answer';
+      const input = document.createElement('textarea');
+      input.rows = 2;
+      input.value = prompt.answer || '';
+      input.disabled = !!prompt.sending;
+      input.oninput = () => { prompt.answer = input.value; };
+      const submit = action('Answer', () => answerClarification(chat, prompt, input));
+      submit.disabled = !!prompt.sending;
+      card.append(heading, question, label, input, submit, error);
+    } else {
+      const heading = document.createElement('strong');
+      heading.textContent = 'Approval needed · ' + (prompt.tool_name || 'tool');
+      const command = document.createElement('pre');
+      command.textContent = prompt.command || '';
+      const description = document.createElement('p');
+      description.textContent = prompt.description || 'Approve this tool call once?';
+      const approve = action('Approve once', () => settleApproval(chat, prompt, 'once'));
+      const deny = action('Deny', () => settleApproval(chat, prompt, 'deny'));
+      approve.disabled = deny.disabled = !!prompt.sending;
+      card.append(heading, command, description, approve, ' ', deny, error);
+    }
+    panel.append(card);
+  }
+}
+async function control(path, body, profile) {
+  const response = await fetch(base + 'api/sessions' + withProfile(path, profile), {
+    method:'POST', mode:'same-origin', cache:'no-store',
+    headers:{'Content-Type':'application/json'}, body:JSON.stringify(body),
+    signal:AbortSignal.timeout(30000)
+  });
+  if (!response.ok) throw Object.assign(Error('control'), {status:response.status});
+  return response.json();
+}
+async function settleApproval(chat, prompt, choice) {
+  if (!chat.run || prompt.sending) return;
+  prompt.sending = true;
+  prompt.error = '';
+  display();
+  try {
+    const path = '/' + encodeURIComponent(chat.id) + '/runs/' + encodeURIComponent(chat.run.id) +
+      '/approvals/' + encodeURIComponent(promptId(prompt));
+    await control(path, {choice, execution_generation:prompt.execution_generation}, chat.profile);
+    chat.run?.pending.delete(prompt.id);
+    if (chat.run) chat.notice = pendingNotice(chat.run) || 'Working…';
+  } catch (error) {
+    if (error.status === 401) {
+      reset();
+      clearRoutine();
+      el('notice').textContent = 'Access unavailable. Reload to sign in again.';
+    } else {
+      prompt.error = error.status === 403 ? 'This account cannot answer this approval.'
+        : 'Approval was not accepted. Try again.';
+    }
+  } finally {
+    prompt.sending = false;
+    display();
+  }
+}
+async function answerClarification(chat, prompt, input) {
+  if (!chat.run || prompt.sending) return;
+  const answer = (input?.value || prompt.answer || '').trim();
+  if (!answer) {
+    prompt.error = 'Enter an answer first.';
+    display();
+    return;
+  }
+  prompt.sending = true;
+  prompt.error = '';
+  display();
+  try {
+    const path = '/' + encodeURIComponent(chat.id) + '/runs/' + encodeURIComponent(chat.run.id) +
+      '/clarifications/' + encodeURIComponent(promptId(prompt));
+    await control(path, {answer, execution_generation:prompt.execution_generation}, chat.profile);
+    chat.run?.pending.delete(prompt.id);
+    if (chat.run) chat.notice = pendingNotice(chat.run) || 'Working…';
+  } catch (error) {
+    if (error.status === 401) {
+      reset();
+      clearRoutine();
+      el('notice').textContent = 'Access unavailable. Reload to sign in again.';
+    } else {
+      prompt.error = error.status === 403 ? 'This account cannot answer this question.'
+        : 'Answer was not accepted. Try again.';
+    }
+  } finally {
+    prompt.sending = false;
+    display();
+  }
+}
+el('compose').onsubmit = async event => {
+  event.preventDefault();
+  const chat = selected?.state;
+  if (!canSend || !profilesReady || !chat || chat.sending || chat.run || (!chat.text.trim() && !(chat.attachments || []).length)) return;
+  const profile = chat.profile, generation = revision;
+  const current = () => drafts.get(draftKey(profile, chat.id)) === chat && generation === revision;
+  chat.sending = true;
+  chat.notice = 'Sending…';
+  display();
+  try {
+    try {
+      await stageAttachments(chat, profile, current);
+    } catch (error) {
+      if (current()) chat.notice = error.status === 403
+        ? 'Attaching files is unavailable for this conversation.'
+        : 'Could not attach the file. Keep it selected and try again.';
+      return;
+    }
+    if (!current()) return;
+    const signature = draftSignature(chat);
+    if (chat.retry?.signature !== signature) chat.retry = {signature, text:chat.text, submission_id:crypto.randomUUID()};
+    const route = '/' + encodeURIComponent(chat.id) + '/runs';
+    const attachments = (chat.attachments || []).map(item => ({path:item.path}));
+    const receipt = await read(withProfile(route, profile), current, post({
+      text:chat.retry.text, submission_id:chat.retry.submission_id,
+      ...(attachments.length ? {attachments} : {})
+    }));
+    if (!current()) return;
+    if (!receipt.admission_id || receipt.ref?.session_id !== chat.id) throw Error();
+    chat.uncertain = false;
+    const label = [chat.text, ...(chat.attachments || []).map(item => item.name)].filter(Boolean).join('\n');
+    chat.preview = label;
+    chat.run = {id:receipt.admission_id, profile, path:route + '/' + encodeURIComponent(receipt.admission_id),
+      parts:[{role:'user', text:label}], pending:new Map()};
+    chat.retry = null;
+    chat.text = '';
+    chat.attachments = [];
+    if (['terminal','unknown','parked'].includes(receipt.status)) finish(chat, receipt, receipt.outcome || receipt.status);
+    else watch(chat);
+  } catch (error) {
+    if (current()) chat.notice = error.status === 403 ? 'Sending unavailable for this conversation. Your draft is saved on this page.'
+      : 'Send unconfirmed. Retry unchanged text to check the same submission.';
+  } finally {
+    chat.sending = false;
+    if (!current()) chat.notice = '';
+    display();
+  }
+};
+function finish(chat, receipt, status) {
+  const run = chat.run;
+  run.stream?.close();
+  chat.run = null;
+  chat.uncertain = receipt.status === 'unknown' || receipt.status === 'missing';
+  chat.notice = 'Run ' + run.id + ' · ' + (receipt.status === 'unknown' ?
+    'Outcome unknown. Delivery unconfirmed. Check saved messages before sending again.' : status);
+  chat.preview = receipt.result?.text || receipt.result?.error || chat.preview;
+  if (chat.uncertain) chat.preview = 'Unconfirmed copy\n' + run.parts.map(part => part.text).join('\n\n');
+  if (selected?.state === chat) {
+    selected = {id:chat.id, button:selected.button, state:chat, profile:chat.profile, replace:true};
+    cursor = null;
+    el('earlier').hidden = true;
+    display();
+    historyPage();
+  }
+}
+function watch(chat) {
+  const run = chat.run;
+  const routeProfile = () => run.profile ?? chat.profile ?? '';
+  const current = () => drafts.get(draftKey(routeProfile(), chat.id)) === chat && chat.run === run;
+  function preview() {
+    chat.preview = run.parts.map(part => (part.role === 'user' ? 'You · ' : '') + part.text).join('\n\n');
+    if (selected?.state === chat) display();
+  }
+  chat.notice = 'Waiting for Mercury…';
+  preview();
+  const url = base + 'api/sessions' + withProfile(run.path + '/events', routeProfile());
+  const stream = run.stream = new EventSource(url + (run.cursor ? (url.includes('?') ? '&' : '?') + 'cursor=' + encodeURIComponent(run.cursor) : ''));
+  const receive = event => {
+    if (!current() || run.stream !== stream) return;
+    const data = JSON.parse(event.data);
+    run.cursor = event.lastEventId;
+    run.delay = 0;
+    chat.notice = 'Working…';
+    switch (event.type) {
+      case 'message.delta':
+        if (run.parts.at(-1)?.role !== 'assistant') run.parts.push({role:'assistant', text:''});
+        run.parts.at(-1).text += data.delta;
+        break;
+      case 'message.correction': run.parts.push({role:'user', text:data.payload.text}); break;
+      case 'tool.started':
+      case 'tool.completed': {
+        const tool = run.parts.find(part => part.role === 'tool' && part.id === data.tool_id);
+        const text = data.tool + ' · ' + (event.type === 'tool.started' ? 'running' : data.preview);
+        if (tool) tool.text = text;
+        else run.parts.push({role:'tool', id:data.tool_id, text});
+        break;
+      }
+      case 'run.snapshot':
+        if (data.messages?.length) {
+          run.parts = data.messages.filter(m => ['user','assistant','tool'].includes(m.role))
+            .map(m => ({role:m.role, id:m.tool_call_id, text:m.text ?? m.content}));
+        }
+        if (Array.isArray(data.pending_controls)) {
+          run.pending = new Map();
+          for (const prompt of data.pending_controls) {
+            rememberPrompt(run, prompt, prompt?.kind === 'clarification' ? 'clarification' : 'approval');
+          }
+        }
+        chat.notice = pendingNotice(run) || 'Working…';
+        break;
+      case 'approval.request':
+        rememberPrompt(run, data.payload, 'approval');
+        chat.notice = pendingNotice(run) || chat.notice;
+        break;
+      case 'clarify.request':
+        rememberPrompt(run, data.payload, 'clarification');
+        chat.notice = pendingNotice(run) || chat.notice;
+        break;
+      case 'approval.settled':
+      case 'clarify.settled': {
+        const id = data.payload?.request_id || data.payload?.prompt_id;
+        if (id) run.pending.delete(id);
+        chat.notice = pendingNotice(run) || 'Working…';
+        break;
+      }
+      case 'approval.cancelled':
+        for (const id of data.payload?.request_ids || []) run.pending.delete(id);
+        chat.notice = pendingNotice(run) || 'Working…';
+        break;
+      default: return finish(chat, data.receipt, data.status);
+    }
+    preview();
+  };
+  for (const type of ['message.delta','message.correction','tool.started','tool.completed','run.snapshot',
+      'approval.request','approval.settled','approval.cancelled','clarify.request','clarify.settled',
+      'run.completed','run.failed','run.interrupted','run.cancelled','run.parked']) {
+    stream.addEventListener(type, receive);
+  }
+  function reconnect() {
+    stream.close();
+    if (!current() || run.stream !== stream) return;
+    run.stream = null;
+    chat.notice = 'Connection lost. Reconnecting to the same run…';
+    display();
+    run.delay = Math.min(15000, (run.delay || 500) * 2);
+    setTimeout(async () => {
+      if (!current()) return;
+      try {
+        const data = await read(withProfile(run.path, routeProfile()), current, {signal:AbortSignal.timeout(15000)});
+        if (!current()) return;
+        const receipt = data.receipt;
+        if (['terminal','parked','unknown'].includes(receipt.status)) {
+          finish(chat, receipt, receipt.outcome || receipt.status);
+          return;
+        }
+      } catch (error) {
+        if (!current()) return;
+        if (error.status === 403) {
+          finish(chat, {status:'unknown'}, 'unavailable');
+          loadIdentity();
+          return;
+        }
+        if (error.status === 404) {
+          finish(chat, {status:'missing'}, 'Receipt unavailable. Check saved messages before sending again.');
+          return;
+        }
+      }
+      watch(chat);
+    }, run.delay);
+  }
+  stream.onerror = reconnect;
+  stream.addEventListener('run.unavailable', reconnect);
+}
+
+async function read(path, current, options = {}) {
+  const response = await fetch(base + 'api/sessions' + path, {cache:'no-store', mode:'same-origin', ...options});
+  if (current() && response.status === 401) {
+    reset();
+    clearRoutine();
+    el('notice').textContent = 'Access unavailable. Reload to sign in again.';
+  }
+  if (!response.ok) throw Object.assign(Error(), {status:response.status});
+  return response.json();
+}
+function select(button, id) {
+  if (!profilesReady) return;
+  if (selected) selected.button.removeAttribute('aria-current');
+  selected = {button, id, profile:activeProfile};
+  button.setAttribute('aria-current', 'true');
+  cursor = null;
+  el('earlier').hidden = true;
+  el('earlier').removeAttribute('aria-disabled');
+  el('messages').replaceChildren();
+  el('title').textContent = button.textContent;
+  el('title').focus();
+  historyPage();
+}
+function addChat(chat, first = false) {
+  if (known.has(chat.id)) return known.get(chat.id);
+  const button = document.createElement('button');
+  button.textContent = chat.title || 'Untitled conversation';
+  button.onclick = () => select(button, chat.id);
+  known.set(chat.id, button);
+  if (first) el('chats').prepend(button);
+  else el('chats').append(button);
+  return button;
+}
+async function list() {
+  const generation = revision;
+  const profile = activeProfile;
+  if (offset === 0 && el('inbox').open && !inboxPending) refreshInbox();
+  el('more').disabled = true;
+  el('notice').textContent = 'Loading conversations…';
+  try {
+    const data = await read(withProfile('?order=recent&limit=25&offset=' + offset, profile), () => revision === generation);
+    if (revision !== generation) return;
+    for (const chat of data.sessions) addChat(chat);
+    offset += data.sessions.length;
+    el('more').hidden = !data.sessions.length || offset >= data.total;
+    el('notice').textContent = known.size ? '' : 'No conversations yet.';
+  } catch (error) {
+    if (generation === revision) el('notice').textContent = error.status === 403 && activeProfile
+      ? 'This profile is unavailable. Choose another profile.'
+      : 'Could not load conversations. Try Refresh.';
+  } finally {
+    if (generation === revision) el('more').disabled = false;
+  }
+}
+async function historyPage() {
+  const owner = selected;
+  if (!owner || owner.loading) return;
+  if (!owner.state) {
+    owner.state = chatDraft(owner.profile, owner.id);
+    display();
+  }
+  owner.loading = true;
+  const query = new URLSearchParams({limit:50, order:'latest', include_compacted:true, tool_preview_chars:800});
+  if (cursor) query.set('before_cursor', cursor);
+  el('earlier').setAttribute('aria-disabled', 'true');
+  el('status').textContent = 'Loading messages…';
+  try {
+    const data = await read(withProfile('/' + encodeURIComponent(owner.id) + '/messages?' + query, owner.profile), () => selected === owner);
+    if (selected !== owner) return;
+    if (data.session_id !== owner.id) throw Error();
+    const page = document.createDocumentFragment();
+    for (const row of data.messages) {
+      if (row.display_kind === 'hidden' || (row.turn_id && row.turn_id === owner.state.run?.id)) continue;
+      const article = document.createElement('article');
+      const author = document.createElement('strong');
+      author.textContent = row.role === 'user' ? 'You' : row.role === 'assistant' ? 'Mercury' : row.role;
+      const body = document.createElement('p');
+      const content = typeof row.content === 'string' ? row.content : JSON.stringify(row.content ?? '');
+      const files = (row.attachments || []).map(file => file.name);
+      const tools = (row.tool_calls || []).map(call => call.function?.name);
+      body.textContent = [content, ...files, ...tools].filter(Boolean).join('\n');
+      article.append(author, body);
+      page.append(article);
+    }
+    if (owner.replace) {
+      el('messages').replaceChildren(page);
+      owner.replace = false;
+    } else el('messages').prepend(page);
+    if (!cursor && !owner.state.run && !owner.state.uncertain) {
+      owner.state.preview = '';
+      display();
+    }
+    cursor = data.pagination.has_more ? data.pagination.next_cursor : null;
+    if (!cursor && document.activeElement === el('earlier')) el('title').focus();
+    el('earlier').hidden = !cursor;
+    el('status').textContent = el('messages').childElementCount ? '' : 'No messages yet.';
+  } catch (error) {
+    if (selected === owner) {
+      el('status').textContent = error.status === 403 && activeProfile
+        ? 'This profile is unavailable. Choose another profile.'
+        : 'Could not load messages. Select the conversation again to retry.';
+      el('earlier').hidden = !cursor;
+    }
+  } finally {
+    owner.loading = false;
+    if (selected === owner) el('earlier').removeAttribute('aria-disabled');
+  }
+}
+const routineForm = el('routine-form');
+const routineScope = routineForm.dataset.scope;
+el('new-routine').hidden = !routineScope;
+let pendingRoutine;
+function routineKey() {
+  // Match the scheduler's UUIDv7 draft keys. Keep the same key across retries.
+  const ms = Date.now().toString(16).padStart(12, '0');
+  return ms.slice(0, 8) + '-' + ms.slice(8) + '-7' + crypto.randomUUID().slice(15);
+}
+function clearRoutine() {
+  pendingRoutine = null;
+  routineForm.reset();
+  el('routine-fields').disabled = false;
+  el('save-routine').disabled = false;
+  el('save-routine').textContent = 'Create routine';
+  el('routine-status').textContent = '';
+}
+window.addEventListener('pagehide', clearRoutine);
+routineForm.onsubmit = async event => {
+  event.preventDefault();
+  const save = el('save-routine'), status = el('routine-status');
+  if (save.disabled || el('new-routine').hidden) return;
+  if (!pendingRoutine) {
+    const name = el('routine-name').value.trim();
+    const prompt = el('routine-prompt').value.trim();
+    const schedule = el('routine-schedule').value.trim();
+    if (!name || !prompt || !schedule) {
+      status.textContent = 'Enter a name, prompt and schedule.';
+      return;
+    }
+    pendingRoutine = {scope:routineScope, request_id:routineKey(), name, prompt, schedule};
+  }
+  const draft = pendingRoutine;
+  save.disabled = el('routine-fields').disabled = true;
+  status.textContent = 'Creating routine…';
+  try {
+    const response = await fetch(base + 'api/webapp/inbox/routines', {
+      method:'POST', mode:'same-origin', cache:'no-store', redirect:'error',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify(draft),
+      signal:AbortSignal.timeout(15000)
+    });
+    if (pendingRoutine !== draft) return;
+    if (response.status === 401 || response.status === 403) {
+      clearRoutine();
+      save.disabled = el('routine-fields').disabled = true;
+      status.textContent = 'Access changed. Reload and sign in as the profile owner.';
+      return;
+    }
+    if (response.status === 400 || response.status === 413) {
+      pendingRoutine = null;
+      save.disabled = el('routine-fields').disabled = false;
+      save.textContent = 'Create routine';
+      status.textContent = 'Check the schedule, name and prompt. Use up to 240 bytes for the name and 64 KiB for the prompt.';
+      return;
+    }
+    if (response.status === 409) {
+      status.textContent = 'This request expired or conflicted. Check Routines in Desktop before starting again.';
+      return;
+    }
+    if (!response.ok) throw Error();
+    const data = await response.json();
+    if (pendingRoutine !== draft) return;
+    if (!data.job_id || data.deliver !== 'inbox') throw Error();
+    clearRoutine();
+    status.textContent = draft.name + ' · Saved for Inbox delivery. Routine ID ' + data.job_id + '. Refresh Inbox after the scheduled run.';
+  } catch {
+    if (pendingRoutine !== draft) return;
+    status.textContent = 'No confirmation. Retry the same request to check for a saved routine.';
+    save.textContent = 'Retry creation';
+    save.disabled = false;
+  }
+};
+let inboxRevision = 0, activeResult, visible = 50, inboxPending = false;
+function clearInbox() {
+  ++inboxRevision;
+  inboxPending = false;
+  activeResult = null;
+  visible = 50;
+  el('results').replaceChildren();
+  el('result').replaceChildren();
+  el('older-results').hidden = true;
+  el('inbox-notice').textContent = '';
+}
+async function inboxRequest(method, params, version) {
+  const response = await fetch(base + 'api/auth/ws-ticket', {
+    method:'POST', mode:'same-origin', cache:'no-store', signal:AbortSignal.timeout(12000)
+  });
+  if (version !== inboxRevision) throw Error();
+  if (response.status === 401) {
+    reset();
+    clearRoutine();
+    el('notice').textContent = 'Access unavailable. Reload to sign in again.';
+  }
+  if (!response.ok) throw Error();
+  const {ticket} = await response.json();
+  if (!ticket || version !== inboxRevision) throw Error();
+  const url = new URL(base + 'api/ws?native_dial=1', location.origin);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  return new Promise((resolve, reject) => {
+    const socket = new WebSocket(url, ['hermes-gateway-v1','hermes-gateway-ticket.' + ticket]);
+    const timer = setTimeout(() => socket.close(), 12000);
+    socket.onclose = () => { clearTimeout(timer); reject(Error()); };
+    socket.onmessage = event => {
+      try {
+        if (version !== inboxRevision) return socket.close();
+        const frame = JSON.parse(event.data);
+        if (frame.id === 1) {
+          if (frame.error) reject(Error(frame.error.message));
+          else resolve(frame.result);
+          socket.close();
+        } else if (frame.params?.type === 'gateway.ready') {
+          socket.send(JSON.stringify({jsonrpc:'2.0', id:1, method, params}));
+        }
+      } catch { socket.close(); }
+    };
+  });
+}
+async function inboxRead(method, params, version) {
+  try {
+    return await inboxRequest(method, params, version);
+  } catch (error) {
+    // Only repeat observations and the idempotent mark-read on a lost transport.
+    if (version !== inboxRevision || error.message) throw error;
+    return inboxRequest(method, params, version);
+  }
+}
+function showResult(item) {
+  const panel = el('result');
+  panel.replaceChildren();
+  if (!item) return;
+  const title = document.createElement('h2');
+  title.textContent = item.job_name;
+  title.tabIndex = -1;
+  const body = document.createElement('p');
+  body.textContent = item.output;
+  const run = document.createElement('p');
+  run.setAttribute('role', 'status');
+  panel.append(title, body, action('Show run', async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    const version = inboxRevision;
+    run.textContent = 'Loading run…';
+    try {
+      const params = item.session_id ? {session_id:item.session_id, admission_id:item.run_id} : {job_id:item.job_id, run_id:item.run_id};
+      const data = await inboxRead('cron.status', params, version);
+      if (version !== inboxRevision) return;
+      const match = [data.run, ...(data.runs || [])].find(r => r?.run_id === item.run_id && r.job_id === item.job_id);
+      if (!match) throw Error();
+      run.textContent = [match.run_id, match.status, match.finished_at, match.error].filter(Boolean).join(' · ');
+    } catch {
+      if (version === inboxRevision) run.textContent = item.run_id + ' · Run unavailable. Try Show run again.';
+    } finally {
+      button.disabled = false;
+    }
+  }));
+  for (const [id, label] of [[item.session_id,'Result conversation'], [item.routine_session_id,'Source conversation']]) {
+    if (!id) continue;
+    panel.append(' ', action(label, () => {
+      addChat({id, title:item.job_name + ' · ' + label}, true).click();
+      el('inbox').open = false;
+    }));
+  }
+  panel.append(run);
+}
+async function refreshInbox(mark, more = false) {
+  const version = ++inboxRevision;
+  inboxPending = true;
+  const notice = el('inbox-notice');
+  notice.textContent = 'Loading Inbox…';
+  const wanted = more ? visible + 50 : visible;
+  try {
+    if (mark) {
+      const result = await inboxRead('inbox.read', {id:mark, read:true}, version);
+      if (version !== inboxRevision) return;
+      if (result.id !== mark || result.unread !== false) throw Error();
+      activeResult = mark;
+    }
+    const items = new Map();
+    let offset = 0, page, total;
+    do {
+      page = await inboxRead('inbox.list', {limit:50, offset}, version);
+      if (version !== inboxRevision) return;
+      if (page.offset !== offset || (page.next_offset != null && !(page.next_offset > offset))) throw Error();
+      total ??= page.total_count;
+      for (const item of page.items) items.set(item.id, item);
+      offset = page.next_offset;
+    } while (offset != null && (offset < wanted ||
+      (activeResult && !items.has(activeResult) && offset < total)));
+    visible = Math.max(wanted, items.size);
+    const rows = document.createDocumentFragment();
+    for (const item of items.values()) {
+      const label = (item.unread ? 'Unread · ' : '') + item.job_name + ' · ' + item.preview;
+      const button = action(label, () => refreshInbox(item.id));
+      if (item.id === activeResult) button.setAttribute('aria-current', 'true');
+      rows.append(button);
+    }
+    el('results').replaceChildren(rows);
+    el('older-results').hidden = offset == null;
+    notice.textContent = items.size ? page.unread_count + ' unread' : 'No results yet.';
+    showResult(items.get(activeResult));
+    if (mark) el('result').querySelector('h2')?.focus();
+  } catch {
+    if (version === inboxRevision) notice.textContent = 'Inbox unavailable. Try Refresh Inbox.';
+  } finally {
+    if (version === inboxRevision) inboxPending = false;
+  }
+}
+el('inbox').ontoggle = () => { if (el('inbox').open && !inboxPending) refreshInbox(); };
+el('refresh-inbox').onclick = () => refreshInbox();
+el('older-results').onclick = () => refreshInbox(null, true);
+el('logout').onsubmit = () => { reset(); clearRoutine(); };
+
+async function loadWorkspace() {
+  loadIdentity();
+  if (await loadProfiles()) list();
+}
+el('more').onclick = list;
+el('refresh').onclick = () => { resetList(); loadWorkspace(); };
+el('earlier').onclick = historyPage;
+window.addEventListener('pagehide', reset);
+window.addEventListener('pageshow', event => { if (event.persisted) loadWorkspace(); });
+loadWorkspace();
+</script>
+</html>

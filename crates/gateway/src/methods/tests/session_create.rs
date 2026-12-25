@@ -19,6 +19,46 @@ fn save_endpoint(home: &Path, model: &str) {
 }
 
 #[tokio::test]
+async fn desktop_surface_aliases_create_gui_sessions() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = Config {
+        base_url: "http://127.0.0.1:1/v1".into(),
+        model: "fixture".into(),
+        api_key: String::new(),
+        ..Default::default()
+    };
+    let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
+    let peer = super::peer(true);
+    for (source, expected) in [("webui", "gui"), ("desktop", "gui"), ("gui", "gui"), ("cli", "cli")] {
+        let created = gateway
+            .shared
+            .dispatch("session.create", &json!({"title":source,"source":source}), &peer)
+            .await
+            .unwrap();
+        let sid = created["session_id"].as_str().unwrap().to_owned();
+        let info = gateway
+            .shared
+            .dispatch("session.info", &json!({"session_id":sid}), &peer)
+            .await
+            .unwrap();
+        assert_eq!(info["source"], expected, "source {source}");
+    }
+    let mut legacy = super::peer(false);
+    legacy.canonical = false;
+    let request = json!({"request_id":"same-desktop-chat","title":"Retry"});
+    let first = gateway.shared.dispatch("session.create", &request, &legacy).await.unwrap();
+    let mut retry = request;
+    retry["source"] = json!("webui");
+    let second = gateway.shared.dispatch("session.create", &retry, &peer).await.unwrap();
+    assert!(first["session_id"].is_string());
+    assert_eq!(first["session_id"], second["session_id"]);
+    retry["source"] = json!("cli");
+    let conflict = gateway.shared.dispatch("session.create", &retry, &peer).await.unwrap_err();
+    assert_eq!(conflict.data["fields"], json!(["source"]));
+    gateway.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn a_create_retry_judges_an_omitted_model_by_the_committed_session_across_restart() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {

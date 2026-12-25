@@ -355,7 +355,7 @@ async fn native_write_rechecks_profile_before_running() {
         &cancel,
     );
     let revoke = async {
-        let Event::Approval { call, answer } = receiver.recv().await.unwrap() else {
+        let Event::Approval { call, answer, .. } = receiver.recv().await.unwrap() else {
             panic!("expected a Warlock approval");
         };
         assert_eq!(
@@ -438,7 +438,7 @@ async fn stdio_binding_exposes_full_catalog_and_uses_its_status() {
     assert_eq!(sidecar.tool_specs().count(), 67);
     let (ok, status) = fixture.call(&sidecar, "warlock_status", "{}").await;
     assert!(ok, "{status}");
-    assert_eq!(status["versions"]["lexicon"], "0.5.3");
+    assert_eq!(status["versions"]["lexicon"], "0.5.5");
     let (ok, help) = fixture
         .call(&sidecar, "warlock_help", r#"{"topic":"tools"}"#)
         .await;

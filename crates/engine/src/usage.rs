@@ -137,10 +137,11 @@ pub(crate) fn record(
         prepared_summary_micros: None,
         usage,
     };
-    if append(directory, &record).is_err() {
-        let _ = events.try_send(crate::Event::Warning(
-            "Could not record token usage for this request.".into(),
-        ));
+    if let Err(error) = append(directory, &record) {
+        let _ = events.try_send(crate::Event::Warning(crate::storage_cause::refused(
+            "Could not record token usage for this request",
+            &error,
+        )));
     }
     let _ = events.try_send(crate::Event::Usage(record));
     Ok(())

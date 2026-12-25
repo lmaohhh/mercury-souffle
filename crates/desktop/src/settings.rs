@@ -458,24 +458,65 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
     settings_content(content.into())
 }
 
+fn api_key_editor_style(dark: bool) -> container::Style {
+    let p = ui::palette(dark);
+    container::Style {
+        background: Some(p.ink(0.02).into()),
+        border: Border { color: p.ink(0.08), width: 1.0, radius: 8.0.into() },
+        ..Default::default()
+    }
+}
+
+fn api_key_editor(app: &Mercury) -> Element<'_, Message> {
+    use super::models::Action;
+    let p = ui::palette(app.dark);
+    let mut section = column![].spacing(10);
+    if let Some(endpoint) = super::models::selected_endpoint_profile(app) {
+        section = section.push(super::models::endpoint_row(app, endpoint));
+    } else {
+        section = section.push(text(super::models::provider_label(app)).size(14).font(semibold()));
+    }
+    let mut key = text_input(tr("Paste API key"), &app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
+    let mut model = text_input(tr("Model ID"), &app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
+    let mut name = text_input(tr("Endpoint name"), &app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
+    let editable = endpoint_inputs_editable(app.running);
+    if editable {
+        key = key.on_input(Message::ApiKey);
+        model = model.on_input(Message::Model);
+        name = name.on_input(|value| Message::Models(Action::Name(value)));
+    }
+    section = section
+        .push(name)
+        .push(key)
+        .push(model)
+        .push(text(tr("Saved privately for this endpoint. Changing the endpoint never forwards this key to another host.")).size(12).color(p.muted))
+        .push(row![
+            button(text(tr("Discover models")).size(12)).on_press_maybe(connection_testable(app.running, app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7, 10]).style(button::secondary),
+            button(text(tr("Choose model")).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::Open))).padding([7, 10]).style(button::secondary),
+            Space::new().width(Fill),
+            button(text(tr("Save")).size(13)).on_press_maybe(editable.then_some(Message::Models(Action::ApplyProvider(false)))).padding([7, 14]),
+        ].spacing(8));
+    container(section)
+        .padding([12, 14])
+        .width(Fill)
+        .style(move |_| api_key_editor_style(app.dark))
+        .into()
+}
+
 fn api_keys(app: &Mercury) -> Element<'_, Message> {
     use super::models::{Action, Preset};
     let p=ui::palette(app.dark);
     let mut content=column![section_heading("key",tr("API keys"),app.dark)].spacing(12);
-    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::OpenCodeGo,Preset::CommandCode] {
+    for preset in [Preset::OpenRouter,Preset::OpenAi,Preset::Anthropic,Preset::GoogleAiStudio,Preset::OpenCodeGo,Preset::CommandCode] {
         content=content.push(button(row![text(tr(preset.name())).size(14).font(semibold()),Space::new().width(Fill),icon("chevron",16.0,p.muted)].spacing(10)).on_press_maybe((!app.running).then_some(Message::Models(Action::Preset(preset)))).padding([10,12]).width(Fill).style(button::text));
     }
-    content=content.push(super::models::endpoint_rows(app));
-    if !app.is_portal() {
-        let mut key=text_input(tr("Paste API key"),&app.config.api_key).id(PROVIDER_API_KEY_INPUT).secure(true).padding(9).size(13);
-        let mut model=text_input(tr("Model ID"),&app.config.model).id(PROVIDER_MODEL_INPUT).padding(9).size(13);
-        let mut name=text_input(tr("Endpoint name"),&app.models.endpoint_name).id(PROVIDER_ENDPOINT_NAME_INPUT).padding(9).size(13);
-        if !app.running {key=key.on_input(Message::ApiKey);model=model.on_input(Message::Model);name=name.on_input(|value|Message::Models(Action::Name(value)));}
-        content=content.push(Space::new().height(8)).push(text(super::models::provider_label(app)).size(14).font(semibold())).push(name).push(key).push(model)
-            .push(text(tr("Saved privately for this endpoint. Changing the endpoint never forwards this key to another host.")).size(12).color(p.muted))
-            .push(row![button(text(tr("Discover models")).size(12)).on_press_maybe((!app.running && !app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
-                button(text(tr("Choose model")).size(12)).on_press_maybe((!app.running).then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
-                button(text(tr("Save")).size(13)).on_press_maybe((!app.running).then_some(Message::Models(Action::ApplyProvider(false)))).padding([7,14])].spacing(8));
+    if app.is_portal() {
+        content=content.push(super::models::endpoint_rows(app));
+    } else {
+        content=content
+            .push(super::models::unselected_endpoint_rows(app))
+            .push(Space::new().height(4))
+            .push(api_key_editor(app));
     }
     if let Some(error)=&app.models.error {content=content.push(text(error).size(12).color(p.muted));}
     if app.models.loading {content=content.push(text(tr("Loading models…")).size(12).color(p.muted));}
@@ -905,5 +946,275 @@ mod endpoint_text_tests {
         assert_eq!(connection_result(None), None, "nothing is claimed before the address answers");
         assert!(connection_result(Some(0)).unwrap().contains("lists no models"));
         assert_eq!(connection_result(Some(12)).unwrap(), "Connected. This endpoint lists 12 models: choose one, then save.");
+    }
+
+    fn sample_api_key_app() -> Mercury {
+        use mercury_engine::{ProviderKind, credentials::EndpointProfile};
+        let (mut app, _) = Mercury::new();
+        app.portal_connected = false;
+        app.config.kind = ProviderKind::Auto;
+        app.config.base_url = "https://api.example.com/v1".into();
+        app.config.api_key = "sk-fixture".into();
+        app.config.model = "gemini-2.5-pro".into();
+        app.models.endpoint_name = "Studio primary".into();
+        app.models.selected_endpoint = Some("custom-1".into());
+        app.models.endpoints = vec![
+            EndpointProfile {
+                id: "custom-1".into(),
+                name: "Studio primary".into(),
+                base_url: "https://api.example.com/v1".into(),
+                model: "gemini-2.5-pro".into(),
+                has_key: true,
+                kind: ProviderKind::Auto,
+                protocol: None,
+                native: None,
+            },
+            EndpointProfile {
+                id: "proxy-1".into(),
+                name: "CLIProxyAPI local".into(),
+                base_url: "http://127.0.0.1:8317/".into(),
+                model: String::new(),
+                has_key: false,
+                kind: ProviderKind::CliProxyApi,
+                protocol: None,
+                native: None,
+            },
+        ];
+        app
+    }
+
+    fn key_x_event() -> iced::Event {
+        use iced::keyboard::{self, Key, Modifiers, key::{Code, Physical}};
+        let key = Key::Character("x".into());
+        iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: Physical::Code(Code::KeyX),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some("x".into()),
+            repeat: false,
+        })
+    }
+
+    fn type_in_editor_input(app: &Mercury, id: &'static str) -> Vec<Message> {
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+        let mut renderer = iced::futures::executor::block_on(
+            <iced::Renderer as Headless>::new(crate::appearance::UI_FONT, 16.into(), Some("tiny-skia")),
+        )
+        .unwrap();
+        let mut ui = UserInterface::build(
+            api_key_editor(app),
+            iced::Size::new(600.0, 400.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        ui.operate(&renderer, &mut focusable::focus(iced::advanced::widget::Id::new(id)));
+        let mut messages = Vec::new();
+        let _ = ui.update(
+            &[key_x_event()],
+            mouse::Cursor::Unavailable,
+            &mut renderer,
+            &mut clipboard::Null,
+            &mut messages,
+        );
+        messages
+    }
+
+    #[test]
+    fn api_keys_keeps_selected_endpoint_adjacent_to_its_editor_after_unselected_rows() {
+        use super::super::models::{Action, selected_endpoint_profile};
+        use crate::interaction_tests::{click_label, element_texts, isolated_ui_test};
+        isolated_ui_test(|| {
+            let mut app = sample_api_key_app();
+            assert_eq!(
+                selected_endpoint_profile(&app).map(|e| e.id.as_str()),
+                Some("custom-1")
+            );
+            let labels = element_texts(api_keys(&app));
+            let proxy = labels.iter().position(|s| s == "CLIProxyAPI local").expect("unselected row");
+            let selected = labels.iter().position(|s| s == "Studio primary").expect("selected row");
+            let selected_url = labels.iter().position(|s| s == "https://api.example.com/v1").expect("selected row url");
+            let in_use = labels.iter().position(|s| s == "In use").expect("selected row status");
+            let discover = labels.iter().position(|s| s == "Discover models").expect("editor controls");
+            assert!(proxy < selected, "unselected endpoints should appear above the selected config section: {labels:?}");
+            assert!(selected < selected_url && selected_url < in_use && in_use < discover, "selected endpoint row should appear immediately with its editor: {labels:?}");
+            assert_eq!(labels.iter().filter(|s| s.as_str() == "Studio primary").count(), 1, "selected endpoint should not be duplicated: {labels:?}");
+            assert_eq!(labels.iter().filter(|s| s.as_str() == "Remove").count(), 2, "both unselected and selected rows keep Remove: {labels:?}");
+
+            assert!(matches!(
+                click_label(api_key_editor(&app), "Studio primary").as_slice(),
+                [Message::Models(Action::UseEndpoint(id))] if id == "custom-1"
+            ));
+            assert!(matches!(
+                click_label(api_key_editor(&app), "Remove").as_slice(),
+                [Message::Models(Action::RemoveEndpoint(id))] if id == "custom-1"
+            ));
+            app.running = true;
+            assert!(click_label(api_key_editor(&app), "Studio primary").is_empty());
+            assert!(click_label(api_key_editor(&app), "Remove").is_empty());
+        });
+    }
+
+    #[test]
+    fn api_key_editor_inputs_and_actions_respect_running_and_loading_guards() {
+        use super::super::models::Action;
+        use crate::interaction_tests::{click_label, isolated_ui_test};
+        isolated_ui_test(|| {
+            let mut app = sample_api_key_app();
+            assert!(matches!(
+                type_in_editor_input(&app, PROVIDER_ENDPOINT_NAME_INPUT).as_slice(),
+                [Message::Models(Action::Name(v))] if v.contains('x')
+            ));
+            assert!(matches!(
+                type_in_editor_input(&app, PROVIDER_API_KEY_INPUT).as_slice(),
+                [Message::ApiKey(v)] if v.contains('x')
+            ));
+            assert!(matches!(
+                type_in_editor_input(&app, PROVIDER_MODEL_INPUT).as_slice(),
+                [Message::Model(v)] if v.contains('x')
+            ));
+            assert!(matches!(
+                click_label(api_key_editor(&app), "Discover models").as_slice(),
+                [Message::Models(Action::Refresh)]
+            ));
+            assert!(matches!(
+                click_label(api_key_editor(&app), "Choose model").as_slice(),
+                [Message::Models(Action::Open)]
+            ));
+            assert!(matches!(
+                click_label(api_key_editor(&app), "Save").as_slice(),
+                [Message::Models(Action::ApplyProvider(false))]
+            ));
+
+            app.models.loading = true;
+            assert!(click_label(api_key_editor(&app), "Discover models").is_empty());
+            app.models.loading = false;
+
+            app.running = true;
+            assert!(type_in_editor_input(&app, PROVIDER_ENDPOINT_NAME_INPUT).is_empty());
+            assert!(type_in_editor_input(&app, PROVIDER_API_KEY_INPUT).is_empty());
+            assert!(type_in_editor_input(&app, PROVIDER_MODEL_INPUT).is_empty());
+            assert!(click_label(api_key_editor(&app), "Discover models").is_empty());
+            assert!(click_label(api_key_editor(&app), "Choose model").is_empty());
+            assert!(click_label(api_key_editor(&app), "Save").is_empty());
+        });
+    }
+
+    #[test]
+    fn api_key_editor_renders_grouped_background_and_border() {
+        use crate::interaction_tests::isolated_ui_test;
+        use iced_core::renderer::Headless;
+        isolated_ui_test(|| {
+            for dark in [false, true] {
+                let p = ui::palette(dark);
+                let style = api_key_editor_style(dark);
+                assert_eq!(style.background, Some(p.ink(0.02).into()));
+                assert_eq!(style.border.color, p.ink(0.08));
+                assert_eq!(style.border.width, 1.0);
+                assert_eq!(style.border.radius, iced::border::Radius::from(8.0));
+            }
+            let mut app = sample_api_key_app();
+            app.dark = false;
+            let theme = ui::theme_for(app.dark);
+            let mut renderer = iced::futures::executor::block_on(
+                <iced::Renderer as Headless>::new(crate::appearance::UI_FONT, 16.into(), Some("tiny-skia")),
+            )
+            .unwrap();
+            let mut ui = iced_runtime::UserInterface::build(
+                api_key_editor(&app),
+                iced::Size::new(600.0, 320.0),
+                iced_runtime::user_interface::Cache::new(),
+                &mut renderer,
+            );
+            ui.draw(
+                &mut renderer,
+                &theme,
+                &iced_core::renderer::Style { text_color: theme.palette().text },
+                iced::mouse::Cursor::Unavailable,
+            );
+            let clear = Color::from_rgb8(255, 0, 255);
+            let pixels = renderer.screenshot(iced::Size::new(600, 320), 1.0, clear);
+            let pixel = |x: usize, y: usize| pixels[(y * 600 + x) * 4..][..3].to_vec();
+            let edge = pixel(300, 0);
+            let interior = pixel(300, 6);
+            assert_ne!(interior, [255, 0, 255], "editor paints a grouped background fill");
+            assert_ne!(edge, [255, 0, 255], "editor paints a top border edge");
+            assert_ne!(edge, interior, "editor border contrasts with its background fill");
+        });
+    }
+
+    #[test]
+    fn api_keys_handles_unsaved_endpoint_and_portal_modes() {
+        use super::super::models::selected_endpoint_profile;
+        use crate::interaction_tests::{element_texts, isolated_ui_test};
+        use mercury_engine::ProviderKind;
+        isolated_ui_test(|| {
+            let mut app = sample_api_key_app();
+            for selection in [None, Some("missing".into())] {
+                app.models.selected_endpoint = selection;
+                assert!(selected_endpoint_profile(&app).is_none());
+                let editor_labels = element_texts(api_key_editor(&app));
+                assert!(editor_labels.iter().any(|s| s == "Custom endpoint"), "{editor_labels:?}");
+                assert!(!editor_labels.iter().any(|s| s == "In use"), "{editor_labels:?}");
+                assert!(!editor_labels.iter().any(|s| s == "Remove"), "{editor_labels:?}");
+                let page_labels = element_texts(api_keys(&app));
+                assert!(page_labels.iter().any(|s| s == "Studio primary"));
+                assert!(page_labels.iter().any(|s| s == "Key saved"));
+                assert!(page_labels.iter().any(|s| s == "No key"));
+                assert!(page_labels.iter().any(|s| s == "Discover models"));
+            }
+
+            let mut portal_app = sample_api_key_app();
+            portal_app.config.kind = ProviderKind::Auto;
+            portal_app.config.base_url = mercury_engine::portal::INFERENCE.into();
+            assert!(portal_app.is_portal());
+            let portal_labels = element_texts(api_keys(&portal_app));
+            assert!(portal_labels.iter().any(|s| s == "Studio primary"));
+            assert!(portal_labels.iter().any(|s| s == "In use"));
+            assert!(portal_labels.iter().any(|s| s == "CLIProxyAPI local"));
+            assert!(!portal_labels.iter().any(|s| s == "Discover models"));
+            assert!(!portal_labels.iter().any(|s| s == "Save"));
+        });
+    }
+
+    #[test]
+    fn api_key_editor_keeps_input_focus_when_selected_endpoint_swaps() {
+        use super::super::models::Action;
+        use crate::interaction_tests::isolated_ui_test;
+        use iced::advanced::{clipboard, mouse, renderer::Headless, widget::operation::focusable};
+        use iced_runtime::{UserInterface, user_interface::Cache};
+        isolated_ui_test(|| {
+            let mut app = sample_api_key_app();
+            let size = iced::Size::new(600.0, 400.0);
+            let mut renderer = iced::futures::executor::block_on(
+                <iced::Renderer as Headless>::new(crate::appearance::UI_FONT, 16.into(), Some("tiny-skia")),
+            )
+            .unwrap();
+            let mut ui = UserInterface::build(api_key_editor(&app), size, Cache::new(), &mut renderer);
+            ui.operate(
+                &renderer,
+                &mut focusable::focus(iced::advanced::widget::Id::new(PROVIDER_ENDPOINT_NAME_INPUT)),
+            );
+            let mut cache = ui.into_cache();
+            for next in [Some("proxy-1".into()), None] {
+                app.models.selected_endpoint = next;
+                let mut ui = UserInterface::build(api_key_editor(&app), size, cache, &mut renderer);
+                let mut messages = Vec::new();
+                let _ = ui.update(
+                    &[key_x_event()],
+                    mouse::Cursor::Unavailable,
+                    &mut renderer,
+                    &mut clipboard::Null,
+                    &mut messages,
+                );
+                assert!(matches!(
+                    messages.as_slice(),
+                    [Message::Models(Action::Name(v))] if v.contains('x')
+                ));
+                cache = ui.into_cache();
+            }
+        });
     }
 }

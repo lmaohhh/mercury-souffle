@@ -77,6 +77,7 @@ impl Shared {
         }
         let session = self.session(session_id).await?;
         let _settlement = self.admitted_operations.token();
+        let settings = lock(&session.settings);
         let mut view = lock(&session.view);
         if !view.authority.receipts.iter().any(|receipt| receipt.id == admission_id) {
             return Err(RpcError::new(4004, "not_found", "Admission is not retained"));
@@ -90,7 +91,7 @@ impl Shared {
                 &view,
             ));
         }
-        self.answer_prompt_locked(&session, session_id, &mut view, prompt_id, response, settler, || Ok(()))
+        self.answer_prompt_locked(&session, session_id, &mut view, settings.cwd.as_deref(), prompt_id, response, settler, || Ok(()))
     }
 
     pub(super) async fn native_turn_control(
@@ -333,6 +334,17 @@ impl Shared {
         Ok(())
     }
 
+    /// An interrupting send stops the exact turn it named, and only while that turn is
+    /// still the active one: its replacement is already stored, so a turn that finished
+    /// first needs no interruption and a stale id never stops work it does not own.
+    pub(super) fn stop_replaced_turn(session: &LiveSession, admission: &str) {
+        let mut view = lock(&session.view);
+        if !view.running || view.current_admission.as_deref() != Some(admission) {
+            return;
+        }
+        let _ = Self::stop_active_turn(session, &mut view, false);
+    }
+
     pub(super) fn interrupt_generation(&self, session: &LiveSession, generation: u64) -> RpcResult {
         let mut view = lock(&session.view);
         Self::check_generation(&view, generation)?;
@@ -365,6 +377,9 @@ impl Shared {
         Self::check_generation(&view, generation)?;
         if view.authority.route.peer.is_some() {
             return Err(RpcError::new(4001, "stale_route", "Chat corrections require the native route"));
+        }
+        if let Some(peer) = peer {
+            Self::check_active_controller(&view, peer)?;
         }
         let result = json!({"status":"accepted","execution_generation":generation});
         let receipt = if let Some(id) = id {
@@ -441,6 +456,9 @@ impl Shared {
                 .iter_mut()
                 .find(|receipt| receipt.id == admission)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
+            if let Some(peer) = peer {
+                receipt.check_controller(peer)?;
+            }
             if receipt.peer_admission.is_some() {
                 return Err(RpcError::new(4001, "stale_route", "Peer request text is fixed by its admission"));
             }
@@ -463,7 +481,7 @@ impl Shared {
             next.persist(&session.writer, None)
                 .map_err(RpcError::internal)?;
             view.authority = next;
-            view.clear_claim_failure_for(admission);
+            // Editing text keeps the same queued head and its pending retry.
             view.revision += 1;
             result
         };
@@ -485,6 +503,7 @@ impl Shared {
     ) -> RpcResult {
         let sid = lock(&session.summary).id.clone();
         let result = {
+            let settings = lock(&session.settings);
             let mut view = lock(&session.view);
             if let Some(peer) = peer { peer.check_native_route(&view)?; }
             let receipt = view
@@ -493,6 +512,9 @@ impl Shared {
                 .iter()
                 .find(|receipt| receipt.id == admission)
                 .ok_or_else(|| RpcError::new(4004, "not_found", "No such admission"))?;
+            if let Some(peer) = peer {
+                receipt.check_controller(peer)?;
+            }
             if receipt.status == "terminal" && receipt.outcome.as_deref() == Some("steered") {
                 return Ok(receipt.value(&self.profile_id, &sid, self.authority_epoch, false));
             }
@@ -523,6 +545,12 @@ impl Shared {
                     "The session has no running turn to take the queued prompt",
                     &view,
                 ));
+            }
+            if let Some(peer) = peer {
+                Self::check_active_controller(&view, peer)?;
+            }
+            if !receipt.matches_workspace(&settings) {
+                return Err(authority::stale_workspace(&view));
             }
             let sender = view
                 .corrections
@@ -573,6 +601,36 @@ impl Shared {
         Ok(result)
     }
 
+    pub(super) fn check_active_controller(view: &View, peer: &Peer) -> Result<(), RpcError> {
+        Self::check_active_actor(view, &peer.effect_actor())
+    }
+
+    fn check_active_actor(view: &View, actor: &EffectActor) -> Result<(), RpcError> {
+        let active = view.authority.receipts.iter()
+            .find(|receipt| Some(&receipt.id) == view.current_admission.as_ref())
+            .ok_or_else(|| RpcError::fenced("stale_generation", "The turn is no longer active", view))?;
+        active.check_actor(actor)
+    }
+
+    pub(super) fn check_prompt_identity(
+        &self, id: &str, view: &View, workspace: Option<&std::path::Path>,
+        identity: &EffectIdentity, settler: &EffectActor,
+    ) -> Result<(), RpcError> {
+        identity.admit_settlement(settler, &self.profile_id, id, view.generation)
+            .map_err(|refusal| refusal_error(refusal, view))?;
+        if !view.running || view.cancel.as_ref().is_some_and(CancellationToken::is_cancelled) {
+            return Err(refusal_error(Refusal::StaleGeneration, view));
+        }
+        if identity.route_generation != Some(view.authority.route.generation) {
+            return Err(authority::stale_route(view));
+        }
+        view.authority.route.check_hosted_execution(self.hosted_rooms)?;
+        if workspace.is_none() || identity.workspace.as_deref().map(std::path::Path::new) != workspace {
+            return Err(refusal_error(Refusal::StaleWorkspace, view));
+        }
+        Ok(())
+    }
+
     pub(super) fn answer_prompt_checked(
         &self,
         session: &LiveSession,
@@ -584,12 +642,13 @@ impl Shared {
         before: impl FnOnce() -> Result<(), RpcError>,
     ) -> RpcResult {
         let id = lock(&session.summary).id.clone();
+        let settings = lock(&session.settings);
         let mut view = lock(&session.view);
         if let Some(peer) = peer {
             peer.check_native_route(&view)?;
         }
         Self::check_generation(&view, generation)?;
-        self.answer_prompt_locked(session, &id, &mut view, request, response, settler, before)
+        self.answer_prompt_locked(session, &id, &mut view, settings.cwd.as_deref(), request, response, settler, before)
     }
 
     fn answer_prompt_locked(
@@ -597,35 +656,23 @@ impl Shared {
         session: &LiveSession,
         id: &str,
         view: &mut View,
+        workspace: Option<&std::path::Path>,
         request: &str,
         response: &messaging::Response,
         settler: &EffectActor,
         before: impl FnOnce() -> Result<(), RpcError>,
     ) -> RpcResult {
-        let live = match response {
-            messaging::Response::Clarify(answer) => {
-                if answer.trim().is_empty() || answer.len() > MAX_PROMPT_BYTES {
-                    return Err(RpcError::invalid(
-                        "Enter a clarification answer within the prompt limit",
-                    ));
-                }
-                let now = chrono::Utc::now().timestamp_millis();
-                view.clarifications
-                    .get(request)
-                    .is_some_and(|ask| !ask.answer.is_closed() && ask.expires_ms > now)
-            }
-            _ => view.approvals.get(request).is_some_and(Approval::tool_is_live),
-        };
-        if !live {
-            return Err(RpcError::new(
-                4001,
-                "prompt_stale",
-                "This prompt is no longer waiting",
-            ));
-        }
-        before()?;
         let settled = match response {
             messaging::Response::Clarify(answer) => {
+                if answer.trim().is_empty() || answer.len() > MAX_PROMPT_BYTES {
+                    return Err(RpcError::invalid("Enter a clarification answer within the prompt limit"));
+                }
+                let now = chrono::Utc::now().timestamp_millis();
+                let ask = view.clarifications.get(request)
+                    .filter(|ask| !ask.answer.is_closed() && ask.expires_ms > now)
+                    .ok_or_else(|| RpcError::new(4001, "prompt_stale", "This prompt is no longer waiting"))?;
+                self.check_prompt_identity(id, view, workspace, &ask.identity, settler)?;
+                before()?;
                 let settled = view.clarifications
                     .remove(request)
                     .is_some_and(|ask| ask.answer.try_send(answer.clone()).is_ok());
@@ -638,7 +685,7 @@ impl Shared {
                 settled
             }
             _ => self.answer_tool_approval(
-                session, id, view, request, !matches!(response, messaging::Response::Deny), settler,
+                session, id, view, workspace, request, !matches!(response, messaging::Response::Deny), settler, before,
             )?,
         };
         if !settled {
@@ -651,6 +698,40 @@ impl Shared {
         Ok(json!({"status":"resolved"}))
     }
 
+    /// The engine and gateway may wake in either order. Removing the request
+    /// under the view lock makes expiry a single replayable decision.
+    pub(super) fn expire_tool_approval(&self, session: &LiveSession, sid: &str, view: &mut View, id: &str) {
+        if let Some(approval) = view.approvals.remove(id) {
+            approval.timeout.cancel();
+            approval.decline();
+            self.emit_locked(session, sid, view, "approval.settled",
+                json!({"prompt_id":id,"request_id":id,"status":"expired"}));
+        }
+    }
+
+    pub(super) fn end_tool_approvals(&self, session: &LiveSession, sid: &str, view: &mut View, status: &Value) {
+        let now = chrono::Utc::now().timestamp_millis();
+        let pending: Vec<_> = view.approvals.iter()
+            .filter(|(_, approval)| matches!(approval.action, ApprovalAction::Tool(_)))
+            .map(|(id, approval)| (id.clone(), approval.expires_ms <= now)).collect();
+        let mut cancelled = Vec::new();
+        for (id, expired) in pending {
+            if expired {
+                self.expire_tool_approval(session, sid, view, &id);
+            } else if let Some(approval) = view.approvals.remove(&id) {
+                approval.timeout.cancel();
+                approval.decline();
+                cancelled.push(id);
+            }
+        }
+        if !cancelled.is_empty() {
+            self.emit_locked(session, sid, view, "approval.cancelled", json!({
+                "session_id":sid,"stored_session_id":sid,"reason":status,
+                "cancelled_count":cancelled.len(),"request_ids":cancelled
+            }));
+        }
+    }
+
     /// Settle a live tool approval. The caller must speak for the actor, profile,
     /// session and generation that asked for the tool, or the approval stays
     /// pending and the tool never runs.
@@ -659,43 +740,42 @@ impl Shared {
         session: &LiveSession,
         id: &str,
         view: &mut View,
+        workspace: Option<&std::path::Path>,
         request: &str,
         approve: bool,
         settler: &EffectActor,
+        before: impl FnOnce() -> Result<(), RpcError>,
     ) -> Result<bool, RpcError> {
         let Some(live) = view.approvals.get(request).filter(|approval| approval.tool_is_live()) else {
             return Ok(false);
         };
-        match &live.identity {
-            Some(identity) => identity
-                .admit_settlement(settler, &self.profile_id, id, view.generation)
-                .map_err(|refusal| refusal_error(refusal, view))?,
-            // An approval recorded before the identity existed is settled by an operator only.
-            None if !matches!(settler, EffectActor::Operator { .. }) => {
-                return Err(refusal_error(Refusal::ReadOnly, view));
-            }
-            None => {}
+        let identity = live.identity.as_ref().ok_or_else(|| refusal_error(Refusal::ReadOnly, view))?;
+        self.check_prompt_identity(id, view, workspace, identity, settler)?;
+        if approve && !live.payload["choices"].as_array().is_some_and(|options| options.iter().any(|c| c == "once")) {
+            return Err(RpcError::invalid("This request only offers Deny"));
         }
-        if let Some(Approval { action: ApprovalAction::Tool(answer), timeout, .. }) =
-            view.approvals.remove(request)
-        {
-            timeout.cancel();
-            if answer.try_send(approve).is_ok() {
-                self.emit_locked(
-                    session, id, view, "approval.settled",
-                    json!({"request_id":request,"prompt_id":request,"status":"resolved"}),
-                );
-                return Ok(true);
-            }
+        // Record the channel decision only after the actor and scope checks.
+        before()?;
+        // The engine can stop waiting while the adapter commits. Keep the
+        // request for the expiry or turn-end handler if delivery lost that race.
+        let ApprovalAction::Tool(answer) = &live.action else { return Ok(false) };
+        if !live.tool_is_live() || answer.try_send(approve).is_err() {
+            return Ok(false);
         }
-        Ok(false)
+        live.timeout.cancel();
+        view.approvals.remove(request);
+        self.emit_locked(
+            session, id, view, "approval.settled",
+            json!({"request_id":request,"prompt_id":request,"status":"resolved"}),
+        );
+        Ok(true)
     }
 
     /// Upstream `request.answer`: deliver a result to an open server request
     /// by id, for a client that never received the request frame. The lookup
     /// crosses sessions because the params carry no session: the live session
-    /// holding the id settles it, with no attachment or generation fence (the
-    /// frame that carried those is the one the client missed). An unknown,
+    /// holding the id checks the original prompt's scope and generation even
+    /// though the client missed the frame that carried them. An unknown,
     /// settled, or expired id answers `expired` as a result, never an error.
     /// Owner-only: members are refused by classification (`UnscopedProfile`)
     /// before dispatch and scoped peers at the grant gate, and both are
@@ -750,17 +830,15 @@ impl Shared {
             if !current.is_some_and(|current| Arc::ptr_eq(&current, &session)) {
                 continue;
             }
+            let settings = lock(&session.settings);
             let mut view = lock(&session.view);
-            if view.clarifications.contains_key(&id) {
+            if let Some(ask) = view.clarifications.get(&id) {
                 peer.check_native_route(&view)?;
                 let now = chrono::Utc::now().timestamp_millis();
-                let live = view
-                    .clarifications
-                    .get(&id)
-                    .is_some_and(|ask| !ask.answer.is_closed() && ask.expires_ms > now);
-                if !live {
+                if ask.answer.is_closed() || ask.expires_ms <= now {
                     return Ok(json!({"status": "expired"}));
                 }
+                self.check_prompt_identity(&sid, &view, settings.cwd.as_deref(), &ask.identity, &settler)?;
                 let answer = clarification_answer(result)?;
                 let settled = view
                     .clarifications
@@ -800,9 +878,11 @@ impl Shared {
                     &session,
                     &sid,
                     &mut view,
+                    settings.cwd.as_deref(),
                     &id,
                     choice == "once",
                     &settler,
+                    || Ok(()),
                 )?;
                 return Ok(json!({"status": if settled { "ok" } else { "expired" }}));
             }
@@ -826,7 +906,79 @@ impl Shared {
 /// reason is stable and the message never repeats an account, a path or a key.
 fn refusal_error(refusal: Refusal, view: &View) -> RpcError {
     match refusal {
-        Refusal::StaleGeneration => RpcError::fenced(refusal.reason(), refusal.message(), view),
+        Refusal::StaleGeneration | Refusal::StaleWorkspace => RpcError::fenced(refusal.reason(), refusal.message(), view),
         _ => RpcError::new(4403, refusal.reason(), refusal.message()),
+    }
+}
+
+/// An interrupting send's own admission: the running turn it names, and the one-time effect of
+/// replacing it. Only a newly committed receipt reaches `committed`, so replaying a receipt
+/// under the same submission identity stops neither the replacement nor any later turn.
+#[derive(Default)]
+pub(super) struct Interrupting {
+    target: Option<String>,
+}
+
+impl Interrupting {
+    /// `interrupt_admission_id` as the contract reads it: one named turn, never beside `queued`.
+    pub(super) fn parse(params: &Value, queued: bool, canonical: bool) -> Result<Self, RpcError> {
+        let target = optional_string(params, "interrupt_admission_id")?.map(str::to_owned);
+        let refused = target.as_deref().is_some_and(|named| {
+            queued || named.is_empty() || named.len() > 256 || named.chars().any(char::is_control)
+        });
+        if refused {
+            return Err(RpcError::invalid(
+                "An interrupting send cannot also be queued, and must name one admission",
+            ));
+        }
+        // Only the native protocol has interrupting admissions; a legacy peer may not stop a turn.
+        if target.is_some() && !canonical {
+            return Err(RpcError::unsupported(
+                "Interrupting a running turn requires the native gateway protocol",
+            ));
+        }
+        Ok(Self { target })
+    }
+
+    /// A replacement needs both the ordinary submission grant and permission to stop a turn.
+    pub(super) fn authorize(&self, shared: &Shared, peer: Option<&Peer>, params: &Value) -> Result<(), RpcError> {
+        if !self.priority() {
+            return Ok(());
+        }
+        let peer = peer.filter(|peer| shared.allows_method(peer, "session.interrupt"))
+            .ok_or_else(|| RpcError::new(4403, "permission_denied", "Permission denied"))?;
+        if let Some(member) = &peer.member {
+            shared.authorize_member_rpc(member, "session.interrupt", params)?;
+        }
+        Ok(())
+    }
+
+    /// An interrupting admission takes the next slot ahead of older queued work and runs alone.
+    pub(super) fn priority(&self) -> bool {
+        self.target.is_some()
+    }
+
+    /// A replacement may pass queued work, but a failed claim must keep its slot
+    /// until its controller retries it. Ordinary queued submissions can still wait.
+    pub(super) fn waits_behind_pending(&self, pending: usize, queue: bool, view: &View) -> bool {
+        pending > 0 && !queue && (!self.priority() || view.failed_queue_head().is_some())
+    }
+
+    /// A replay returns before this check. Only a live, named turn will be stopped.
+    pub(super) fn check_controller(&self, view: &View, actor: &EffectActor) -> Result<(), RpcError> {
+        if let Some(target) = &self.target
+            && view.running && view.current_admission.as_ref() == Some(target)
+        {
+            Shared::check_active_actor(view, actor)?;
+        }
+        Ok(())
+    }
+
+    /// The effect of a newly committed replacement: stop the turn it names. The replay path in
+    /// `admit` returns before this, which is what keeps a retry from stopping the replacement.
+    pub(super) fn committed(&self, session: &LiveSession) {
+        if let Some(target) = &self.target {
+            Shared::stop_replaced_turn(session, target);
+        }
     }
 }

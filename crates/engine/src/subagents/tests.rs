@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Config, History, ToolCall, Turn};
+use crate::{Config, Event, History, ToolCall, Turn};
 use axum::{
     Json, Router,
     extract::State,
@@ -12,6 +12,47 @@ use std::{
     sync::{Arc, Mutex},
 };
 use tokio::time::timeout;
+
+/// The committed `delegations.json` stays readable while every rewrite cannot land, like a volume
+/// with no room left: on Unix the folder refuses a new temporary file, and on Windows a reader
+/// that refuses replacement holds the file.
+pub(super) struct NoRoom {
+    #[cfg(unix)]
+    dir: std::path::PathBuf,
+    #[cfg(windows)]
+    reader: fs::File,
+}
+
+pub(super) fn no_room(dir: &std::path::Path) -> NoRoom {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let reader = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(dir.join("delegations.json"))
+            .unwrap();
+        NoRoom { reader }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        NoRoom { dir: dir.to_owned() }
+    }
+}
+
+impl NoRoom {
+    pub(super) fn release(self) {
+        #[cfg(windows)]
+        drop(self.reader);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 struct Server {
@@ -53,6 +94,12 @@ async fn respond(
             "delegate_task",
             json!({"background":true,
             "tasks":[{"goal":"report the evidence", "context":"original owner"}]}),
+        )
+    } else if prompt == "foreground" {
+        tool(
+            "spawn-1",
+            "delegate_task",
+            json!({"tasks":[{"goal":"report the evidence", "context":"waiting owner"}]}),
         )
     } else if let Some(id) = prompt.strip_prefix("continue ") {
         tool(
@@ -248,8 +295,330 @@ async fn explicit_continuation_reopens_the_child_once() {
 }
 
 #[tokio::test]
+async fn a_failed_recovery_rewrite_reports_the_saved_delegations_on_the_next_turn() {
+    let server = Server::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        api_key: "fixture-route-key".into(),
+        model: "local-model".into(),
+        ..Default::default()
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(respond))
+        .with_state(server);
+    let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let folder = root.join("worktree");
+    fs::create_dir(&folder).unwrap();
+    let parent = root.join("sessions").join("owner");
+    fs::create_dir_all(&parent).unwrap();
+    let delegation = "a".repeat(32);
+    let running = Progress {
+        id: format!("{delegation}-0"),
+        delegation_id: delegation,
+        role: "default".into(),
+        status: "running".into(),
+        background: true,
+        ..Default::default()
+    };
+    let ledger = json!({ &running.id: &running }).to_string();
+    let open = || Session::open_for_profile(&parent, Some(&folder), root).unwrap();
+    // Create the session lock, then leave a committed checkpoint whose child was still running.
+    drop(open());
+    fs::write(parent.join("delegations.json"), &ledger).unwrap();
+    let blocked = no_room(&parent);
+    let mut session = open();
+    let controls = session.delegation_controls();
+    assert_eq!(controls.list(None)[0].status, "interrupted");
+    let (events, received) = async_channel::unbounded();
+    timeout(
+        Duration::from_secs(15),
+        session.turn(config, "inspect".into(), events, CancellationToken::new()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let warnings: Vec<_> = std::iter::from_fn(|| received.try_recv().ok())
+        .filter_map(|event| match event {
+            Event::Warning(message) => Some(message),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        warnings
+            .iter()
+            .any(|message| message.starts_with("Could not save the recovered conversation delegations.")),
+        "the turn reports the save that did not land: {warnings:?}"
+    );
+    assert!(controls.take_storage_warning().is_none(), "reported once");
+    blocked.release();
+    service.abort();
+}
+
+#[tokio::test]
+async fn a_full_event_channel_keeps_the_storage_warning_pending_until_a_later_attempt() {
+    let directory = tempfile::tempdir().unwrap();
+    let controls = DelegationControls::open(directory.path()).unwrap();
+    let mut row = Progress {
+        id: "first".into(),
+        delegation_id: "batch".into(),
+        role: "default".into(),
+        status: "queued".into(),
+        background: true,
+        ..Default::default()
+    };
+    let token = controls
+        .enqueue(std::slice::from_ref(&row), &CancellationToken::new())
+        .unwrap()
+        .remove(0);
+    assert!(controls.start(&mut row, 1, &token).await.unwrap());
+    controls.bind(&mut row, [3; 32]).unwrap();
+    drop(controls);
+
+    let blocked = no_room(directory.path());
+    let recovered = DelegationControls::open(directory.path()).unwrap();
+    let (events, received) = async_channel::bounded(1);
+    events.try_send(Event::Warning("channel occupant".into())).unwrap();
+    recovered.deliver_storage_warning(&events);
+    assert!(matches!(
+        received.try_recv().unwrap(),
+        Event::Warning(ref message) if message == "channel occupant"
+    ));
+    assert!(received.try_recv().is_err(), "a full channel delivered nothing");
+
+    // Draining the channel lets a later attempt deliver exactly one warning.
+    recovered.deliver_storage_warning(&events);
+    let delivered = received.try_recv().unwrap();
+    assert!(
+        matches!(
+            delivered,
+            Event::Warning(ref message)
+                if message.starts_with("Could not save the recovered conversation delegations.")
+        ),
+        "{delivered:?}"
+    );
+    assert!(received.try_recv().is_err(), "exactly one warning was delivered");
+    recovered.deliver_storage_warning(&events);
+    assert!(received.try_recv().is_err(), "the delivered warning is not repeated");
+    assert!(recovered.take_storage_warning().is_none(), "delivery consumed the warning");
+    blocked.release();
+}
+
+#[derive(Clone, Default)]
+struct GatedServer {
+    seen: Arc<Mutex<Vec<Value>>>,
+    committed: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+}
+
+async fn respond_gated(
+    State(server): State<GatedServer>,
+    Json(body): Json<Value>,
+) -> Sse<impl futures_util::Stream<Item = Result<Packet, Infallible>>> {
+    let messages = body["messages"].as_array().unwrap();
+    let last = messages.last().unwrap();
+    let prompt = last["content"].as_str().unwrap_or_default();
+    let in_child = messages.iter().any(|message| {
+        message["role"] == "user"
+            && message["content"]
+                .as_str()
+                .is_some_and(|text| text.starts_with("You are a subagent"))
+    });
+    if in_child {
+        server.seen.lock().unwrap().push(body["messages"].clone());
+    }
+    let mut choice = if in_child && last["role"] == "tool" {
+        // The child's final answer waits until the test has taken the parent's room away.
+        server.committed.notify_one();
+        server.release.notified().await;
+        json!({"delta":{"content":"Recovered from the saved step"},"finish_reason":"stop"})
+    } else if in_child && prompt.starts_with("You are a subagent") {
+        tool("read-1", "read_file", json!({"path":"evidence.txt"}))
+    } else if prompt == "start" {
+        tool("spawn-1", "delegate_task", json!({"background":true,
+        "tasks":[{"goal":"report the evidence", "context":"original owner"}]}))
+    } else {
+        json!({"delta":{"content":"parent done"},"finish_reason":"stop"})
+    };
+    choice["index"] = json!(0);
+    Sse::new(futures_util::stream::iter([
+        Ok(Packet::default().data(json!({"choices":[choice]}).to_string())),
+        Ok(Packet::default().data("[DONE]")),
+    ]))
+}
+
+#[tokio::test]
+async fn a_lost_checkpoint_after_a_finished_child_recovers_without_running_it_again() {
+    let server = GatedServer::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        api_key: "fixture-route-key".into(),
+        model: "local-model".into(),
+        ..Default::default()
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(respond_gated))
+        .with_state(server.clone());
+    let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let folder = root.join("worktree");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("evidence.txt"), "original-evidence").unwrap();
+    let parent = root.join("sessions").join("owner");
+    let open = || Session::open_for_profile(&parent, Some(&folder), root).unwrap();
+    settings(root, true);
+    let mut first = open();
+    let controls = first.delegation_controls();
+    turn(&mut first, &config, "start").await;
+    timeout(Duration::from_secs(10), server.committed.notified())
+        .await
+        .unwrap();
+    // The child's answer is about to land, but the parent's ledger has no room for its checkpoint.
+    let blocked = no_room(&parent);
+    server.release.notify_one();
+    timeout(Duration::from_secs(10), controls.wait_idle())
+        .await
+        .unwrap();
+    let lost = controls.list(None);
+    assert_eq!(lost.len(), 1);
+    assert_eq!(lost[0].status, "failed", "{lost:?}");
+    assert!(
+        lost[0]
+            .summary
+            .as_deref()
+            .unwrap()
+            .contains("Could not save conversation delegations"),
+        "{lost:?}"
+    );
+    let child = lost[0].clone();
+    let raw = fs::read_to_string(parent.join("delegations.json")).unwrap();
+    assert!(
+        raw.contains("\"status\":\"running\""),
+        "the last committed checkpoint still names the running child: {raw}"
+    );
+    let child_requests = server.seen.lock().unwrap().len();
+    let saved = crate::read_history(&child.session_dir).unwrap();
+    assert_eq!(saved.turns.len(), 1);
+    assert_eq!(saved.turns[0].status, Status::Complete);
+    drop(controls);
+    drop(first);
+
+    // Space returns: the restart recovers the child as interrupted, and it cannot continue a
+    // child whose result already committed, so nothing runs twice and no second row appears.
+    blocked.release();
+    let mut next = open();
+    let controls = next.delegation_controls();
+    let recovered = controls.list(None);
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].status, "interrupted", "{recovered:?}");
+    assert_eq!(recovered[0].id, child.id);
+    assert!(
+        controls.take_storage_warning().is_none(),
+        "the recovery rewrite landed once space returned"
+    );
+    turn(&mut next, &config, "inspect").await;
+    timeout(Duration::from_secs(10), controls.wait_idle())
+        .await
+        .unwrap();
+    let rows = controls.list(None);
+    assert_eq!(rows.len(), 1, "recovery never adds a second row for the same child");
+    assert!(
+        rows[0].summary.as_deref().unwrap_or_default().starts_with("Cannot continue:"),
+        "{rows:?}"
+    );
+    assert_eq!(outcome(&rows[0])["recovered"], false);
+    assert_eq!(
+        crate::read_history(&child.session_dir).unwrap().turns.len(),
+        1,
+        "the committed result is kept untouched"
+    );
+    assert_eq!(
+        server.seen.lock().unwrap().len(),
+        child_requests,
+        "the child was never run a second time"
+    );
+    service.abort();
+}
+
+#[tokio::test]
 async fn automatic_continuation_uses_the_same_committed_read() {
     reopen(true).await;
+}
+
+/// Stop a parent turn while its foreground child waits on its model, by cancelling the turn or
+/// dropping it, and inspect the ledger as soon as the parent returns, without yielding.
+async fn stop_a_waiting_foreground_child(cancel_turn: bool) {
+    let server = Server::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let config = Config {
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        api_key: "fixture-route-key".into(),
+        model: "local-model".into(),
+        ..Default::default()
+    };
+    let app = Router::new()
+        .route("/v1/chat/completions", post(respond))
+        .with_state(server.clone());
+    let service = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let profile = tempfile::tempdir().unwrap();
+    let root = profile.path();
+    let folder = root.join("worktree");
+    fs::create_dir(&folder).unwrap();
+    fs::write(folder.join("evidence.txt"), "original-evidence").unwrap();
+    settings(root, false);
+    let parent = root.join("sessions").join("owner");
+    let mut owner = Session::open_for_profile(&parent, Some(&folder), root).unwrap();
+    let controls = owner.delegation_controls();
+    let cancel = CancellationToken::new();
+    let (events, _rx) = async_channel::unbounded();
+    let mut turn = Box::pin(owner.turn(config, "foreground".into(), events, cancel.clone()));
+    let waiting = timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            result = &mut turn => panic!("the parent returned before its child waited: {result:?}"),
+            () = server.committed.notified() => {}
+        }
+    });
+    waiting.await.expect("the child never reached its model");
+    let id = controls.list(None)[0].id.clone();
+    assert!(controls.accepting_steer(&id), "{:?}", controls.list(None));
+    if cancel_turn {
+        cancel.cancel();
+        timeout(Duration::from_secs(10), &mut turn).await.unwrap().unwrap();
+    }
+    drop(turn);
+    let rows = controls.list(None);
+    assert_eq!(rows[0].status, "interrupted", "{rows:?}");
+    // The child shares its parent's token. On another worker it may see the cancellation and
+    // settle with its own answer first, so only a current-thread runtime fixes which path wins.
+    let flavor = tokio::runtime::Handle::current().runtime_flavor();
+    if flavor == tokio::runtime::RuntimeFlavor::CurrentThread {
+        assert_eq!(rows[0].summary.as_deref(), Some("The parent stopped waiting for this child."));
+    }
+    assert!(!controls.accepting_steer(&id));
+    assert!(!controls.steer(&id, "too late".into()));
+    // Nothing the child held keeps the conversation open after its parent is gone.
+    drop(owner);
+    Session::open_for_profile(&parent, Some(&folder), root).unwrap();
+    service.abort();
+}
+
+#[tokio::test]
+async fn a_cancelled_parent_settles_its_foreground_child_before_it_returns() {
+    stop_a_waiting_foreground_child(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cancelled_parent_settles_its_foreground_child_on_a_threaded_runtime() {
+    stop_a_waiting_foreground_child(true).await;
+}
+
+#[tokio::test]
+async fn a_dropped_parent_settles_its_foreground_child_before_the_drop_returns() {
+    stop_a_waiting_foreground_child(false).await;
 }
 
 fn interrupted() -> (tempfile::TempDir, DelegationControls, Progress) {

@@ -8,6 +8,10 @@ use std::{net::SocketAddr, path::Path, process::ExitCode};
 
 pub use mercury_gateway_core::capture_report_environment;
 
+/// Offline, typed delivery evidence only. No device registration or listener.
+#[cfg(feature = "signal-delivery")]
+pub use mercury_signal_plugin as signal_delivery;
+
 pub struct Gateway;
 
 const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
@@ -18,7 +22,11 @@ const STOCK_MESSENGERS: &[messaging::StockAdapter] = &[
     mercury_whatsapp_plugin::CLOUD_ADAPTER,
 ];
 
-fn configure_optimization(config: &mut GatewayConfig) {
+fn configure_optional_plugins(config: &mut GatewayConfig) {
+    #[cfg(feature = "a2a")]
+    {
+        config.peer_adapter = Some(mercury_a2a_plugin::load);
+    }
     #[cfg(feature = "optimization")]
     {
         config.optimization_plugin = Some(mercury_gateway_core::OptimizationPlugin {
@@ -26,26 +34,92 @@ fn configure_optimization(config: &mut GatewayConfig) {
             prepare_summary: mercury_optimization_plugin::prepare_summary,
         });
     }
-    #[cfg(not(feature = "optimization"))]
+    #[cfg(not(any(feature = "optimization", feature = "a2a")))]
+    let _ = config;
+}
+
+#[cfg(feature = "document")]
+fn render_document(
+    pdf: &Path,
+    dir: &Path,
+    first_page: u32,
+    last_page: u32,
+    timeout: std::time::Duration,
+) -> Result<
+    Vec<mercury_gateway_core::stock_plugins::RenderedPage>,
+    mercury_gateway_core::stock_plugins::DocumentRenderError,
+> {
+    mercury_pdf_plugin::render(pdf, dir, first_page, last_page, timeout)
+        .map(|pages| {
+            pages
+                .into_iter()
+                .map(|page| mercury_gateway_core::stock_plugins::RenderedPage {
+                    page: page.page,
+                    path: page.path,
+                })
+                .collect()
+        })
+        .map_err(
+            |error| mercury_gateway_core::stock_plugins::DocumentRenderError {
+                message: error.message,
+            },
+        )
+}
+
+fn configure_document(config: &mut GatewayConfig) {
+    #[cfg(feature = "document")]
+    {
+        config.document_plugin = Some(mercury_gateway_core::stock_plugins::DocumentPlugin {
+            available: mercury_pdf_plugin::available,
+            render: render_document,
+        });
+    }
+    #[cfg(not(feature = "document"))]
     let _ = config;
 }
 
 fn configure_stock_plugins(config: &mut GatewayConfig) {
-    configure_optimization(config);
+    configure_optional_plugins(config);
+    configure_document(config);
     config.stock_adapters.extend_from_slice(STOCK_MESSENGERS);
+    config.worker_plugin = Some(mercury_kanban_plugin::PLUGIN);
     config.teams_plugin = Some(stock_plugins::TeamsPlugin {
         load: mercury_teams_plugin::load,
         initialize: mercury_teams_plugin::initialize,
     });
 }
 
+#[cfg(feature = "document")]
+#[test]
+fn stock_document_plugin_errors_when_the_renderer_cannot_render() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.pdf");
+    assert!(
+        render_document(
+            &missing,
+            dir.path(),
+            1,
+            1,
+            std::time::Duration::from_secs(5),
+        )
+        .is_err()
+    );
+}
+
 #[test]
 fn stock_gateway_installs_the_optimization_policy_only_when_bundled() {
     let mut config = GatewayConfig::new("fixture", Default::default());
     assert!(config.optimization_plugin.is_none());
+    assert!(config.document_plugin.is_none());
+    assert!(config.peer_adapter.is_none());
     assert!(config.teams_plugin.is_none());
     configure_stock_plugins(&mut config);
-    assert_eq!(config.optimization_plugin.is_some(), cfg!(feature = "optimization"));
+    assert_eq!(
+        config.optimization_plugin.is_some(),
+        cfg!(feature = "optimization")
+    );
+    assert_eq!(config.document_plugin.is_some(), cfg!(feature = "document"));
+    assert_eq!(config.peer_adapter.is_some(), cfg!(feature = "a2a"));
     assert!(config.teams_plugin.is_some());
     assert_eq!(config.stock_adapters.len(), STOCK_MESSENGERS.len());
 }
@@ -69,7 +143,10 @@ impl GatewayHost {
         self.0.address()
     }
 
-    pub async fn start_profile(&self, mut config: GatewayConfig) -> anyhow::Result<owner::OwnerConnection> {
+    pub async fn start_profile(
+        &self,
+        mut config: GatewayConfig,
+    ) -> anyhow::Result<owner::OwnerConnection> {
         configure_stock_plugins(&mut config);
         self.0.start_profile(config).await
     }
@@ -85,11 +162,49 @@ impl GatewayHost {
 
 pub mod owner {
     pub use mercury_gateway_core::owner::{
-        OwnerConnection, ScopedSessionTicket, discover, dispatch_role, ensure_configured,
-        default_dir, ensure_local, profile_id,
+        OwnerConnection, ScopedSessionTicket, default_dir, discover, dispatch_role,
+        ensure_configured, ensure_local, profile_id,
     };
 
+    #[cfg(any(feature = "openai-server", test))]
+    fn take_openai_server(args: &mut std::iter::Peekable<impl Iterator<Item = String>>) -> anyhow::Result<bool> {
+        if args.next_if_eq("--openai-server").is_none() {
+            return Ok(false);
+        }
+        anyhow::ensure!(args.peek().is_none_or(|arg| arg.starts_with('-')), "Use a single profile listener");
+        Ok(true)
+    }
+
+    #[test]
+    fn openai_server_selects_only_a_single_profile_and_preserves_listener_options() {
+        let mut plain = ["--port", "0"].map(str::to_owned).into_iter().peekable();
+        assert!(!take_openai_server(&mut plain).unwrap());
+        assert_eq!(plain.collect::<Vec<_>>(), ["--port", "0"]);
+
+        let mut selected = ["--openai-server", "--port", "0"].map(str::to_owned).into_iter().peekable();
+        assert!(take_openai_server(&mut selected).unwrap());
+        assert_eq!(selected.collect::<Vec<_>>(), ["--port", "0"]);
+
+        let mut host = ["--openai-server", "host"].map(str::to_owned).into_iter().peekable();
+        assert_eq!(take_openai_server(&mut host).unwrap_err().to_string(), "Use a single profile listener");
+    }
+
+    #[cfg(feature = "openai-server")]
+    #[tokio::test]
+    async fn openai_server_routes_the_version_flag_without_opening_a_listener() {
+        serve(["--openai-server", "--version"].map(str::to_owned)).await.unwrap();
+    }
+
     pub async fn serve(args: impl IntoIterator<Item = String>) -> anyhow::Result<()> {
+        #[cfg(feature = "openai-server")]
+        let mut args = args.into_iter().peekable();
+        #[cfg(feature = "openai-server")]
+        if take_openai_server(&mut args)? {
+            return mercury_gateway_core::owner::serve(args, |config| {
+                super::configure_stock_plugins(config);
+                config.inbound_adapter = Some(mercury_openai_plugin::adapter());
+            }).await;
+        }
         #[cfg(feature = "timeline")]
         let args = {
             let args: Vec<_> = args.into_iter().collect();

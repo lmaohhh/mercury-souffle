@@ -1,4 +1,5 @@
 use axum::{Json, Router, body::Body, http::header, response::Response, routing::post};
+use futures_util::{SinkExt, StreamExt};
 use mercury_engine::{Config, settings::ProfileSettings};
 use mercury_gateway::{
     Gateway, GatewayConfig, GatewayHost, RunningGateway,
@@ -16,6 +17,7 @@ use std::{
     time::Duration,
 };
 use tempfile::TempDir;
+use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 use tokio::{
     net::TcpListener,
     task::JoinHandle,
@@ -726,5 +728,305 @@ async fn evicted_active_run_replay_returns_its_native_transcript_snapshot() {
     );
     assert_eq!(provider.requests.load(Ordering::Relaxed), 1);
 
+    gateway.shutdown().await.unwrap();
+}
+
+async fn wait_rpc(
+    socket: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+    id: u64,
+) -> Value {
+    loop {
+        let message = timeout(Duration::from_secs(10), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        if let Message::Text(text) = message {
+            let frame: Value = serde_json::from_str(&text).unwrap();
+            if frame["id"] == id {
+                return frame;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn browser_workspace_upload_approval_and_sign_out_use_one_published_run() {
+    use reqwest::multipart::{Form, Part};
+    const HOST: &str = "mercury.example.test";
+    const ORIGIN: &str = "https://mercury.example.test";
+    const PASSWORD: &str = "fixture password";
+    const PASSWORD_HASH: &str = "scrypt$16384$8$1$c3RvY2stYmFzaWMtc2FsdA==$OX5lsHXQjMib0uHwIBN5MaaBKis7daCfi9Y/tqZVQ9A=";
+
+    let home = TempDir::new().unwrap();
+    manual_approvals(home.path());
+    std::fs::write(
+        home.path().join("config.yaml"),
+        format!(
+            "webapp:\n  public_url: {ORIGIN}/mercury\ndashboard:\n  basic_auth:\n    username: fixture\n    password_hash: {PASSWORD_HASH}\n"
+        ),
+    )
+    .unwrap();
+    let provider = Provider::start().await;
+    let gateway = launch(home.path(), &provider).await;
+    let client = http();
+    let base = gateway.http_url();
+
+    let login = client
+        .post(format!("{base}/auth/password-login"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .json(&json!({"provider":"basic","username":"fixture","password":PASSWORD}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login.status(), reqwest::StatusCode::OK);
+    let cookie = login.headers()[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_owned();
+    assert!(cookie.starts_with("__Secure-hermes_session_at_"));
+    let login: Value = login.json().await.unwrap();
+    assert_eq!(login["next"], "/mercury/");
+
+    let get = |path: &str| {
+        client
+            .get(format!("{base}{path}"))
+            .header("host", HOST)
+            .header("cookie", cookie.as_str())
+    };
+    let post = |path: &str| {
+        client
+            .post(format!("{base}{path}"))
+            .header("host", HOST)
+            .header("origin", ORIGIN)
+            .header("cookie", cookie.as_str())
+    };
+
+    let profiles = get("/api/profiles").send().await.unwrap();
+    assert_eq!(profiles.status(), reqwest::StatusCode::OK);
+    let profiles: Value = profiles.json().await.unwrap();
+    assert_eq!(profiles["profiles"].as_array().unwrap().len(), 1);
+    assert_eq!(profiles["profiles"][0]["name"], "default");
+    assert_eq!(profiles["profiles"][0]["is_default"], true);
+    let profile = "default";
+
+    let page = get("/").send().await.unwrap().text().await.unwrap();
+    assert!(page.contains("api/chat/file-upload"));
+    assert!(page.contains("approvals/"));
+    assert!(page.contains("api/profiles"));
+
+    let created = post(&format!("/api/sessions?profile={profile}"))
+        .header("Idempotency-Key", "browser-workspace-session")
+        .json(&json!({"title":"Browser workspace"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::CREATED);
+    let created: Value = created.json().await.unwrap();
+    let session = created["id"].as_str().unwrap().to_owned();
+
+    let uploaded = post(&format!(
+        "/api/chat/file-upload?profile={profile}&session_id={session}"
+    ))
+    .multipart(
+        Form::new().part(
+            "file",
+            Part::text("fixture attachment").file_name("notes.txt"),
+        ),
+    )
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(uploaded.status(), reqwest::StatusCode::OK);
+    let uploaded: Value = uploaded.json().await.unwrap();
+    let staged = uploaded["staged_upload"].clone();
+    assert_eq!(uploaded["size"], 18);
+
+    let minted = post(&format!("/api/auth/ws-ticket?profile={profile}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(minted.status(), reqwest::StatusCode::OK);
+    let minted: Value = minted.json().await.unwrap();
+    let ticket = minted["ticket"].as_str().unwrap();
+    let mut request = format!("{}?native_dial=1", gateway.websocket_url())
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("host", HOST.parse().unwrap());
+    request
+        .headers_mut()
+        .insert(header::ORIGIN, ORIGIN.parse().unwrap());
+    request.headers_mut().insert(
+        header::SEC_WEBSOCKET_PROTOCOL,
+        format!("hermes-gateway-v1, hermes-gateway-ticket.{ticket}")
+            .parse()
+            .unwrap(),
+    );
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let ready: Value = serde_json::from_str(
+        &socket
+            .next()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_text()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(ready["params"]["type"], "gateway.ready");
+    socket
+        .send(Message::Text(
+            json!({"jsonrpc":"2.0","id":1,"method":"session.resume",
+                "params":{"session_id":session}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let resumed = wait_rpc(&mut socket, 1).await;
+    assert!(resumed.get("result").is_some(), "{resumed}");
+    socket
+        .send(Message::Text(
+            json!({"jsonrpc":"2.0","id":2,"method":"file.attach",
+                "params":{"session_id":session,"name":"notes.txt","staged_upload":staged}})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    let attached = wait_rpc(&mut socket, 2).await;
+    assert!(attached.get("error").is_none(), "{attached}");
+    assert_eq!(attached["result"]["attached"], true);
+    assert_eq!(attached["result"]["name"], "notes.txt");
+    let staged_path = attached["result"]["path"].as_str().unwrap().to_owned();
+    let _ = socket.close(None).await;
+
+    let submitted = post(&format!("/api/sessions/{session}/runs?profile={profile}"))
+        .json(&json!({"text":"Approve the uploaded file",
+            "submission_id":"browser-upload-turn",
+            "attachments":[{"path":staged_path}]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(submitted.status(), reqwest::StatusCode::ACCEPTED);
+    let submitted: Value = submitted.json().await.unwrap();
+    assert_eq!(submitted["status"], "started");
+    let admission = submitted["admission_id"].as_str().unwrap().to_owned();
+
+    let pending = timeout(Duration::from_secs(10), async {
+        loop {
+            let response = get(&format!(
+                "/api/sessions/{session}/runs/{admission}?profile={profile}"
+            ))
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let value: Value = response.json().await.unwrap();
+            if value["open_requests"]
+                .as_array()
+                .is_some_and(|rows| !rows.is_empty())
+            {
+                return value;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("browser run did not expose its approval");
+    let prompt = pending["open_requests"][0]["prompt_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let generation = pending["open_requests"][0]["execution_generation"]
+        .as_u64()
+        .unwrap();
+
+    let approval = post(&format!(
+        "/api/sessions/{session}/runs/{admission}/approvals/{prompt}?profile={profile}"
+    ))
+    .json(&json!({"choice":"once","execution_generation":generation}))
+    .send()
+    .await
+    .unwrap();
+    assert_eq!(approval.status(), reqwest::StatusCode::OK);
+    assert_eq!(
+        approval.json::<Value>().await.unwrap()["status"],
+        "resolved"
+    );
+
+    let settled = timeout(Duration::from_secs(10), async {
+        loop {
+            let response = get(&format!(
+                "/api/sessions/{session}/runs/{admission}?profile={profile}"
+            ))
+            .send()
+            .await
+            .unwrap();
+            assert_eq!(response.status(), reqwest::StatusCode::OK);
+            let value: Value = response.json().await.unwrap();
+            if value["receipt"]["status"] == "terminal" {
+                return value;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("browser run did not settle");
+    assert_eq!(settled["receipt"]["outcome"], "complete");
+    assert_eq!(settled["receipt"]["result"]["text"], "Approved command completed.");
+    assert_eq!(provider.requests.load(Ordering::Relaxed), 2);
+
+    let directory = Library::open(home.path())
+        .unwrap()
+        .session_dir(&session)
+        .unwrap();
+    let (history, _) = mercury_engine::read_conversation(&directory).unwrap();
+    assert_eq!(history.turns.len(), 1);
+    assert_eq!(history.turns[0].attachments.len(), 1);
+    assert_eq!(history.turns[0].attachments[0].name, "notes.txt");
+
+    let no_redirect = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let logout = no_redirect
+        .post(format!("{base}/auth/logout"))
+        .header("host", HOST)
+        .header("origin", ORIGIN)
+        .header("cookie", cookie.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(logout.status(), reqwest::StatusCode::SEE_OTHER);
+    assert_eq!(logout.headers()[header::LOCATION], "/mercury/login");
+    for path in [
+        format!("/api/sessions?profile={profile}"),
+        format!("/api/sessions/{session}/messages?profile={profile}"),
+        "/api/auth/me".to_owned(),
+    ] {
+        let after = get(&path).send().await.unwrap();
+        assert_eq!(
+            after.status(),
+            reqwest::StatusCode::UNAUTHORIZED,
+            "{path}"
+        );
+    }
+    let page = no_redirect
+        .get(format!("{base}/"))
+        .header("host", HOST)
+        .header("cookie", cookie.as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(page.status(), reqwest::StatusCode::SEE_OTHER);
+    assert_eq!(page.headers()[header::LOCATION], "/mercury/login");
     gateway.shutdown().await.unwrap();
 }

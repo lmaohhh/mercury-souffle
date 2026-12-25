@@ -132,9 +132,16 @@ impl Session {
         if let crate::provider::RefitRequired::Rejected = reason {
             provider.reject_compaction(&mut self.history, route.as_deref());
         }
-        *route = None;
         provider.configure_compaction(false, 0);
-        crate::provider::clear_replay(messages);
+        if reason != crate::provider::RefitRequired::CredentialChanged
+            && provider.persistent_turn(tools)
+            && *route == provider.continuation_route()
+        {
+            crate::provider::clear_opaque_replay(messages);
+        } else {
+            *route = None;
+            crate::provider::clear_replay(messages);
+        }
         crate::context::shorten_tool_results(messages, tools, budget);
         if TurnCompaction::Local.needs_summary(crate::context::estimate(messages, tools), budget) {
             self.fit_model_messages(

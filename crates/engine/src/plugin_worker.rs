@@ -26,6 +26,10 @@ pub(crate) async fn scope_route<F: std::future::Future>(route: ProviderRoute, fu
     CHAT_ROUTE.scope(std::sync::Mutex::new(route), future).await
 }
 
+pub(crate) fn current_route() -> Option<ProviderRoute> {
+    CHAT_ROUTE.try_with(|route| route.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()).ok()
+}
+
 pub(crate) fn update_route(route: ProviderRoute) {
     let _ = CHAT_ROUTE.try_with(|current| *current.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = route);
 }
@@ -191,7 +195,7 @@ impl Worker {
 
     async fn send_request(&self, method: &str, params: Value, unloading: bool) -> Result<Value> {
         let (reply, response) = oneshot::channel();
-        let chat = CHAT_ROUTE.try_with(|route| route.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()).ok();
+        let chat = current_route();
         let request = Request {
             method: method.into(),
             chat,

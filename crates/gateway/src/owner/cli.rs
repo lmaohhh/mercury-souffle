@@ -3,6 +3,7 @@ mod chat;
 mod client;
 mod operator;
 mod skills;
+mod profile;
 mod telegram;
 mod password;
 
@@ -78,6 +79,10 @@ fn help(language: Language) -> String {
         "mercury-gateway gateway skills --help",
         language.select(" for managed skill reviews.", "", ""),
         "\n",
+        language.select("Use ", "配置发行版：", "設定發行版："),
+        "mercury-gateway profile --help",
+        language.select(" for profile distributions.", "", ""),
+        "\n",
         language.select("Use ", "无界面 Telegram：", "無介面 Telegram："),
         "mercury-gateway gateway telegram --help",
         language.select(" for headless Telegram.", "", ""),
@@ -88,8 +93,8 @@ fn help(language: Language) -> String {
         "\n",
         language.select(
             "Use mercury-gateway gateway status for private readiness and mercury-gateway gateway drain to settle work before restart. Ctrl-C or SIGTERM drains active work before shutdown.",
-            "使用 mercury-gateway gateway status 检查本地就绪状态，使用 mercury-gateway gateway drain 在重启前完成在途任务。按 Ctrl-C 或发送 SIGTERM 将立即关闭网关。",
-            "使用 mercury-gateway gateway status 檢查本機就緒狀態，使用 mercury-gateway gateway drain 在重新啟動前完成進行中的工作。按 Ctrl-C 或傳送 SIGTERM 會立即關閉閘道。",
+            "使用 mercury-gateway gateway status 检查本地就绪状态，使用 mercury-gateway gateway drain 在重启前完成在途任务。按 Ctrl-C 或发送 SIGTERM 后，网关会先尝试完成在途任务，再关闭。",
+            "使用 mercury-gateway gateway status 檢查本機就緒狀態，使用 mercury-gateway gateway drain 在重新啟動前完成進行中的工作。按 Ctrl-C 或傳送 SIGTERM 後，閘道會先嘗試完成進行中的工作，再關閉。",
         ),
         "\n\n",
         language.select("Use ", "终端聊天：", "終端機聊天："),
@@ -100,6 +105,39 @@ fn help(language: Language) -> String {
         "mercury-gateway [gateway] admin --help",
         language.select(" for owner administration.", "", ""),
     ].concat()
+}
+
+/// A one-word command that runs on its own, before the server reads its own flags.
+#[derive(Clone, Copy)]
+enum Module {
+    Client,
+    Password,
+    Skills,
+    Profile,
+    Telegram,
+}
+
+impl Module {
+    fn parse(argument: &str) -> Option<Self> {
+        match argument {
+            "client" => Some(Self::Client),
+            "password" => Some(Self::Password),
+            "skills" => Some(Self::Skills),
+            "profile" => Some(Self::Profile),
+            "telegram" => Some(Self::Telegram),
+            _ => None,
+        }
+    }
+
+    async fn run(self, args: impl Iterator<Item = String>) -> Result<()> {
+        match self {
+            Self::Client => client::run(args).await,
+            Self::Password => password::run(args).await,
+            Self::Skills => skills::run(args).await,
+            Self::Profile => profile::run(args).await,
+            Self::Telegram => telegram::run(args).await,
+        }
+    }
 }
 
 pub async fn serve(
@@ -121,21 +159,9 @@ pub async fn serve(
         args.next();
         return command.run(args).await;
     }
-    if args.peek().is_some_and(|argument| argument == "client") {
+    if let Some(module) = args.peek().and_then(|argument| Module::parse(argument)) {
         args.next();
-        return client::run(args).await;
-    }
-    if args.peek().is_some_and(|argument| argument == "password") {
-        args.next();
-        return password::run(args).await;
-    }
-    if args.peek().is_some_and(|argument| argument == "skills") {
-        args.next();
-        return skills::run(args).await;
-    }
-    if args.peek().is_some_and(|argument| argument == "telegram") {
-        args.next();
-        return telegram::run(args).await;
+        return module.run(args).await;
     }
     if args.peek().is_some_and(|argument| argument == "host") {
         args.next();
@@ -380,23 +406,48 @@ fn install_host_plugins(config: &mut GatewayConfig, plugins: &GatewayConfig) {
     config.stock_adapters.clone_from(&plugins.stock_adapters);
     config.teams_plugin = plugins.teams_plugin.clone();
     config.optimization_plugin = plugins.optimization_plugin;
+    config.peer_adapter = plugins.peer_adapter;
+    config.document_plugin = plugins.document_plugin;
 }
 
 #[test]
-fn hosted_profiles_inherit_only_the_configured_optimization_plugin() {
+fn hosted_profiles_inherit_only_the_configured_stock_plugins() {
+    fn available() -> bool {
+        true
+    }
+    fn render(
+        _pdf: &std::path::Path,
+        _dir: &std::path::Path,
+        _first: u32,
+        _last: u32,
+        _timeout: std::time::Duration,
+    ) -> Result<Vec<crate::stock_plugins::RenderedPage>, crate::stock_plugins::DocumentRenderError> {
+        Ok(Vec::new())
+    }
     let mut plugins = GatewayConfig::new("first", Config::default());
     plugins.optimization_plugin = Some(crate::OptimizationPlugin {
         refresh: |_, _, _, _| (0.0, 0.0, "fixture"),
         prepare_summary: |_, _| false,
     });
+    plugins.peer_adapter = Some(|_, _| Ok(Default::default()));
+    plugins.document_plugin = Some(crate::stock_plugins::DocumentPlugin {
+        available,
+        render,
+    });
     for home in ["first", "second"] {
         let mut profile = GatewayConfig::new(home, Config::default());
         assert!(profile.optimization_plugin.is_none());
+        assert!(profile.document_plugin.is_none());
+        assert!(profile.peer_adapter.is_none());
         install_host_plugins(&mut profile, &plugins);
+        assert!(profile.peer_adapter.is_some());
         assert_eq!((profile.optimization_plugin.unwrap().refresh)([0; 2], [0.0; 4], 0, 0).2, "fixture");
+        assert!(profile.document_plugin.is_some_and(|plugin| (plugin.available)()));
         let bare = GatewayConfig::new(home, Config::default());
         install_host_plugins(&mut profile, &bare);
+        assert!(profile.peer_adapter.is_none());
         assert!(profile.optimization_plugin.is_none());
+        assert!(profile.document_plugin.is_none());
     }
 }
 
@@ -863,6 +914,17 @@ mod tests {
             assert!(help(language).contains("rpc.discover"));
             assert!(chat::help(language).contains("replay_epoch"));
             assert!(admin::help(language).contains("session_id"));
+        }
+    }
+
+    #[test]
+    fn help_says_a_stop_signal_drains_work_in_every_language() {
+        for (language, sentence) in [
+            (Language::English, "Ctrl-C or SIGTERM drains active work before shutdown."),
+            (Language::Simplified, "按 Ctrl-C 或发送 SIGTERM 后，网关会先尝试完成在途任务，再关闭。"),
+            (Language::Traditional, "按 Ctrl-C 或傳送 SIGTERM 後，閘道會先嘗試完成進行中的工作，再關閉。"),
+        ] {
+            assert!(help(language).contains(sentence), "{language:?}: {sentence}");
         }
     }
 

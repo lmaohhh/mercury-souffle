@@ -93,6 +93,9 @@ async fn turn_limit_responses_model(
     }
 }
 
+#[path = "turn/channel_attachment.rs"]
+mod channel_attachment;
+
 #[tokio::test]
 async fn external_connector_revocation_keeps_the_advertised_prefix_until_refresh() {
     use mercury_engine::{connector, settings::ProfileSettings};
@@ -586,7 +589,7 @@ async fn run_mcp_pair(
             let mut approvals = Vec::new();
             let mut discoveries_at_approval = None;
             while let Ok(event) = messages.recv().await {
-                if let Event::Approval { call, answer } = event {
+                if let Event::Approval { call, answer, .. } = event {
                     assert!(fixture.calls.lock().unwrap().is_empty(), "tool dispatched before approval");
                     discoveries_at_approval = Some(fixture.discoveries.load(SeqCst));
                     answer.send(call.id != "first").await.unwrap();
@@ -736,8 +739,12 @@ async fn fake_model(State(requests): State<Requests>, Json(body): Json<Value>)
 }
 
 async fn setup() -> (Config, Requests) {
+    setup_with(post(fake_model)).await
+}
+
+async fn setup_with(model: axum::routing::MethodRouter<Requests>) -> (Config, Requests) {
     let seen = Requests::default();
-    let server = Router::new().route("/v1/chat/completions", post(fake_model)).with_state(seen.clone());
+    let server = Router::new().route("/v1/chat/completions", model).with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });
@@ -748,7 +755,11 @@ async fn setup() -> (Config, Requests) {
 async fn approval_streams_real_clock_returns_result_and_reopens() {
     let (config, seen) = setup().await;
     let dir = tempdir().unwrap();
-    manual(dir.path());
+    let timeout_s = 90;
+    mercury_engine::settings::ProfileSettings::update(dir.path(),
+        json!({"approval_mode":"manual","approval_timeout":timeout_s}).as_object().unwrap()).unwrap();
+    let deadline = || chrono::Utc::now().timestamp_millis() + timeout_s * 1000;
+    let earliest = deadline();
     let mut session = Session::open(dir.path()).unwrap();
     assert!(Session::open(dir.path()).is_err());
     let (tx, rx) = async_channel::unbounded();
@@ -760,7 +771,8 @@ async fn approval_streams_real_clock_returns_result_and_reopens() {
     let mut pieces = 0;
     while let Ok(event) = rx.recv().await {
         match event {
-            Event::Approval { call, answer } => {
+            Event::Approval { call, answer, expires_ms } => {
+                assert!((earliest..=deadline()).contains(&expires_ms));
                 assert_eq!(call.name, "get_current_time");
                 assert_eq!(seen.lock().unwrap().len(), 1);
                 answer.send(true).await.unwrap();
@@ -884,7 +896,7 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     let task=tokio::spawn(async move{session.turn(model,"Save my preference".into(),tx,CancellationToken::new()).await.unwrap(); session});
     let mut approved=false;
     while let Ok(event)=rx.recv().await {
-        if let Event::Approval {call,answer}=event {
+        if let Event::Approval { call, answer, .. }=event {
             assert_eq!(call.name,"memory");
             let review:Value=serde_json::from_str(&call.arguments).unwrap();
             assert_eq!(review["target"],"user");

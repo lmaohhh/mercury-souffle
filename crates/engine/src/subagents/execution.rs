@@ -34,7 +34,8 @@ pub(super) struct Child {
     pub target: Option<crate::fallback::FallbackProvider>,
 }
 
-/// The boxed future breaks the recursion through child turns.
+/// The boxed future breaks the recursion through child turns. The delegation is polled apart from
+/// the parent, so a child turn does not stack its frames on top of the parent turn's.
 pub(crate) fn delegate(
     args: Value,
     parent: Parent,
@@ -42,10 +43,65 @@ pub(crate) fn delegate(
     cancel: CancellationToken,
 ) -> Pin<Box<dyn Future<Output = Value> + Send>> {
     Box::pin(async move {
-        run(args, parent, events, cancel)
+        // Boxing the delegation keeps its state out of the wrapper futures' poll frames.
+        polled_apart(Box::pin(run(args, parent, events, cancel)))
             .await
+            .unwrap_or_else(|| Err(anyhow::anyhow!("The delegation stopped before it finished")))
             .unwrap_or_else(|error| json!({"error":format!("{error:#}")}))
     })
+}
+
+type Slot<F> = Arc<std::sync::Mutex<Option<Pin<Box<F>>>>>;
+
+/// Owns work that another task polls. Dropping it drops the work before the drop returns.
+struct Owned<F>(Slot<F>);
+
+impl<F> Drop for Owned<F> {
+    fn drop(&mut self) {
+        let work = self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        drop(work);
+    }
+}
+
+/// Poll `work` as its own task, with this task's hosted lease and chat route, while this future
+/// keeps owning it: a cancelled or dropped parent drops its children before it returns, exactly as
+/// when they were polled inline. A panic in `work` resumes here; `None` means the runtime stopped.
+async fn polled_apart<F>(work: F) -> Option<F::Output>
+where
+    F: Future + Send + 'static,
+    F::Output: Send + 'static,
+{
+    let lease = crate::hosted_effects::current_lease();
+    let route = crate::plugin_worker::current_route();
+    let work = crate::hosted_effects::within(lease, async move {
+        match route {
+            Some(route) => crate::plugin_worker::scope_route(route, work).await,
+            None => work.await,
+        }
+    });
+    let owned = Owned(Arc::new(std::sync::Mutex::new(Some(Box::pin(work)))));
+    let slot = owned.0.clone();
+    let mut task = tokio::task::JoinSet::new();
+    task.spawn(std::future::poll_fn(move |context| {
+        let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(work) = slot.as_mut() else {
+            return std::task::Poll::Ready(None);
+        };
+        let output = std::task::ready!(work.as_mut().poll(context));
+        *slot = None;
+        std::task::Poll::Ready(Some(output))
+    }));
+    joined(task.join_next().await?)
+}
+
+/// What the parent gets from the polling task: its output, or `None` when the runtime cancelled
+/// it. A panic in the work resumes in the parent.
+fn joined<T>(result: Result<Option<T>, tokio::task::JoinError>) -> Option<T> {
+    match result {
+        Ok(output) => output,
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => None,
+    }
 }
 
 pub fn outcome(progress: &Progress) -> Value {
@@ -71,6 +127,8 @@ async fn run(
     events: Sender<Event>,
     cancel: CancellationToken,
 ) -> Result<Value> {
+    #[cfg(test)]
+    tests::DELEGATED_ON.with(|task| task.set(tokio::task::try_id()));
     let id = optional_str(&args, "id")?;
     // One allowance per response: a batch shares what the parent still has left, and every
     // child's summary is bounded against the same envelope.
@@ -398,6 +456,143 @@ async fn run_children(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        /// The task a delegation last ran on, for checking that it is not its parent's.
+        pub(super) static DELEGATED_ON: std::cell::Cell<Option<tokio::task::Id>> =
+            const { std::cell::Cell::new(None) };
+    }
+
+    #[tokio::test]
+    async fn a_delegation_is_polled_on_its_own_task() {
+        let profile = tempfile::tempdir().unwrap();
+        let parent = parent(profile.path(), Default::default());
+        let (events, _rx) = async_channel::unbounded();
+        tokio::spawn(async move {
+            let status = delegate(json!({"action":"status"}), parent, events, CancellationToken::new()).await;
+            assert_eq!(status["results"], json!([]));
+            let (here, delegated) = (tokio::task::try_id(), DELEGATED_ON.with(std::cell::Cell::get));
+            assert!(here.is_some() && delegated.is_some() && delegated != here, "{here:?} {delegated:?}");
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_hosted_parent_cannot_start_a_background_child_through_delegation() {
+        let profile = tempfile::tempdir().unwrap();
+        let parent = parent(profile.path(), Default::default());
+        let (events, _rx) = async_channel::unbounded();
+        let cancel = CancellationToken::new();
+        let expires = chrono::Utc::now().timestamp_millis() + 30_000;
+        let args = json!({"background":true,"tasks":[{"goal":"Should not run"}]});
+        let refused = crate::hosted_effects::drive(
+            Some(expires), &cancel, delegate(args, parent.clone(), events, cancel.clone()),
+        ).await.unwrap().unwrap();
+        assert_eq!(refused["error"], "Background delegation requires an attended native conversation");
+        assert!(parent.controls.list(None).is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_effect_in_the_delegation_reaches_the_hosted_parent() {
+        let cancel = CancellationToken::new();
+        let expires = chrono::Utc::now().timestamp_millis() + 30_000;
+        let settled = crate::hosted_effects::drive(Some(expires), &cancel, polled_apart(async {
+            crate::hosted_effects::current_lease().expect("the delegation keeps the lease").mark_unconfirmed();
+        })).await;
+        assert_eq!(settled, Err(crate::hosted_effects::HostedEffectUnconfirmed));
+    }
+
+    #[tokio::test]
+    async fn the_delegation_sees_the_parent_chat_route() {
+        let route = crate::inference::ProviderRoute { session_id: "parent-chat".into(), ..Default::default() };
+        let seen = crate::plugin_worker::scope_route(route, polled_apart(async {
+            crate::plugin_worker::current_route().map(|route| route.session_id)
+        })).await;
+        assert_eq!(seen, Some(Some("parent-chat".into())));
+    }
+
+    #[tokio::test]
+    async fn a_panic_in_the_delegation_resumes_in_the_parent() {
+        let error = tokio::spawn(polled_apart(async { panic!("the child turn panicked") }))
+            .await
+            .unwrap_err();
+        assert_eq!(*error.into_panic().downcast::<&str>().unwrap(), "the child turn panicked");
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_polling_task_gives_the_parent_none_without_a_panic() {
+        let pending = tokio::spawn(std::future::pending::<Option<()>>());
+        pending.abort();
+        let result = pending.await;
+        assert!(result.as_ref().is_err_and(tokio::task::JoinError::is_cancelled));
+        let returned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| joined(result)));
+        assert!(matches!(returned, Ok(None)), "a cancelled join must return None, not unwind");
+    }
+
+    /// Work whose first poll announces itself, then holds the slot until it is released.
+    struct Gate {
+        log: std::sync::mpsc::Sender<&'static str>,
+        entered: Option<std::sync::mpsc::Sender<()>>,
+        release: std::sync::mpsc::Receiver<()>,
+    }
+
+    impl Future for Gate {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, _: &mut std::task::Context<'_>) -> std::task::Poll<()> {
+            if let Some(entered) = self.entered.take() {
+                self.log.send("poll entered").unwrap();
+                entered.send(()).unwrap();
+                let _ = self.release.recv_timeout(std::time::Duration::from_secs(10));
+                self.log.send("poll exited").unwrap();
+            }
+            std::task::Poll::Pending
+        }
+    }
+
+    impl Drop for Gate {
+        fn drop(&mut self) {
+            let _ = self.log.send("work dropped");
+        }
+    }
+
+    #[test]
+    fn dropping_the_parent_during_a_poll_waits_for_the_poll_and_drops_the_work() {
+        use std::{sync::mpsc::channel, time::Duration};
+        let (finished, watchdog) = channel();
+        std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread().worker_threads(2).build().unwrap();
+            let (log, order) = channel();
+            let ((entered, poll_entered), (release, held)) = (channel(), channel());
+            let gate = Gate { log: log.clone(), entered: Some(entered), release: held };
+            let mut parent = Box::pin(polled_apart(gate));
+            runtime.block_on(std::future::poll_fn(|context| {
+                assert!(parent.as_mut().poll(context).is_pending());
+                std::task::Poll::Ready(())
+            }));
+            poll_entered.recv_timeout(Duration::from_secs(10)).expect("the work was never polled");
+            let (dropping, drop_started) = channel();
+            let releaser = log.clone();
+            let releasing = std::thread::spawn(move || {
+                drop_started.recv().unwrap();
+                // Let the drop reach the slot while the poll still holds it.
+                std::thread::sleep(Duration::from_millis(200));
+                releaser.send("poll released").unwrap();
+                release.send(()).unwrap();
+            });
+            log.send("drop started").unwrap();
+            dropping.send(()).unwrap();
+            drop(parent);
+            log.send("drop returned").unwrap();
+            releasing.join().unwrap();
+            drop(log);
+            let _ = finished.send(order.try_iter().collect::<Vec<_>>());
+        });
+        let order = watchdog.recv_timeout(Duration::from_secs(30)).expect("the drop hung or panicked");
+        assert_eq!(
+            order,
+            ["poll entered", "drop started", "poll released", "poll exited", "work dropped", "drop returned"]
+        );
+    }
 
     fn parent(profile: &std::path::Path, settings: crate::settings::ProfileSettings) -> Parent {
         let path = profile.join("parent");

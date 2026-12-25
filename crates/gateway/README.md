@@ -147,6 +147,18 @@ To remove the saved credential, run `mercury-gateway admin --data-dir "$home" --
 
 Saving and disconnecting require a local owner. Use `--data-dir` or `--profile` to select it when `MERCURY_GATEWAY_URL` is set. Remote connections can check status.
 
+### Install and update a profile distribution
+
+`profile install` and `profile update` work on the profile store before any gateway starts, so they need no running owner. `profile show` prints the distribution a profile came from.
+
+```sh
+mercury-gateway profile install github.com/acme/research-bot --name research
+mercury-gateway profile update research --json
+mercury-gateway profile show research
+```
+
+Install accepts a git URL (`github.com/owner/repo`, `https://`, `git@`, `ssh://`, `file://`) or a directory whose root holds `distribution.yaml`, and `--name` installs the same distribution under a second profile. Update re-stages the source the profile recorded and refreshes only the distribution-owned paths: the profile keeps its settings, skills, sessions, memories and credential stores, and `config.yaml` is kept unless `--force-config` is given. `--data-dir PATH` selects a store other than the current profile, and `--json` prints the report or the manifest. The ownership table is in the [library reference](../library/README.md#install-a-profile-distribution).
+
 ## Connect
 
 Native clients first send authenticated `POST /api/auth/ws-ticket`, using either `Authorization: Bearer <gateway token>` or `X-Hermes-Session-Token: <gateway token>`. The reply is `{"ticket":"…","ttl_seconds":30}` with `Cache-Control: no-store`.
@@ -162,11 +174,13 @@ The server selects only `hermes-gateway-v1`. Tickets expire after 30 seconds and
 
 For legacy JSON-RPC clients, open `/api/ws?ticket=<fresh ticket>` without `native_dial`, or send the token in the upgrade's bearer/session-token header. The legacy `?token=` path is also supported for existing clients; prefer a one-use ticket so the reusable credential does not enter a URL.
 
-Hermes Mobile can use the deployment token to request a ticket and open the legacy socket. Direct local token sockets retain their existing restrictions. With an owner ticket the client can list saved chats and projects and run `/status` on an attached chat. The command catalog uses a map for `skills`. Transcript rows include `api_content: null` so clients can decode the row without exposing provider replay data.
+Hermes Mobile can use the deployment token to request a ticket and open the legacy socket. Before opening a chat, Hermes Mobile can also use the local gateway token directly to discover the current profile with `profiles.list`. On this connection `groups.capabilities` reports an empty method list. Neither probe grants group access or profile management. With an owner ticket the client can list saved chats and projects and run `/status` on an attached chat. The command catalog uses a map for `skills`. Transcript rows include `api_content: null` so clients can decode the row without exposing provider replay data.
 
-The owner can read the current profile's inventories with `GET /api/skills`, `GET /api/cron/jobs`, `GET /api/mcp/servers`, `GET /api/providers` and `GET /api/plugins`. These routes provide listings only. They do not load Python device plugins or pair phones.
+The owner can read the current profile's inventories with `GET /api/skills`, `GET /api/cron/jobs`, `GET /api/mcp/servers`, `GET /api/providers` and `GET /api/plugins`. These routes provide listings only. They do not load Python device plugins or pair phones. The skills inventory identifies built-ins as `bundled`, local documents as `agent`, plugin skills as `external`, and other installed catalog entries as `hub`. It returns zero recorded uses because the catalog has no usage counter.
 
 Stock Hermes Desktop reads the connected Mercury profile's provider readiness through authenticated legacy calls to `setup.status` and `setup.runtime_check` before opening its first chat. The `onboarding.state` probe is available to unscoped profile clients and reports that the stock onboarding run is inactive. Configure a model provider in Mercury before attaching Desktop.
+
+A full profile owner on a legacy socket can use `/status` and `/compact` (an alias for `/compress`) on an attached chat. Compaction uses the chat’s selected model and requires an idle conversation. Cache keep-alive and private commands retain their existing authority requirements.
 
 The first frame has method `event`, type `gateway.ready`, a replay epoch, heartbeat support and a `session_authority` flag for the connection. When `provider.set` changes this profile's provider record (its kind, endpoint, credential or route), every socket on the profile receives `model_catalog.changed` with an empty payload, and a client that shows a model list re-reads it; the payload names nothing a client must trust. An actual key save or disconnect for the active provider or an endpoint shown in the catalog also announces the change. Repeating the same write or moving only the selected model leaves the catalog unchanged. `gateway.ready` keeps advertising `change_events: false` because Mercury does not broadcast the pet, cron and session change set that flag promises, so a client keeps its own polling backstop. `runtime.describe` reports the profile, instance, authority epoch, supported creation parameters and runtime capabilities, including `rust-engine-subset-v1`. `rpc.discover` lists registered methods. Calls enforce their own transport, session attachment and private owner requirements. `gateway.ping` responds throughout a running turn, including approval waits.
 
@@ -174,11 +188,19 @@ Private local discovery advertises `session-authority-v1` for the running owner.
 
 `GET /health` reports listener liveness after checking the request boundary. Provider, messaging and session availability follow their own state and error responses.
 
+Mobile history rows include nullable provider fields so clients can decode the transcript without exposing private replay data. Session listings include metered call and token counts. Unavailable billing metadata and USD costs are null.
+
 The listener binds to loopback over HTTP by default. Local routes require the listener's Host and accept an absent Origin, the matching loopback HTTP or HTTPS origin, `file://`, or `app://hermes`. Requests for the local authority carrying forwarding headers are refused. Passing `--tls-cert` and `--tls-key` serves HTTPS and WSS on loopback as well.
 
 `--allow-remote` permits a non-loopback host and requires TLS. Remote peers never receive the local owner authority: they must use the deployment token or a password-derived session, and a supplied Origin must match the Host they addressed. Remote starts require a remote credential. There is no plaintext remote transport and no insecure-client opt-out.
 
+A direct local profile owner can create a hidden Mobile chat with both `hidden` and `follow_profile_config` set to true. The chat resolves the profile route on open and leaves the active visible conversation selected. This mode rejects explicit model, provider and generation overrides.
+
 ### Published gateway
+
+After browser sign-in, the gateway shows the profiles listed by `/api/profiles` to confirmed full-profile accounts and waits for that initial choice (or its unavailable fallback) before listing or accepting chat input; it then lists the current profile’s active conversations. Choose a profile from that list (a published standalone listener serves its configured profile); later requests carry that `profile` parameter. Drafts and staged attachments are kept per profile and conversation; a draft and active run created during the unavailable-profile fallback adopt the confirmed default profile when the list recovers, including event and reconnect guards. Select a title to read the latest 50 messages. **Earlier messages** loads the preceding page, **Refresh** reloads the list and **Sign out** ends the browser session, clears the page's loaded content and revokes its tickets. The page uses the existing session and history endpoints under the configured mount prefix. With full-profile access, choose **New conversation** or open an existing chat and send a text message or attach files. **Attach file** uploads each chosen file to `/api/chat/file-upload`, stages it in the conversation with `file.attach` over a one-use WebSocket ticket, and submits the staged path with the turn. The page streams replies and tool previews, shows the final run receipt and reloads saved history. It reconnects to the admitted run after an interruption. For an unconfirmed send, **Retry** uses the same submission ID while the text and staged attachments are unchanged. Editing the text or replacing an attachment starts a new submission. Drafts survive switching conversations and refreshing the list in the same page. Reloading the page clears them. When a turn requests approval or a clarification, the page shows the tool name, command or question and settles it with **Approve once**, **Deny** or **Answer** through the run's admission; a signed-in account that is refused for that approval sees the refusal instead.
+
+An enrolled profile owner can also [create a prompt routine for the Inbox](#profile-inbox-consumer-contract) in the browser. Use Desktop to change, pause or delete a routine.
 
 Set `webapp.public_url` in the selected profile's `config.yaml` (or set `MERCURY_DASHBOARD_PUBLIC_URL`) to the HTTPS address clients use, including a mount prefix if needed. Serve TLS directly with `--tls-cert`/`--tls-key`, or terminate it at a reverse proxy that preserves the public Host and strips the configured mount prefix. Requests from a browser must use the configured HTTPS origin. Forwarding headers do not establish an authority.
 
@@ -196,7 +218,7 @@ mercury-gateway gateway password --data-dir /path/to/profile --username operator
 
 Restart the standalone listener for the selected profile. To rotate its password, supply the new value and omit `--username` to keep the current name. The command writes a salted scrypt hash. If the deployment supplies sign-in credentials in the environment, update them at their source. A profile mounted on a shared local listener accepts private tickets and has no published password to rotate.
 
-After authenticating, read `/api/profiles` or `/api/profiles/active` to identify the listener's configured profile. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging. A `latest` page also returns `has_more` and a `next_cursor`; send that cursor back as `before_cursor` to read the page before it, which keeps its place while messages are appended.
+After authenticating, read `/api/profiles` or `/api/profiles/active` to identify the listener's configured profile. A row reports `distribution_name`, `distribution_version` and `distribution_source` for a profile installed from a [distribution](../library/README.md#install-a-profile-distribution), and `null` for one built by hand. Session lists are available at `/api/sessions`, `/api/profiles/sessions`, and `/api/profiles/sessions/sidebar`. `GET /api/sessions/{id}/messages` uses the canonical transcript projection. Its default is the latest 500 rows, ordered chronologically within the page. Use `order=latest` and `offset` to page backward, or use an explicit `limit` with the default oldest-first paging. A `latest` page also returns `has_more` and a `next_cursor`; send that cursor back as `before_cursor` to read the page before it, which keeps its place while messages are appended.
 
 Add `tool_preview_chars=N` to preview long tool results. Plain text keeps the first N characters. For recognized JSON results, the gateway shortens text fields inside the object and preserves status and paging metadata. When both `stdout` and `stderr` are present they share the text budget. Structured cards and plugin results needed by an assistant's `MEDIA:` reply stay whole, even across pages.
 
@@ -207,6 +229,16 @@ Mint a one-use ticket with authenticated `POST /api/auth/ws-ticket`. Browser and
 Stock Hermes Desktop's **Session token** mode can connect to the configured published HTTPS host using the deployment token in `/api/ws?token=…`. This compatibility path requires the legacy WebSocket, the `file://` origin, and the query token as the sole explicit gateway credential. It grants the same remote profile access as a ticket minted with that deployment token.
 
 A published native socket can create, attach to, and control sessions according to its grants. Most profile RPCs require the native protocol. Live turn controls apply to the session attached to that socket. The role requirements below cover the private profile client and scoped Teams members. [Profile method gates](src/methods.rs) · [Gateway dispatch](src/lib.rs)
+
+### Optional inbound Chat Completions
+
+The single-profile gateway can load the [stock OpenAI plugin](../plugins/openai/README.md). Build the executable with the `openai-server` feature, then pass `--openai-server` as the first listener argument for the selected profile. Both steps are required. Outbound model calls and native clients work independently.
+
+```sh
+cargo run --locked -p mercury-gateway --features openai-server --bin mercury-gateway -- --openai-server --host 127.0.0.1 --data-dir /path/to/profile
+```
+
+The gateway authenticates the request, enforces body and attachment limits, checks session ownership and records submission identities. Only a full profile credential can start these unattended turns. The plugin translates the request and formats the response.
 
 ### HTTP runs
 
@@ -234,9 +266,9 @@ These routes use the same mounted gateway, authentication, admission ledger and 
 
 #### Discovery and scheduled jobs
 
-`GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Workspace-specific skill files stay outside the profile list.
+`GET /v1/capabilities`, `GET /v1/skills` and `GET /v1/toolsets` report the connected profile's capabilities, enabled skill metadata and toolset settings. Capabilities include `approval_mode` and `tool_policy_enforceable` (true only in manual approval mode, when every tool can reach the approval boundary). Workspace-specific skill files stay outside the profile list.
 
-Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
+Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change through these job routes requires the local owner token and a fresh `X-Mercury-Job-Ticket` from `OwnerConnection::job_ticket()` on the private control socket. A ticket lasts 30 seconds, works once on that profile and cannot open a WebSocket. Use the owner's local API base and refuse redirects.
 
 | Request | Behavior |
 | --- | --- |
@@ -244,6 +276,20 @@ Profile operators can inspect `GET /api/jobs` and `GET /api/jobs/{id}`. A change
 | `POST /api/jobs/{id}/pause` or `/resume` | Suspend or resume future firings. |
 | `POST /api/jobs/{id}/run` | Fire once. Repeat the same `Idempotency-Key` with a new private ticket to recover that firing. |
 | `DELETE /api/jobs/{id}` | Remove the definition and request cancellation of its active firings. |
+
+#### Python SDK and batch workloads
+
+A thin supported client library and resumable batch runner are available in [`clients/python`](../../clients/python). The client uses standard library HTTP requests to drive public session runs, server-sent events, approvals, cancellation, and tool discovery without embedding the agent runtime.
+
+Install the client package:
+
+```bash
+pip install clients/python
+```
+
+1. Use `MercuryClient` to start runs, stream SSE frames, resolve approvals or clarifications, and cancel turns over `POST /v1/runs`, `GET /v1/runs/{id}/events`, and `POST /v1/runs/{id}/stop`.
+2. Use `BatchRunner` or the `mercury-batch` CLI to process JSONL prompt datasets into ShareGPT-format trajectories (`data/<run_name>/trajectories.jsonl`), with checkpoint resumption (`checkpoint.json`), single-retention deduplication of completed prompts, failure reason capture, and normalized trajectory reproducibility (`--normalize`).
+3. Tool restrictions follow each target profile's settings (such as `agent-settings.json`). Multiple batch workloads targeting different profiles execute concurrently and write their outputs separately.
 
 ### Named MCP servers
 
@@ -257,6 +303,55 @@ Use `mcp.servers.oauth.start` with the client's loopback callback URL, open the 
 
 The `connectors.catalog` and `connectors.list` rows describe supported tool discovery and policy controls. The private profile client can probe configured HTTP connectors, including admitted plugin servers. Disabled or unsupported connectors report discovery as unavailable. Messaging connectors have no tool list. The profile MCP policy updates the shared MCP switch or the default endpoint filter. Plugin activation remains part of plugin management.
 
+### Editor sessions over ACP
+
+Build the optional Rust adapter with `cargo build --locked -p mercury-gateway --features acp`.
+Start a native owner for the selected profile. Configure a trusted editor to launch
+`mercury-gateway acp --data-dir /absolute/profile/path`. The command writes only
+[ACP v1](https://agentclientprotocol.com/protocol/v1/initialization) JSON-RPC messages
+to standard output. It supports text prompts, streamed messages and tool calls,
+one-time approval or denial, cancellation and transcript replay on `session/load`.
+Each input line is limited to 2 MiB. Omit the feature to build the gateway without
+the editor command. Normal chat and profile MCP stay available.
+
+Use an existing absolute project directory. New sessions use the matching project
+and the editor's exact working directory, including a nested folder. The owner
+holds the transcript, runs the model and enforces the profile's approval policy.
+The ACP connection retains a new chat's creation identity until workspace setup
+and its first snapshot succeed, so retrying either failed step finishes the same chat.
+After successful setup, another new-session request creates a distinct chat even
+when the workspace is unchanged and no chat has been loaded in between.
+A different workspace, profile or MCP configuration cannot use an old editor ID.
+The profile keeps a private `.acp-session-key` for checking those IDs across restarts.
+Losing that key invalidates the IDs. Existing chats remain in the native catalog.
+
+**Only enable editor MCP for an editor you trust to run local programs.** Add
+`--allow-mcp-stdio` to accept up to eight stdio servers from the editor. Provide
+absolute executable paths, arguments and explicit environment entries. Children
+run in the project directory with a cleared environment. A name must contain
+1–20 ASCII letters, digits or hyphens. A tool called `lookup` on `docs` appears
+as `client_docs__lookup`. Each accepted turn starts fresh children on discovery.
+The adapter closes them on completion, cancellation or disconnect. HTTP and SSE
+server declarations, media prompts and editor filesystem delegation are unsupported.
+
+#### Scope of client tools
+
+A private, unscoped native connection can check `gateway.capabilities.client_mcp`.
+Pass `client_mcp` with a unique `submission_id` on a single unqueued `prompt.submit`.
+The array contains only server names and 64-digit hexadecimal fingerprints. An
+empty array still ties the turn to the socket. The gateway asks that same connection
+for `tools/list` or `tools/call` through `client.mcp`, including the session ID,
+submission ID, server name, method and parameters. These requests have single-use
+replies and never enter event replay. The grant ends when the stream is replaced
+or the client disconnects. The owner can retain normal tool schemas and results
+in chat data. It receives no MCP launch command or server environment.
+
+The local interoperability check used the independent Rust
+[ACP client 5.9.0](https://docs.rs/agent-client-protocol/5.9.0/agent_client_protocol/),
+protocol v1, a loopback model fixture and a Rust stdio MCP child. It covered an
+approved write, a denied write, cancellation, client-only tool discovery, the
+same chat from the CLI after disconnect, owner restart and history replay.
+
 ### Mercury OAuth clients
 
 The selected gateway advertises `mercury_oauth` in `GET /api/status`. Desktop opens a loopback callback and sends `POST /auth/mercury/start` with `redirect_uri`, a random `state`, and the base64url S256 `code_challenge`. Open its `authorization_url` in the system browser and confirm the returned state. Send the returned provider code, matching `state`, `request` from the start response, and `code_verifier` to `POST /auth/mercury/token`. Add `enroll_owner: true` only for local enrollment and authenticate both requests with the existing private local owner credential. Private authenticated status also returns `oauth_owner_enrolled`.
@@ -269,6 +364,8 @@ At the published `/login`, choose **Open Mercury Desktop** and compare the code 
 ### Approval mode in a desktop chat
 
 The status bar, Portal composer and `/approvals` show the selected session's effective `approval_mode`. A running turn keeps its own policy. If the connection drops or the gateway cannot report a mode, the desktop displays **Unknown** and disables changes.
+
+A messaging-platform chat's `session.info` and resume snapshot carry `channel_model` when its route overrides the profile's model: the operator's pinned room model or the chat's own `/model` pick, with the provider its next turn resolves. A saved pick whose endpoint no longer loads reports `available: false` and a reason instead of naming the profile's provider. This is a read: it starts no turn, resolves no credentials and leaves the profile's model unchanged.
 
 The native resume snapshot and direct `session.info` reply include `approval_mode_editable` for the requesting connection. The private profile client can change an idle operator chat's default using `config.set` and then read the effective mode again. The server checks permissions on every write. A regular remote viewer, bot chat or older gateway remains read-only. Pending tool approvals still require a separate response.
 
@@ -331,6 +428,24 @@ Handoff requires a settled conversation. Busy or unknown work is reported with i
 
 To delegate native Submit or Control after handback, the private owner issues `OwnerConnection::mint_scoped_at_route` for a single session at its current native generation. Ordinary `mint_scoped` binds those operations to the initial generation. Read permissions are independent of route ownership. Background publishers without a generation use the initial native route. A scheduler retry can still settle an already committed result after handoff, and existing outbound deliveries continue through the outbox.
 
+`peer.cancel` uses the same request fields as `peer.result`. Queued work is cancelled durably. For a running task, read the receipt until the worker confirms interruption. A peer cannot resolve an unknown outcome.
+
+### Optional A2A v1 text tasks
+
+Build `cargo build --locked -p mercury-gateway --features a2a`. Without that feature or without inbound bindings, the gateway serves no A2A routes. No separate listener is needed.
+
+1. On the receiving profile, create a dedicated session and use `session.handoff` as above. Record the session ID and returned generation. For a time-limited grant use `room.handoff` and set `hosted_room` to `true`.
+2. Create a fresh random bearer for this route (at least 32 random bytes, hex encoded). Keep it separate from gateway sign-in. Save only the lowercase SHA-256 digest of the bearer text (without a trailing newline) in the receiver's `<profile>/a2a.json`:
+   ```json
+   {"inbound":[{"session_id":"SESSION_ID","route_generation":2,"hosted_room":false,"token_sha256":"SHA256_HEX"}]}
+   ```
+3. Put the bearer in an owner-only `worker.token` file in the sending profile. Set its `a2a.json` to `{"outbound":{"worker":{"url":"http://127.0.0.1:8765","token_file":"worker.token"}}}` using the actual receiving profile base URL, including any mount. Use HTTPS off loopback. For a reverse proxy, set the receiver's `public_url` to its full HTTPS profile base URL. Restart each changed profile.
+4. From the sending profile's private native connection, call `a2a.forward` with `{"peer":"worker","method":"Discover","params":{}}`. For a task use `{"peer":"worker","method":"SendMessage","params":{"message":{"messageId":"stable-request-1","role":"ROLE_USER","parts":[{"text":"Summarize the project"}]},"configuration":{"returnImmediately":true}}}`. Use `GetTask` or `CancelTask` with `params` set to `{"id":"TASK_ID"}` using the returned `task.id`.
+
+Independent clients can discover `/.well-known/agent-card.json` and POST JSON-RPC to `/a2a` with the route bearer. The `chat` skill accepts plain text only. Streaming, task continuation, history and push delivery are not advertised. A blocking call waits up to 12 seconds; for longer work request immediate return and poll.
+
+Use a new message ID for each turn in the same assigned context. After a disconnect or temporary session error, retry the same message ID and text; changing the text is refused. `INPUT_REQUIRED` on parked or unknown work requires native operator intervention. Resolving an unknown execution reports `FAILED`, not `CANCELED`: external effects may already have occurred. Handing the session back or expiring its hosted lease revokes both read and write access. Removing the adapter does not delete receipts.
+
 ### Hosted rooms
 
 Start `mercury-gateway --hosted-rooms` or `mercury-gateway gateway host --profile PATH --hosted-rooms` to enable room execution. Embedded gateways set `GatewayConfig.hosted_rooms` when starting the profile. Native discovery reports `hosted_room_execution` to a private owner on an enabled profile and to a peer holding its current hosted lease. The profile and session IDs identify the room and its conversation storage.
@@ -372,15 +487,15 @@ claim.
 | Methods | Behavior |
 | --- | --- |
 | `ping`, `gateway.ping` | Liveness; the first-party heartbeat returns `{"ok":true}`. |
-| `rpc.discover`, `runtime.describe`, `gateway.capabilities`, `client.capabilities` | Honest subset discovery. Server-request RPCs and batch clarify are not advertised. |
+| `rpc.discover`, `runtime.describe`, `gateway.capabilities`, `client.capabilities` | Private owners can advertise [client MCP](#scope-of-client-tools) through `gateway.capabilities`. Generic server requests and batch clarify remain disabled. |
 | `client.hello` | Canonical resumed-handshake answer in one `SessionResumedResult`: `capabilities_result` mirrors `client.capabilities`, `skin_etag` is empty (no skin engine), and `per_session_replay` carries one real replay window per live watermarked session, with stale-epoch, foreign-profile, and non-live sessions marked `snapshot_required` and no session opened as a side effect. If the combined replay would exceed 2 MiB, later windows require a snapshot. `open_requests` is omitted rather than claimed empty: approvals and clarifications travel as events, not server-to-client requests, so no such producer exists. Capabilities claims are shape-judged but not retained. Scoped and member peers only receive rows for sessions they may view. |
-| `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`; source/cols are presentation metadata. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. A retry whose request changed keeps the `request_conflict` code and names the changed fields in sorted order, in its message and in `data.fields`; names only, never values. |
+| `session.create` | New durable native catalog session. Supports title, model, configured-provider label and an existing `cwd`. The `source` and `cols` fields are presentation metadata. The source defaults to `gui`. The aliases `desktop` and `webui` resolve to `gui` for new sessions and retries, including retries of older saved requests. Explicit unsupported policies are refused. Creation request IDs are saved for retry deduplication across restarts. A changed request returns `request_conflict` and lists the changed field names in sorted order in its message and `data.fields`. Values stay private. |
 | `session.resume`, `session.activate` | Attach this socket to a native/imported catalog session by exact Rust ID. Return transcript, live state and pending approvals. `omit_messages` skips the transcript while retaining its count. `detach_others` releases this socket's other attachments after the target is ready. |
 | `session.list`, `session.active_list` | List stored/live catalog sessions, with title/query/limit and workspace filtering. No cursor pagination. Native `session.list` defaults to live scope. Request `scope: "stored"` for saved sessions. Canonical replies include the serving gateway's `profile_name` for display. Clients must retain the originating connection to distinguish machines sharing a profile name. Hidden chats are left out unless `include_hidden: true` or an exact `title` is given. List rows carry `hidden`. |
 | `session.branch_stored`, `session.set_hidden`, `session.save` | Verbs for stored (persisted) sessions. `session.branch_stored` takes `parent_session_id` and branches the whole stored parent without returning the transcript (an optional `cwd` re-homes the child). `session.set_hidden` takes a boolean `hidden` plus `session_id` or `session_key` (a stored id or exact title also resolves) and sets the flag across the branch lineage; hidden chats leave the default `session.list` unless `include_hidden` is set or an exact `title` is requested, and list rows carry `hidden`. `session.save` atomically writes a new `session.export` JSON document without replacing an earlier export under `<profile>/sessions/saved/` and returns its `file` path. The private local client can use all three. Members need access to the target and permission for the operation. Hiding a lineage requires archive permission on every affected conversation. |
 | `projects.tree`, `projects.discover_repos`, `projects.record_repos` | Group chats by their saved working directory in the most specific folder of their catalog project. Changing the primary folder does not move chats between groups or change per-folder discovery counts. Chats without a known matching folder still count toward their project totals. |
 | `session.history`, `session.info`, `session.status` | Native transcript projection and current engine state. Row IDs identify projected rows and are stable while the append-only transcript is unchanged. |
-| `prompt.submit` | Admit a turn and stream model deltas. Native clients use an attached session and receive an admission receipt. Legacy replies have `status: "streaming"`. Supply a stable `submission_id` or `input_id` for retries. Busy sessions require explicit native queueing with `queued: true`; a busy submission without it returns `session_busy`, and legacy clients get an unsupported-operation error for explicit queueing. The 51-receipt limit counts active work and each queued group member. |
+| `prompt.submit` | Admit a turn and stream model deltas. Native clients use an attached session and receive an admission receipt. Legacy replies have `status: "streaming"`. Supply a stable `submission_id` or `input_id` for retries. Busy sessions require explicit native queueing with `queued: true`; a busy submission without it returns `session_busy`, and legacy clients get an unsupported-operation error for explicit queueing. An interrupting send requires both submission and interruption permissions. Scoped clients need both `Submit` and `Control`, and Teams members need both `use_session` and `interrupt_turn`. The send names the running turn with `interrupt_admission_id` (1 to 256 bytes, never beside `queued`): it is admitted beside that turn, runs alone on the slot that turn leaves ahead of older queued work, and stops the named turn only after its own receipt is committed. A retry under the same submission ID replays that admission and stops nothing, so interruption is a one-time effect of a newly committed replacement; an ID that no longer names the running turn stops nothing either. The 51-receipt limit counts active work and each queued group member. |
 | `prompt.receipt`, `prompt.cancel` | On an attached session, read an admission by ID, cancel queued or parked work, or request interruption of its active turn. Cancellation ACKs describe current state; wait for a terminal receipt/event to observe completion. |
 | `prompt.replace_queued` | Replace the text of a queued or parked single-session admission by ID on an attached native session. |
 | `session.steer`, `session.redirect`, `clarify.respond` | Require an attached native session and current execution generation. Steer and redirect also take text and an optional retry request ID; clarify takes a request ID and answer. The active turn must accept the requested control. |
@@ -391,7 +506,8 @@ claim.
 | `media.attach` | Stage a gateway-host audio clip into the session's staged set (local-native only), beside staged images and under the same caps. A clip is a PCM WAV or an MP3 of at most 20 minutes and 4 MiB. Its bytes decide its type and length, so a damaged file, a compressed WAV, another kind of file under an audio name, or a `.wav`/`.mp3` extension the content contradicts is refused before any blob is written. Answers `attached`, `kind: "audio"`, `path` (the staged snapshot path), `mime`, `name`, `count`, `bytes`, `seconds` and an empty `remainder`. Video is not staged. |
 | `media.attach_bytes` | Stage a base64 clip (`content_base64` or the `data` alias, optional `data:audio/...;base64,` wrapper) for any peer that may attach files (members included, behind the `attach_files` publication gate). `filename`/`ext` only name the clip, and a name or wrapper that declares a different type than the content is refused. Same checks and reply as `media.attach`; refusals never echo the payload. A staged clip is sent only with a submission that names it, to a model that accepts audio: the profile's `audio_input` setting is `auto` (the model's catalog entry must list audio input), `native` (any model on a protocol that carries audio) or `text` (never sent; the model is told a clip was left out). A message whose own clip cannot be sent fails before any request instead of going out without it. |
 | `image.detach` | Drop a staged snapshot, an image or an audio clip, from the session before the turn is sent. `path` is the staged snapshot path the attach reply returned; an unmatched path answers `detached: false` with the current `count`, never an error. Detaching frees staged-cap room immediately. |
-| `approval.pending`, `approval.received`, `approval.respond` | Inspect pending tool approvals and respond with the offered `once` or `deny` choice. Pending approvals survive socket reconnects while the owner is running, and unanswered approvals expire after five minutes. Native responses require prompt ID and execution generation. Each decision applies to the requested approval. |
+| `pdf.attach` | Render PDF pages to PNG through the optional stock document plugin and stage each page as an image for the next turn, under the same caps and route fence as `image.attach*`. Accepts `content_base64` or the `data` alias (up to 4 MiB decoded, optional `data:application/pdf;base64,` wrapper, entire WebSocket message at most 6 MiB) for any peer that may attach files (members behind the `attach_files` publication gate), or a host `path` (local-native only, `.pdf` suffix, at most 50 MiB) for the private profile client. Optional 1-based inclusive `first_page` and `last_page` select up to 25 pages per call (default from page 1, up to 25 pages). Discovery reports the decoded inline and path limits under `pdf.attach`. All pages share one staged update. A failed batch preserves the previous staged set. Answers `{attached, filename, pages_attached, pages, count, text}` where each page carries `{path, page, name, width, height, token_estimate}`. `rpc.discover` advertises `pdf.attach` only when the plugin is bundled and a renderer is available; a build without the `document` feature answers `-32601`, and a missing renderer answers a static 5028 `render_failed`. |
+| `approval.pending`, `approval.received`, `approval.respond` | Inspect pending tool approvals and respond with the offered `once` or `deny` choice. Pending approvals survive socket reconnects while the owner is running, and unanswered approvals expire at the configured deadline (five minutes by default). Native responses require prompt ID and execution generation. Each decision applies to the requested approval. |
 | `request.answer` | Deliver a result to an open server request by its bare ID (`{id, result}`), with no session to scope it to: a clarification settles from the `answer` string or a one-entry `answers` map, a tool approval settles from the offered `once`/`deny` choice, and an unknown, settled, expired, or identity-review ID answers `expired` as a result, never an error. Owner-only: members are refused by classification and scoped peers at the grant gate. |
 | `session.interrupt` | Cancel streaming/model/tool approval work and persist interruption. Native controls require the current execution generation, so an older control cannot stop a newer turn. |
 | `session.events.since` | Read-only bounded replay with sequence and session `replay_epoch`. A gap, stale epoch or nonzero cursor without an epoch requests a fresh snapshot. |
@@ -449,7 +565,7 @@ claim.
 | `bot_relay.roster.sync`, `bot_relay.outbox.drain`, `bot_relay.deliver`, `bot_relay.reply`, `bot_relay.cancel`, `bot_relay.settle`, `bot_delivery.list` | The bot mailbox coordinates writes across profiles. Delivery, cancellation and settlement require the relay lock. Only a matching queued receipt permits an inbox claim, so a leftover file cannot revive a cancelled delivery. No target authority is dialled, so a delivery never claims the target agent ran. `roster.sync` stores the supplied `agents` roster and returns `{count}`. `outbox.drain` returns queued sender outbox envelopes. `deliver` queues an inbox envelope plus a sender receipt and answers `queued`; retrying the same delivery ID returns the existing receipt instead of requeueing. `reply` files a reply envelope for the sender. `cancel` withdraws a still-queued delivery (a claimed one only notes `cancel_pending`), and `settle` finalizes a still-queued receipt as never sent. `bot_delivery.list` lists sender receipts, with failed ones staying listed for 24 hours. Canonical native peers may call these; Teams members may not (UnscopedProfile). |
 | `terminal.resize` | Record-only: records the client's column width (`cols`, clamped to 1–2000) on the named session's settings and answers the recorded width (80 when none was named). No host PTY is resized and no server renderer reads the record at this revision. Unchanged widths answer compare-first without rewriting stored settings or opening a stored session. A scoped member needs session view permission to read the width and session control permission to change it. |
 
-The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
+The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin and document plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
 See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
 
@@ -522,6 +638,12 @@ Once reported usage reaches 80% of the chat's compression budget, a completed op
 
 `session.usage` counts metered attempts in `prepared_summaries` and their estimated cost in `prepared_summary_micros`, including paid replies later discarded. Preparation leaves the transcript untouched. Manual and automatic compression require the plugin to reuse a prepared reply, even after restarting. Reuse requires a smaller reply for the same conversation, source turns, tool calls, provider credentials, prices and redaction policy. Rewinds and committed compressions retire the candidate. Newer turns stay in order. If no valid candidate remains, the usual inline compression still applies.
 
+## PDF page rendering
+
+The default gateway build links the optional Rust document plugin, which renders PDF pages through the host's `pdftoppm` renderer (from poppler-utils). Core owns attachment limits, staging, cleanup, credentials and provider selection; the plugin only checks renderer availability in `PATH` without starting a process and renders requested pages at 150 DPI. `pdf.attach` queues each rendered page as an image in the session's staged set, with a 4 MiB decoded limit for inline PDFs, a 50 MiB limit for local paths, 25 pages per call and a 120-second render timeout.
+
+Before advertising `pdf.attach` in `rpc.discover`, the gateway checks both that the document plugin is bundled and that its renderer is available. A gateway built without the `document` feature answers `-32601` for `pdf.attach` and omits it from discovery. A profile whose host lacks `pdftoppm` also omits it from discovery, and a direct call answers a static 5028 `render_failed` naming the missing renderer. Ordinary attachments (`file.attach`, `image.attach*`, `media.attach*`) and provider chat continue to work in both cases. Each profile served by `gateway host` inherits the host's configured document plugin.
+
 ## Provider routing and recovery
 
 ### Preferred account recovery
@@ -549,6 +671,30 @@ Set `subscription_compaction` to `true` in the profile to allow server-side comp
 Mercury keeps the readable transcript and tool outputs. A later request can resume from the newest sealed checkpoint on that route, carrying forward the remaining messages and paired tool results. Changing credentials, switching routes, rewinding or opting out prevents replay. A rejected option or checkpoint before streaming can be retried once with the readable input on the same credential. If replay becomes unavailable during request preparation, Mercury fits the readable transcript before sending it. Mercury removes a rejected checkpoint from that route and fits the readable transcript to the context budget before retrying. If the transcript still exceeds the limit, the request stops.
 
 An attached private client's `session.compress` asks the same subscription to seal an idle conversation at once. The request repeats the conversation's pinned instructions and tools, carries the conversation through its newest finished reply and ends in one `compaction_trigger`. Work the model has not answered (tool results without a reply, or a message alone) stays out of the request and is sent again after the checkpoint on the next turn. Mercury accepts only a completed response that carries a checkpoint the conversation does not already hold, attaches it to that finished reply and keeps every readable turn, so the reply reports `checkpoint: true` and no summary replaces earlier messages. The request is bound to the signed-in grant: if renewal returns another account, or the route no longer qualifies, nothing is sent. A conversation with no finished reply, a refusal, an unfinished or repeated response, a timeout and every other route fall back to the local summary with `checkpoint: false`. Tool calls in the response are never run.
+
+## Kanban workers
+
+Enable the bundled queue for one profile by creating an empty regular file at `plugin-data/kanban/enabled` under that profile's data directory. Use a private owner connection to the running gateway. Desktop can stay closed. Removing the marker hides the methods and stops new board operations. Already admitted turns keep their native receipts. The plugin opens `plugin-data/kanban/boards.sqlite3` on demand.
+
+The following requests illustrate one board. Each line gives an RPC method and its parameters.
+
+```text
+kanban.board.create {"board":"docs","lanes":{"draft":1,"review":2}}
+kanban.card.create {"board":"docs","task_id":"intro","lane":"draft","title":"Write an introduction","attachments":{"notes.txt":"For new users"}}
+kanban.card.create {"board":"docs","task_id":"proof","lane":"review","title":"Review the introduction","dependencies":["intro"]}
+kanban.claim {"board":"docs","lane":"draft","worker":"writer","request_id":"pick-1"}
+```
+
+- Pass the returned `claim` object's `task_id`, `run_id` and `claim_lock` together with `board` to `kanban.run` or `kanban.cancel`. If the reply was lost, repeat the same claim request. Keep its lock private. An empty lane or one at capacity returns a null claim.
+- Use `kanban.list {"board":"docs"}` to reconcile outstanding receipts and read cards and the last 512 changes. Claiming also refreshes receipts. Once a session is bound, repeating a run only reads its native receipt. An uncertain outcome keeps the lane occupied. Check that session before taking further action.
+- To retry a failed, cancelled or misconfigured card, send `kanban.retry` with the board, task ID and run ID. You can supply a corrected `model` or `provider`. Claim the card again with a fresh request ID. A definitive terminal gateway `error` marks the card failed and releases its lane. A receipt with `result.unknown_execution` keeps the lane occupied for reconciliation. A temporary profile read error keeps the original claim available for `kanban.run`.
+- Supply a card's optional `provider` as `endpoint:<saved-id>` to select a saved endpoint. The optional `model` overrides its default. Leave both out to use the owning profile's turn settings. Text attachments are included in the prompt. The maximum combined prompt is 64 KiB. A board holds up to 256 cards and 4,096 issued claims, subject to its storage limit.
+
+### Optional pull request checks
+
+To hold dependent cards until a public GitHub check passes, include a requirement such as `"check":{"owner":"acme","repo":"example","pull":7,"context":"build","app_id":17}` when creating a card. After its worker completes, send `kanban.verify` with `board`, `task_id` and `run_id`. Only this explicit request contacts GitHub. The bundled `kanban-github` feature reads public data without credentials.
+
+Verification reads the [pull request head](https://docs.github.com/en/rest/pulls/pulls#get-a-pull-request) around the [check runs](https://docs.github.com/en/rest/checks/runs#list-check-runs-for-a-git-reference) and [combined status](https://docs.github.com/en/rest/commits/statuses#get-the-combined-status-for-a-specific-reference). A legacy status can satisfy an unpinned requirement. With an App ID, a matching check run must show that App and the current head. A legacy status remains visible as unattributed. The card stays in `awaiting_check` if the integration is unavailable, the head changes, or a response exceeds one 100-item page. Retry verification after resolving the reported problem.
 
 ## Native slash commands
 
@@ -606,7 +752,9 @@ Native `prompt.submit` admissions are stored with the transcript in `mercury.db`
 
 Resume the session and get the admission with `prompt.receipt`. Check any possible external effects before calling `prompt.resolve_unknown` with the receipt's admission ID and execution generation. A successful response records a terminal `interrupted` receipt with `result.unknown_execution: true` and lets the gateway start the next eligible queued turn. Repeating the resolution with the same generation returns the existing receipt. If the generation has changed, reload the session and confirm the current receipt before acting. From a terminal, attach with `gateway chat --interactive --session ID` and use `:resolve ADMISSION`.
 
-On restart, eligible queued heads resume through their producer's recovery path. A turn that had started becomes `unknown` when the owner loads its session. Its effects may already have occurred. The head blocks later work until an attached native client resolves it with `prompt.resolve_unknown` and the current execution generation. Interrupting an active session parks its queued followers for explicit `prompt.resume_parked`. [Turn authority and recovery](src/authority.rs) · [Turn controls](src/turn_control.rs)
+The engine sets the tool approval deadline from `approval_timeout`. The gateway closes a timed-out request with one `approval.settled` event carrying `status: expired`. A reconnect replays that decision. Late answers cannot run the tool. Approval requires an offered choice, so a deny-only request cannot grant access.
+
+On restart, eligible queued heads resume through their producer's recovery path. Only a controller of the failed admission may retry a queued claim. Editing that admission keeps the retry available. Queued text cannot be steered into a turn in another workspace. Older Teams background requests without a verifiable grant stay parked, including unfinished members of a group whose first turn has completed. Cancel and resubmit them with a current grant. An unknown execution blocks later work until an attached native client resolves it. Interrupting an active session parks its queued followers for explicit `prompt.resume_parked`. If the workspace has changed, restore the original workspace before resuming bound work, or cancel and resubmit it for the new workspace. [Turn authority and recovery](src/authority.rs) · [Turn controls](src/turn_control.rs)
 
 Event replay uses up to 512 events and 512 KiB per loaded session in the current owner process. After a gap, restart or uncertain reconnect, attach and reconcile using history and the durable admission receipt. The baseline has known replay and attachment races. Rename and model mutation receipts and turn correction receipts have separate 256-entry in-memory limits. Rewind persists its retry receipt with the shortened transcript. [Replay issue #75](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/75)
 
@@ -647,7 +795,7 @@ A private local scheduler adapter can request one wakeup through `cron.manage`. 
 
 The native timer stays active. An accepted fire and every valid duplicate share one scheduled `run_id`, even across an owner restart. The ticket retains the winning ID through expiry if run history is pruned. Check `status` for `accepted` or `duplicate` and use `cron.status` for the outcome. Manual Run now has a separate claim, consumes no scheduled repeat and leaves the slot available after the manual run finishes. No public webhook is installed.
 
-Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes.
+Run history and native `cron.trigger` results expose `delivery` separately from the computation's `status`. A channel delivery can be `pending`, `queued`, `held`, or `missing_route`; a profile Inbox delivery moves from `pending` to `delivered`. The record includes the route and the outbox intent ID (or Inbox item ID) when one exists. Use a channel intent ID in `messaging.status` to inspect later transport outcomes. Desktop's Routines page reads the same profile Inbox store as the gateway's `inbox.list` and `inbox.read`: its Inbox tab lists the items, marks an opened item read, and links each result to its result chat, routine chat and routine run.
 
 ### Activate an imported routine
 
@@ -676,9 +824,18 @@ takes precedence, so recovery never submits that occurrence twice.
 
 ### Profile Inbox consumer contract
 
+To schedule a prompt, sign in with the enrolled profile owner’s account and open **Routines Inbox** → **New Inbox routine**. Enter a name, prompt and UTC schedule, then choose **Create routine**. For one run, enter `in 5m`. For daily delivery at 09:00 UTC, enter `0 9 * * *`. Recurring routines continue until paused or removed in Desktop. If confirmation is lost, **Retry creation** reuses the same request. After reloading the page, check Desktop for the routine before starting again.
+
+The browser posts `scope`, `request_id`, `name`, `prompt` and `schedule` to `POST /api/webapp/inbox/routines` under the published prefix. The gateway checks the published origin, the live owner browser session and the form’s profile and owner scope. It uses the configured profile, UTC and Inbox delivery. Scripts, channels, model overrides and extra fields are rejected. This route grants no other scheduler operations. Password sessions, team members and native tokens cannot use it.
+
+The scheduler stores the UUIDv7 request ID and a digest with the job. An identical retry returns the same `job_id` and `deliver: "inbox"` without changing the job. A changed request or deleted routine returns a conflict. A new request ID expires after 24 hours. Paused drafts and browser submissions share the existing deletion history.
+
+Open **Routines Inbox** in the signed-in browser to read scheduled results. **Show run** matches the original run ID. On gateways without exact script-run lookup, older results can show a run ID with unavailable details. The delivered output stays readable. Open the result or source conversation when supplied. **Refresh Inbox** updates the shared read state, including older pages.
+
 Set `deliver: "inbox"` when creating a scheduled routine (for example via `cron.manage` or `gateway admin routines create`) to publish completed results into the owning profile's durable Inbox in `mercury.db` without sending to external messaging channels. Explicit `channel:<route>` jobs continue to deliver only to their selected channel.
 
 - `inbox.list` accepts `limit` (1–200, default 50) and `offset` (default 0). It returns `{items, unread_count, total_count, offset, next_offset}` newest-first for the served profile. Each item includes `id`, `run_id`, `job_id`, `job_name`, `session_id` (run chat), `routine_session_id` (originating routine chat), `delivered_at`, `preview` (up to 280 characters), `output`, `unread`, and `read_at`.
+- For a result without a chat, pass its `job_id` and `run_id` to `cron.status` to filter that job's runs before the 20-row limit. A missing match returns an empty list.
 - `inbox.read` (`id`, `run_id`, or `session_id`; optional `read` boolean, default `true`) updates the profile's shared read state and returns `{id, run_id, session_id, routine_session_id, unread, read_at}`. Use the run chat's session ID to acknowledge an individual result. Identifiers outside the profile or for a shared routine chat return `not_found`.
 - Native CLI access: `mercury-gateway gateway admin inbox list` and `mercury-gateway gateway admin inbox read --params '{"id":"<run_id>","read":true}'`.
 
@@ -693,6 +850,10 @@ Google Workspace is an official optional skill. Install it from **Skills** in th
 The desktop checks for an enabled copy before saving a briefing that depends on Workspace. Profiles that already have a copy retain their edits, review history and disabled choices. If two saved copies differ, Mercury keeps both inactive until you reconcile them. The template declares its required skills. Editing a briefing keeps those requirements. A new custom routine may mention Workspace without requiring it. Mercury recognizes earlier briefing templates when you reopen a saved job.
 
 Successful reads of a managed skill through either `skill_view` or `skill_manage` count toward its recorded use. The idle curator uses recent activity when considering that skill for archival.
+
+Profile imports stage enabled guides for review in the destination profile. Desktop labels the proposal **Profile import**. The private `skill.review.get` response and the approved managed skill identify the origin as `profile_import`. Approval records the destination's copy. Later edits and reviewed rollbacks preserve that origin. Older records keep their recorded attribution.
+
+The preview identifies disabled guides that stay at the source. The import report flags a same-name conflict and leaves the destination copy unchanged. While Mercury retains a matching rejected review, repeating the import reports the rejection. After that review expires, importing again creates a new proposal that still needs approval.
 
 The native `skill_manage` tool lists and reads profile-managed skills and stages changes for review. A proposal can create, edit, archive, or restore a skill. Edits carry the current skill revision and a list of supporting file changes. Approved active skills appear in `skills_list` with a `managed:<name>` ID and can be opened with `skill_view`.
 
@@ -719,6 +880,10 @@ Use the private profile client to review a proposal. `skill.review.list` lists p
 `skill.protect` takes a skill `name`, its numeric `expected_revision`, and a boolean `protected`. `skill.rollback` takes a skill `name` and an earlier numeric `revision`, and returns the pending review. These methods default to the gateway's profile and accept an owned `bot` name to select that bot's profile. The profile database retains approved skills, pending proposals and a bounded history of settled reviews.
 
 ## Headless Telegram
+
+The stock adapter keeps every reply part in the original chat and topic. A missing reply target or deleted topic ends delivery at that part. Earlier confirmed parts stay sent. A formatting retry keeps the same destination and reply reference.
+
+Before a topic has a session, an operator can use `/stop` to cancel their own pending media in that topic. Replaying that stop leaves later uploads alone. In a running session, `/stop` still interrupts the active turn.
 
 ### Tools and approvals
 
@@ -768,6 +933,10 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 | `off` | Disable native capture, memory tools, Markdown note injection, and the designated external memory connector. Other configured tools keep their own settings. |
 
 Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p mercury-gateway` or `cargo build -p mercury-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
+
+A chat keeps its current persona until you refresh its context. After editing `SOUL.md`, call `session.context.refresh` on the idle chat or start a new one. Turning memory off stops note injection and memory tools. It leaves the persona and the stored notes in place.
+
+Native backups keep `SOUL.md`, `memories/MEMORY.md` and `memories/USER.md` as manual recovery copies. Restoring a backup leaves the destination's active notes and provider choice alone. Check `memory_recovery_files` and `memory_scope` in the recovery manifest. Reliquary records, project grants, approved identities and external or plugin records stay with their providers. Forward imports report provider-owned data as pending when it cannot be transferred.
 
 ### Manage private Markdown notes
 

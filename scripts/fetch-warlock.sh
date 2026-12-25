@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-version=0.5.3
+version=0.5.5
 case "$(uname -s):$(uname -m)" in
-  Linux:x86_64) target=linux-x86_64; sha=2176504fd4bf65eebfd61888c132a401af25bbaf887b9ae14694e93e76597a6a ;;
-  Darwin:arm64) target=darwin-aarch64; sha=c04361c9233c29512a49da55db500e8005ecfdad14cff1de9af777b411eb216e ;;
-  Darwin:x86_64) target=darwin-x86_64; sha=1d628bf3ac93fceeed38a15878080e9d5a61d36f9e40760c2f04a8c655a43e46 ;;
-  MINGW*:x86_64|MSYS*:x86_64) target=windows-x86_64; sha=e9c419080b6a5f123bfc3ce296d4228c44b122a4af20e3684d826ea506d46cd2 ;;
+  Linux:x86_64) target=linux-x86_64; sha=3da62ce5ccf75e9c4e8020566cbca590b7a084470a16fd36982607047ec0708a ;;
+  Darwin:arm64) target=darwin-aarch64; sha=e297544d62d9fe4de78eb2d2eeb66e30c0fa077749f5cad43d4fb0341f8b69ed ;;
+  Darwin:x86_64) target=darwin-x86_64; sha=ac61a16324809a47e16be6e37fa9663a85392d0b89b52c631e81e17be61f9a9c ;;
+  MINGW*:x86_64|MSYS*:x86_64) target=windows-x86_64; sha=d7bff8d24383c7afca79727474bf0e8ee602c7d28f855834b8d94493844adf8c ;;
   *) echo 'No pinned Warlock bundle for this platform' >&2; exit 1 ;;
 esac
 

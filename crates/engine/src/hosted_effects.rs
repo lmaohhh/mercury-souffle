@@ -64,6 +64,14 @@ pub(crate) fn expires_at_ms() -> Option<i64> {
     HOSTED.try_with(|lease| lease.expires_at_ms).ok()
 }
 
+/// Keep a lease on work that is polled as its own task.
+pub(crate) async fn within<T>(lease: Option<Arc<Lease>>, run: impl Future<Output = T>) -> T {
+    match lease {
+        Some(lease) => HOSTED.scope(lease, run).await,
+        None => run.await,
+    }
+}
+
 pub(crate) fn check() -> Result<()> {
     HOSTED.try_with(|lease| lease.check()).unwrap_or(Ok(()))
 }

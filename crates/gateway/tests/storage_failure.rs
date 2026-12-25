@@ -262,3 +262,85 @@ async fn a_failed_catalog_update_keeps_the_saved_reply() {
     client.close();
     host.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn an_owner_whose_lock_cannot_be_taken_recovers_without_displacing_a_live_owner() {
+    let sandbox = TempDir::new().unwrap();
+    let profiles = Library::open(sandbox.path().join("data")).unwrap();
+    let home = profiles.create_profile("alpha").unwrap().path;
+    let provider = Provider::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+
+    // The owner lock cannot be created, the way a full volume cannot add its file: the path is a
+    // directory. The committed authority epoch stays readable beside it.
+    std::fs::write(home.join("gateway-authority-epoch"), "7\n").unwrap();
+    std::fs::create_dir(home.join("gateway-owner.lock")).unwrap();
+    for _ in 0..2 {
+        let failed = host.start_profile(config(&home, &provider)).await.unwrap_err();
+        let message = format!("{failed:#}");
+        assert!(message.contains("Could not lock this profile's gateway owner"), "{message}");
+        assert_eq!(
+            std::fs::read_to_string(home.join("gateway-authority-epoch")).unwrap(),
+            "7\n",
+            "the last committed epoch stays readable while the lock cannot be taken"
+        );
+    }
+
+    // Space returns: the same profile starts, advances its committed epoch and serves a new chat.
+    std::fs::remove_dir(home.join("gateway-owner.lock")).unwrap();
+    let owner = host.start_profile(config(&home, &provider)).await.unwrap();
+    let client = connect(&owner).await;
+    let identity = client.request("runtime.describe", json!({})).await.unwrap();
+    assert_eq!(identity["authority_epoch"], json!(8));
+    let sid = session(&client, "unrelated chat").await;
+    let mut events = client.subscribe();
+    client
+        .request("prompt.submit", json!({"session_id":sid,"submission_id":"after-recovery","text":"say something"}))
+        .await
+        .unwrap();
+    let (_, terminal) = wait_terminal(&mut events).await;
+    assert_eq!(terminal["payload"]["status"], "complete", "{terminal}");
+
+    // A second owner for the same profile must not displace the live one.
+    let other = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+    let displaced = other.start_profile(config(&home, &provider)).await.unwrap_err();
+    assert!(
+        format!("{displaced:#}").contains("An owner is running for this profile"),
+        "{displaced:#}"
+    );
+    let still = client.request("runtime.describe", json!({})).await.unwrap();
+    assert_eq!(still["instance_id"], identity["instance_id"]);
+
+    other.shutdown().await.unwrap();
+    client.close();
+    host.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_owner_whose_rename_lock_cannot_be_taken_names_the_lock_operation() {
+    let sandbox = TempDir::new().unwrap();
+    let profiles = Library::open(sandbox.path().join("data")).unwrap();
+    let home = profiles.create_profile("alpha").unwrap().path;
+    let provider = Provider::start().await;
+    let host = GatewayHost::bind(SocketAddr::from(([127, 0, 0, 1], 0))).await.unwrap();
+
+    // The rename fence beside the profiles folder cannot be created, the way a full volume cannot
+    // add its file: the path is a directory. Starting a named profile reports the lock operation
+    // and the recovery for its cause.
+    let renames = home.parent().unwrap().join(".gateway-profile-renames.lock");
+    std::fs::create_dir(&renames).unwrap();
+    let failed = host.start_profile(config(&home, &provider)).await.unwrap_err();
+    let message = format!("{failed:#}");
+    assert!(message.contains("Could not lock this profile's gateway owner"), "{message}");
+    assert!(
+        message.contains("Check that this profile's folder is writable.")
+            || message.contains("Check this profile's storage access."),
+        "{message}"
+    );
+
+    // Space returns: removing the blocked path lets the same profile start.
+    std::fs::remove_dir(&renames).unwrap();
+    let owner = host.start_profile(config(&home, &provider)).await.unwrap();
+    owner.drain(Duration::from_secs(10)).await.unwrap();
+    host.shutdown().await.unwrap();
+}

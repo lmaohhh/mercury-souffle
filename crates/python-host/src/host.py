@@ -13,6 +13,7 @@ import threading
 import types
 from contextlib import nullcontext, suppress
 from enum import Enum
+from mercury_registration_compat import ProviderReplay, RegistrationBoundary
 
 # The protocol owns stdout; anything a plugin prints goes to stderr.
 sys.stdout = sys.stderr
@@ -188,7 +189,7 @@ class DuplicateContribution(ValueError):
         self.kind = kind
 
 
-def failure_note(exc, provided):
+def failure_note(exc, provided, registrar_note=""):
     """Expose host-generated diagnostics without relaying plugin exception text."""
     kind = type(exc)
     if kind is ImportError or kind is ModuleNotFoundError:
@@ -197,26 +198,8 @@ def failure_note(exc, provided):
         return f"Duplicate {exc.kind.value} contribution"
     for builtin in (RuntimeError, ValueError, TypeError, NameError, AttributeError, OSError):
         if kind is builtin:
-            return f"Plugin activation failed: {builtin.__name__}"
+            return f"Plugin activation failed: {builtin.__name__}{registrar_note}"
     return "Plugin activation failed"
-
-
-# A plugin calling one of these asked for a class the contract declares unsupported, so the
-# describe reply names the class instead of the missing method.
-_UNSUPPORTED_REGISTRATIONS = {
-    "register_model_provider": "model_provider",
-    "register_model": "model_provider",
-    "register_terminal_provider": "terminal_provider",
-    "register_terminal": "terminal_provider",
-    "register_browser_provider": "browser_provider",
-    "register_browser": "browser_provider",
-    "register_secret_provider": "secret_store",
-    "register_secrets": "secret_store",
-    "register_cron_provider": "cron",
-    "register_delegation_provider": "delegation",
-    "register_desktop": "desktop",
-    "register_desktop_pane": "desktop",
-}
 
 
 def failed_import(exc):
@@ -322,31 +305,7 @@ class _Inference:
         return await self._request("acomplete_structured", args, kwargs)
 
 
-class _ProviderCollector:
-    """Capture a fresh provider while leaving process-level registrations with activation."""
-
-    def __init__(self, host):
-        self.plugin_id = host.plugin_id
-        self.get_config = host.get_config
-        self.contract = copy.deepcopy(_SDK_CONTRACT)
-        self.provider = None
-        # A provider built during registration may keep the model services it was given.
-        if hasattr(host, "llm"):
-            self.llm = host.llm
-
-    def register_memory_provider(self, provider):
-        self.provider = provider
-
-    def on_unload(self, callback):
-        pass
-
-    def __getattr__(self, name):
-        if name.startswith("register_"):
-            return lambda *args, **kwargs: None
-        raise AttributeError(name)
-
-
-class PluginHost:
+class PluginHost(RegistrationBoundary):
     def __init__(self, plugin_id, compat, service, version):
         self.plugin_id = plugin_id
         self._compat = compat
@@ -376,12 +335,13 @@ class PluginHost:
     def activate(self, plugin_dir):
         module_name = "".join(ch if ch.isascii() and ch.isalnum() else "_" for ch in self.plugin_id)
         self._module = f"hermes_plugins.{module_name}"
-        try:
-            self._register = load(plugin_dir, module_name).register
-            call(self._register, (self,), {})
-        except BaseException as exc:
-            provided = self._compat.provided() if self._compat is not None else []
-            raise RuntimeError(failure_note(exc, provided)) from exc
+        with self._refusal_diagnostics():
+            try:
+                self._register = load(plugin_dir, module_name).register
+                call(self._register, (self,), {})
+            except BaseException as exc:
+                provided = self._compat.provided() if self._compat is not None else []
+                raise RuntimeError(failure_note(exc, provided, self._registrar_note(exc))) from exc
 
     def fail(self, message):
         """Keep serving so the client receives this instead of a bare host exit."""
@@ -409,16 +369,6 @@ class PluginHost:
     def get_config(self, key, default=None):
         name = "".join(ch.upper() if ch.isascii() and ch.isalnum() else "_" for ch in key)
         return os.environ.get(f"PLUGIN_CONFIG_{name}", default)
-
-    def __getattr__(self, name):
-        if name.startswith("register_"):
-            class_name = _UNSUPPORTED_REGISTRATIONS.get(name)
-
-            def skipped(*args, **kwargs):
-                self._unsupported.add(f"class:{class_name}" if class_name is not None else name)
-
-            return skipped
-        raise AttributeError(f"PluginHost.{name} is unavailable")
 
     def register_tool(self, name, toolset, schema, handler, check_fn=None, requires_env=None,
                       is_async=False, description="", emoji="", override=False):
@@ -622,29 +572,35 @@ class PluginHost:
         if self._provider is None:
             return {"available": False, "reason": "The plugin did not register a memory provider"}
         context = {**context, "session_id": session_id}
-        with self._scope(context):
-            collector = _ProviderCollector(self)
-            call(self._register, (collector,), {})
-            provider = collector.provider
-            if provider is None or provider is self._provider or any(
-                provider is existing for existing, _ in self._sessions.values()
-            ):
-                raise ValueError("Memory registration must supply a fresh provider instance for each session")
-            if hasattr(provider, "is_available") and not call(provider.is_available, (), {}):
-                reason = getattr(provider, "unavailable_reason", lambda: None)()
-                return {"available": False, "reason": reason or "The provider is unavailable"}
-            # The caller supplies identity and workspace fields, and the worker pins the profile.
-            kwargs = dict(context)
-            kwargs.pop("session_id")
-            if os.environ.get("HERMES_HOME"):
-                kwargs["hermes_home"] = os.environ["HERMES_HOME"]
-            try:
-                call(provider.initialize, (session_id,), kwargs)
-            except Exception:
-                self._shutdown_provider(provider)
-                raise
-        self._sessions[session_id] = (provider, context)
-        return {"available": True}
+        collector = ProviderReplay(self)
+        retained = False
+        try:
+            with self._scope(context):
+                call(self._register, (collector,), {})
+                provider = collector.provider
+                if provider is None or provider is self._provider or any(
+                    provider is existing for existing, _, _ in self._sessions.values()
+                ):
+                    raise ValueError("Memory registration must supply a fresh provider instance for each session")
+                if hasattr(provider, "is_available") and not call(provider.is_available, (), {}):
+                    reason = getattr(provider, "unavailable_reason", lambda: None)()
+                    return {"available": False, "reason": reason or "The provider is unavailable"}
+                # The caller supplies identity and workspace fields, and the worker pins the profile.
+                kwargs = dict(context)
+                kwargs.pop("session_id")
+                if os.environ.get("HERMES_HOME"):
+                    kwargs["hermes_home"] = os.environ["HERMES_HOME"]
+                try:
+                    call(provider.initialize, (session_id,), kwargs)
+                except Exception:
+                    self._shutdown_provider(provider)
+                    raise
+            self._sessions[session_id] = (provider, context, collector)
+            retained = True
+            return {"available": True}
+        finally:
+            if not retained:
+                collector.close()
 
     def _memory_call(self, params):
         method = params["method"]
@@ -653,7 +609,7 @@ class PluginHost:
         ready = self._sessions.get(params["session_id"])
         if ready is None:
             raise ValueError("The session's memory provider is unavailable")
-        provider, context = ready
+        provider, context, _ = ready
         callback = getattr(provider, method, None)
         if callback is None:
             return None
@@ -671,9 +627,12 @@ class PluginHost:
     def _memory_close(self, session_id):
         ready = self._sessions.pop(session_id, None)
         if ready is not None:
-            provider, context = ready
-            with self._scope(context):
-                self._shutdown_provider(provider)
+            provider, context, collector = ready
+            try:
+                with self._scope(context):
+                    self._shutdown_provider(provider)
+            finally:
+                collector.close()
 
     def close(self):
         if self._closed:
