@@ -1,60 +1,75 @@
-# Mercury
+# Mercury Soufflé
+
+[Soufflé downloads](#downloads) · [First chat](docs/first-chat.md) · [Moving from Hermes](docs/migrate-to-mercury.md) · [Build from source](#build-from-source)
+
+Mercury Soufflé is our fork of [Mercury](https://github.com/itsflownium/mercury-hermes-rust-rewrite), the native Rust desktop app and agent engine for [Hermes Agent](https://github.com/NousResearch/hermes-agent). With Soufflé, the agent can reuse Python variables across calls, search the web with your profile’s Exa key and work with Windows apps while you’re there to approve input.
 
 [简体中文入门](docs/first-chat.zh-CN.md) · [繁體中文入門](docs/first-chat.zh-TW.md) · [Choose your language](docs/first-chat.md#choose-your-language)
 
-**Mercury is a native Rust desktop app and agent engine for Hermes. No Electron and no separate Python backend to install.**
+<a name="why-mercury"></a>
+<a name="the-soufflé-fork"></a>
 
-[Download Mercury](#downloads) · [Switching from Hermes?](docs/migrate-to-mercury.md) · [Start your first chat](docs/first-chat.md)
+## What’s different from upstream?
 
-## Why Mercury?
+Memory, background chats, voice and skill review come from [upstream Mercury v0.5.0](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.5.0). The changes below are relative to [the version we merged](https://github.com/lmaohhh/mercury-souffle/commit/11e3aeef1b2443e1c961e6f8698bc890f332f4ae).
 
-- **Find the conversation behind a decision.** With Reliquary built in, ask why you dropped an approach three weeks ago and trace the answer back to the original exchange. Project and personal memory are stored separately, with no memory server to run.
-- **Close the window without stopping the work.** The local profile's gateway keeps chats running in the background, so you can reopen Mercury and pick up where you left off.
-- **See what `/learn` changed before you approve it.** Teach Mercury how you write release notes, review the proposed skill changes file by file, and approve the exact revision you saw.
-- **Talk instead of typing.** Dictate or start a voice conversation. On Windows and Linux, the built-in recognizer runs locally and can listen for a wake phrase you choose.
-- **Pick up a running terminal.** Mercury embeds [Herdr](https://herdr.dev/tui/), so you can close the desktop window and reconnect to the same shell when you reopen it.
+### Ask a follow-up without reloading the CSV
 
-## The Soufflé fork
+> Load `sales.csv` into `rows` and total the sales by month.
+>
+> Now use those same rows, but leave out refunds.
 
-This repo keeps its own release line from [upstream Mercury](https://github.com/itsflownium/mercury-hermes-rust-rewrite). The practical difference is a fork-specific Windows installer that bundles the pinned x64 `cua-driver` `0.76.3` and builds for Zen 4; this repo also maintains focused Desktop slash-completion and local-search checks. The stable-release link below still points upstream. The CUA installer and CachyOS test binary are fork-built and go through this repo's separately gated test-release workflow.
+In an interactive chat with terminal tools enabled, [`execute_code`](https://github.com/lmaohhh/mercury-souffle/commit/5321a22fb3433e6b098a45f2d69d412319ca9344) keeps a Python session alive between calls. The second call can reuse `rows` and the imports from the first. No need to paste a CSV back into the chat. A reset, timeout or interruption clears that state.
 
-<a name="mercury-vs-stock-hermes-desktop"></a>
+Python runs as your local user, **not in a sandbox**. Soufflé looks for `python.exe` on Windows and `python3` elsewhere. Set `MERCURY_CODE_PYTHON` to use a different interpreter.
 
-## Benchmarks
+### Search the web from a profile
 
-| Metric | Stock Hermes | Mercury | Difference |
-| --- | ---: | ---: | --- |
-| Windows x64 download | 2.61 GB | **114 MB** | **96% smaller** |
-| Windows x64 app files, unpacked | 6.50 GB | **275 MB** | **96% smaller** |
-| Windows idle memory, including backend | 753 MiB | **172 MiB** | **77% less** |
-| Windows idle processes, including backend | 8 | **2** | **75% fewer** |
-| Windows time to first visible window | **0.54 s** | 1.30 s | Stock opens first |
-| macOS Apple Silicon ZIP download | 931 MB | **99 MB** | **89% smaller** |
-| macOS idle CPU, including backend | 4.5% | **1.2%** | **73% lower** |
+Soufflé uses Exa for two [built-in tools](https://github.com/lmaohhh/mercury-souffle/commit/7d82b2aafd3cbd76705d7d701355c86c6f4b76b6): `web_search` finds public pages and `web_extract` reads their text. [Import your Exa keys](docs/architecture.md#send-run-and-save) into the profile you want to use. Each profile has [its own encrypted key pool](https://github.com/lmaohhh/mercury-souffle/commit/c27258339554cf635c56b030294c8b6de3a80f60) and an **Advanced → Exa web tools** switch.
 
-Compared [Hermes Desktop 1.0.0](https://hermes-assets.nousresearch.com/releases/tag/rc.3-v1.0.0/HermesBundled-1.0.0-win-x64.msixbundle) with [Mercury build 1050](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/tag/v0.2.0-main.1050). The [macOS idle CPU figures](benchmarks/results) are from the Mercury v0.1.0 run.
+### Use a Windows app from a local chat
 
-![Mercury drafts a meeting-notes skill with /learn, you review and approve it on the Skills page, then it follows it in a fresh chat](assets/docs/mercury-learn-demo.gif)
+The Windows installer [bundles `cua-driver` 0.76.3](https://github.com/lmaohhh/mercury-souffle/commit/917caff32427014ec5768fb3016e89f3dc87bda2). The agent can inspect a window and ask you to approve a click or keystroke. `computer_use_batch` [checks every step’s arguments](https://github.com/lmaohhh/mercury-souffle/commit/71ebda3be76a554c80fc126f3659161f823d3245) before running any of them. These [computer-use tools](docs/computer-use.md) are for attended local chats only. Scheduled jobs and subagents don’t get them.
+
+## Chat and messaging
+
+| When you… | What Soufflé does | Commit |
+| --- | --- | --- |
+| Type `/compress` or `/compact` in an idle desktop chat | Sends the command to the gateway to summarize the conversation in place. | [`7cbf4dc4`](https://github.com/lmaohhh/mercury-souffle/commit/7cbf4dc449c157674f2446ebddc32bfb7502ecb7) |
+| Hit a supported Responses API turn limit | Can summarize older turns and retry once if the provider rejects the request before sending any output. | [`a1fab536`](https://github.com/lmaohhh/mercury-souffle/commit/a1fab536693c4ded9ea364154c24fbb83b78acaf) |
+| Use a Responses provider that returns a reasoning summary | Shows the readable summary in Mercury’s existing collapsible section. | [`3d8c5948`](https://github.com/lmaohhh/mercury-souffle/commit/3d8c59484854c364dc83275eab84c14c7521f090) |
+| Search local chats by title or session ID | Searches in the background. If you keep typing, only the newest query stays queued. | [`878400cc`](https://github.com/lmaohhh/mercury-souffle/commit/878400cca4c0c225a01cc877d532d912447702d3) |
+| Send a skill command with attachments | Keeps the draft until the gateway accepts that submission. A late reply won’t clear a newer draft. | [`a0ee1cbb`](https://github.com/lmaohhh/mercury-souffle/commit/a0ee1cbbdd5b74c3b3ae1d3e4c62726f15eb1507) |
+| Use a CLIProxyAPI preset from a config file | Keeps the file’s selection even if the desktop saved an older choice for that model. | [`4dd5c37c`](https://github.com/lmaohhh/mercury-souffle/commit/4dd5c37cb9178b1fa218c57afe1fdfe06917ff72) |
+| Send a Markdown file through Discord | Falls back to text if Discord’s upload response lacks attachment metadata. A caption alone doesn’t count as delivery. | [`0607f765`](https://github.com/lmaohhh/mercury-souffle/commit/0607f7655b4210786f0f72e51d62f25d3f9d093d) |
 
 ## Downloads
 
-[Download the latest stable release](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/latest) for Windows (x64), macOS (Apple Silicon), or Linux (x86_64).
+[Soufflé releases](https://github.com/lmaohhh/mercury-souffle/releases) are separate from [upstream Mercury’s stable builds](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/latest). The [souffle-test-0.4.1 prerelease](https://github.com/lmaohhh/mercury-souffle/releases/tag/souffle-test-0.4.1) includes these two files and `SHA256SUMS` to verify them.
 
-| Platform | Installer or disk image | Archive |
+| Platform | File | Requirements |
 | --- | --- | --- |
-| Windows (x64) | `Mercury-windows-AMD64-setup.exe` | `Mercury-windows-AMD64.zip` |
-| macOS (Apple Silicon) | `Mercury-macOS.dmg` | `Mercury-macOS.zip` |
-| Linux (x86_64) | `Mercury-linux-amd64.deb` | `Mercury-linux-x86_64.tar.gz` |
+| Windows x64 | `Mercury-windows-AMD64-setup.exe` | Built for [AMD Zen 4](https://github.com/lmaohhh/mercury-souffle/commit/b44e6c396c5540418e31d3b7c374bbfebee89925), not generic x64. Includes the computer-use driver. |
+| [CachyOS x86-64-v3](https://github.com/lmaohhh/mercury-souffle/commit/f0668c047e6c6d153ee9dd14d81ddc548f8fec33) | `Mercury-linux-x86_64-v3` | Single executable. Requires an x86-64-v3 CPU, GTK 3 and WebKitGTK 4.1. Run `chmod +x Mercury-linux-x86_64-v3` before launching. |
 
-**Test build:** The [Soufflé Releases page](https://github.com/lmaohhh/mercury-souffle/releases) is the download location for the `souffle-test-0.4.1` CachyOS x86-64-v3 standalone executable after its manually gated publisher succeeds. It needs an x86-64-v3 CPU and the GTK 3/WebKitGTK 4.1 system libraries; it is one ELF, not the bundled Linux package. After downloading, run `chmod +x Mercury-linux-x86_64-v3`.
+### Desktop changes on `main` since `souffle-test-0.4.1`
 
-On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legacy ZIP uses the old app name. [Upgrade and recovery guide](docs/local-runtime.md#upgrade-an-existing-installation)
+That prerelease predates the v0.5.0 merge. [Build from source](#build-from-source) for these desktop changes:
+
+- The **Profiles** screen [filters a cached list](https://github.com/lmaohhh/mercury-souffle/commit/7c6647e25960d0da857a18c6900b737ee27aff57) instead of scanning the library on every keystroke.
+- The **Star map** [reads the skill store once](https://github.com/lmaohhh/mercury-souffle/commit/0c5e329818333e4817d8c090690f133e65468ea2) to build the graph, not once per skill.
+- The **Tools** screen [loads skills in the background](https://github.com/lmaohhh/mercury-souffle/commit/c90c25236bef8c348fa390f64611931a8684231f) and applies **Enable all** or **Disable all** in one batch.
+- The **composer** [caches `@file:` and `@folder:` listings](https://github.com/lmaohhh/mercury-souffle/commit/ec1a07b98a7e0564cadb23622308c64802022ae1) and refreshes slash completions after a turn installs a skill.
+
+<a name="mercury-vs-stock-hermes-desktop"></a>
+<a name="benchmarks"></a>
+<a name="how-close-is-mercury-to-hermes-parity"></a>
 
 ## Docs
 
-- **Getting started:** [First chat](docs/first-chat.md) · [Move from Hermes](docs/migrate-to-mercury.md) · [Local voice](docs/native-voice.md)
-- **Compatibility:** [Feature parity](FEATURE_PARITY.md) · [Current limits](docs/limits.md)
-- **Setup and operation:** [Local runtime and recovery](docs/local-runtime.md) · [Gateway reference](crates/gateway/README.md) · [Full documentation](docs/INDEX.md)
+- [First chat](docs/first-chat.md) · [Local voice](docs/native-voice.md) · [Upgrade and recovery](docs/local-runtime.md#upgrade-an-existing-installation)
+- [Hermes compatibility](FEATURE_PARITY.md) · [Current limits](docs/limits.md) · [Gateway reference](crates/gateway/README.md) · [All docs](docs/INDEX.md)
+- [Upstream benchmarks](https://github.com/itsflownium/mercury-hermes-rust-rewrite/blob/v0.5.0/README.md#benchmarks) compare Mercury with Hermes Desktop. They don’t measure Soufflé.
 
 <a name="about-the-downloads"></a>
 <a name="whats-in-it"></a>
@@ -65,7 +80,7 @@ On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legac
 <a name="credentials"></a>
 <a name="not-done-yet"></a>
 
-[Package requirements](docs/configuration-reference.md#about-the-downloads) · [Reliquary](docs/configuration-reference.md#reliquary-memory-context-retrieval) · [Team gateways](docs/configuration-reference.md#team-gateways)
+[Package requirements](docs/configuration-reference.md#about-the-downloads) · [Moving a chat](docs/configuration-reference.md#moving-a-chat-between-projects) · [Reliquary](docs/configuration-reference.md#reliquary-memory-context-retrieval) · [Team gateways](docs/configuration-reference.md#team-gateways)
 
 <a name="cliproxyapi"></a>
 <a name="command-code"></a>
@@ -83,22 +98,10 @@ On macOS, use the DMG to install `Mercury.app` alongside `Hermes.app`. The legac
 
 ## Build from source
 
-Follow the [platform build instructions](docs/configuration-reference.md#build-from-source), then see the [contributor guide](CONTRIBUTING.md) for focused tests and standards checks.
-
-This is an independent community project, not an official Nous Research release. [Hermes Agent](https://github.com/NousResearch/hermes-agent) · [Upstream PR](https://github.com/NousResearch/hermes-agent/pull/159125)
-
-## How close is Mercury to Hermes parity?
-
-Mercury covers everyday Hermes Desktop workflows, but it isn’t a 1:1 replacement for every integration or gateway client.
-
-- **Core desktop workflows:** Streaming chats, attachments, tool approvals, subagents, skills and MCP, scheduled routines, and webhooks.
-- **History:** Import individual Hermes chats into independent copies. The desktop importer doesn’t bring over attachments, profile settings, or sign-ins. [Switching guide](docs/migrate-to-mercury.md)
-- **Messaging:** Discord, Telegram, Slack, and WhatsApp are bundled. Feishu/Lark, Weixin, and QQ Bot have catalog entries but no bundled Mercury transport. [Messaging scope](FEATURE_PARITY.md#messaging-scope)
-- **Plugins:** Mercury runs Hermes Agent Plugins v1 packages natively and compatible Python plugins in a bundled host. Supported Python extensions include tools, slash commands, hooks, memory providers, and standalone desktop pages. Private Hermes imports may fail, and docked panes, themes, command palette entries, and composer extensions aren’t supported. [Plugin compatibility](docs/configuration-reference.md#python-plugins)
-- **Gateway:** Mercury has its own native gateway. Clients built for the stock Hermes gateway should check the methods they use rather than assume they all match. [Gateway method comparison](FEATURE_PARITY.md#gateway-contract-inventory)
-
-See the [full feature matrix](FEATURE_PARITY.md) for the workflow-by-workflow comparison.
+Start from this repository’s `main` branch and follow the [platform build instructions](docs/configuration-reference.md#build-from-source). For tests and pull requests, see [Contributing](CONTRIBUTING.md).
 
 ## License
+
+Mercury Soufflé is an independent community fork, not an official Nous Research release.
 
 MIT; see [LICENSE](LICENSE). The app is derived from Hermes Agent by Nous Research, also MIT. Its notice is in [LICENSE-UPSTREAM-AGENT](LICENSE-UPSTREAM-AGENT). Official binaries embed MPL-2.0 Reliquary; see [RELIQUARY-NOTICE](RELIQUARY-NOTICE) for the pinned source and license. The Hermes name, wordmark and icon belong to Nous Research.
