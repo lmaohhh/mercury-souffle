@@ -12,7 +12,7 @@
     "crates/desktop/src/bots.rs#update": 89,
     "crates/desktop/src/bots.rs#update_remote": 40,
     "crates/desktop/src/capabilities.rs#plugins": 29,
-    "crates/desktop/src/capabilities.rs#update": 123,
+    "crates/desktop/src/capabilities.rs#update": 122,
     "crates/desktop/src/chat_view.rs#gateway_update": 142,
     "crates/desktop/src/chat_view.rs#open_gateway_chat": 30,
     "crates/desktop/src/chat_view/machines/actions.rs#machine_event": 28,
