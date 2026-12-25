@@ -1061,10 +1061,6 @@ async fn play_script(mut socket: WebSocket, script: Vec<Exchange>) {
                 }))).await.unwrap();
                 return;
             }
-            Exchange::Disconnect => {
-                socket.send(Message::Close(None)).await.unwrap();
-                return;
-            }
         }
     }
     // Keep the connection open so a watch without its expected result cannot
