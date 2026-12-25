@@ -200,6 +200,19 @@ impl Library {
         describe(name, self.root(), name == "default", false)
     }
 
+    /// One profile exactly as [`Library::profiles`] would list it: a page that caches the list
+    /// refreshes the single row the user opened without rescanning every profile.
+    pub fn profile(&self, name: &str) -> Result<Profile> {
+        if name == "default" { return Ok(describe("default", self.root(), true, false)); }
+        ensure!(valid_name(name), "Lowercase letters, digits, hyphens and underscores. Must start with a letter or digit.");
+        let path = self.profiles_dir().join(name);
+        // The row stays listed while an unfinished deletion's record names it, even once its
+        // folder is gone, exactly as the full scan keeps it.
+        if !path.is_dir() && !delete_incomplete_in(self.root(), name) { bail!("No profile named {name}"); }
+        let is_bot = self.bots().map(|bots| bots.iter().any(|bot| bot.name == name)).unwrap_or(false);
+        Ok(describe(name, &path, false, is_bot))
+    }
+
     pub fn profile_path(&self, name: &str) -> Result<PathBuf> {
         if name == "default" { return Ok(self.root().to_owned()); }
         ensure!(valid_name(name), "Lowercase letters, digits, hyphens and underscores. Must start with a letter or digit.");
