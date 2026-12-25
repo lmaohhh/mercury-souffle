@@ -102,18 +102,6 @@ pub(super) fn check_input_deadline(input: &Value, now: i64) -> Result<(), super:
     Ok(())
 }
 
-/// A provider may wrap an incomplete response in response.done. Stop before
-/// recording output or releasing calls. Retrying would start another budget.
-pub(super) fn check_deadline(event: &Value) -> anyhow::Result<()> {
-    const EXPIRED: &str = "reasoning_deadline_exceeded";
-    let expired = [&event["response"], event].iter().any(|item| {
-        item["incomplete_details"]["reason"] == EXPIRED
-            || item["error"]["code"] == EXPIRED || item["code"] == EXPIRED
-    });
-    anyhow::ensure!(!expired, "The reasoning deadline expired. Start a new turn to continue ({EXPIRED}).");
-    Ok(())
-}
-
 pub(crate) fn clear_replay(messages: &mut [Value]) {
     strip_timing_replay(messages);
     clear_opaque_replay(messages);
