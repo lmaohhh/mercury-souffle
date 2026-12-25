@@ -27,9 +27,10 @@ impl std::fmt::Display for Sort {
 #[derive(Clone)]
 pub(super) enum Action {
     Show(Page), Search(String), Loaded(Result<usize, String>),
+    StatusReady(Result<skill_catalog::Status, String>),
     Source(Facet), Category(Facet), InstalledOnly(bool), SortBy(Sort), ClearFilters, More,
     Hero(isize), Open(String), CloseDetail, Install(String), Installed(String, Result<skill_catalog::Status, String>),
-    Enable(String, bool), Remove(String), EnableAll(bool),
+    Enable(String, bool), Remove(String), EnableAll(bool), EnabledAll(Result<skill_catalog::Status, String>),
     PluginCategory(Facet), Toolset(&'static str, bool),
     #[cfg(feature = "warlock")]
     WarlockEnable(bool),
@@ -74,7 +75,8 @@ const SHELF: usize = 6;
 pub(super) struct State {
     page: Page, search: String, loaded: bool, loading: bool, error: Option<String>, notice: Option<String>,
     source: Option<String>, category: Option<String>, installed_only: bool, sort: Sort, limit: usize, hero: usize,
-    status: skill_catalog::Status, installing: BTreeSet<String>, detail: Option<String>, document: Option<String>,
+    status: skill_catalog::Status, installing: BTreeSet<String>, enabling_all: bool,
+    detail: Option<String>, document: Option<String>, document_id: Option<String>,
     sources: Vec<Facet>, categories: Vec<Facet>, plugin_category: Option<String>,
     plugins_installed: Vec<mercury_engine::plugins::Installed>, plugin_catalog: Vec<Plugin>, plugin_updates: mercury_engine::plugins::updates::Status, plugin_checking: bool, plugin_busy: BTreeSet<String>, plugins_installed_only: bool, plugin_pages: Vec<super::plugin_pages::Page>,
     plugin_detail: Option<String>,
@@ -122,7 +124,7 @@ fn crop(bytes: &'static [u8], aspect: f32) -> image::Handle {
 pub(super) fn open(app: &mut Mercury) -> Task<Message> {
     let root = app.library.as_ref().map(|lib| lib.root().to_owned());
     let state = &mut app.capabilities;
-    state.detail = None; state.document = None; state.error = None; state.token.clear(); state.limit = PAGE;
+    state.detail = None; state.document = None; state.document_id = None; state.error = None; state.token.clear(); state.limit = PAGE;
     #[cfg(feature = "warlock")]
     {
         state.warlock_bundle = app.profile_settings.saved.warlock.as_ref()
@@ -130,7 +132,6 @@ pub(super) fn open(app: &mut Mercury) -> Task<Message> {
         state.warlock_manual = false;
     }
     if let Some(root) = &root {
-        match skill_catalog::status(root) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, root, &state.status); }, Err(e) => state.error = Some(crate::tr_format!("Could not read installed skills: {e:#}", "无法读取已安装的技能。{e:#}", "無法讀取已安裝的技能。{e:#}")) }
         match connector::summary(root) {
             Ok(info) => { state.has_token = info.has_token; state.environment = info.environment; state.saved_url.clone_from(&info.url); state.url = info.url; }
             Err(e) => state.error = Some(e.to_string()),
@@ -138,6 +139,14 @@ pub(super) fn open(app: &mut Mercury) -> Task<Message> {
     }
     let page = state.page;
     let mut tasks = vec![update(app, Action::Show(page))];
+    // The installed list reads and parses the whole skill store plus the plugin
+    // index; the previous list stays on screen until the fresh status lands.
+    if let Some(root) = root {
+        tasks.push(Task::perform(async move {
+            tokio::task::spawn_blocking(move || skill_catalog::status(&root).map_err(|e| format!("{e:#}")))
+                .await.unwrap_or_else(|e| Err(e.to_string()))
+        }, |r| Message::Capability(Action::StatusReady(r))));
+    }
     if !app.capabilities.loaded && !app.capabilities.loading {
         app.capabilities.loading = true;
         tasks.push(Task::perform(async { tokio::task::spawn_blocking(|| skill_catalog::entries().len()).await.map_err(|e| e.to_string()) },
@@ -172,10 +181,93 @@ pub(super) fn at_launch(app: &Mercury) -> Task<Message> {
         |result| pressed(Action::LaunchPluginsChecked(result)))
 }
 
-fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.document = None; state.review.close(); }
+fn reset_paging(state: &mut State) { state.limit = PAGE; state.detail = None; state.review.close(); }
 
 fn refresh_runtime_plugins(app: &mut Mercury) -> Task<Message> {
     super::slash::plugins_changed(app)
+}
+
+/// Publish a fresh skill-store status and refresh the slash commands that name
+/// the installed skills.
+fn apply_status(app: &mut Mercury, root: Option<&std::path::Path>, status: skill_catalog::Status) {
+    let state = &mut app.capabilities;
+    state.status = status;
+    if let Some(root) = root { super::slash::skills_updated(&mut app.slash, root, &state.status); }
+}
+
+/// Count the skills per source and category once the catalog has loaded.
+fn loaded_facets(state: &mut State) {
+    state.loaded = true;
+    let mut sources = std::collections::BTreeMap::<&str, usize>::new();
+    let mut categories = std::collections::BTreeMap::<&str, usize>::new();
+    for e in skill_catalog::entries() { *sources.entry(&e.source).or_default() += 1; *categories.entry(&e.category).or_default() += 1; }
+    let mut sources: Vec<_> = sources.into_iter().collect(); sources.sort_by(|a, b| b.1.cmp(&a.1));
+    let mut categories: Vec<_> = categories.into_iter().collect(); categories.sort_by(|a, b| b.1.cmp(&a.1));
+    let official = sources.iter().filter(|(s, _)| skill_catalog::is_official(s)).map(|(_, n)| n).sum();
+    state.sources = std::iter::once(all("All sources")).chain(std::iter::once(facet("Official", official)))
+        .chain(sources.iter().map(|(s, n)| facet(s, *n))).collect();
+    state.categories = std::iter::once(all("All categories")).chain(categories.iter().map(|(c, n)| facet(c, *n))).collect();
+}
+
+/// Publish the outcome of one skill install: refresh the store status, the
+/// slash commands and the cached document.
+fn installed_result(
+    app: &mut Mercury,
+    root: Option<&std::path::Path>,
+    id: String,
+    result: Result<skill_catalog::Status, String>,
+) {
+    let state = &mut app.capabilities;
+    state.installing.remove(&id);
+    let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
+    match result {
+        Ok(status) => {
+            state.status = status;
+            if let Some(root) = root { super::slash::skills_updated(&mut app.slash, root, &state.status); }
+            state.notice = Some(crate::tr_format!("Installed {name}. Mercury can use it in your next message.", "已安装 {name}。Mercury 可在下一条消息中使用它。", "已安裝 {name}。Mercury 可在下一則訊息中使用它。"));
+            if state.detail.as_deref() == Some(id.as_str()) {
+                state.document = root.and_then(|r| skill_catalog::document(r, &id).ok().flatten());
+                state.document_id = Some(id.clone());
+            }
+        }
+        Err(e) => state.error = Some(crate::tr_format!("Could not install {name}: {e}", "无法安装 {name}。{e}", "無法安裝 {name}。{e}")),
+    }
+}
+
+/// Start installing one skill off the UI thread, or None when nothing to do.
+fn install_skill(state: &mut State, root: std::path::PathBuf, id: String) -> Option<Task<Message>> {
+    if !state.installing.insert(id.clone()) { return None; }
+    // An install replaces this skill's document: drop the cached copy.
+    if state.document_id.as_deref() == Some(id.as_str()) { state.document = None; state.document_id = None; }
+    state.notice = None; state.error = None;
+    let key = id.clone();
+    Some(Task::perform(async move { skill_catalog::install(&root, &key).await.map_err(|e| format!("{e:#}")) },
+        move |r| Message::Capability(Action::Installed(id.clone(), r))))
+}
+
+/// Publish a status read off disk into the store view.
+fn status_ready(app: &mut Mercury, root: Option<&std::path::Path>, result: Result<skill_catalog::Status, String>) {
+    match result {
+        Ok(status) => apply_status(app, root, status),
+        Err(e) => app.capabilities.error = Some(crate::tr_format!("Could not read installed skills: {e}", "无法读取已安装的技能。{e}", "無法讀取已安裝的技能。{e}")),
+    }
+}
+
+/// Build the editable form for one plugin from its config schema, keeping
+/// secret fields blank.
+fn open_plugin_form(state: &mut State, root: &std::path::Path, name: String) {
+    let values = mercury_engine::plugins::config(root, &name);
+    state.plugin_form = mercury_engine::plugins::config_schema(root, &name).into_iter()
+        .map(|f| {
+            let v = if f.secret {
+                String::new()
+            } else {
+                values.get(&f.key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).unwrap_or(f.default)
+            };
+            (f.key, v)
+        }).collect();
+    state.plugin_clear_secrets.clear();
+    state.plugin_detail = Some(name); state.error = None; state.notice = None;
 }
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
@@ -198,21 +290,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Loaded(result) => {
             state.loading = false;
             match result {
-                Ok(_) => {
-                    state.loaded = true;
-                    let mut sources = std::collections::BTreeMap::<&str, usize>::new();
-                    let mut categories = std::collections::BTreeMap::<&str, usize>::new();
-                    for e in skill_catalog::entries() { *sources.entry(&e.source).or_default() += 1; *categories.entry(&e.category).or_default() += 1; }
-                    let mut sources: Vec<_> = sources.into_iter().collect(); sources.sort_by(|a, b| b.1.cmp(&a.1));
-                    let mut categories: Vec<_> = categories.into_iter().collect(); categories.sort_by(|a, b| b.1.cmp(&a.1));
-                    let official = sources.iter().filter(|(s, _)| skill_catalog::is_official(s)).map(|(_, n)| n).sum();
-                    state.sources = std::iter::once(all("All sources")).chain(std::iter::once(facet("Official", official)))
-                        .chain(sources.iter().map(|(s, n)| facet(s, *n))).collect();
-                    state.categories = std::iter::once(all("All categories")).chain(categories.iter().map(|(c, n)| facet(c, *n))).collect();
-                }
+                Ok(_) => loaded_facets(state),
                 Err(e) => state.error = Some(crate::tr_format!("Could not load the skills catalog: {e}", "无法加载技能目录。{e}", "無法載入技能目錄。{e}")),
             }
         }
+        Action::StatusReady(result) => status_ready(app, root.as_deref(), result),
         Action::Source(f) => { state.source = f.value; reset_paging(state); }
         Action::Category(f) => { state.category = f.value; reset_paging(state); }
         Action::InstalledOnly(on) => { state.installed_only = on; reset_paging(state); }
@@ -224,27 +306,20 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             state.hero = (((state.hero as isize + step) % n + n) % n) as usize;
         }
         Action::Open(id) => {
-            state.document = root.as_ref().and_then(|root| skill_catalog::document(root, &id).ok().flatten());
+            // The document follows the open detail: load it once per skill and
+            // keep the cached copy until the store changes under it.
+            if state.document_id.as_deref() != Some(id.as_str()) {
+                state.document = root.as_ref().and_then(|root| skill_catalog::document(root, &id).ok().flatten());
+                state.document_id = Some(id.clone());
+            }
             state.detail = Some(id);
         }
-        Action::CloseDetail => { state.detail = None; state.document = None; }
+        Action::CloseDetail => { state.detail = None; }
         Action::Install(id) => {
             let Some(root) = root else { return Task::none() };
-            if !state.installing.insert(id.clone()) { return Task::none(); }
-            state.notice = None; state.error = None;
-            let key = id.clone();
-            return Task::perform(async move { skill_catalog::install(&root, &key).await.map_err(|e| format!("{e:#}")) },
-                move |r| Message::Capability(Action::Installed(id.clone(), r)));
+            return install_skill(state, root, id).unwrap_or_else(|| Task::none());
         }
-        Action::Installed(id, result) => {
-            state.installing.remove(&id);
-            let name = id.rsplit('/').next().unwrap_or(&id).to_owned();
-            match result {
-                Ok(status) => { state.status = status; if let Some(root) = root.as_deref() { super::slash::skills_updated(&mut app.slash, root, &state.status); } state.notice = Some(crate::tr_format!("Installed {name}. Mercury can use it in your next message.", "已安装 {name}。Mercury 可在下一条消息中使用它。", "已安裝 {name}。Mercury 可在下一則訊息中使用它。"));
-                    if state.detail.as_deref() == Some(id.as_str()) { state.document = root.as_ref().and_then(|r| skill_catalog::document(r, &id).ok().flatten()); } }
-                Err(e) => state.error = Some(crate::tr_format!("Could not install {name}: {e}", "无法安装 {name}。{e}", "無法安裝 {name}。{e}")),
-            }
-        }
+        Action::Installed(id, result) => installed_result(app, root.as_deref(), id, result),
         Action::Enable(id, on) => {
             let Some(root) = root else { return Task::none() };
             match skill_catalog::enable(&root, &id, on) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, &root, &state.status); }, Err(e) => state.error = Some(format!("{e:#}")) }
@@ -252,28 +327,28 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::EnableAll(on) => {
             let Some(root) = root else { return Task::none() };
             let ids: Vec<String> = state.status.installed.iter().filter(|id| state.status.disabled.contains(*id) == on).cloned().collect();
-            for id in ids { match skill_catalog::enable(&root, &id, on) { Ok(status) => state.status = status, Err(e) => { state.error = Some(format!("{e:#}")); break; } } }
-            super::slash::skills_updated(&mut app.slash, &root, &state.status);
+            if state.enabling_all || ids.is_empty() { return Task::none(); }
+            state.enabling_all = true; state.error = None;
+            // One batched lock, read and rewrite flips every skill; the per-skill
+            // loop froze the UI with a full-store rewrite per id. Run it off the
+            // UI thread and apply the returned status when it lands.
+            return Task::perform(async move {
+                tokio::task::spawn_blocking(move || skill_catalog::enable_batch(&root, &ids, on).map_err(|e| format!("{e:#}")))
+                    .await.unwrap_or_else(|e| Err(e.to_string()))
+            }, |r| Message::Capability(Action::EnabledAll(r)));
+        }
+        Action::EnabledAll(result) => {
+            state.enabling_all = false;
+            match result { Ok(status) => apply_status(app, root.as_deref(), status), Err(e) => state.error = Some(e) }
         }
         Action::Remove(id) => {
             let Some(root) = root else { return Task::none() };
-            match skill_catalog::remove(&root, &id) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, &root, &state.status); state.document = None; } Err(e) => state.error = Some(format!("{e:#}")) }
+            match skill_catalog::remove(&root, &id) { Ok(status) => { state.status = status; super::slash::skills_updated(&mut app.slash, &root, &state.status); state.document = None; state.document_id = None; } Err(e) => state.error = Some(format!("{e:#}")) }
         }
         Action::PluginCategory(f) => { state.plugin_category = f.value; state.limit = PAGE; }
         Action::PluginsInstalledOnly(on) => { state.plugins_installed_only = on; state.limit = PAGE; }
         Action::PluginOpen(name) => if let Some(root) = &root {
-            let values = mercury_engine::plugins::config(root, &name);
-            state.plugin_form = mercury_engine::plugins::config_schema(root, &name).into_iter()
-                .map(|f| {
-                    let v = if f.secret {
-                        String::new()
-                    } else {
-                        values.get(&f.key).map(|v| v.as_str().map_or_else(|| v.to_string(), str::to_owned)).unwrap_or(f.default)
-                    };
-                    (f.key, v)
-                }).collect();
-            state.plugin_clear_secrets.clear();
-            state.plugin_detail = Some(name); state.error = None; state.notice = None;
+            open_plugin_form(state, root, name);
         },
         Action::PluginClose => { state.plugin_detail = None; state.plugin_form.clear(); state.plugin_clear_secrets.clear(); }
         Action::PluginField(key, value) => {
@@ -1400,6 +1475,57 @@ mod catalog_tests {
             app.capabilities.document = Some("Calendar guide".into());
             let _ = update(&mut app, Action::Installed(id, Ok(status)));
             assert_eq!(app.capabilities.document.as_deref(), Some("Calendar guide"));
+        });
+    }
+
+    #[test]
+    fn enable_all_schedules_one_batch_and_applies_the_returned_status() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            app.capabilities.status = skill_catalog::status(app.library.as_ref().unwrap().root()).unwrap();
+            assert!(!app.capabilities.status.installed.is_empty(), "the bundled catalog ships built-in skills");
+            // 'Enable all' schedules one off-thread batch, not a store rewrite per skill.
+            assert!(update(&mut app, Action::EnableAll(false)).units() > 0);
+            assert!(app.capabilities.enabling_all);
+            // A second click while the batch runs schedules nothing.
+            assert_eq!(update(&mut app, Action::EnableAll(true)).units(), 0);
+            let mut batched = app.capabilities.status.clone();
+            batched.disabled = batched.installed.iter().take(2).cloned().collect();
+            let _ = update(&mut app, Action::EnabledAll(Ok(batched.clone())));
+            assert!(!app.capabilities.enabling_all);
+            assert_eq!(app.capabilities.status.disabled, batched.disabled);
+            // A failed batch surfaces its message and ends the busy state.
+            assert!(update(&mut app, Action::EnableAll(true)).units() > 0);
+            let _ = update(&mut app, Action::EnabledAll(Err("the skill store is locked".into())));
+            assert!(!app.capabilities.enabling_all);
+            assert_eq!(app.capabilities.error.as_deref(), Some("the skill store is locked"));
+        });
+    }
+
+    #[test]
+    fn opening_a_skill_reuses_its_document_until_the_store_changes() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let root = app.library.as_ref().unwrap().root().to_owned();
+            let id = "example/notes".to_owned();
+            skill_catalog::put_documents(&root, "example/", vec![(id.clone(), "Notes guide".into())]).unwrap();
+            let _ = update(&mut app, Action::Open(id.clone()));
+            assert_eq!(app.capabilities.detail.as_deref(), Some("example/notes"));
+            assert_eq!(app.capabilities.document.as_deref(), Some("Notes guide"));
+            // Leaving and reopening the same skill serves the cached document.
+            skill_catalog::put_documents(&root, "example/", vec![(id.clone(), "Edited guide".into())]).unwrap();
+            let _ = update(&mut app, Action::CloseDetail);
+            let _ = update(&mut app, Action::Open(id.clone()));
+            assert_eq!(app.capabilities.document.as_deref(), Some("Notes guide"));
+            // Starting an install for the cached skill drops the cached copy.
+            let _ = update(&mut app, Action::Install(id.clone()));
+            let _ = update(&mut app, Action::Open(id.clone()));
+            assert_eq!(app.capabilities.document.as_deref(), Some("Edited guide"));
+            // Removing the skill clears the cache and the panel.
+            let _ = update(&mut app, Action::Remove(id.clone()));
+            assert!(app.capabilities.document.is_none() && app.capabilities.document_id.is_none());
+            let _ = update(&mut app, Action::Open(id.clone()));
+            assert_eq!(app.capabilities.document, None);
         });
     }
 
