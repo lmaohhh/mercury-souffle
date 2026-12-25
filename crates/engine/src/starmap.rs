@@ -107,7 +107,14 @@ mod tests {
         let g = graph(dir.path());
         assert!(g.nodes.iter().any(|n| n.id == "fixture/alpha" && n.label == "Alpha" && n.description == "One star"));
         assert!(g.nodes.iter().all(|n| n.id != "fixture/beta"), "a disabled skill is not a star");
-        // With beta disabled, alpha's related link points nowhere and forms no edge.
-        assert!(g.edges.is_empty());
+        // With beta disabled, alpha's related link points nowhere and forms no edge. The
+        // bundled library's own enabled skills still link to each other, so only alpha's
+        // edges must be absent, not every edge on the map.
+        assert!(
+            g.edges
+                .iter()
+                .all(|(a, b)| a.as_str() != "fixture/alpha" && b.as_str() != "fixture/alpha"),
+            "alpha's related link points nowhere and forms no edge"
+        );
     }
 }
