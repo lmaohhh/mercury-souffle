@@ -113,6 +113,7 @@ pub(super) struct CatalogLook {
 }
 
 /// What a look found: the revision it stopped at, with a fresh snapshot when it moved.
+#[derive(Clone)]
 pub(super) struct CatalogFound {
     revision: Option<i64>,
     snapshot: Option<std::sync::Arc<CatalogSnapshot>>,

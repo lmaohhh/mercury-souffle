@@ -2596,8 +2596,10 @@ impl Mercury {
                 self.shortcuts.cancel_capture();
                 self.settings_navigation_open = false;
                 if view==settings::View::Vault { self.profile_settings.feedback=None; self.settings_view=view; self.screen=Screen::Provider; return vault::update(self,vault::Message::Refresh); }
-                if view==settings::View::Sessions && let Some(lib)=&self.library {self.profile_settings.archived(lib);}
-                self.profile_settings.feedback=None; self.settings_view = view; self.screen = Screen::Provider;
+                self.settings_view = view; self.screen = Screen::Provider;
+                // The Sessions page's archive list reads the one shared catalog snapshot.
+                if view==settings::View::Sessions { self.refresh_archived_settings(); }
+                self.profile_settings.feedback=None;
                 if view==settings::View::Accounts { return accounts::sign_in::refresh(self, None); }
                 if view==settings::View::Safety{return checkpoint_ui::update(self,checkpoint_ui::Action::Refresh);}
                 if view==settings::View::Billing{return billing::update(self,billing::Action::Refresh);}
