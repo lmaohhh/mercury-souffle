@@ -86,6 +86,15 @@ jobs:
           if (!(($paths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count)) {
             throw 'Inno Setup 6 ISCC.exe is not available on the runner'
           }
+      - name: Build the runner-safe Python probe host
+        # The payload's mercury-python-host is znver4-tuned and cannot run on hosted
+        # Intel runners, so the bundled-Python probe runs against this baseline dev
+        # build (already compiled for the workspace tests) and package-windows.ps1
+        # restores the tuned binary into the payload after probing.
+        shell: pwsh
+        run: |
+          cargo build --locked -p mercury-python-host
+          if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)" }
       - name: Build the Zen 4 installer payload
         # package-windows.ps1 builds with an explicit --target, so the znver4 target
         # flags land on the shipped Mercury.exe and mercury-python-host.exe while
@@ -94,6 +103,7 @@ jobs:
         # hosts, so a znver4 binary is only guaranteed to run on Zen 4 machines.
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
+          MERCURY_PYTHON_PROBE_HOST: ${{ github.workspace }}/target/debug/mercury-python-host.exe
         shell: pwsh
         run: ./scripts/package-windows.ps1
       - name: Require the Zen 4 installer and write provenance

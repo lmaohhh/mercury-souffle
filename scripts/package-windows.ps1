@@ -127,6 +127,12 @@ try {
     # The loader finds python3XX.dll and the VC runtime next to the executable.
     Get-ChildItem $prefix -File | Where-Object { $_.Name -match '^(python3\d*|vcruntime140(_1)?)\.dll$' } | Copy-Item -Destination $root
     $hostExe = Join-Path $root "mercury-python-host.exe"
+    # The staged host can be tuned for a CPU the packaging machine does not have (Zen 4
+    # builds run on hosted Intel runners), so MERCURY_PYTHON_PROBE_HOST can point at a
+    # baseline build: the probe only checks that the bundled Python resolves next to the
+    # host, which is target-independent. The tuned binary always ships.
+    $probeHost = if ($env:MERCURY_PYTHON_PROBE_HOST) { $env:MERCURY_PYTHON_PROBE_HOST } else { $hostExe }
+    if ($probeHost -ne $hostExe) { Copy-Item -LiteralPath $probeHost -Destination $hostExe -Force }
     $probeStdout = Join-Path $stage "mercury-python-host-version.stdout.txt"
     $probeStderr = Join-Path $stage "mercury-python-host-version.stderr.txt"
     $probe = Start-Process -FilePath $hostExe -ArgumentList "--version" -NoNewWindow -Wait -PassThru `
@@ -145,6 +151,9 @@ try {
         throw "mercury-python-host bundled-Python probe failed (exit code $($probe.ExitCode)); stdout: $reported; stderr: $probeError"
     }
     Write-Host "Bundled Python probe: $reported"
+    if ($probeHost -ne $hostExe) {
+        Copy-Item -LiteralPath "$($meta.target_directory)/$target/release/mercury-python-host.exe" -Destination $hostExe -Force
+    }
     Copy-Item "assets/icon.ico" "$root/Mercury.ico"
     & $env:PYO3_PYTHON "scripts/reliquary-notices.py" stage "$root/Notices" "$root/Mercury.exe"
     if ($LASTEXITCODE -ne 0) { throw "Could not stage locked upstream licenses ($LASTEXITCODE)" }
