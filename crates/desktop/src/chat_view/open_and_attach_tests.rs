@@ -80,6 +80,34 @@ fn reasoning_lands_only_on_the_running_reply() {
 }
 
 #[test]
+fn a_paced_batch_keeps_reasoning_and_reply_text_apart() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        app.history.turns.push(mercury_engine::Turn {
+            attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
+            model: "m".into(), entries: vec![], status: mercury_engine::Status::Running,
+        });
+        app.rendered.push(vec![]);
+        let _ = app.gateway_update(remote::Update::Deltas(vec![
+            json!({"type":"reasoning.delta","payload":{"text":"thinking"}}),
+            json!({"type":"message.delta","payload":{"text":"reply"}}),
+            json!({"type":"reasoning.delta","payload":{"text":" more"}}),
+        ]));
+        let turn = app.history.turns.last().unwrap();
+        assert!(matches!(&turn.entries[..], [Entry::Assistant { text, calls, .. }]
+            if text == "reply" && calls.is_empty()), "reply text and reasoning stay apart");
+        assert_eq!(app.chat.thinking.get(&(0, 0)).map(String::as_str), Some("thinking more"),
+            "both reasoning chunks reach the fold in order");
+        let _ = app.gateway_update(remote::Update::Deltas(vec![
+            json!({"payload":{"offset":5,"text":"!"}}),
+        ]));
+        assert!(matches!(&app.history.turns.last().unwrap().entries[..],
+            [Entry::Assistant { text, .. }] if text == "reply!"),
+            "a frame without a kind still appends as reply text");
+    });
+}
+
+#[test]
 fn renaming_the_open_chat_keeps_its_thinking() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();

@@ -133,6 +133,27 @@ fn paced_deltas_respect_utf16_offsets_and_correction_boundaries() {
 }
 
 #[test]
+fn consecutive_batches_continue_the_utf16_offset_across_the_stream() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.history.turns.push(mercury_engine::Turn {
+            message_times: vec![],
+            prompt: "question".into(), context: String::new(), model: "fixture".into(),
+            attachments: vec![], entries: vec![], status: mercury_engine::Status::Running,
+        });
+        app.rebuild_markdown();
+        let chunk = |offset, text| json!({"payload":{"offset":offset,"text":text}});
+        // "🌒" is two UTF-16 units; the second batch's offset continues the first one's count.
+        let _ = app.gateway_update(remote::Update::Deltas(vec![chunk(0, "🌒"), chunk(2, " reply")]));
+        let _ = app.gateway_update(remote::Update::Deltas(vec![chunk(8, "!")]));
+        let _ = app.gateway_update(remote::Update::Deltas(vec![chunk(8, "?")]));
+        assert!(matches!(&app.history.turns.last().unwrap().entries[..],
+            [Entry::Assistant { text, .. }] if text == "🌒 reply!"),
+            "a batch that already saw its offset rejects the same offset again: {:?}", app.history.turns.last().unwrap().entries);
+    });
+}
+
+#[test]
 fn the_first_remote_session_list_can_request_certificate_trust() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();

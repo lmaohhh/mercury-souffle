@@ -1,4 +1,4 @@
-//! Pace only transcript text. Corrections, receipts and snapshots retain wire order.
+//! Pace transcript text and reasoning. Corrections, receipts and snapshots retain wire order.
 use super::remote::Update;
 use iced::futures::{SinkExt, Stream, StreamExt};
 use std::time::Duration;
@@ -48,7 +48,9 @@ pub(super) fn paced(
                 }
             };
             match next {
-                Some(Update::Event(frame)) if frame["type"] == "message.delta" => {
+                // Reply text and reasoning both render per token, so both ride the pacing window.
+                Some(Update::Event(frame)) if matches!(frame["type"].as_str(),
+                    Some("message.delta" | "reasoning.delta" | "thinking.delta")) => {
                     if pending.is_empty() {
                         started = Instant::now();
                     }
@@ -149,5 +151,29 @@ mod tests {
         });
         let batch = tokio::time::timeout(Duration::from_millis(200), output.next()).await;
         assert!(matches!(batch, Ok(Some(Update::Deltas(rows))) if rows.len() == 128));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn reasoning_deltas_ride_the_same_pacing_window() {
+        let (mut tx, source) = mpsc::channel(8);
+        let (_mode, rx) = watch::channel(Mode::Hidden);
+        let mut output = Box::pin(paced(source, rx));
+        let reasoning = |text: &str| {
+            Update::Event(json!({"type":"reasoning.delta","payload":{"text":text}}))
+        };
+        tx.send(reasoning("one")).await.unwrap();
+        assert!(poll!(output.next()).is_pending(), "reasoning waits for the window like reply text");
+        tx.send(text("two")).await.unwrap();
+        tx.send(reasoning("three")).await.unwrap();
+        // A non-paced frame flushes the window first, kinds intact and in order.
+        tx.send(Update::Event(json!({"type":"message.start"}))).await.unwrap();
+        let Some(Update::Deltas(rows)) = output.next().await else {
+            panic!("missing deltas")
+        };
+        assert_eq!(
+            rows.iter().map(|row| row["type"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["reasoning.delta", "message.delta", "reasoning.delta"]
+        );
+        assert!(matches!(output.next().await, Some(Update::Event(v)) if v["type"] == "message.start"));
     }
 }

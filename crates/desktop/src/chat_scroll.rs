@@ -75,6 +75,84 @@ pub(super) fn adjacent(turns: &[Turn], old: Range<usize>, direction: Direction) 
     }
 }
 
+/// The most entries one turn renders: a single turn that alone overflows a page still gets
+/// that page, so its own rows are capped at what a full page of turns would show.
+const TURN_ENTRIES: usize = PAGE_ENTRIES;
+
+/// One oversized turn's rendered rows: the first and last entries with the middle elided,
+/// like the engine's tool-result window keeps both ends of long output.
+pub(super) struct EntryWindow { head: usize, tail: usize, elided: usize, total: usize }
+
+/// The rows of a turn too long to render whole, or `None` when it fits.
+pub(super) fn entry_window(len: usize) -> Option<EntryWindow> {
+    if len <= TURN_ENTRIES { return None; }
+    let head = TURN_ENTRIES / 2;
+    Some(EntryWindow { head, tail: len - head, elided: len - head * 2, total: len })
+}
+
+impl EntryWindow {
+    /// Whether the entry at `index` renders.
+    pub(super) fn rendered(&self, index: usize) -> bool { index < self.head || index >= self.tail }
+    /// Whether the elision marker takes the place of the entry at `index`.
+    pub(super) fn elides_at(&self, index: usize) -> bool { index == self.head }
+    /// The marker between the kept ends, following the engine's omitted-lines convention.
+    pub(super) fn marker(&self) -> String {
+        crate::tr_format!("[… {} of {} entries omitted]", "[… 已省略 {}/{} 条记录]", "[… 已省略 {}/{} 條記錄]", self.elided, self.total)
+    }
+}
+
+/// The most lines each end of an opened reasoning fold renders.
+const FOLD_LINES: usize = 40;
+
+/// One opened fold's shown text: the first and last `FOLD_LINES` lines with the middle
+/// elided, following the engine's tool-result convention of keeping both ends of long
+/// output. The fold's scrollable is 220px tall, but the text widget typesets every byte it
+/// is given, so a whole trace would be laid out per frame.
+pub(super) fn fold_window(text: &str) -> String {
+    let mut starts = Vec::new();
+    let mut at = 0;
+    while at < text.len() {
+        starts.push(at);
+        at = text[at..].find('\n').map_or(text.len(), |found| at + found + 1);
+    }
+    if starts.len() <= FOLD_LINES * 2 { return text.to_owned(); }
+    let head = starts[FOLD_LINES];
+    let tail = starts[starts.len() - FOLD_LINES];
+    let elided = starts.len() - FOLD_LINES * 2;
+    let mut window = String::with_capacity(head + (text.len() - tail) + 96);
+    window.push_str(&text[..head]);
+    window.push_str(&crate::tr_format!(
+        "[… {} bytes ({} of {} lines) omitted]\n",
+        "[… 已省略 {} 字节（{}/{} 行）]",
+        "[… 已省略 {} 位元組（{}/{} 行）]",
+        text[head..tail].len(), elided, starts.len()));
+    window.push_str(&text[tail..]);
+    window
+}
+
+/// Windowed text of the opened reasoning folds, memoized by fold identity and the
+/// reasoning length the window was computed from, so a redraw re-derives nothing.
+#[derive(Default)]
+pub(super) struct Folds {
+    windows: std::cell::RefCell<std::collections::HashMap<(u64, usize, usize), (usize, String)>>,
+}
+
+/// The most memoized folds before the memo starts over.
+const FOLD_LIMIT: usize = 128;
+
+impl Folds {
+    /// One opened fold's shown text, recomputed only when the reasoning grew.
+    pub(super) fn window(&self, run: u64, turn: usize, entry: usize, thinking: &str) -> String {
+        let key = (run, turn, entry);
+        let mut windows = self.windows.borrow_mut();
+        if windows.get(&key).is_none_or(|(len, _)| *len != thinking.len()) {
+            if windows.len() >= FOLD_LIMIT { windows.clear(); }
+            windows.insert(key, (thinking.len(), fold_window(thinking)));
+        }
+        windows.get(&key).map(|(_, window)| window.clone()).unwrap_or_else(|| thinking.to_owned())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(super) struct Anchor {
     pub turn: usize,
@@ -368,5 +446,40 @@ mod tests {
             let Outcome::Some(Some(offset)) = resolve_main.finish() else { panic!("expected main offset") };
             assert!((offset.y - 3250.0).abs() < 1e-3, "hud_first={hud_first}: {offset:?}");
         }
+    }
+
+    #[test]
+    fn a_turn_within_the_page_budget_renders_whole_and_a_longer_one_keeps_both_ends() {
+        assert!(entry_window(TURN_ENTRIES).is_none(), "a turn that fits a page renders whole");
+        let window = entry_window(TURN_ENTRIES + 1).expect("one more entry than a page is windowed");
+        assert_eq!((window.head, window.tail, window.elided, window.total),
+            (TURN_ENTRIES / 2, TURN_ENTRIES / 2 + 1, 1, TURN_ENTRIES + 1));
+        assert!(window.rendered(0) && window.rendered(TURN_ENTRIES), "both ends render");
+        assert!(!window.rendered(TURN_ENTRIES / 2), "the middle is elided");
+        assert!(window.elides_at(TURN_ENTRIES / 2), "the marker takes the first elided row's place");
+        assert!(!window.elides_at(TURN_ENTRIES / 2 + 1), "only the first elided row carries it");
+        assert!(window.marker().contains("omitted"), "the elision is marked: {}", window.marker());
+    }
+
+    #[test]
+    fn a_short_fold_is_shown_whole_and_a_long_one_keeps_both_ends() {
+        let short = "one\ntwo\nthree\n";
+        assert_eq!(fold_window(short), short, "a fold within the window is unchanged");
+        let long: Vec<String> = (0..200).map(|index| format!("line {index}")).collect();
+        let window = fold_window(&long.join("\n"));
+        assert!(window.starts_with("line 0\nline 1\n"), "the head is kept: {window}");
+        assert!(window.ends_with("line 198\nline 199"), "the tail is kept: {window}");
+        assert!(!window.contains("line 100\n"), "the middle is elided: {window}");
+        assert!(window.contains("omitted"), "the elision is marked: {window}");
+    }
+
+    #[test]
+    fn a_fold_window_is_recomputed_only_when_the_reasoning_grew() {
+        let folds = Folds::default();
+        let first = folds.window(0, 0, 1, "one\ntwo\n");
+        assert_eq!(folds.window(0, 0, 1, "one\ntwo\n"), first, "an unchanged fold reads its window");
+        let grown = folds.window(0, 0, 1, "one\ntwo\nthree\n");
+        assert_ne!(grown, first, "a grown fold re-derives its window");
+        assert_eq!(folds.window(0, 0, 1, "one\ntwo\nthree\n"), grown, "and keeps it while it stops growing");
     }
 }

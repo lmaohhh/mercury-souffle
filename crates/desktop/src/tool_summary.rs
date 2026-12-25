@@ -25,7 +25,18 @@ pub(super) struct Run<'a> {
 }
 
 impl<'a> Run<'a> {
+    /// The unpaced scan the tests pin; the transcript draws `memoized` instead.
+    #[cfg(test)]
     pub(super) fn of(turn: &'a Turn, start: usize) -> Self {
+        Self::scanning(turn, start, |_, name, result| ui::tool_failed(name, result))
+    }
+
+    /// `of` over memoized failure lookups, so a redraw re-parses no result in the run.
+    pub(super) fn memoized(memo: &Memo, run: u64, turn: &'a Turn, start: usize) -> Self {
+        Self::scanning(turn, start, |id, name, result| memo.failed(run, id, name, result))
+    }
+
+    fn scanning(turn: &'a Turn, start: usize, mut failed: impl FnMut(&str, &str, &str) -> bool) -> Self {
         let calls: Vec<&Entry> = turn.entries[start..].iter().take_while(|entry| matches!(entry, Entry::Tool { .. })).collect();
         let mut names = Vec::new();
         let mut ids = Vec::new();
@@ -34,7 +45,7 @@ impl<'a> Run<'a> {
             if let Entry::Tool { id, name, approved, result, .. } = entry {
                 names.push(name.as_str());
                 ids.push(id.as_str());
-                if !approved { refused += 1 } else if ui::tool_failed(name, result) { failed_calls += 1 }
+                if !approved { refused += 1 } else if failed(id, name, result) { failed_calls += 1 }
             }
         }
         // A finished call has its row. The run is live only while the assistant message that asked
@@ -68,6 +79,46 @@ impl<'a> Run<'a> {
 
     fn glyph(&self) -> &'static str {
         if self.pending.is_some() { "loading" } else if self.failed > 0 { "warning" } else if self.refused > 0 { "close" } else { "check" }
+    }
+}
+
+/// What the transcript re-derives about one completed tool call on every redraw: whether its
+/// result reports a failure, and the result as a person reads it. Parsing a whole result JSON
+/// is too expensive to repeat per frame, so each call is memoized by its identity — the run
+/// and the tool call id, revalidated by the result's length so a changed result re-parses —
+/// and the memo starts over once it outgrows a chat.
+#[derive(Default)]
+pub(super) struct Memo {
+    rows: std::cell::RefCell<std::collections::HashMap<(u64, String), Row>>,
+}
+
+struct Row { result_len: usize, failed: bool, shown: String }
+
+/// The transcript's display width for a tool result, the same clip the rows always drew.
+const SHOWN_WIDTH: usize = 1600;
+/// The most memoized calls before the memo starts over.
+const ROW_LIMIT: usize = 2048;
+
+impl Memo {
+    fn ensure(&self, run: u64, id: &str, name: &str, result: &str) {
+        let key = (run, id.to_owned());
+        if self.rows.borrow().get(&key).is_some_and(|row| row.result_len == result.len()) { return; }
+        let row = Row { result_len: result.len(), failed: ui::tool_failed(name, result), shown: ui::short(&readable(result), SHOWN_WIDTH) };
+        let mut rows = self.rows.borrow_mut();
+        if rows.len() >= ROW_LIMIT { rows.clear(); }
+        rows.insert(key, row);
+    }
+
+    /// Whether the call's result reports a failure, parsed once per result.
+    pub(super) fn failed(&self, run: u64, id: &str, name: &str, result: &str) -> bool {
+        self.ensure(run, id, name, result);
+        self.rows.borrow().get(&(run, id.to_owned())).is_some_and(|row| row.failed)
+    }
+
+    /// The result as a person reads it, clipped to the transcript's display width.
+    pub(super) fn shown(&self, run: u64, id: &str, name: &str, result: &str) -> String {
+        self.ensure(run, id, name, result);
+        self.rows.borrow().get(&(run, id.to_owned())).map(|row| row.shown.clone()).unwrap_or_default()
     }
 }
 
@@ -175,6 +226,24 @@ mod tests {
         }
         let live = turn(vec![asks(&["get_current_time", "read_file"]), tool("get_current_time", true, "{}")], Status::Running);
         assert_eq!(Run::of(&live, 1).glyph(), "loading");
+    }
+
+    #[test]
+    fn a_memoized_run_agrees_with_a_fresh_scan_and_a_changed_result_re_parses() {
+        let memo = Memo::default();
+        let done = turn(vec![tool("read_file", true, r#"{"error":"missing"}"#), tool("write_file", false, "")], Status::Complete);
+        // The memoized scan reads the same label the fresh one does.
+        assert_eq!(Run::memoized(&memo, 0, &done, 0).label(label), Run::of(&done, 0).label(label));
+        assert_eq!(Run::memoized(&memo, 0, &done, 0).label(label), Run::of(&done, 0).label(label), "the second redraw reads the memo");
+        assert!(Run::memoized(&memo, 0, &done, 0).starts_open());
+        // A row keeps its parsed failure and readable text; a result that changed re-parses.
+        assert!(memo.failed(0, "read_file", "read_file", r#"{"error":"missing"}"#));
+        assert_eq!(memo.shown(0, "read_file", "read_file", r#"{"output":"hello"}"#), "hello");
+        assert!(!memo.failed(0, "read_file", "read_file", r#"{"output":"hello"}"#), "the same id with a different result is a different call");
+        // The run's own row re-parses to its original failure again, and another chat's run
+        // parses its own rows even for the same id.
+        assert!(memo.failed(0, "read_file", "read_file", r#"{"error":"missing"}"#));
+        assert!(!memo.failed(1, "read_file", "read_file", "plain"), "another run's row is its own parse");
     }
 
     #[test]

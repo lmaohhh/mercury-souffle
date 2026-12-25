@@ -579,6 +579,9 @@ enum Message {
     SessionMenu(String), TogglePin(String), ArchiveSession(String, bool), UndoArchive(String),
     ArchiveUndoDone(String, Result<serde_json::Value, String>),
     MessageMenu(u64, usize, usize), Resend(u64, usize), ToggleToolRun(u64, usize, usize, bool), TogglePinnedSection, ToggleAgentChats(String), ToggleFolder(String),
+    /// Copy or speak the message at a transcript position: the text itself is cloned only
+    /// inside the handler, never into the button state of every redraw.
+    CopyEntry(u64, usize, usize), CopyToolResult(u64, usize, usize), SpeakEntry(u64, usize, usize),
     ComposerMenu, ComposerCut, ComposerCopy, ComposerPaste, ComposerSelectAll, PasteIntoComposer(u64, u64, Option<String>),
     CatalogPinned(u64, String, bool, Result<serde_json::Value, String>),
     /// Reordering pinned chats by dragging (reorderable-list.tsx).
@@ -625,7 +628,7 @@ impl fmt::Debug for Message {
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
             Self::Model(_) => "Model", Self::SaveProvider => "SaveProvider", Self::PortalStart => "PortalStart",
             Self::Models(_) => "ProviderAction",
-            Self::Voice(_) => "VoiceAction",
+            Self::Voice(_) | Self::SpeakEntry(..) => "VoiceAction",
             Self::PortalBegun(..) => "PortalBegun", Self::PortalFinished(..) => "PortalFinished", Self::PortalCancel => "PortalCancel",
             Self::WorkspacePath(_) => "WorkspacePath", Self::AddWorkspace => "AddWorkspace", Self::SelectWorkspace(_) => "SelectWorkspace",
             Self::RenameWorkspace(_) => "RenameWorkspace", Self::MoveWorkspace(..) => "MoveWorkspace", Self::WorkspaceName(_) => "WorkspaceName", Self::SaveWorkspaceName => "SaveWorkspaceName",
@@ -633,7 +636,7 @@ impl fmt::Debug for Message {
             Self::Updates(_) => "Updates", Self::MachineVersions(_) => "MachineVersions", Self::OpenPluginPage(_) => "OpenPluginPage", Self::OpenPluginLink(_) => "OpenPluginLink", Self::ArchiveResults(..) => "ArchiveResults", Self::DismissArchiveResults => "DismissArchiveResults",
             Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(..) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
             Self::Dismiss | Self::DismissRecovery => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
-            Self::RenameSave => "RenameSave", Self::Copy(_) => "Copy", Self::Link(_) => "Link",
+            Self::RenameSave => "RenameSave", Self::Copy(_) | Self::CopyEntry(..) | Self::CopyToolResult(..) => "Copy", Self::Link(_) => "Link",
             Self::Scrolled(..) => "Scrolled", Self::HistoryPage(..) => "HistoryPage", Self::ChatAnchorMeasured(..) => "ChatAnchorMeasured", Self::RestoreChatScroll(_) => "RestoreChatScroll", Self::ApplyChatScroll(..) => "ApplyChatScroll", Self::FinishChatScrollRestore(_) => "FinishChatScrollRestore",
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::SystemThemePoll => "SystemThemePoll", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
@@ -684,6 +687,12 @@ struct Mercury {
     session: Option<Arc<tokio::sync::Mutex<Session>>>, history: History,
     mounted_turns: Range<usize>,
     rendered: Vec<MarkdownRow>, composer: text_editor::Content,
+    /// Parsed tool results for the transcript, memoized by call identity so a redraw
+    /// re-parses no result JSON (tool_summary::Memo).
+    tool_summaries: tool_summary::Memo,
+    /// Windowed text of opened reasoning folds, recomputed only when the reasoning grew
+    /// (chat_scroll::Folds).
+    thinking_folds: chat_scroll::Folds,
     config: Config, screen: Screen, search: String, workspace_path: String,
     workspace_rename: Option<(String, String)>,
     archive_results: Option<(ArchiveScope, Vec<(String, String)>)>,
@@ -752,6 +761,7 @@ impl Mercury {
             intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
             library: None, local_search: session_catalog::LocalSearch::default(), sessions: vec![], current: None, project: None, projects: vec![],
             session: None, history: History::default(), mounted_turns: 0..0, rendered: vec![], composer: text_editor::Content::new(),
+            tool_summaries: tool_summary::Memo::default(), thinking_folds: chat_scroll::Folds::default(),
             config: Preferences::load(), screen: Screen::Chat, search: String::new(), workspace_path: String::new(),
             workspace_rename: None,
             archive_results: None,
@@ -1710,6 +1720,43 @@ impl Mercury {
         Task::batch([self.draft_timer(), work])
     }
 
+    /// The transcript's copy buttons carry the message's position instead of its text, so the
+    /// reply or the tool result is read and cloned only when a button is pressed.
+    fn copy_from_message(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Copy(value) => return iced::clipboard::write(value),
+            Message::CopyEntry(epoch, turn, entry) if epoch == self.run_id => {
+                if let Some(Entry::Assistant { text, .. }) = self.history.turns.get(turn).and_then(|turn| turn.entries.get(entry)) {
+                    return iced::clipboard::write(text.clone());
+                }
+            }
+            Message::CopyToolResult(epoch, turn, entry) if epoch == self.run_id => {
+                if let Some(Entry::Tool { result, .. }) = self.history.turns.get(turn).and_then(|turn| turn.entries.get(entry)) {
+                    return iced::clipboard::write(tool_summary::readable(result));
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    /// Voice actions and the transcript's read-aloud button both land here: the button carries
+    /// the message's position, and the reply is cloned only when it is pressed.
+    fn speak_entry(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::Voice(action) => return self.voice_update(action),
+            Message::SpeakEntry(epoch, turn, entry) if epoch == self.run_id => {
+                if let Some(Entry::Assistant { text, .. }) = self.history.turns.get(turn).and_then(|turn| turn.entries.get(entry))
+                    && !text.is_empty()
+                {
+                    return self.voice_update(voice::Action::Speak(format!("{turn}:{entry}"), text.clone()));
+                }
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
@@ -2050,7 +2097,7 @@ impl Mercury {
             Message::Model(value) if !self.running => {self.config.model = value;self.models.load_options(&self.config);self.models.options.provider_group = None;},
             Message::ApiKey(value) if !self.running => {self.config.api_key = value;self.models.invalidate();},
             Message::Models(action)=>return self.models_update(action),
-            Message::Voice(action)=>return self.voice_update(action),
+            voice @ (Message::Voice(_) | Message::SpeakEntry(..)) => return self.speak_entry(voice),
             Message::ChoosePortal(_) | Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_) => {},
             Message::SaveProvider => {
                 return self.models_update(models::Action::ApplyProvider(true));
@@ -2207,7 +2254,7 @@ impl Mercury {
                     }
                 }
             }
-            Message::Copy(value) => return iced::clipboard::write(value),
+            copy @ (Message::Copy(_) | Message::CopyEntry(..) | Message::CopyToolResult(..)) => return self.copy_from_message(copy),
             Message::Link(url) => {
                 if url.starts_with("https://") || url.starts_with("http://") { if let Err(error) = open_url(&url) { self.error(error); } }
                 else { self.note(tr("Only HTTP and HTTPS links can be opened from a response.")); }
