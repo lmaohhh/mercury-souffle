@@ -724,8 +724,18 @@ impl Shared {
                     }
                     if let Some(wanted) = &disabled_skills {
                         let landed = profile.with_profile_write(|home| {
+                            // One batched store cycle per direction, not one full
+                            // rewrite per skill: the saved set can name hundreds.
+                            let mut enabled = Vec::new();
+                            let mut disabled = Vec::new();
                             for id in skill_catalog::status(home)?.installed {
-                                skill_catalog::enable(home, &id, !wanted.contains(&id))?;
+                                (if wanted.contains(&id) { &mut disabled } else { &mut enabled }).push(id);
+                            }
+                            if !enabled.is_empty() {
+                                skill_catalog::enable_batch(home, &enabled, true)?;
+                            }
+                            if !disabled.is_empty() {
+                                skill_catalog::enable_batch(home, &disabled, false)?;
                             }
                             let now = skill_catalog::status(home)?;
                             Ok(now.disabled.iter().filter(|id| now.installed.contains(*id)).collect::<std::collections::BTreeSet<_>>()
