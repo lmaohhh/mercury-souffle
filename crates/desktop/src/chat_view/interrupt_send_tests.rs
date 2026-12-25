@@ -356,6 +356,7 @@ fn a_lost_connection_keeps_every_uncertain_submission() {
                 id: "interrupt".into(),
                 params: json!({"text":"replace this","interrupt_admission_id":"turn-one"}),
                 origin: Origin::Composer,
+                skill_draft: None,
             });
             app.chat.submitting = true;
             let _ = app.gateway_update(remote::Update::Offline("connection lost".into()));
@@ -367,6 +368,7 @@ fn a_lost_connection_keeps_every_uncertain_submission() {
                 id: "ordinary".into(),
                 params: json!({"text":"ordinary"}),
                 origin: Origin::Composer,
+                skill_draft: None,
             });
             app.chat.submitting = true;
             let _ = app.gateway_update(remote::Update::Offline("connection lost".into()));
@@ -380,6 +382,7 @@ fn a_lost_connection_keeps_every_uncertain_submission() {
                 id: "paused".into(),
                 params: json!({"text":"waiting"}),
                 origin: Origin::Composer,
+                skill_draft: None,
             });
             app.chat.pause.completed(true, Some(1));
             assert!(app.chat.pause.active(), "the fixture stands in an active pause");
