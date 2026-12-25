@@ -130,6 +130,24 @@ async fn quoted_folder_completions_stay_browsable_and_expand_the_selected_listin
 }
 
 #[test]
+fn a_reopened_reference_popup_lists_files_written_since_it_closed() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, workspace) = local_composer();
+        std::fs::write(workspace.join("draft.md"), "selected draft").unwrap();
+        pick(&mut app, "Read @file:", "@file:draft.md");
+        // A file written between two opens must appear in the reopened popup even when the
+        // directory's mtime never changed between the cached read and the write.
+        std::fs::write(workspace.join("later.md"), "selected later").unwrap();
+        app.composer = text_editor::Content::with_text("Read @file:");
+        let names = items(&app);
+        assert!(
+            names.iter().any(|item| item.name == "@file:later.md"),
+            "{names:?}"
+        );
+    });
+}
+
+#[test]
 fn unsupported_quote_combinations_leave_the_draft_intact() {
     crate::interaction_tests::isolated_ui_test(|| {
         let path = "writer's \"final\" `notes`.md";

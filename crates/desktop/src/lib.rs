@@ -911,7 +911,7 @@ impl Mercury {
     /// when it holds no image (the menu); the Ctrl+V listener passes false.
     fn paste_clipboard(&mut self, fallback_to_text: bool) -> Task<Message> {
         // A real composer paste starts before the asynchronous clipboard result arrives.
-        self.slash.draft_changed();
+        self.slash.draft_changed(&self.composer.text());
         self.draft_revision = self.draft_revision.wrapping_add(1);
         self.composer_menu = false;
         let epoch = self.run_id;
@@ -1122,7 +1122,7 @@ impl Mercury {
     /// lands, so a delayed result cannot join the next draft of the same chat.
     fn advance_draft_epoch(&mut self) {
         self.draft_epoch = self.draft_epoch.wrapping_add(1);
-        self.slash.draft_changed();
+        self.slash.draft_changed(&self.composer.text());
         // Discarded callbacks cannot release their slots in the next draft.
         self.draft_files.pending = 0;
         self.draft_files.picking = None;
@@ -1411,7 +1411,7 @@ impl Mercury {
                         && character.as_str() == "/" && modifiers.is_empty() {
                         self.composer.perform(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new("/".into()))));
                         if let Err(error) = self.save_draft() { self.error(error); }
-                        self.slash.draft_changed();
+                        self.slash.draft_changed(&self.composer.text());
                         return Task::batch([slash::prepare(self, true), widget::operation::focus(COMPOSER_ID)]);
                     }
                     widget::operation::focus(COMPOSER_ID)
@@ -1709,7 +1709,7 @@ impl Mercury {
         let was_slash = changed && self.composer.text().trim_start().starts_with('/');
         self.composer.perform(action);
         if !changed { return Task::none(); }
-        self.slash.draft_changed();
+        self.slash.draft_changed(&self.composer.text());
         self.slash.index = 0;
         self.draft_revision = self.draft_revision.wrapping_add(1);
         let is_slash = self.composer.text().trim_start().starts_with('/');
@@ -1799,7 +1799,7 @@ impl Mercury {
                 if let Err(error)=self.save_draft(){self.error(crate::tr_format!("Could not save your draft: {error}", "无法保存草稿：{error}", "無法儲存草稿：{error}"));}
             }
             Message::Attachment(action) => {
-                self.slash.draft_changed();
+                self.slash.draft_changed(&self.composer.text());
                 return self.attachment_action(action);
             }
             Message::Send => return self.send(),
@@ -1920,7 +1920,7 @@ impl Mercury {
                 return self.paste_clipboard(false);
             }
             Message::PastedImage(epoch, draft, _, Ok(Some(path))) if epoch == self.run_id && draft == self.draft_epoch => {
-                self.slash.draft_changed();
+                self.slash.draft_changed(&self.composer.text());
                 return self.attachment_action(attachments::Action::Pasted(path));
             }
             Message::PastedImage(epoch, draft, true, Ok(None)) if epoch == self.run_id && draft == self.draft_epoch => {
