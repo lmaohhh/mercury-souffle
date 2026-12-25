@@ -104,7 +104,7 @@ fn map_profile_create_error(error: std::io::Error) -> anyhow::Error {
 
 fn describe(name: &str, path: &Path, is_default: bool, is_bot: bool) -> Profile {
     let prefs: serde_json::Value = fs::read(path.join("desktop-preferences.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    let skill_count = mercury_engine::skill_catalog::status(path).map(|s| s.installed.difference(&s.disabled).count()).unwrap_or(0);
+    let skill_count = mercury_engine::skill_catalog::visible_count(path).unwrap_or(0);
     let sessions = crate::session_count(path);
     // A deletion that did not finish is shown as the profile it still is on disk, marked: its
     // remaining files are here, and treating it as a normal profile would start it back up.
