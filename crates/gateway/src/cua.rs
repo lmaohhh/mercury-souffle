@@ -1406,6 +1406,129 @@ fn parse_motion_fields(object: &serde_json::Map<String, Value>) -> CuaResult<Cua
     })
 }
 
+fn parse_action_target(object: &serde_json::Map<String, Value>) -> CuaResult<Option<CuaTarget>> {
+    match (object.get("pid"), object.get("window_id")) {
+        (None, None) => Ok(None),
+        (Some(pid), Some(window_id)) => Ok(Some(CuaTarget {
+            pid: positive_u32(pid, "pid")?,
+            window_id: positive_u64(window_id, "window_id")?,
+        })),
+        _ => Err(CuaDiagnostic::new(
+            "target_required",
+            "pid and window_id must be supplied together",
+        )),
+    }
+}
+
+fn parse_action_mode(object: &serde_json::Map<String, Value>) -> CuaResult<String> {
+    let mode = object
+        .get("mode")
+        .map(|value| {
+            value
+                .as_str()
+                .ok_or_else(|| CuaDiagnostic::new("invalid_arguments", "mode must be a string"))
+        })
+        .transpose()?
+        .unwrap_or("vision")
+        .to_owned();
+    if !["vision", "ax"].contains(&mode.as_str()) {
+        return Err(CuaDiagnostic::new(
+            "invalid_arguments",
+            "mode must be vision or ax; capture_mode is deprecated by cua-driver",
+        ));
+    }
+    Ok(mode)
+}
+
+fn parse_action_delivery_mode(object: &serde_json::Map<String, Value>) -> CuaResult<String> {
+    let delivery_mode = object
+        .get("delivery_mode")
+        .map(|value| {
+            value.as_str().ok_or_else(|| {
+                CuaDiagnostic::new("invalid_arguments", "delivery_mode must be a string")
+            })
+        })
+        .transpose()?
+        .unwrap_or("background")
+        .to_owned();
+    if !["background", "foreground"].contains(&delivery_mode.as_str()) {
+        return Err(CuaDiagnostic::new(
+            "invalid_arguments",
+            "delivery_mode must be background or foreground",
+        ));
+    }
+    Ok(delivery_mode)
+}
+
+fn parse_action_modifiers(object: &serde_json::Map<String, Value>) -> CuaResult<Option<Vec<String>>> {
+    match object.get("modifiers") {
+        None => Ok(None),
+        Some(value) => {
+            let values = value.as_array().ok_or_else(|| {
+                CuaDiagnostic::new("invalid_arguments", "modifiers must be an array of strings")
+            })?;
+            if values.len() > 8 {
+                return Err(CuaDiagnostic::new(
+                    "bounds",
+                    "modifiers exceeds its bounded size",
+                ));
+            }
+            Ok(Some(
+                values
+                    .iter()
+                    .map(|value| {
+                        value.as_str().map(str::to_owned).ok_or_else(|| {
+                            CuaDiagnostic::new(
+                                "invalid_arguments",
+                                "modifiers must be an array of strings",
+                            )
+                        })
+                    })
+                    .collect::<CuaResult<Vec<_>>>()?,
+            ))
+        }
+    }
+}
+
+fn parse_action_button(object: &serde_json::Map<String, Value>, action: &str) -> CuaResult<String> {
+    let default_button = match action {
+        "right_click" => "right",
+        "middle_click" => "middle",
+        _ => "left",
+    };
+    let button = object
+        .get("button")
+        .map(|value| {
+            value.as_str().ok_or_else(|| {
+                CuaDiagnostic::new("invalid_arguments", "button must be a string")
+            })
+        })
+        .transpose()?
+        .unwrap_or(default_button)
+        .to_owned();
+    if !["left", "right", "middle"].contains(&button.as_str()) {
+        return Err(CuaDiagnostic::new("invalid_arguments", "button is invalid"));
+    }
+    if object.contains_key("button")
+        && !matches!(
+            action,
+            "click" | "right_click" | "middle_click" | "drag"
+        )
+    {
+        return Err(CuaDiagnostic::new(
+            "invalid_arguments",
+            "button is valid only for click and drag actions",
+        ));
+    }
+    if matches!(action, "right_click" | "middle_click") && button != default_button {
+        return Err(CuaDiagnostic::new(
+            "invalid_arguments",
+            "button conflicts with the selected click action",
+        ));
+    }
+    Ok(button)
+}
+
 impl ActionRequest {
     fn parse(value: &Value, nested: bool) -> CuaResult<Self> {
         Self::parse_inner(value, nested).map_err(|error| enrich_action_diagnostic(error, value))
@@ -1445,117 +1568,15 @@ impl ActionRequest {
     }
 
     fn parse_fields(object: &serde_json::Map<String, Value>, action: String) -> CuaResult<Self> {
-        let target = match (object.get("pid"), object.get("window_id")) {
-            (None, None) => None,
-            (Some(pid), Some(window_id)) => Some(CuaTarget {
-                pid: positive_u32(pid, "pid")?,
-                window_id: positive_u64(window_id, "window_id")?,
-            }),
-            _ => {
-                return Err(CuaDiagnostic::new(
-                    "target_required",
-                    "pid and window_id must be supplied together",
-                ));
-            }
-        };
-        let mode = object
-            .get("mode")
-            .map(|value| {
-                value
-                    .as_str()
-                    .ok_or_else(|| CuaDiagnostic::new("invalid_arguments", "mode must be a string"))
-            })
-            .transpose()?
-            .unwrap_or("vision")
-            .to_owned();
-        if !["vision", "ax"].contains(&mode.as_str()) {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "mode must be vision or ax; capture_mode is deprecated by cua-driver",
-            ));
-        }
-        let delivery_mode = object
-            .get("delivery_mode")
-            .map(|value| {
-                value.as_str().ok_or_else(|| {
-                    CuaDiagnostic::new("invalid_arguments", "delivery_mode must be a string")
-                })
-            })
-            .transpose()?
-            .unwrap_or("background")
-            .to_owned();
-        if !["background", "foreground"].contains(&delivery_mode.as_str()) {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "delivery_mode must be background or foreground",
-            ));
-        }
+        let target = parse_action_target(object)?;
+        let mode = parse_action_mode(object)?;
+        let delivery_mode = parse_action_delivery_mode(object)?;
         let text = bounded_optional(object.get("text"), MAX_TEXT_BYTES, "text")?;
         let key = bounded_optional(object.get("key"), MAX_KEY_BYTES, "key")?;
         let value_arg = bounded_optional(object.get("value"), MAX_VALUE_BYTES, "value")?;
         let element_token = bounded_optional(object.get("element_token"), 256, "element_token")?;
-        let modifiers = match object.get("modifiers") {
-            None => None,
-            Some(value) => {
-                let values = value.as_array().ok_or_else(|| {
-                    CuaDiagnostic::new("invalid_arguments", "modifiers must be an array of strings")
-                })?;
-                if values.len() > 8 {
-                    return Err(CuaDiagnostic::new(
-                        "bounds",
-                        "modifiers exceeds its bounded size",
-                    ));
-                }
-                Some(
-                    values
-                        .iter()
-                        .map(|value| {
-                            value.as_str().map(str::to_owned).ok_or_else(|| {
-                                CuaDiagnostic::new(
-                                    "invalid_arguments",
-                                    "modifiers must be an array of strings",
-                                )
-                            })
-                        })
-                        .collect::<CuaResult<Vec<_>>>()?,
-                )
-            }
-        };
-        let default_button = match action.as_str() {
-            "right_click" => "right",
-            "middle_click" => "middle",
-            _ => "left",
-        };
-        let button = object
-            .get("button")
-            .map(|value| {
-                value.as_str().ok_or_else(|| {
-                    CuaDiagnostic::new("invalid_arguments", "button must be a string")
-                })
-            })
-            .transpose()?
-            .unwrap_or(default_button)
-            .to_owned();
-        if !["left", "right", "middle"].contains(&button.as_str()) {
-            return Err(CuaDiagnostic::new("invalid_arguments", "button is invalid"));
-        }
-        if object.contains_key("button")
-            && !matches!(
-                action.as_str(),
-                "click" | "right_click" | "middle_click" | "drag"
-            )
-        {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "button is valid only for click and drag actions",
-            ));
-        }
-        if matches!(action.as_str(), "right_click" | "middle_click") && button != default_button {
-            return Err(CuaDiagnostic::new(
-                "invalid_arguments",
-                "button conflicts with the selected click action",
-            ));
-        }
+        let modifiers = parse_action_modifiers(object)?;
+        let button = parse_action_button(object, action.as_str())?;
         if modifiers.is_some()
             && !matches!(
                 action.as_str(),
