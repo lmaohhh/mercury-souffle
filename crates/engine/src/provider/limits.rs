@@ -435,42 +435,16 @@ pub(super) fn classify(
         return Some(super::FailureKind::Rejection);
     }
     if size_code {
-        // A structured whole-request size code outranks a structured context type/code,
-        // but token or timed-quota wording in the message is the fresher evidence and
-        // wins: a rewrapped 413 never invents the model's token capacity or a rate.
-        if !context_code {
-            let text = message;
-            if found(&TIMED_QUOTA, text) {
-                return Some(super::FailureKind::RateLimit);
-            }
-            if found(&TOKEN_CAP, text) && !names_throttle(text) {
-                return Some(super::FailureKind::Overflow);
-            }
-            // "Input is too long" can refer to either unit. A stated byte limit wins.
-            if text.contains("input is too long") && !found(&BYTES, text) {
-                return Some(super::FailureKind::Overflow);
-            }
-        }
-        return Some(super::FailureKind::BodyTooLarge);
+        return size_code_classification(context_code, message);
     }
     // Keep explicit byte/quota/rate evidence, but don't let a bare 413 override a context code.
     let suppress_ambiguous_413 = context_code && status == Some(413);
     let limit = refused(status, message, suppress_ambiguous_413, context);
-    // A bare 413 is a byte-cap fallback, not evidence that an invalid request body can
-    // be repaired by shortening the conversation. Explicit byte codes/prose still win.
-    if malformed && !context && status == Some(413) && !byte_cap(message) {
-        return Some(super::FailureKind::Rejection);
-    }
-    if malformed && !context && limit.is_none() {
+    if rejects_as_malformed(malformed, context, status, message, limit) {
         return Some(super::FailureKind::Rejection);
     }
     if let Some(limit) = limit {
-        return Some(match limit {
-            Limit::Bytes => super::FailureKind::BodyTooLarge,
-            Limit::Tokens => super::FailureKind::Overflow,
-            Limit::RateLimit => super::FailureKind::RateLimit,
-            Limit::Quota => super::FailureKind::Quota,
-        });
+        return Some(limit_kind(limit));
     }
     // A proxy that re-wraps the body cap without a status leaves nothing else to recognize
     // it, and compaction is the only recovery that changes what is sent.
@@ -481,6 +455,54 @@ pub(super) fn classify(
         return Some(super::FailureKind::Overflow);
     }
     malformed.then_some(super::FailureKind::Rejection)
+}
+
+/// A structured whole-request size code outranks a structured context type/code,
+/// but token or timed-quota wording in the message is the fresher evidence and
+/// wins: a rewrapped 413 never invents the model's token capacity or a rate.
+fn size_code_classification(context_code: bool, message: &str) -> Option<super::FailureKind> {
+    if !context_code {
+        let text = message;
+        if found(&TIMED_QUOTA, text) {
+            return Some(super::FailureKind::RateLimit);
+        }
+        if found(&TOKEN_CAP, text) && !names_throttle(text) {
+            return Some(super::FailureKind::Overflow);
+        }
+        // "Input is too long" can refer to either unit. A stated byte limit wins.
+        if text.contains("input is too long") && !found(&BYTES, text) {
+            return Some(super::FailureKind::Overflow);
+        }
+    }
+    Some(super::FailureKind::BodyTooLarge)
+}
+
+/// A bare 413 is a byte-cap fallback, not evidence that an invalid request body can
+/// be repaired by shortening the conversation. Explicit byte codes/prose still win.
+fn rejects_as_malformed(
+    malformed: bool,
+    context: bool,
+    status: Option<u16>,
+    message: &str,
+    limit: Option<Limit>,
+) -> bool {
+    if malformed && !context && status == Some(413) && !byte_cap(message) {
+        return true;
+    }
+    if malformed && !context && limit.is_none() {
+        return true;
+    }
+    false
+}
+
+/// The failure kind each reported limit recovers as.
+fn limit_kind(limit: Limit) -> super::FailureKind {
+    match limit {
+        Limit::Bytes => super::FailureKind::BodyTooLarge,
+        Limit::Tokens => super::FailureKind::Overflow,
+        Limit::RateLimit => super::FailureKind::RateLimit,
+        Limit::Quota => super::FailureKind::Quota,
+    }
 }
 
 /// The limit a refusal reports, or `None` for a status this rule does not own and a message
@@ -496,40 +518,77 @@ fn refused(
 ) -> Option<Limit> {
     let text = message.to_ascii_lowercase();
     match status {
-        // An account quota outranks token wording; a timed quota is a throttle instead.
-        Some(413) if names_quota(&text) && !found(&TIMED_QUOTA, &text) => Some(Limit::Quota),
-        // Token/context evidence outranks a byte quantity and generic throttle words: a
-        // proxy rewrapping a 413 never invents the model's token capacity.
-        Some(413) if found(&TOKEN_CAP, &text) && !names_throttle(&text) => Some(Limit::Tokens),
-        // A concrete byte quantity is a byte cap even beside generic throttle words.
-        Some(413) if found(&BYTES, &text) && !found(&TIMED_QUOTA, &text) => Some(Limit::Bytes),
-        Some(413) if found(&TIMED_QUOTA, &text) => Some(Limit::RateLimit),
-        Some(413) if request_byte_quantity(&text) || byte_cap(&text) || named_outright(&text) => {
-            Some(Limit::Bytes)
-        }
-        Some(413) if names_explicit_throttle(&text) => Some(Limit::RateLimit),
-        Some(413) if explicit_context_limit(&text) && !found(&TIMED_QUOTA, &text) => {
-            Some(Limit::Tokens)
-        }
-        Some(413) if is_context_overflow(&text) => Some(Limit::Tokens),
-        Some(413) if !suppress_ambiguous_413 && names_throttle(&text) => Some(Limit::RateLimit),
-        // "Input is too long" can refer to either unit. A stated byte limit won above.
-        Some(413) if text.contains("input is too long") => Some(Limit::Tokens),
-        // An unnamed 413 still compacts: there is no cheaper recovery to try.
-        Some(413) if !suppress_ambiguous_413 => Some(Limit::Bytes),
-        Some(400) if byte_cap(&text) => Some(Limit::Bytes),
-        Some(400)
-            if names_payload(&text)
-                && !found(&TOKEN_CAP, &text)
-                && !found(&OTHER_MAX_SIZE, &text) =>
-        {
-            Some(Limit::Bytes)
-        }
-        Some(400) if names_explicit_throttle(&text) => Some(Limit::RateLimit),
-        Some(400) if !context && names_throttle(&text) => Some(Limit::RateLimit),
-        Some(400) if names_quota(&text) => Some(Limit::Quota),
+        Some(413) => refused_413(&text, suppress_ambiguous_413),
+        Some(400) => refused_400(&text, context),
         _ => None,
     }
+}
+
+/// The limit a 413 names, tried in the same precedence order as the single guard chain this
+/// helper holds. An unnamed 413 still compacts: there is no cheaper recovery to try.
+fn refused_413(text: &str, suppress_ambiguous_413: bool) -> Option<Limit> {
+    // An account quota outranks token wording; a timed quota is a throttle instead.
+    if names_quota(text) && !found(&TIMED_QUOTA, text) {
+        return Some(Limit::Quota);
+    }
+    // Token/context evidence outranks a byte quantity and generic throttle words: a
+    // proxy rewrapping a 413 never invents the model's token capacity.
+    if found(&TOKEN_CAP, text) && !names_throttle(text) {
+        return Some(Limit::Tokens);
+    }
+    // A concrete byte quantity is a byte cap even beside generic throttle words.
+    if found(&BYTES, text) && !found(&TIMED_QUOTA, text) {
+        return Some(Limit::Bytes);
+    }
+    if found(&TIMED_QUOTA, text) {
+        return Some(Limit::RateLimit);
+    }
+    if request_byte_quantity(text) || byte_cap(text) || named_outright(text) {
+        return Some(Limit::Bytes);
+    }
+    if names_explicit_throttle(text) {
+        return Some(Limit::RateLimit);
+    }
+    if explicit_context_limit(text) && !found(&TIMED_QUOTA, text) {
+        return Some(Limit::Tokens);
+    }
+    if is_context_overflow(text) {
+        return Some(Limit::Tokens);
+    }
+    if !suppress_ambiguous_413 && names_throttle(text) {
+        return Some(Limit::RateLimit);
+    }
+    // "Input is too long" can refer to either unit. A stated byte limit won above.
+    if text.contains("input is too long") {
+        return Some(Limit::Tokens);
+    }
+    // An unnamed 413 still compacts: there is no cheaper recovery to try.
+    if !suppress_ambiguous_413 {
+        return Some(Limit::Bytes);
+    }
+    None
+}
+
+/// The limit a 400 names. A 400 carrying the same body wording as a 413 is the same
+/// byte cap, which is why a byte-limited gateway cannot turn a compactable turn
+/// into a rejection.
+fn refused_400(text: &str, context: bool) -> Option<Limit> {
+    if byte_cap(text) {
+        return Some(Limit::Bytes);
+    }
+    if names_payload(text) && !found(&TOKEN_CAP, text) && !found(&OTHER_MAX_SIZE, text) {
+        return Some(Limit::Bytes);
+    }
+    if names_explicit_throttle(text) {
+        return Some(Limit::RateLimit);
+    }
+    if !context && names_throttle(text) {
+        return Some(Limit::RateLimit);
+    }
+    if names_quota(text) {
+        return Some(Limit::Quota);
+    }
+    None
 }
 
 #[cfg(test)]
