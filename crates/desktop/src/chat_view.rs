@@ -137,6 +137,11 @@ pub(super) struct View {
     /// The reasoning a turn streamed, per `(turn, entry)`: the gateway's `reasoning.delta`
     /// frames are not part of the assistant text, so they ride beside it and render folded.
     pub thinking: std::collections::BTreeMap<(usize, usize), String>,
+    /// The streaming reply's running UTF-16 offset, tracked across delta batches so a batch
+    /// does not re-scan the whole reply (the gateway numbers its deltas in UTF-16 units).
+    /// `(turn, entry, text length, offset)`: a batch whose reply moved — a correction, or a
+    /// snapshot that replaced the entry — recomputes from the text.
+    stream_offset: Option<(usize, usize, usize, u64)>,
     pub tasks: Vec<Task<Message>>,
     pending_plugin: Option<PendingPluginCommand>,
 }
@@ -1191,15 +1196,39 @@ impl Mercury {
             move |outcome| Message::Gateway(epoch, outcome.into_update()),
         )
     }
+    /// A paced batch keeps each frame's kind: reasoning folds into the thinking pane while
+    /// reply deltas append the entry, both in wire order.
+    fn route_deltas(&mut self, frames: &[Value]) {
+        let mut text = 0;
+        for (index, frame) in frames.iter().enumerate() {
+            if matches!(frame["type"].as_str(), Some("reasoning.delta" | "reasoning.available" | "thinking.delta")) {
+                if index > text { self.append_streamed_text(&frames[text..index]); }
+                self.append_streamed_thinking(frame);
+                text = index + 1;
+            }
+        }
+        if text < frames.len() { self.append_streamed_text(&frames[text..]); }
+    }
+
     fn append_streamed_text(&mut self, frames: &[Value]) {
-        let Some((turn, mut row)) = self.streaming_parts() else { return };
+        // The reply's parts are borrowed field-by-field here, not through streaming_parts,
+        // because the running UTF-16 offset is tracked beside them in the chat's own state.
+        let Some(turn_index) = self.history.turns.len().checked_sub(1) else { return };
+        let at_end = self.visible_turns().end == self.history.turns.len();
+        let Some(turn) = self.history.turns.last_mut().filter(|turn| turn.status == mercury_engine::Status::Running) else { return };
+        let mut row = self.rendered.last_mut().filter(|_| at_end);
         if !matches!(turn.entries.last(), Some(Entry::Assistant { calls, .. }) if calls.is_empty()) {
             turn.entries.push(Entry::Assistant { continuation: None, text: String::new(), calls: vec![] });
             if let Some(items) = row.as_deref_mut() { items.push(Some(markdown::Content::new())); }
         }
+        let entry_index = turn.entries.len() - 1;
         let Some(Entry::Assistant { text, .. }) = turn.entries.last_mut() else { return };
         let start = text.len();
-        let mut offset = text.encode_utf16().count() as u64;
+        // The offset carries across batches instead of re-counting the whole reply each time.
+        let mut offset = match self.chat.stream_offset {
+            Some((turn_at, entry_at, len, units)) if turn_at == turn_index && entry_at == entry_index && len == start => units,
+            _ => text.encode_utf16().count() as u64,
+        };
         for frame in frames {
             let payload = &frame["payload"];
             if payload["offset"].as_u64().is_some_and(|n| n != offset) { continue; }
@@ -1209,6 +1238,7 @@ impl Mercury {
             }
         }
         if start != text.len() {
+            self.chat.stream_offset = Some((turn_index, entry_index, text.len(), offset));
             let suffix = &text[start..];
             if let Some(Some(content)) = row.and_then(|items| items.last_mut()) {
                 content.push_str(suffix);
@@ -1593,7 +1623,7 @@ impl Mercury {
                     return Task::batch([followup, self.send_prompt(prompt, false)]);
                 }
             }
-            Update::Deltas(frames) => self.append_streamed_text(&frames),
+            Update::Deltas(frames) => self.route_deltas(&frames),
             Update::Event(frame) => {
                 let p = &frame["payload"];
                 match frame["type"].as_str().unwrap_or_default() {

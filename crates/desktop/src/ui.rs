@@ -1135,7 +1135,12 @@ impl Mercury {
                 turn_block = turn_block.push(row![icon("hubot", 12, p.accent), text(name).size(12).font(medium()).color(p.accent)].spacing(6).align_y(Alignment::Center));
             }
             let mut run_open = false;
+            // A turn that alone overflows a page still gets that page, so its own rows are
+            // windowed: the first and last entries render with the middle elided, like the
+            // engine keeps both ends of a long tool result.
+            let windowed = super::chat_scroll::entry_window(turn.entries.len());
             for (entry_index, entry) in turn.entries.iter().enumerate() {
+                if skip_elided(&mut turn_block, windowed.as_ref(), entry_index, p) { continue; }
                 match entry {
                     Entry::User { text: body } => {
                         turn_block = turn_block.push(user_bubble(text(body).size(appearance::chat_size(13.0)).line_height(1.4).into(), portal, p));
@@ -1153,8 +1158,12 @@ impl Mercury {
                                     .padding([2, 0]).style(quiet_button)
                                     .on_press(Message::ToggleThinking(turn_index, entry_index)));
                             if open {
+                                // The fold's shown text is windowed and memoized, so an open
+                                // pane neither clones nor lays out the whole reasoning trace
+                                // per frame.
+                                let window = self.thinking_folds.window(self.run_id, turn_index, entry_index, thinking);
                                 assistant = assistant.push(container(
-                                    scrollable(text(thinking.clone()).size(12).color(p.muted).line_height(1.35))
+                                    scrollable(text(window).size(12).color(p.muted).line_height(1.35))
                                         .height(Length::Fixed(220.0)))
                                     .padding(Padding { top: 2.0, right: 8.0, bottom: 6.0, left: 10.0 }).width(Fill)
                                     .style(move |_| panel(p.background, 4.0, Some(p.border))));
@@ -1167,18 +1176,21 @@ impl Mercury {
                         }
                         // Completed calls are represented by the result group. Keep unanswered
                         // declarations visible while we wait for their own results.
-                        let results = turn.entries[entry_index + 1..].iter()
-                            .take_while(|entry| matches!(entry, Entry::Tool { .. }));
-                        for call in calls.iter().filter(|call| !results.clone().any(|entry|
-                            matches!(entry, Entry::Tool { id, .. } if *id == call.id))) {
+                        let answered: std::collections::HashSet<&str> = turn.entries[entry_index + 1..].iter()
+                            .take_while(|entry| matches!(entry, Entry::Tool { .. }))
+                            .filter_map(|entry| if let Entry::Tool { id, .. } = entry { Some(id.as_str()) } else { None })
+                            .collect();
+                        for call in calls.iter().filter(|call| !answered.contains(call.id.as_str())) {
                             assistant = assistant.push(row![icon("chevron-right", 11, p.muted), icon("tools", 12, p.muted), text(tool_label(&call.name)).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center));
                         }
                         if !body.is_empty() && turn.status != Status::Running {
-                            let mut actions=row![tooltip(button(icon("copy", 12, p.muted)).on_press(Message::Copy(body.clone())).padding(3).style(quiet_button), text(tr("Copy")).size(11), tooltip::Position::Bottom)].spacing(5);
+                            // The buttons carry the reply's position, not its text: the body is
+                            // cloned (or spoken) only when one is actually pressed.
+                            let mut actions=row![tooltip(button(icon("copy", 12, p.muted)).on_press(Message::CopyEntry(self.run_id, turn_index, entry_index)).padding(3).style(quiet_button), text(tr("Copy")).size(11), tooltip::Position::Bottom)].spacing(5);
                             if self.voice.speech_unavailable().is_none() {
                                 let id=format!("{turn_index}:{entry_index}");
                                 let speaking=self.voice.speaking.as_ref()==Some(&id);
-                                actions=actions.push(icon_button(if speaking {"primitive-square"} else {"unmute"},if speaking {tr("Stop speaking")} else {tr("Read aloud")},Message::Voice(if speaking {voice::Action::StopSpeaking} else {voice::Action::Speak(id,body.clone())}),p));
+                                actions=actions.push(icon_button(if speaking {"primitive-square"} else {"unmute"},if speaking {tr("Stop speaking")} else {tr("Read aloud")},if speaking {Message::Voice(voice::Action::StopSpeaking)} else {Message::SpeakEntry(self.run_id, turn_index, entry_index)},p));
                             }
                             assistant = assistant.push(actions);
                         }
@@ -1194,25 +1206,25 @@ impl Mercury {
                     Entry::Tool { id, name, approved, result, .. } => {
                         // The run's summary is computed once, at its first call; the rest follow its fold.
                         if super::tool_summary::starts_run(&turn.entries, entry_index) {
-                            let run = super::tool_summary::Run::of(turn, entry_index);
+                            let run = super::tool_summary::Run::memoized(&self.tool_summaries, self.run_id, turn, entry_index);
                             // A failed run starts open unless the user chose otherwise.
                             run_open = self.tool_runs_open.get(&(self.run_id, turn_index, entry_index)).copied().unwrap_or_else(|| run.starts_open());
                             let toggle = Message::ToggleToolRun(self.run_id, turn_index, entry_index, !run_open);
                             turn_block = turn_block.push(container(super::tool_summary::pill(&run, run.label(tool_label), run_open, toggle, p)).padding([0, 12]));
                         }
                         if !run_open { continue; }
-                        let failed = tool_failed(name, result);
-                        let state = if failed && *approved { tr("Failed") } else if *approved { "" } else if imported { "Historical record" } else { "Denied / not run" };
+                        let failed = self.tool_summaries.failed(self.run_id, id, name, result);
+                        let state = tool_state(failed, *approved, imported);
                         let mut header = row![icon("chevron-right", 11, p.muted), icon(if *approved { "check" } else { "close" }, 11, p.muted),
                             text(tool_label(name)).size(11).color(p.muted), text(state).size(10).color(p.muted), Space::new().width(Fill),
-                            button(icon("copy", 11, p.muted)).on_press(Message::Copy(super::tool_summary::readable(result))).padding(2).style(quiet_button)].spacing(5).align_y(Alignment::Center);
+                            button(icon("copy", 11, p.muted)).on_press(Message::CopyToolResult(self.run_id, turn_index, entry_index)).padding(2).style(quiet_button)].spacing(5).align_y(Alignment::Center);
                         if *approved && !failed {
                             if let Some(session_id) = agent_pty_session_id(turn, id, name, result) {
                                 header = header.push(button(text(tr("Open terminal")).size(10)).on_press(Message::OpenAgentTerminal(session_id)).padding([3, 7]).style(quiet_button));
                             }
                         }
                         turn_block = turn_block.push(container(column![header,
-                            text(short(&super::tool_summary::readable(result), 1600)).size(11).font(Font::MONOSPACE).color(p.muted)].spacing(5)).padding([4, 12]));
+                            text(self.tool_summaries.shown(self.run_id, id, name, result)).size(11).font(Font::MONOSPACE).color(p.muted)].spacing(5)).padding([4, 12]));
                     }
                 }
             }
@@ -1504,6 +1516,22 @@ pub(super) fn short(value: &str, limit: usize) -> String {
     value.into()
 }
 pub(super) fn tool_label(name: &str) -> &str { match name { "get_current_time" => tr("Read system clock"), "read_file" => tr("Read file"), "list_directory" => tr("List directory"), "search_files" => tr("Search files"), "write_file" => tr("Write file"), "skills_list" => tr("Skills"), "skill_view" => tr("Read skill"), _ => name } }
+/// The one-word state a tool row shows beside its name.
+fn tool_state(failed: bool, approved: bool, imported: bool) -> &'static str {
+    if failed && approved { tr("Failed") } else if approved { "" } else if imported { "Historical record" } else { "Denied / not run" }
+}
+
+/// Advances past the rows an oversized turn's window elides, pushing the elision marker in the
+/// first skipped row's place. Returns whether the row at `index` is skipped.
+fn skip_elided<'a>(turn_block: &mut widget::Column<'a, Message>, windowed: Option<&super::chat_scroll::EntryWindow>, index: usize, p: Palette) -> bool {
+    let Some(window) = windowed else { return false };
+    if window.rendered(index) { return false; }
+    if window.elides_at(index) {
+        *turn_block = std::mem::replace(turn_block, column![].spacing(18).width(Fill))
+            .push(container(text(window.marker()).size(11).color(p.muted)).padding([2, 12]));
+    }
+    true
+}
 fn section_label(label: &str, count: Option<String>, p: Palette) -> Element<'_, Message> {
     // sidebar-label.tsx: an 8px dithered square in the theme primary, not a glyph.
     let dot = container(Space::new().width(8).height(8)).style(move |_| container::Style {
