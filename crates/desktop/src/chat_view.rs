@@ -707,6 +707,12 @@ impl Mercury {
                 attachments::DraftFiles::default()
             }
         };
+        // One catalog read serves the whole open when the archive hint needs one: the
+        // selection write below cannot change what the hint filters by, so the snapshot
+        // taken here answers it there instead of parsing again after the write.
+        let catalog = (!remote && self.needs_archive_hint())
+            .then(|| self.cached_catalog())
+            .flatten();
         if let Some(library) = &self.library {
             match &conn.route {
                 remote::Route::Local => {
@@ -725,7 +731,7 @@ impl Mercury {
         // The route decides this, not the connection: a remote chat exists on the host the moment
         // it is created, so opening one is never a draft (a hidden draft row reads as a bug).
         self.fresh_draft = draft_after_open(summary.is_empty_draft(), remote);
-        self.refresh_archived_availability();
+        self.refresh_archived_availability_with(catalog);
         self.tabs.activate(&summary, self.fresh_draft);
         if remote && !self.sessions.iter().any(|known| known.id == summary.id) {
             self.sessions.insert(0, summary.clone());

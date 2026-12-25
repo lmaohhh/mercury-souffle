@@ -2,25 +2,23 @@
 //! "Open in new window" windows, scheduled runs, webhooks, the quick-entry
 //! window, a second launch) writes through the same catalog, so a chat made,
 //! renamed, archived or advanced elsewhere shows up here. A 2-second tick
-//! compares the catalog's revision and reloads the chat list when it moved. An open chat's transcript needs no polling: each conversation is
+//! reloads the chat list when the catalog's revision moves, off the UI thread.
+//! An open chat's transcript needs no polling: each conversation is
 //! locked to the one window that has it open, so nobody else writes it.
 use super::Mercury;
-
-#[derive(Default)]
-pub(super) struct State { catalog: Option<i64> }
 
 pub(super) fn subscription() -> iced::Subscription<super::Message> {
     iced::time::every(std::time::Duration::from_secs(2)).map(|_| super::Message::SyncTick)
 }
 
-pub(super) fn tick(app: &mut Mercury) {
-    let Some(library) = app.library.clone() else { return };
+pub(super) fn tick(app: &mut Mercury) -> iced::Task<super::Message> {
+    if app.library.is_none() {
+        return iced::Task::none();
+    }
     super::notifications::refresh(app);
-    let catalog = library.catalog_revision();
-    if catalog == app.sync.catalog { return }
-    let first = app.sync.catalog.is_none();
-    app.sync.catalog = catalog;
-    if !first && app.rename.is_none() { app.refresh_sessions(); }
+    // The catalog look opens the profile database, which a writer in another window can hold
+    // briefly: it runs off the UI thread and skips while an earlier one is still out.
+    app.tick_catalog()
 }
 
 #[cfg(test)]

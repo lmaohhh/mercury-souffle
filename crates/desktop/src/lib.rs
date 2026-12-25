@@ -549,6 +549,7 @@ enum Message {
     Edit(text_editor::Action), Send, Stop,
     GatewayListing(chat_view::listing::Event),
     LocalSearchFinished(session_catalog::LocalSearchRequest, Result<session_catalog::LocalSearchResult, String>),
+    CatalogReloaded(session_catalog::CatalogLook, Result<session_catalog::CatalogFound, String>),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
     Goal(chat_view::approval_mode::goal::Action),
@@ -615,7 +616,7 @@ impl Message {
 impl fmt::Debug for Message {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
+            Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", Self::CatalogReloaded(..) => "CatalogReloaded", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
             Self::GatewayListing(_) => "GatewayListing",
             Self::MachineChats(_) => "MachineChats",
             Self::ApprovalResult(_) => "ApprovalResult",
@@ -703,7 +704,7 @@ struct Mercury {
     reasoning:reasoning::State, return_to_composer:bool,
     /// Group chat: the members still to reply to the current message, in order.
     hud: hud::State,
-    sync: sync::State,
+    catalog: session_catalog::CatalogCache,
     /// A window opened with `--open-session`: it keeps no tab list and runs no background services.
     secondary: bool,
     /// The notice a previous unexpected exit left, shown once the window is usable.
@@ -767,7 +768,7 @@ impl Mercury {
             draft_outbox: attachments::DraftOutbox::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), sync: sync::State::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), catalog: session_catalog::CatalogCache::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(),
@@ -2339,10 +2340,13 @@ impl Mercury {
             }
             Message::Git(action) => return self.git.update(action).map(Message::Git),
             Message::Import(action) => {
+                // Typing and filtering in the import panel never change the catalog; a finished
+                // copy does, and its refresh leaves the UI thread with it.
+                let copied = matches!(&action, imports::Message::Imported(report) if report.is_ok());
                 let (task, selected) = self.imports.update(action, self.library.clone(), self.project.as_ref().map(|p| p.id.clone()));
-                self.refresh_sessions();
                 if let Some(selected) = selected && !self.running { self.open_chat(selected); }
-                return task.map(Message::Import);
+                if !copied { return task.map(Message::Import); }
+                return Task::batch([task.map(Message::Import), self.reload_catalog_after_import()]);
             }
             Message::ProjectDiscovery(action) => {
                 let (task, selected) = self.project_discovery.update(action, self.projects.clone());
@@ -2527,7 +2531,8 @@ impl Mercury {
                     Err(e) => self.error(crate::tr_format!("Could not open a new window: {e}", "无法打开新窗口：{e}", "無法開啟新視窗：{e}")),
                 }
             }
-            Message::SyncTick => sync::tick(self),
+            Message::SyncTick => return sync::tick(self),
+            Message::CatalogReloaded(look, found) => return self.catalog_reloaded(look, found),
             #[cfg(feature = "ui-test")]
             Message::HudTestInput => {
                 #[cfg(target_os = "macos")]
