@@ -2262,7 +2262,7 @@ impl Provider {
         replay: Option<&str>,
         checkpoint_required: bool,
         allow_retries: bool,
-        emit: &mut impl FnMut(&str) -> Result<()>,
+        mut emit: &mut impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
         let Some(protocol) = self.commandcode_reresolved_protocol().await else {
             return Err(error);
@@ -2837,9 +2837,10 @@ impl Provider {
             }
             let scope = hex(&route);
             // Routine renewal can change the credential after the caller assembled its transcript.
+            let has_compact_attempt = compact.is_some();
             let wire = self.prepare_request_wire(body, &mut compact, replay, &scope, &credential)?;
             let attempt = self
-                .send_request_attempt(endpoint, wire, accept, timeout, &credential, format, &scope, rejected_reasoning, &compact, &mut emit)
+                .send_request_attempt(endpoint, wire, accept, timeout, &credential, format, &scope, rejected_reasoning, has_compact_attempt, &mut emit)
                 .await;
             let error = match attempt {
                 Ok(output) => return Ok((output, scope)),
@@ -2886,12 +2887,12 @@ impl Provider {
 
     /// Managed sign-ins renew before every request; API-key routes borrow their key.
     async fn request_credential(&self) -> Result<RequestCredential> {
-        match &self.renew {
+        Ok(match &self.renew {
             Some(renew) => renew().await.map_err(|error| ProviderFailure::new(
                 FailureKind::Authentication, self.error_message(&format!("{error:#}")),
             ))?,
             None => RequestCredential::borrowed(self.key()),
-        }
+        })
     }
 
     /// The response media type and timeout a request format asks for.
@@ -2932,8 +2933,8 @@ impl Provider {
         format: RequestFormat,
         scope: &str,
         rejected_reasoning: bool,
-        compact: &Option<checkpoints::Attempt>,
-        emit: &mut impl FnMut(&str) -> Result<()>,
+        has_compact_attempt: bool,
+        mut emit: &mut impl FnMut(&str) -> Result<()>,
     ) -> Result<ModelResponse> {
         let mut request = self.post(endpoint, wire, accept, &credential.key);
         if let Some(timeout) = timeout { request = request.timeout(timeout); }
@@ -2945,7 +2946,7 @@ impl Provider {
                     response, &mut emit, keep_items, &scope, cache_refresh,
                 ).await?;
                 output.rejected_reasoning = rejected_reasoning;
-                if compact.is_none() {
+                if !has_compact_attempt {
                     output.response_items.retain(|item| item["type"] != "compaction");
                 }
                 Ok(ModelResponse::Stream(output))
