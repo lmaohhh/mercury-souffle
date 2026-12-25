@@ -409,7 +409,7 @@ impl Mercury {
     /// selection write in the chat open cannot change what the hint filters by, so
     /// the snapshot taken here answers it there instead of parsing again after the
     /// write.
-    fn catalog_for_hint(&mut self, remote: bool) -> Option<std::sync::Arc<CatalogSnapshot>> {
+    pub(super) fn catalog_for_hint(&mut self, remote: bool) -> Option<std::sync::Arc<CatalogSnapshot>> {
         (!remote && self.needs_archive_hint()).then(|| self.cached_catalog()).flatten()
     }
 
