@@ -567,20 +567,8 @@ impl Gateway {
         ensure!(mount.is_empty() || (!config.allow_remote && config.tls.is_none()),
             "Hosted profiles use the shared loopback listener");
         let tls_enabled = config.tls.is_some();
-        if config.token.is_empty() {
-            config.token = format!("{}{}", new_id(), new_id());
-        }
-        ensure!(
-            config.token.len() >= 32
-                && config.token.len() <= 512
-                && config.token.bytes().all(|b| b.is_ascii_graphic()),
-            "Gateway token must be 32-512 printable ASCII characters without spaces"
-        );
-        let mut names = std::collections::HashSet::new();
-        for adapter in &config.adapters {
-            messaging::Host::validate(adapter)?;
-            ensure!(names.insert(adapter.name.clone()), "Duplicate messaging connection name");
-        }
+        ensure_gateway_token(&mut config)?;
+        validate_messaging_adapters(&config)?;
         let library = Library::open(&config.library_root)?;
         // The saved active record wins in every mode (see
         // provider::boot_provider): local boots must not resurrect an
@@ -591,43 +579,24 @@ impl Gateway {
             provider::boot_provider(library.root(), config.provider.clone())?;
         let messaging = messaging::Host::open(library.root(), config.messaging_audio, config.stock_adapters)?;
         let scheduler_store = mercury_engine::cron::Store::open_gateway(library.root())?;
-        // A wildcard bind serves remote peers, but the local control plane and
-        // native clients still address loopback.
-        let address = if bound.ip().is_unspecified() {
-            let ip = if bound.is_ipv4() {
-                IpAddr::V4(Ipv4Addr::LOCALHOST)
-            } else {
-                IpAddr::V6(Ipv6Addr::LOCALHOST)
-            };
-            SocketAddr::new(ip, bound.port())
-        } else {
-            bound
-        };
-        let mut auth = auth::Auth::load(
-            library.root(),
+        let address = control_address(bound);
+        let auth = load_profile_auth(
+            &library,
             &config.token,
+            bound,
             address,
             config.allow_remote,
             config.teams_plugin,
+            &mount,
             #[cfg(test)]
             config.oauth_fixture.as_deref(),
         )?;
-        if !mount.is_empty() {
-            auth.use_local_origin();
-        }
-        ensure!(
-            bound.ip().is_loopback() || auth.has_remote_credential(),
-            "Remote mode requires MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic-auth credentials"
-        );
         let shutdown = CancellationToken::new();
         let profile_released = CancellationToken::new();
         #[cfg(not(any(test, feature = "test-support")))]
-        let telegram = telegram_host::Host::new(library.root(), shutdown.clone());
+        let telegram = open_telegram_host(&library, shutdown.clone());
         #[cfg(any(test, feature = "test-support"))]
-        let telegram = match config.telegram_transport.take() {
-            Some(transport) => telegram_host::Host::with_transport(library.root(), shutdown.clone(), transport),
-            None => telegram_host::Host::new(library.root(), shutdown.clone()),
-        };
+        let telegram = open_telegram_host(&library, shutdown.clone(), config.telegram_transport.take());
         let authority_epoch = owner::advance_authority_epoch(library.root())?;
         let cua = Arc::new(cua::ProfileCua::from_environment(&profile_id)?);
         let provider = Arc::new(StdMutex::new(provider::ProviderState {
@@ -635,13 +604,7 @@ impl Gateway {
             route: provider_route,
             source: provider_source,
         }));
-        let adapter = match config.peer_adapter {
-            Some(load) => {
-                let scheme = if tls_enabled { "https" } else { "http" };
-                load(library.root(), &format!("{scheme}://{address}{mount}"))?
-            }
-            None => peer_adapter::Adapter::default(),
-        };
+        let adapter = open_peer_adapter(config.peer_adapter, &library, address, &mount, tls_enabled)?;
         let shared = Arc::new(Shared {
             _owner_lock: owner_lock,
             _signal_profile_release: profile_released.clone().drop_guard(),
@@ -700,35 +663,9 @@ impl Gateway {
             webhook_coalescer: Mutex::new(webhooks::Coalescer::default()),
             mcp_oauth_flows: Arc::new(mercury_engine::mcp_oauth::Flows::default()),
         });
-        let restored: Result<()> = async {
-            shared.recover_queued().await?;
-            shared.start_python_memory();
-            webhooks::recover(&shared).await?;
-            shared.telegram.restore(Some(Arc::downgrade(&shared)));
-            for adapter in config.adapters {
-                shared.messaging.restore(&shared, adapter).await?;
-            }
-            shared.messaging.restore_stock(&shared).await
-        }.await;
+        let restored: Result<()> = restore_profile_services(&shared, config.adapters).await;
         if let Err(error) = restored {
-            // Restoration can already have started workers which own the profile lock.
-            shared.stop_now();
-            shared.stop_services().await;
-            let shared_weak = Arc::downgrade(&shared);
-            drop(shared);
-            let released = await_profile_released(&profile_released, || {
-                shared_weak
-                    .upgrade()
-                    .map_or(0, |shared| Arc::strong_count(&shared).saturating_sub(1))
-            })
-            .await;
-            return if released {
-                Err(error)
-            } else {
-                Err(error.context(
-                    "gateway profile was not released during startup-failure cleanup",
-                ))
-            };
+            return Err(abort_profile_startup(shared, &profile_released, error).await);
         }
         let scheduler_task = scheduler::start(shared.clone(), scheduler_store);
         shared.skill_curator.note_activity();
@@ -760,6 +697,142 @@ impl Gateway {
             services_task: Some(services_task),
             profile_released,
         }, router))
+    }
+}
+
+fn ensure_gateway_token(config: &mut GatewayConfig) -> Result<()> {
+    if config.token.is_empty() {
+        config.token = format!("{}{}", new_id(), new_id());
+    }
+    ensure!(
+        config.token.len() >= 32
+            && config.token.len() <= 512
+            && config.token.bytes().all(|b| b.is_ascii_graphic()),
+        "Gateway token must be 32-512 printable ASCII characters without spaces"
+    );
+    Ok(())
+}
+
+fn validate_messaging_adapters(config: &GatewayConfig) -> Result<()> {
+    let mut names = std::collections::HashSet::new();
+    for adapter in &config.adapters {
+        messaging::Host::validate(adapter)?;
+        ensure!(names.insert(adapter.name.clone()), "Duplicate messaging connection name");
+    }
+    Ok(())
+}
+
+/// A wildcard bind serves remote peers, but the local control plane and
+/// native clients still address loopback.
+fn control_address(bound: SocketAddr) -> SocketAddr {
+    if bound.ip().is_unspecified() {
+        let ip = if bound.is_ipv4() {
+            IpAddr::V4(Ipv4Addr::LOCALHOST)
+        } else {
+            IpAddr::V6(Ipv6Addr::LOCALHOST)
+        };
+        SocketAddr::new(ip, bound.port())
+    } else {
+        bound
+    }
+}
+
+fn load_profile_auth(
+    library: &Library,
+    token: &str,
+    bound: SocketAddr,
+    address: SocketAddr,
+    allow_remote: bool,
+    teams_plugin: Option<stock_plugins::TeamsPlugin>,
+    mount: &str,
+    #[cfg(test)] oauth_fixture: Option<&str>,
+) -> Result<auth::Auth> {
+    let mut auth = auth::Auth::load(
+        library.root(),
+        token,
+        address,
+        allow_remote,
+        teams_plugin,
+        #[cfg(test)]
+        oauth_fixture,
+    )?;
+    if !mount.is_empty() {
+        auth.use_local_origin();
+    }
+    ensure!(
+        bound.ip().is_loopback() || auth.has_remote_credential(),
+        "Remote mode requires MERCURY_DASHBOARD_SESSION_TOKEN or dashboard basic-auth credentials"
+    );
+    Ok(auth)
+}
+
+#[cfg(not(any(test, feature = "test-support")))]
+fn open_telegram_host(library: &Library, shutdown: CancellationToken) -> Arc<telegram_host::Host> {
+    telegram_host::Host::new(library.root(), shutdown)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn open_telegram_host(
+    library: &Library,
+    shutdown: CancellationToken,
+    transport: Option<Arc<dyn mercury_telegram::Transport>>,
+) -> Arc<telegram_host::Host> {
+    match transport {
+        Some(transport) => telegram_host::Host::with_transport(library.root(), shutdown, transport),
+        None => telegram_host::Host::new(library.root(), shutdown),
+    }
+}
+
+fn open_peer_adapter(
+    peer_adapter: Option<peer_adapter::Loader>,
+    library: &Library,
+    address: SocketAddr,
+    mount: &str,
+    tls_enabled: bool,
+) -> Result<peer_adapter::Adapter> {
+    match peer_adapter {
+        Some(load) => {
+            let scheme = if tls_enabled { "https" } else { "http" };
+            Ok(load(library.root(), &format!("{scheme}://{address}{mount}"))?)
+        }
+        None => Ok(peer_adapter::Adapter::default()),
+    }
+}
+
+async fn restore_profile_services(
+    shared: &Arc<Shared>,
+    adapters: Vec<messaging::AdapterConfig>,
+) -> Result<()> {
+    shared.recover_queued().await?;
+    shared.start_python_memory();
+    webhooks::recover(shared).await?;
+    shared.telegram.restore(Some(Arc::downgrade(shared)));
+    for adapter in adapters {
+        shared.messaging.restore(shared, adapter).await?;
+    }
+    shared.messaging.restore_stock(shared).await
+}
+
+async fn abort_profile_startup(
+    shared: Arc<Shared>,
+    profile_released: &CancellationToken,
+    error: anyhow::Error,
+) -> anyhow::Error {
+    // Restoration can already have started workers which own the profile lock.
+    shared.stop_now();
+    shared.stop_services().await;
+    let shared_weak = Arc::downgrade(&shared);
+    drop(shared);
+    let released = await_profile_released(profile_released, || {
+        shared_weak
+            .upgrade()
+            .map_or(0, |shared| Arc::strong_count(&shared).saturating_sub(1))
+    })
+    .await;
+    if released {
+        error
+    } else {
+        error.context("gateway profile was not released during startup-failure cleanup")
     }
 }
 

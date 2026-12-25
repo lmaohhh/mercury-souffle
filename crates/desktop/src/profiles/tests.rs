@@ -393,3 +393,33 @@ fn the_soul_editor_is_dirty_only_when_its_text_differs() {
     assert!(!soul_is_dirty(Some("same"), "same"), "text the profile already has is saved");
     assert!(!soul_is_dirty(None, "typed"), "a profile whose SOUL could not be loaded offers no save");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refresh_reloads_the_profile_list_off_the_update_thread() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let (mut app, _boot) = Mercury::new();
+    let registry = app.library.as_ref().unwrap().registry().unwrap();
+    registry.create_profile("writer").unwrap();
+    assert!(
+        !app.profiles.list.iter().any(|profile| profile.name == "writer"),
+        "the page keeps its cached list between actions"
+    );
+    let task = update(&mut app, Action::Refresh);
+    let mut stream = iced_runtime::task::into_stream(task).expect("refresh schedules a rescan");
+    while let Some(action) = stream.next().await {
+        if let iced_runtime::Action::Output(message) = action {
+            let _ = app.update(message);
+        }
+    }
+    assert!(
+        app.profiles.list.iter().any(|profile| profile.name == "writer"),
+        "the reloaded list names the profile created elsewhere"
+    );
+    assert_eq!(
+        app.profiles.selected.as_deref(),
+        Some("default"),
+        "a reload keeps the open selection"
+    );
+}

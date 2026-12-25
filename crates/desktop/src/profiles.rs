@@ -24,6 +24,9 @@ pub(super) struct ContextRefresh {
 pub(super) enum Action {
     Refresh, Select(String), New, NewName(String), Create, Cancel, Rename, RenameValue(String), RenameSave, Delete, ConfirmDelete,
     Soul(text_editor::Action), SaveSoul, SaveSoulAndRefresh, ContextRefreshed(ContextRefresh, Result<Value, String>), Export, Import, Open(String), Search(String),
+    /// The profile list a refresh re-read off the update thread; the page caches its list between
+    /// reloads, so typing on it never scans the registry.
+    Loaded(Result<Vec<Profile>, String>),
     /// The agent page's Settings tab at a section; `None` is its Overview ("Back to agents").
     Settings(Option<Section>),
     /// A section whose page lives elsewhere in the app (Capabilities, Messaging, Routines).
@@ -109,7 +112,15 @@ pub(super) struct State {
     // Only the open agent retains a settings page. A write may outlive it.
     pending_provider_saves: std::collections::BTreeMap<PathBuf, super::profile_settings::ProviderSave>,
     refreshing: Option<ContextRefresh>,
+    /// This window's agent name and its data directory, resolved once per list load. Both the
+    /// profile list and the About card read them every redraw, and resolving them probes the
+    /// filesystem (`Session::default_dir` walks the native root), so the redraw paths read this
+    /// cache instead and the list load refreshes it.
+    current: Option<Current>,
 }
+
+/// This window's agent, as the sidebar's "this window" mark and the About card draw it.
+pub(super) struct Current { name: String, data_dir: String }
 
 pub(super) struct Owner {
     name: String, pub(super) library: Option<mercury_library::Library>, pub(super) settings: super::profile_settings::State,
@@ -137,9 +148,22 @@ impl State {
     }
     /// The bot whose page is open in Agents.
     pub(super) fn selected_bot(&self) -> Option<&Profile> { self.selected_profile().filter(|p| p.is_bot) }
+
+    /// The agent this window runs, from the cache the list load keeps fresh.
+    pub(super) fn current_name(&self) -> &str { self.current.as_ref().map_or("default", |current| &current.name) }
+    /// That agent's data directory, as the About card shows it.
+    pub(super) fn current_dir(&self) -> &str { self.current.as_ref().map_or("", |current| &current.data_dir) }
+    /// Resolve this window's agent and its data directory once more: the name only changes with
+    /// the profile list around it, which is re-read on open and refresh.
+    fn resolve_current(&mut self) {
+        let data_dir = mercury_engine::Session::default_dir().map(|home| home.display().to_string()).unwrap_or_default();
+        self.current = Some(Current { name: current_name(), data_dir });
+    }
 }
 
 /// The profile this window runs (its data directory is `<root>/profiles/<name>`), else "default".
+/// Reading it resolves the native root, so the redraw paths use the cached [`State::current_name`]
+/// and the list load refreshes that cache.
 pub(super) fn current_name() -> String {
     mercury_engine::Session::default_dir().map(|home| mercury_library::profiles::name_for_home(&home).to_owned())
         .unwrap_or_else(|_| "default".into())
@@ -241,7 +265,7 @@ fn refresh_receipt(session: &str, result: Value) -> Result<Value, String> {
 fn open_section(app: &mut Mercury, section: Option<Section>) -> Task<Message> {
     app.profiles.settings = section;
     let viewed = app.profiles.selected.clone();
-    if viewed.as_deref() == Some(current_name().as_str()) {
+    if viewed.as_deref() == Some(app.profiles.current_name()) {
         return match section {
             Some(Section::Memory) => super::profile_settings::load_memory_providers(app),
             _ => Task::none(),
@@ -291,6 +315,18 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             if failed { app.error(message); } else { app.note(message); }
             return Task::none();
         }
+        Action::Loaded(list) => {
+            // A rescan finished off the update thread: apply the fresh list, keeping the open
+            // selection and defaulting to the first profile only when nothing is selected.
+            let Ok(list) = list else { return Task::none() };
+            let first = if app.profiles.selected.is_none() { list.first().map(|profile| profile.name.clone()) } else { None };
+            app.profiles.list = list;
+            if let Some(first) = first && let Some(library) = app.library.as_ref().and_then(|library| library.registry().ok()) {
+                select(&mut app.profiles, &library, first);
+            }
+            return Task::none();
+        }
+        Action::Refresh => return reload(app),
         Action::Settings(section) => return open_section(app, section),
         Action::Prefs(action) => {
             if let Some(prefs) = app.profiles.owner.as_mut().and_then(|owner| owner.prefs.as_mut()) { super::agent_prefs::update(prefs, action); }
@@ -318,40 +354,34 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         let Some(profile) = profile.filter(|profile| can_refresh_instructions(app, profile)) else { return Task::none() };
         Some(profile)
     } else { None };
+    // The page draws its cached list: a mutation keeps its own row(s) correct right here and then
+    // re-reads the whole registry off the update thread; every other action — each search
+    // keystroke included — leaves the cache alone.
+    let rescan = matches!(action, Action::Create | Action::RenameSave | Action::ConfirmDelete | Action::Import);
     let state = &mut app.profiles;
-    let select = |state: &mut State, name: String| {
-        state.error = None;
-        match library.profile_soul_snapshot(&name) {
-            Ok((soul, identity)) => {
-                state.soul = text_editor::Content::with_text(&soul);
-                state.soul_saved = Some(soul);
-                state.selected_identity = identity;
-            }
-            Err(error) => {
-                state.soul = text_editor::Content::new();
-                state.soul_saved = None;
-                state.selected_identity = None;
-                state.error = Some(format!("{error:#}"));
-            }
-        }
-        state.selected = Some(name); state.renaming = None; state.deleting = false;
-    };
     match action {
-        Action::Refresh | Action::Settings(_) | Action::Elsewhere(_) | Action::Prefs(_) => {}
+        Action::Refresh | Action::Loaded(_) | Action::Settings(_) | Action::Elsewhere(_) | Action::Prefs(_) => {}
         Action::Search(v) => state.search = v,
-        Action::Select(name) => { select(state, name); state.notice = None; state.settings = None; }
+        Action::Select(name) => {
+            select(state, &library, name.clone());
+            refresh_row(state, &library, &name);
+            state.notice = None; state.settings = None;
+        }
         Action::New => state.creating = Some(String::new()),
         Action::NewName(v) => state.creating = Some(v.to_lowercase()),
         Action::Cancel => { state.creating = None; state.renaming = None; state.deleting = false; }
         Action::Create => if let Some(name) = state.creating.clone() {
-            match library.create_profile(name.trim()) { Ok(p) => { state.creating = None; select(state, p.name); state.notice = Some(tr("Profile created.").into()); } Err(e) => state.error = Some(format!("{e:#}")) }
+            match library.create_profile(name.trim()) { Ok(created) => { state.creating = None; let name = created.name.clone(); insert(state, created); select(state, &library, name); state.notice = Some(tr("Profile created.").into()); } Err(e) => state.error = Some(format!("{e:#}")) }
         },
         Action::Rename => state.renaming = state.selected.clone(),
         Action::RenameValue(v) => state.renaming = Some(v.to_lowercase()),
         Action::RenameSave => if let (Some(from), Some(to)) = (state.selected.clone(), state.renaming.clone()) {
             match mercury_gateway::stock_plugins::rename_profile(&library, &from, to.trim()) {
                 Ok(warning) => {
-                    select(state, to.trim().to_owned());
+                    let renamed = to.trim().to_owned();
+                    state.list.retain(|profile| profile.name != from);
+                    refresh_row(state, &library, &renamed);
+                    select(state, &library, renamed);
                     state.notice = Some(warning.unwrap_or_else(|| tr("Renamed.").into()));
                 }
                 Err(e) => state.error = Some(format!("{e:#}")),
@@ -363,6 +393,8 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             match mercury_gateway::stock_plugins::delete_profile(&library, &name) {
                 Ok(()) => {
                     state.selected = None;
+                    state.list.retain(|profile| profile.name != name);
+                    if let Some(first) = state.list.first().map(|p| p.name.clone()) { select(state, &library, first); }
                     state.error = None;
                     state.notice = Some(crate::tr_format!("Deleted {name}.", "已删除 {name}。", "已刪除 {name}。"));
                 }
@@ -389,7 +421,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             }
         },
         Action::Import => match super::picker::choose(tr("Choose a profile archive (.tar.gz)"), false) {
-            Ok(Some(file)) => match library.import_profile(&file) { Ok(name) => { select(state, name.clone()); state.notice = Some(crate::tr_format!("Imported {name}.", "已导入 {name}。", "已匯入 {name}。")); } Err(e) => state.error = Some(format!("{e:#}")) },
+            Ok(Some(file)) => match library.import_profile(&file) { Ok(name) => { refresh_row(state, &library, &name); select(state, &library, name.clone()); state.notice = Some(crate::tr_format!("Imported {name}.", "已导入 {name}。", "已匯入 {name}。")); } Err(e) => state.error = Some(format!("{e:#}")) },
             Ok(None) => {}
             Err(e) => state.error = Some(e),
         },
@@ -402,15 +434,82 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         },
         Action::ContextRefreshed(..) => unreachable!("context results are handled before profile edits"),
     }
-    state.list = library.profiles().unwrap_or_default();
-    if state.selected.is_none() && let Some(first) = state.list.first().map(|p| p.name.clone()) { select(state, first); }
-    Task::none()
+    if rescan { reload(app) } else { Task::none() }
+}
+
+/// Load the profile's SOUL.md into the editor, remembering the identity its folder recorded (a
+/// later save is refused when the profile was deleted and created again meanwhile), then make it
+/// the selected row.
+fn select(state: &mut State, library: &mercury_library::Library, name: String) {
+    state.error = None;
+    match library.profile_soul_snapshot(&name) {
+        Ok((soul, identity)) => {
+            state.soul = text_editor::Content::with_text(&soul);
+            state.soul_saved = Some(soul);
+            state.selected_identity = identity;
+        }
+        Err(error) => {
+            state.soul = text_editor::Content::new();
+            state.soul_saved = None;
+            state.selected_identity = None;
+            state.error = Some(format!("{error:#}"));
+        }
+    }
+    state.selected = Some(name); state.renaming = None; state.deleting = false;
+}
+
+/// Put a profile row into the cached list: an existing row is replaced in place, and a new one
+/// keeps the scan's order — the default profile first, then named profiles alphabetical.
+fn insert(state: &mut State, entry: Profile) {
+    if let Some(index) = state.list.iter().position(|profile| profile.name == entry.name) {
+        state.list[index] = entry;
+    } else if entry.is_default || state.list.is_empty() {
+        state.list.insert(0, entry);
+    } else {
+        let at = 1 + state.list.iter().skip(1).take_while(|profile| profile.name < entry.name).count();
+        state.list.insert(at, entry);
+    }
+}
+
+/// Re-read the one row the user just opened, without rescanning the registry: its sessions,
+/// skills or lifecycle marks may have changed since the list was cached.
+fn refresh_row(state: &mut State, library: &mercury_library::Library, name: &str) {
+    if let Ok(entry) = library.profile(name) { insert(state, entry); }
+}
+
+/// Re-read the registry's profile list off the update thread. The scan describes every profile
+/// (its skill catalog, its session count), so it never runs inline in `update`; the fresh list
+/// lands in `Action::Loaded`, which keeps the open selection.
+fn reload(app: &mut Mercury) -> Task<Message> {
+    let Some(library) = app.library.as_ref().and_then(|library| library.registry().ok()) else { return Task::none(); };
+    app.profiles.resolve_current();
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || library.profiles().map_err(|error| format!("{error:#}")))
+                .await
+                .unwrap_or_else(|error| Err(error.to_string()))
+        },
+        |result| Message::Profile(Action::Loaded(result)),
+    )
+}
+
+/// The one synchronous list read, before the first frame: the sidebar's machine card needs every
+/// agent at once, and there is no task loop yet to land an off-thread scan in. Every later read
+/// goes through `reload`.
+pub(super) fn initial_scan(app: &mut Mercury) {
+    if let Some(library) = app.library.as_ref().and_then(|library| library.registry().ok()) {
+        app.profiles.list = library.profiles().unwrap_or_default();
+        if let Some(first) = app.profiles.list.first().map(|profile| profile.name.clone()) {
+            select(&mut app.profiles, &library, first);
+        }
+    }
+    app.profiles.resolve_current();
 }
 
 pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let state = &app.profiles; let p = ui::palette(app.dark);
     let act = Message::Profile;
-    let current = current_name();
+    let current = state.current_name();
     let q = state.search.to_lowercase();
     let plural = crate::i18n::plural(state.list.len());
     let mut list = column![
@@ -491,7 +590,7 @@ pub(super) fn portal_list(app: &Mercury) -> Element<'_, Message> {
     use super::portal_shell::{caption, mono, roles};
     let state = &app.profiles; let dark = app.dark; let act = Message::Profile;
     if let (Some(section), Some(profile)) = (state.settings, state.selected_profile()) {
-        return settings_menu(profile, section, dark);
+        return settings_menu(profile, section, state.current_name(), dark);
     }
     let mut list = column![].spacing(2);
     if let Some(name) = &state.creating {
@@ -508,13 +607,14 @@ pub(super) fn portal_list(app: &Mercury) -> Element<'_, Message> {
     }
     let q = state.search.to_lowercase();
     let shown: Vec<_> = state.list.iter().filter(|p| q.is_empty() || p.name.contains(&q)).collect();
+    let current = state.current_name();
     let plural = crate::i18n::plural(shown.len());
     list = list.push(container(text(caption(&crate::tr_format!("{} agent{plural}", "{} 个智能体", "{} 個代理程式", shown.len())))
         .size(10).font(mono()).color(roles::ink(dark, 0.45))).padding(iced::Padding { top: 0.0, right: 10.0, bottom: 6.0, left: 10.0 }));
     for profile in shown {
         let selected = state.selected.as_deref() == Some(profile.name.as_str());
         let ink = roles::ink(dark, if selected { 1.0 } else { 0.78 });
-        let mut row = row![agent_tile(&profile.name, 22.0, dark), text(profile.name.clone()).size(13).font(if selected { ui::medium() } else { crate::appearance::font() }).color(ink).width(Fill)]
+        let mut row = row![agent_tile(&profile.name, current, 22.0, dark), text(profile.name.clone()).size(13).font(if selected { ui::medium() } else { crate::appearance::font() }).color(ink).width(Fill)]
             .spacing(10).align_y(Alignment::Center);
         if profile.is_default { row = row.push(default_chip(dark)); }
         if profile.delete_incomplete { row = row.push(text(tr("Delete incomplete")).size(10).color(roles::danger(dark))); }
@@ -528,14 +628,14 @@ pub(super) fn portal_list(app: &Mercury) -> Element<'_, Message> {
 
 /// The agent's Settings tab trades the panel's agent list for this agent's settings menu
 /// (settings-panel.tsx): Back to agents, the agent, then its sections under their groups.
-fn settings_menu<'a>(profile: &Profile, section: Section, dark: bool) -> Element<'a, Message> {
+fn settings_menu<'a>(profile: &Profile, section: Section, current: &str, dark: bool) -> Element<'a, Message> {
     use super::portal_shell::{caption, mono, roles};
     let act = Message::Profile;
     let back = button(row![text("←").size(13), text(tr("Back to agents")).size(13)].spacing(8).align_y(Alignment::Center))
         .padding([6, 10]).on_press(act(Action::Settings(None)))
         .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| roles::ink(dark, 0.04).into()),
             text_color: roles::ink(dark, 0.7), border: iced::Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
-    let mut agent = row![agent_tile(&profile.name, 22.0, dark), text(profile.name.clone()).size(13).font(ui::medium()).width(Fill)].spacing(10).align_y(Alignment::Center);
+    let mut agent = row![agent_tile(&profile.name, current, 22.0, dark), text(profile.name.clone()).size(13).font(ui::medium()).width(Fill)].spacing(10).align_y(Alignment::Center);
     if profile.is_default { agent = agent.push(default_chip(dark)); }
     let mut menu = column![back, container(agent).padding([8, 10])].spacing(4);
     for (group, sections) in GROUPS {
@@ -566,7 +666,7 @@ pub(super) fn portal_stage<'a>(app: &'a Mercury) -> Element<'a, Message> {
         return column![super::portal_shell::page_header(tr("Agents"), Some(tr("Each one is its own Mercury: own keys, own memory, own sessions.").into()), None, dark),
             container(text(tr("Pick an agent")).size(15).color(roles::ink(dark, 0.6))).center(Fill)].into();
     };
-    let current = current_name();
+    let current = state.current_name();
     let this_window = profile.name == current;
     let connected = app.library.is_some() && app.chat.ready;
     let mut meta = row![
@@ -586,7 +686,7 @@ pub(super) fn portal_stage<'a>(app: &'a Mercury) -> Element<'a, Message> {
     let mut actions = row![open_chat].spacing(8).align_y(Alignment::Center);
     for (glyph, label, action) in stage_actions(profile) { actions = actions.push(icon_button(glyph, label, Some(act(action)), dark)); }
     let titles = column![text(profile.name.clone()).size(40).font(crate::appearance::DISPLAY_FONT).line_height(1.1), meta].spacing(8).width(Fill);
-    let header = row![agent_tile(&profile.name, 56.0, dark), titles, actions].spacing(18).align_y(Alignment::Center);
+    let header = row![agent_tile(&profile.name, current, 56.0, dark), titles, actions].spacing(18).align_y(Alignment::Center);
     let tabs = page_tabs(vec![
         (tr("Overview"), None, Some(act(Action::Settings(None))), state.settings.is_none()),
         (tr("Settings"), None, Some(act(Action::Settings(Some(state.settings.unwrap_or(Section::General))))), state.settings.is_some()),
@@ -775,10 +875,10 @@ fn settings_body<'a>(app: &'a Mercury, profile: &'a Profile, section: Section, t
 }
 
 /// An agent's tile (FigmaAgentIcon): the robot glyph on its tint; the brand for this window's
-/// agent, violet for the others.
-fn agent_tile<'a>(name: &str, size: f32, dark: bool) -> Element<'a, Message> {
+/// agent, violet for the others. `current` is the cached window agent, not a fresh probe.
+fn agent_tile<'a>(name: &str, current: &str, size: f32, dark: bool) -> Element<'a, Message> {
     use super::portal_shell::roles;
-    let tint = if name == current_name() { super::shell_art::accent().fill() } else { Color::from_rgb8(0x7c, 0x3a, 0xed) };
+    let tint = if name == current { super::shell_art::accent().fill() } else { Color::from_rgb8(0x7c, 0x3a, 0xed) };
     let (fill, glyph) = if size > 30.0 { (roles::over(dark, tint, 0.30), tint) } else { (tint, Color::WHITE) };
     container(ui::icon("robot", (size * 0.55) as u16, glyph)).width(size).height(size).center_x(size).center_y(size)
         .style(move |_| ui::panel(fill, if size > 30.0 { 12.0 } else { 5.0 }, None)).into()

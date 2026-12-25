@@ -112,6 +112,20 @@ enum Phase {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Request { Lazy, Reopen, Refresh }
 
+/// Cached @file:/@folder: completion listings, keyed by directory: the popup re-renders every
+/// frame and each keystroke only filters a cached listing, so a directory is read once per
+/// change. Its own mtime invalidates the entry, because creating, removing or renaming an entry
+/// updates the directory. Interior mutability: the redraw paths only get `&Mercury`.
+#[derive(Default)]
+struct Listings(std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, Listing>>);
+
+/// One directory's entries (name, is a directory), dot files excluded, sorted as the popup
+/// shows them: folders first, then files, each alphabetical.
+struct Listing { modified: Option<std::time::SystemTime>, entries: Vec<(String, bool)> }
+
+/// The directories one chat's browsing keeps; a chat change clears them with the rest.
+const LISTINGS_KEPT: usize = 32;
+
 #[derive(Default)]
 struct Load {
     generation: u64,
@@ -168,6 +182,7 @@ pub(super) struct State {
     skill_request: Option<SkillRequest>,
     pub(super) history_busy: Option<u64>,
     rewind: Option<(u64, serde_json::Value)>,
+    listings: Listings,
 }
 
 pub(super) struct ComposerDraft {
@@ -238,6 +253,8 @@ impl State {
         self.commands.retire();
         self.candidates.retire();
         self.cancel_pending_dispatch();
+        // So do the workspace directories its references were browsing.
+        self.listings.0.get_mut().expect("a chat change clears its own listings").clear();
     }
 
     pub(super) fn cancel_pending_dispatch(&mut self) { self.pending_dispatch = None; }
@@ -362,7 +379,11 @@ pub(super) fn needs_prepare(state: &State) -> bool {
 pub(super) fn after_snapshot(app: &mut Mercury, was_running: bool) -> Task<Message> {
     let completed = was_running && !app.running
         && app.history.turns.last().is_some_and(|turn| turn.status == mercury_engine::Status::Complete);
-    if completed { load(app, Request::Refresh, Request::Lazy, false) } else { prepare(app, false) }
+    // A finished turn may have installed or staged skills (a mid-turn skill_manage proposal, a
+    // plugin or catalog write), so its skill candidates are re-read instead of trusting the
+    // hour-long Lazy snapshot: both loads run off the update thread and deduplicate through
+    // their Load machines, so this costs nothing when nothing changed.
+    if completed { load(app, Request::Refresh, Request::Refresh, false) } else { prepare(app, false) }
 }
 
 // A plugin can own both commands and installed skills. Retire old eligibility before either
@@ -460,18 +481,38 @@ fn reference_items(app: &Mercury, line: &str) -> Option<Vec<Item>> {
     let (dir_part, name_part) = match partial.rfind('/') { Some(i) => (&partial[..=i], &partial[i + 1..]), None => ("", partial) };
     if dir_part.split('/').any(|seg| seg == "..") { return Some(vec![]); }
     let dir = root.join(dir_part);
-    let mut entries: Vec<(String, bool)> = std::fs::read_dir(&dir).ok()?.flatten().filter_map(|e| {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let is_dir = e.file_type().ok()?.is_dir();
-        (!name.starts_with('.') && name.to_lowercase().starts_with(&name_part.to_lowercase()) && (is_dir || kind == "file")).then_some((name, is_dir))
-    }).collect();
-    entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
-    entries.truncate(30);
+    let prefix = name_part.to_lowercase();
+    let entries = matching_entries(&app.slash, &dir, |(name, is_dir)| {
+        name.to_lowercase().starts_with(&prefix) && (*is_dir || kind == "file")
+    })?;
     Some(entries.into_iter().map(|(name, is_dir)| {
         let path = format!("{dir_part}{name}{}", if is_dir { "/" } else { "" });
         let description = if reference_path_value(&path).is_none() { UNSUPPORTED_REFERENCE_NAME } else if is_dir { "Folder" } else { "File" };
         item(format!("@{kind}:{path}"), description)
     }).collect())
+}
+
+/// The directory's entries that match the typed prefix, at most 30: folders first, then files,
+/// each alphabetical. The listing is cached between keystrokes and popup redraws — only the
+/// directory's own mtime (updated by any create, remove or rename inside it) re-reads it.
+fn matching_entries(state: &State, dir: &std::path::Path, matches: impl Fn(&(String, bool)) -> bool) -> Option<Vec<(String, bool)>> {
+    let modified = std::fs::metadata(dir).and_then(|data| data.modified()).ok();
+    let mut listings = state.listings.0.lock().unwrap();
+    if let Some(listing) = listings.get(dir)
+        && modified.is_some_and(|modified| listing.modified == Some(modified))
+    {
+        return Some(listing.entries.iter().filter(|entry| matches(entry)).take(30).cloned().collect());
+    }
+    let mut entries: Vec<(String, bool)> = std::fs::read_dir(dir).ok()?.flatten().filter_map(|entry| {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let is_dir = entry.file_type().ok()?.is_dir();
+        (!name.starts_with('.')).then_some((name, is_dir))
+    }).collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.to_lowercase().cmp(&b.0.to_lowercase())));
+    let matched: Vec<(String, bool)> = entries.iter().filter(|entry| matches(entry)).take(30).cloned().collect();
+    if listings.len() >= LISTINGS_KEPT { listings.clear(); }
+    listings.insert(dir.to_owned(), Listing { modified, entries });
+    Some(matched)
 }
 
 /// Keys the composer hands to the popup while it is open.
