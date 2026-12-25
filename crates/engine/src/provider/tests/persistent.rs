@@ -363,7 +363,8 @@ async fn persistent_checkpoint_refit_preserves_the_deadline_only_on_the_same_rou
         let mut route = if changed_route { Some("previous-account".into()) } else { provider.continuation_route() };
         let saved = responses_reasoning::capture(route.as_deref().unwrap(), timing_output(DEADLINE));
         let mut messages = conversation_messages(&conversation(saved, true), profile.path(), route.as_deref()).unwrap();
-        session.refit_checkpoint(reason, &mut route, 0, &mut provider, &mut messages, &tools(), 96_000, &events, true).await.unwrap();
+        let mut dispatch_budget = crate::context::SummaryDispatchBudget::default();
+        session.refit_checkpoint(reason, &mut route, 0, &mut provider, &mut messages, &tools(), 96_000, &mut dispatch_budget, &events, true).await.unwrap();
         let body = provider.stream_body(&messages, &tools()).unwrap();
         assert!(body["input"].as_array().unwrap().iter().all(|item| item["type"] != "reasoning"));
         let timing = timing_types_in(&body["input"]);

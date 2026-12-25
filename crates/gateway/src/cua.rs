@@ -1152,10 +1152,12 @@ async fn request_approval(
         name: call.name.clone(),
         arguments: preview.to_string(),
     };
+    let expires_ms = chrono::Utc::now().timestamp_millis() + APPROVAL_TIMEOUT.as_millis() as i64;
     events
         .send(Event::Approval {
             call: approval_call,
             answer,
+            expires_ms,
         })
         .await
         .map_err(|_| {
