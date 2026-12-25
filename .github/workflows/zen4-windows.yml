@@ -6,7 +6,7 @@ permissions:
 jobs:
   build:
     name: Windows x64 Zen 4 release
-    runs-on: windows-2025
+    runs-on: windows-2022
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
@@ -16,6 +16,10 @@ jobs:
         with:
           bun-version: 1.4.5
           no-cache: true
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
       - name: Install stable Rust target
         shell: pwsh
         run: |
