@@ -2198,22 +2198,7 @@ impl Provider {
         allow_retries: bool,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
-        // A tool can add a document after this fallback answered a text-only round.
-        if self.fallback_lacks_pdf && messages_have_pdf(&messages) {
-            return Err(ProviderFailure::new(
-                FailureKind::UnsupportedInput, "Fallback model does not advertise PDF input",
-            ).into());
-        }
-        if self.fallback_credentials.is_some() {
-            let protected = self.failed_credentials();
-            let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
-            crate::privacy::redact_known_credentials(&mut messages, &keys);
-        }
-        if messages.iter().any(crate::attachment::has_audio)
-            && let Some(reason) = self.audio_refusal().await
-        {
-            crate::attachment::omit_audio(&mut messages, reason);
-        }
+        self.normalize_stream_messages(&mut messages).await?;
         let mut body = self.stream_body(&messages, tools)?;
         self.prepare_generation(&mut body, tools)?;
         let keep_items = self.protocol == Protocol::Responses;
@@ -2226,33 +2211,9 @@ impl Provider {
         {
             Ok(pair) => pair,
             Err(error) if allow_retries && self.unsupported_model(&error) => {
-                // The saved route can drift: a model may move from one wire to another. Re-resolve
-                // once from the catalog and retry on the corrected path. If the route does not
-                // change, report the original error rather than retrying blindly.
-                let Some(protocol) = self.commandcode_reresolved_protocol().await else {
-                    return Err(error);
-                };
-                let mut retry_options = self.options.clone();
-                retry_options.api_protocol = Some(commandcode_protocol_id(protocol).to_owned());
-                let retry = Provider::build(self.config.clone(), retry_options, true)?;
-                let keep_items = retry.protocol == Protocol::Responses;
-                let mut retry_body = retry.stream_body(&messages, tools)?;
-                retry.prepare_generation(&mut retry_body, tools)?;
-                if retry.keeps_response_reasoning() {
-                    retry_body["include"] = json!(["reasoning.encrypted_content"]);
-                }
-                let (output, scope) = retry
-                    .request_stream(&mut retry_body, replay, keep_items, None, checkpoint_required, allow_retries, &mut emit)
-                    .await?;
-                let mut output = output;
-                if keep_items {
-                    output.continuation =
-                        responses_reasoning::capture(&scope, std::mem::take(&mut output.response_items));
-                }
-                if retry.protocol == Protocol::OpenAi || keep_items {
-                    output.replay_route = Some(scope);
-                }
-                return Ok(output);
+                return self
+                    .retry_on_reresolved_protocol(error, &messages, tools, replay, checkpoint_required, allow_retries, &mut emit)
+                    .await;
             }
             Err(error) => return Err(error),
         };
@@ -2264,6 +2225,67 @@ impl Provider {
         }
         if self.cache_marks().is_some() && self.renew.is_none() && self.fallback_credentials.is_none() {
             output.cache_body = Some(body);
+        }
+        Ok(output)
+    }
+
+    /// Reject or rewrite messages the saved route cannot stream: fallback models without
+    /// PDF input, transcripts carrying known credentials and refused audio attachments.
+    async fn normalize_stream_messages(&self, messages: &mut Vec<Value>) -> Result<()> {
+        // A tool can add a document after this fallback answered a text-only round.
+        if self.fallback_lacks_pdf && messages_have_pdf(messages) {
+            return Err(ProviderFailure::new(
+                FailureKind::UnsupportedInput, "Fallback model does not advertise PDF input",
+            ).into());
+        }
+        if self.fallback_credentials.is_some() {
+            let protected = self.failed_credentials();
+            let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
+            crate::privacy::redact_known_credentials(messages, &keys);
+        }
+        if messages.iter().any(crate::attachment::has_audio)
+            && let Some(reason) = self.audio_refusal().await
+        {
+            crate::attachment::omit_audio(messages, reason);
+        }
+        Ok(())
+    }
+
+    /// The saved route can drift: a model may move from one wire to another. Re-resolve
+    /// once from the catalog and retry on the corrected path. If the route does not
+    /// change, report the original error rather than retrying blindly.
+    async fn retry_on_reresolved_protocol(
+        &self,
+        error: anyhow::Error,
+        messages: &[Value],
+        tools: &[Value],
+        replay: Option<&str>,
+        checkpoint_required: bool,
+        allow_retries: bool,
+        mut emit: &mut impl FnMut(&str) -> Result<()>,
+    ) -> Result<ProviderOutput> {
+        let Some(protocol) = self.commandcode_reresolved_protocol().await else {
+            return Err(error);
+        };
+        let mut retry_options = self.options.clone();
+        retry_options.api_protocol = Some(commandcode_protocol_id(protocol).to_owned());
+        let retry = Provider::build(self.config.clone(), retry_options, true)?;
+        let keep_items = retry.protocol == Protocol::Responses;
+        let mut retry_body = retry.stream_body(messages, tools)?;
+        retry.prepare_generation(&mut retry_body, tools)?;
+        if retry.keeps_response_reasoning() {
+            retry_body["include"] = json!(["reasoning.encrypted_content"]);
+        }
+        let (output, scope) = retry
+            .request_stream(&mut retry_body, replay, keep_items, None, checkpoint_required, allow_retries, &mut emit)
+            .await?;
+        let mut output = output;
+        if keep_items {
+            output.continuation =
+                responses_reasoning::capture(&scope, std::mem::take(&mut output.response_items));
+        }
+        if retry.protocol == Protocol::OpenAi || keep_items {
+            output.replay_route = Some(scope);
         }
         Ok(output)
     }
@@ -2791,29 +2813,12 @@ impl Provider {
         format: RequestFormat,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<(ModelResponse, String)> {
-        ensure!(
-            (endpoint == &self.endpoint || self.embedding_url().is_ok_and(|embed| endpoint == &embed))
-                && body["model"].as_str() == Some(self.config.model.trim()),
-            "The model request differs from its bound provider route"
-        );
-        let mut compact = checkpoints::Attempt::prepare(self, body, replay);
-        if matches!(format, RequestFormat::Stream { checkpoint_required: true, .. })
-            && !compact.as_ref().is_some_and(checkpoints::Attempt::required)
-        {
-            return Err(RefitRequired::Unavailable.into());
-        }
-        let mut credential = match &self.renew {
-            Some(renew) => renew().await.map_err(|error| ProviderFailure::new(
-                FailureKind::Authentication, self.error_message(&format!("{error:#}")),
-            ))?,
-            None => RequestCredential::borrowed(self.key()),
-        };
+        self.ensure_bound_route(endpoint, body)?;
+        let mut compact = self.prepare_request_checkpoint(body, replay, format)?;
+        let mut credential = self.request_credential().await?;
         let mut transient_retry = false;
         let mut rejected_reasoning = false;
-        let (accept, timeout) = match format {
-            RequestFormat::Json { .. } => ("application/json", Some(inference::INFERENCE_TIMEOUT)),
-            RequestFormat::Stream { timeout, .. } => ("text/event-stream", timeout),
-        };
+        let (accept, timeout) = Self::request_accept_timeout(format);
         loop {
             if let Some(member) = &self.pool_member && member.check(&self.config).is_err() {
                 return Err(ProviderFailure::new(FailureKind::Authentication, "Pooled credential is no longer active").into());
@@ -2832,62 +2837,26 @@ impl Provider {
             }
             let scope = hex(&route);
             // Routine renewal can change the credential after the caller assembled its transcript.
+            let has_compact_attempt = compact.is_some();
             let wire = self.prepare_request_wire(body, &mut compact, replay, &scope, &credential)?;
-            let mut request = self.post(endpoint, wire, accept, &credential.key);
-            if let Some(timeout) = timeout { request = request.timeout(timeout); }
-            let attempt: Result<ModelResponse> = async {
-                let response = Self::send_request(request, !credential.key.trim().is_empty(), self.config.kind).await?;
-                match format {
-                    RequestFormat::Json { limit } => Ok(ModelResponse::Json(Self::read_json(response, limit).await?)),
-                    RequestFormat::Stream { keep_items, cache_refresh, .. } => {
-                        let mut output = self.read_stream_with_items(
-                            response, &mut emit, keep_items, &scope, cache_refresh,
-                        ).await?;
-                        output.rejected_reasoning = rejected_reasoning;
-                        if compact.is_none() {
-                            output.response_items.retain(|item| item["type"] != "compaction");
-                        }
-                        Ok(ModelResponse::Stream(output))
-                    }
-                }
-            }.await;
+            let attempt = self
+                .send_request_attempt(endpoint, wire, accept, timeout, &credential.key, format, &scope, rejected_reasoning, has_compact_attempt, &mut emit)
+                .await;
             let error = match attempt {
                 Ok(output) => return Ok((output, scope)),
                 Err(error) => error,
             };
-            let mut failure = match error.downcast::<ProviderFailure>() {
-                Ok(failure) => failure,
-                Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
-            };
+            let mut failure = Self::request_failure(error);
             if let Some(attempt) = &compact {
                 // Only the turn has the budget and readable history needed for a retry.
                 attempt.check_rejection(&failure)?;
             }
             failure.cooldown_route = Some(cooldown_route);
-            if !failure.committed && !matches!(format, RequestFormat::Stream { cache_refresh: true, .. })
-                && !matches!(format, RequestFormat::Stream { allow_retries: false, .. }) {
-                if self.recover_rejected_credential(&mut credential, &mut failure).await? {
-                    continue;
-                }
-                if failure.kind == FailureKind::Transient && !transient_retry {
-                    let delay = failure.retry_until.map_or(TRANSIENT_RETRY_DELAY, |until| until.saturating_duration_since(Instant::now()));
-                    if delay <= MAX_RETRY_WAIT {
-                        transient_retry = true;
-                        tokio::time::sleep(delay).await;
-                        continue;
-                    }
-                }
-                if self.protocol == Protocol::Responses && !rejected_reasoning
-                    && failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
-                    && responses_reasoning::discard_rejected_items(&anyhow!("{}", failure.message), body)
-                {
-                    if let Some(attempt) = compact.take() {
-                        attempt.discard_reasoning()?;
-                    }
-                    self.discard_wire_continuation(body, true);
-                    rejected_reasoning = true;
-                    continue;
-                }
+            if self
+                .recover_request_failure(body, &mut compact, &mut credential, &mut failure, &mut transient_retry, &mut rejected_reasoning, format)
+                .await?
+            {
+                continue;
             }
             if let Some(member) = &self.pool_member && failure.kind == FailureKind::Authentication {
                 member.reject(&self.config)?;
@@ -2897,6 +2866,133 @@ impl Provider {
             crate::fallback::note_failure(self, &error);
             return Err(error);
         }
+    }
+
+    /// Prepare the request's compaction checkpoint, refusing a stream whose turn
+    /// requires a checkpoint the transcript cannot supply.
+    fn prepare_request_checkpoint(
+        &self,
+        body: &mut Value,
+        replay: Option<&str>,
+        format: RequestFormat,
+    ) -> Result<Option<checkpoints::Attempt>> {
+        let compact = checkpoints::Attempt::prepare(self, body, replay);
+        if matches!(format, RequestFormat::Stream { checkpoint_required: true, .. })
+            && !compact.as_ref().is_some_and(checkpoints::Attempt::required)
+        {
+            return Err(RefitRequired::Unavailable.into());
+        }
+        Ok(compact)
+    }
+
+    /// Managed sign-ins renew before every request; API-key routes borrow their key.
+    async fn request_credential(&self) -> Result<RequestCredential> {
+        Ok(match &self.renew {
+            Some(renew) => renew().await.map_err(|error| ProviderFailure::new(
+                FailureKind::Authentication, self.error_message(&format!("{error:#}")),
+            ))?,
+            None => RequestCredential::borrowed(self.key()),
+        })
+    }
+
+    /// The response media type and timeout a request format asks for.
+    fn request_accept_timeout(format: RequestFormat) -> (&'static str, Option<Duration>) {
+        match format {
+            RequestFormat::Json { .. } => ("application/json", Some(inference::INFERENCE_TIMEOUT)),
+            RequestFormat::Stream { timeout, .. } => ("text/event-stream", timeout),
+        }
+    }
+
+    /// Every request must travel on this provider's own route and name its model.
+    fn ensure_bound_route(&self, endpoint: &Url, body: &Value) -> Result<()> {
+        ensure!(
+            (endpoint == &self.endpoint || self.embedding_url().is_ok_and(|embed| endpoint == &embed))
+                && body["model"].as_str() == Some(self.config.model.trim()),
+            "The model request differs from its bound provider route"
+        );
+        Ok(())
+    }
+
+    /// Keep a provider failure intact; describe any other error as permanent.
+    fn request_failure(error: anyhow::Error) -> ProviderFailure {
+        match error.downcast::<ProviderFailure>() {
+            Ok(failure) => failure,
+            Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
+        }
+    }
+
+    /// Post the prepared wire and read the answer in the request's format.
+    #[allow(clippy::too_many_arguments)]
+    async fn send_request_attempt(
+        &self,
+        endpoint: &Url,
+        wire: &Value,
+        accept: &'static str,
+        timeout: Option<Duration>,
+        credential_key: &str,
+        format: RequestFormat,
+        scope: &str,
+        rejected_reasoning: bool,
+        has_compact_attempt: bool,
+        mut emit: &mut impl FnMut(&str) -> Result<()>,
+    ) -> Result<ModelResponse> {
+        let mut request = self.post(endpoint, wire, accept, credential_key);
+        if let Some(timeout) = timeout { request = request.timeout(timeout); }
+        let response = Self::send_request(request, !credential_key.trim().is_empty(), self.config.kind).await?;
+        match format {
+            RequestFormat::Json { limit } => Ok(ModelResponse::Json(Self::read_json(response, limit).await?)),
+            RequestFormat::Stream { keep_items, cache_refresh, .. } => {
+                let mut output = self.read_stream_with_items(
+                    response, &mut emit, keep_items, &scope, cache_refresh,
+                ).await?;
+                output.rejected_reasoning = rejected_reasoning;
+                if !has_compact_attempt {
+                    output.response_items.retain(|item| item["type"] != "compaction");
+                }
+                Ok(ModelResponse::Stream(output))
+            }
+        }
+    }
+
+    /// Try the in-place recoveries for a failed request — renewing a rejected credential,
+    /// one transient retry and discarding rejected Responses reasoning — and report
+    /// whether it should be sent again.
+    async fn recover_request_failure(
+        &self,
+        body: &mut Value,
+        compact: &mut Option<checkpoints::Attempt>,
+        credential: &mut RequestCredential,
+        failure: &mut ProviderFailure,
+        transient_retry: &mut bool,
+        rejected_reasoning: &mut bool,
+        format: RequestFormat,
+    ) -> Result<bool> {
+        if !failure.committed && !matches!(format, RequestFormat::Stream { cache_refresh: true, .. })
+            && !matches!(format, RequestFormat::Stream { allow_retries: false, .. }) {
+            if self.recover_rejected_credential(credential, failure).await? {
+                return Ok(true);
+            }
+            if failure.kind == FailureKind::Transient && !*transient_retry {
+                let delay = failure.retry_until.map_or(TRANSIENT_RETRY_DELAY, |until| until.saturating_duration_since(Instant::now()));
+                if delay <= MAX_RETRY_WAIT {
+                    *transient_retry = true;
+                    tokio::time::sleep(delay).await;
+                    return Ok(true);
+                }
+            }
+            if self.protocol == Protocol::Responses && !*rejected_reasoning
+                && failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
+                && responses_reasoning::discard_rejected_items(&anyhow!("{}", failure.message), body)
+            {
+                if let Some(attempt) = compact.take() {
+                    attempt.discard_reasoning()?;
+                }
+                self.discard_wire_continuation(body, true);
+                *rejected_reasoning = true;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn discard_wire_continuation(&self, body: &mut Value, keep_timing: bool) {
