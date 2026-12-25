@@ -359,8 +359,9 @@ impl Scheduled {
         } else { requests.entry(job.to_owned()).or_insert_with(|| uuid::Uuid::new_v4().to_string()).clone() };
         let mut temp = tempfile::NamedTempFile::new_in(&root).map_err(|e| e.to_string())?;
         serde_json::to_writer_pretty(&mut temp, &requests).map_err(|e| e.to_string())?;
-        temp.as_file().sync_all().map_err(|e| e.to_string())?;
         temp.persist(&path).map_err(|e| e.to_string())?;
+        // The data is in the file now; only the durable flush is slow, so it runs on its own thread.
+        let _ = std::thread::Builder::new().name("manual-req-fsync".into()).spawn(move || { let _ = std::fs::OpenOptions::new().write(true).open(&path).and_then(|file| file.sync_all()); });
         Ok(id)
     }
     pub fn subscription(&self) -> Subscription<Action> {

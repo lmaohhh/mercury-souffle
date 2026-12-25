@@ -7,7 +7,9 @@
 use crate::i18n::tr;
 use iced::Color;
 use regex::Regex;
-use std::{fmt::Write, fs, path::{Path, PathBuf}, sync::LazyLock};
+use std::collections::BTreeMap;
+use std::time::SystemTime;
+use std::{fmt::Write, fs, path::{Path, PathBuf}, sync::{LazyLock, Mutex}};
 
 const REACT: &str = include_str!("../assets/plugin-page/react.production.min.js");
 const REACT_DOM: &str = include_str!("../assets/plugin-page/react-dom.production.min.js");
@@ -79,6 +81,37 @@ fn inline(text: &str) -> String {
 fn css(color: Color) -> String {
     let part = |value: f32| (value * 255.0).round() as u8;
     format!("rgb({} {} {})", part(color.r), part(color.g), part(color.b))
+}
+
+/// A source file's stamp: any plugin change — an update, a re-install, an edit — moves it.
+fn stamp(source: &Path) -> (Option<SystemTime>, u64) {
+    fs::metadata(source).map_or((None, 0), |meta| (meta.modified().ok(), meta.len()))
+}
+
+/// The pages this process has already rendered, keyed by source file: opening one again reuses
+/// the built file instead of re-reading, re-rewriting and re-writing it. A failure is kept too,
+/// so a page that cannot be built is reported without rebuilding it on every open. A plugin
+/// change moves the source's stamp and misses, and so does a palette change (the theme, dark).
+static RENDERED: LazyLock<Mutex<BTreeMap<PathBuf, Rendered>>> = LazyLock::new(|| Mutex::new(BTreeMap::new()));
+
+/// One rendered page: what built it (the source's stamp and the palette) and what it built.
+struct Rendered { stamp: (Option<SystemTime>, u64), colors: [Color; 4], built: Result<PathBuf, String> }
+
+/// What `page` last rendered to — the built file, or the failure — when its plugin and the
+/// palette are unchanged and the file is still there.
+pub(super) fn cached(page: &Page, colors: [Color; 4]) -> Option<Result<PathBuf, String>> {
+    let rendered = RENDERED.lock().ok()?;
+    rendered.get(&page.source)
+        .filter(|built| built.stamp == stamp(&page.source) && built.colors == colors)
+        .map(|built| built.built.clone())
+        .filter(|built| built.as_ref().map_or(true, |file| file.is_file()))
+}
+
+/// Remember what a page rendered to — the file, or the failure — for its next open.
+pub(super) fn remember(page: &Page, colors: [Color; 4], built: Result<PathBuf, String>) {
+    if let Ok(mut rendered) = RENDERED.lock() {
+        rendered.insert(page.source.clone(), Rendered { stamp: stamp(&page.source), colors, built });
+    }
 }
 
 /// Write the page's file and return it. `colors` are the background, foreground, muted and border.
@@ -161,6 +194,28 @@ export default {
         assert!(html.contains(r"'<\/script><\!--'"), "plugin text cannot end its script");
         // The id, React, React DOM, the host, the error handler and the plugin; React itself contains "<script>".
         assert_eq!(html.matches("</script>").count(), 6);
+    }
+
+    #[test]
+    fn reopening_an_unchanged_plugin_reuses_the_built_file() {
+        let root = tempfile::tempdir().unwrap();
+        let page = Page { id: "cache".into(), source: root.path().join("plugin.js") };
+        fs::write(&page.source, PLUGIN).unwrap();
+        let colors = [Color::WHITE, Color::BLACK, Color::BLACK, Color::BLACK];
+        assert!(cached(&page, colors).is_none(), "nothing is rendered before the first open");
+        let file = build(root.path(), &page, colors).unwrap();
+        remember(&page, colors, Ok(file.clone()));
+        assert_eq!(cached(&page, colors), Some(Ok(file.clone())), "an unchanged plugin and palette reuse the built file");
+        let rotated = [Color::BLACK, Color::WHITE, Color::WHITE, Color::WHITE];
+        assert!(cached(&page, rotated).is_none(), "a palette change rebuilds for the new colors");
+        // A failure is remembered too, so a page that cannot be built is reported without
+        // rebuilding it on every open.
+        remember(&page, colors, Err("gone".into()));
+        assert_eq!(cached(&page, colors), Some(Err("gone".into())), "a failure is remembered for the next open");
+        // A different length also moves the stamp, so an edited plugin is never served stale, and
+        // a failed page gets to try again when its plugin changes.
+        fs::write(&page.source, "export default {}\n").unwrap();
+        assert!(cached(&page, colors).is_none(), "a plugin change invalidates the rendered file");
     }
 
     /// Writes a page for checking in a browser: `MERCURY_DATA_DIR=<dir> cargo test -- --ignored writes_a_demo_plugin_page`
