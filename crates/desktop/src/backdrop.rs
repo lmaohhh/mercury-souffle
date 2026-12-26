@@ -277,7 +277,7 @@ async fn load_backdrop_decodes_the_profile_picture_into_the_chat() {
     use iced::futures::StreamExt;
     let bundled = super::Mercury::load_backdrop();
     let messages: Vec<_> = iced_runtime::task::into_stream(bundled).unwrap().collect().await;
-    let [super::Message::BackdropLoaded(Ok(handle))] = messages[..] else {
+    let [iced_runtime::Action::Output(super::Message::BackdropLoaded(Ok(handle)))] = messages[..] else {
         panic!("loading the backdrop produced {messages:?}");
     };
     assert_ne!(size_of(&handle), (3, 2), "an empty profile decodes the bundled statue");
@@ -285,7 +285,7 @@ async fn load_backdrop_decodes_the_profile_picture_into_the_chat() {
     std::fs::write(profile.join("chat-backdrop.jpg"), picture(3, 2, ::image::ImageFormat::Jpeg)).unwrap();
     let refreshed = super::Mercury::load_backdrop();
     let messages: Vec<_> = iced_runtime::task::into_stream(refreshed).unwrap().collect().await;
-    let [super::Message::BackdropLoaded(Ok(handle))] = messages[..] else {
+    let [iced_runtime::Action::Output(super::Message::BackdropLoaded(Ok(handle)))] = messages[..] else {
         panic!("refreshing the backdrop produced {messages:?}");
     };
     assert_eq!(size_of(&handle), (3, 2), "the profile's picture is what the chat renders");
