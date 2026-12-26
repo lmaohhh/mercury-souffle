@@ -260,10 +260,22 @@ impl Mercury {
         if let Some(connection) = self.gateway_pool.remove(route) { connection.close(); }
         Ok(())
     }
-    pub(super) fn discard_signed_out(&mut self, route: &remote::Route) {
+    /// Discard the selected chat when it rides the signed-out route. The sign-out update it
+    /// runs owns that cache's purge, so the caller skips it and keeps the returned task.
+    pub(super) fn discard_signed_out(&mut self, route: &remote::Route) -> Option<Task<Message>> {
         if self.chat.connection.as_ref().is_some_and(|connection| &connection.route == route) {
-            let _ = self.gateway_update(remote::Update::SignedOut);
+            return Some(self.gateway_update(remote::Update::SignedOut));
         }
+        None
+    }
+    /// One pooled route leaving on a gateway sign-out: the selected chat's sign-out update owns
+    /// its cache purge; every other route's tree joins the off-thread purge list.
+    pub(super) fn discard_pooled_route(&mut self, route: &remote::Route, signout: bool, purge: &mut Vec<PathBuf>, purges: &mut Vec<Task<Message>>) {
+        if signout {
+            if let Some(discarded) = self.discard_signed_out(route) { purges.push(discarded); }
+            else if let (Some(library), Some(key)) = (&self.library, route.view_key()) { purge.push(remote::cache(&library.root().join("gateway-views"), &key)); }
+        }
+        if let Some(conn) = self.gateway_pool.remove(route) { conn.close(); }
     }
     pub(super) fn select_gateway_scope(&mut self, scope: Option<String>) -> Task<Message> {
         if (!self.chat.scopes_available && self.chat.roster_audience.is_none()) || (self.chat.scope == scope && self.chat.roster_audience.is_none()) { return Task::none(); }
@@ -1264,6 +1276,44 @@ impl Mercury {
         self.chat.thinking.entry((index, entry)).or_default().push_str(delta);
     }
 
+    /// Purge one signed-out gateway's cache tree. The removal can sweep hundreds of megabytes
+    /// of cached views, so production runs it off the UI thread and reports a failure when it
+    /// lands, while tests purge inline so their completion and banner ordering hold exactly.
+    /// `notice` marks the selected chat's purge, whose failure rides on the sign-out notice.
+    pub(super) fn purge_gateway_cache(&mut self, path: PathBuf, notice: bool) -> Task<Message> {
+        #[cfg(test)]
+        {
+            // Tests assert the purge and its banner inline, so the same removal completes here
+            // instead of on the task runner.
+            let result = remote::remove_cache(&path);
+            return self.cache_purged(notice, result);
+        }
+        #[cfg(not(test))]
+        {
+            Task::perform(
+                async move {
+                    tokio::task::spawn_blocking(move || remote::remove_cache(&path))
+                        .await
+                        .unwrap_or_else(|error| Err(error.to_string()))
+                },
+                move |result| Message::Notification(notifications::Action::CachePurged(notice, result)),
+            )
+        }
+    }
+
+    /// A finished purge keeps its flow's banner: with `notice` the failure rides on the
+    /// sign-out notice that is already up, exactly as the inline purge reported it.
+    pub(super) fn cache_purged(&mut self, notice: bool, result: Result<(), String>) -> Task<Message> {
+        let Err(error) = result else { return Task::none() };
+        if notice {
+            let notice = self.banner.as_ref().map(|banner| banner.text.clone()).unwrap_or_default();
+            self.error(crate::tr_format!("{notice} Could not remove the gateway cache: {error}", "{notice} 无法清除网关缓存：{error}", "{notice} 無法清除閘道快取：{error}"));
+        } else {
+            self.error(crate::tr_format!("Could not remove the signed-out gateway cache: {error}", "无法清除已退出登录的网关缓存：{error}", "無法清除已登出閘道的快取：{error}"));
+        }
+        Task::none()
+    }
+
     pub fn gateway_update(&mut self, update: remote::Update) -> Task<Message> {
         use remote::Update;
         let mut followup = Task::none();
@@ -1280,11 +1330,11 @@ impl Mercury {
                 if withdrawn && let Some(route) = self.chat.connection.as_ref().map(|c| c.route.clone()) {
                     if let Some(connection) = self.gateway_pool.remove(&route) { connection.close(); }
                 }
-                let mut cache_error = None;
+                let mut purge = None;
                 if withdrawn && let (Some(library), Some(key)) = (&self.library, self.chat.connection.as_ref().and_then(|c| c.route.view_key())) {
                     let path = remote::cache(&library.root().join("gateway-views"), &key);
                     self.draft_outbox.retire_under(&path);
-                    if let Err(error) = remote::remove_cache(&path) { cache_error = Some(error); }
+                    purge = Some(path);
                 }
                 if let Some(detach) = self.chat.detach.take() { detach.cancel(); }
                 self.run_id = self.run_id.wrapping_add(1);
@@ -1309,9 +1359,8 @@ impl Mercury {
                     }
                     self.list_gateway_chats();
                 }
-                if let Some(error) = cache_error {
-                    let notice = self.banner.as_ref().map(|banner| banner.text.clone()).unwrap_or_default();
-                    self.error(crate::tr_format!("{notice} Could not remove the gateway cache: {error}", "{notice} 无法清除网关缓存：{error}", "{notice} 無法清除閘道快取：{error}"));
+                if let Some(path) = purge {
+                    followup = Task::batch([followup, self.purge_gateway_cache(path, true)]);
                 }
             }
             Update::HeldProviderPushed(result) => match result {

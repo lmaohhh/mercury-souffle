@@ -2532,25 +2532,15 @@ impl Mercury {
                 };
                 let disconnecting = matches!(&action, connections::Action::DisconnectSaved(_));
                 let mut purge = Vec::new();
+                let mut purges = Vec::new();
                 if matches!(action, connections::Action::ResetUnreadableGatewaySignIns) {
                     let routes: Vec<_> = self.gateway_pool.keys().filter(|route| matches!(route, remote::Route::Remote { .. })).cloned().collect();
-                    for route in routes {
-                        self.discard_signed_out(&route);
-                        if let (Some(library), Some(key)) = (&self.library, route.view_key()) { purge.push(remote::cache(&library.root().join("gateway-views"), &key)); }
-                        if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
-                    }
+                    for route in routes { self.discard_pooled_route(&route, true, &mut purge, &mut purges); }
                 }
                 if let connections::Action::GatewaySignedIn(_, url, Ok(_)) | connections::Action::GatewaySignedOut(_, url, Ok(())) = &action {
                     let stale: Vec<_> = self.gateway_pool.keys().filter(|route| route.auth_origin() == Some(url.trim().trim_end_matches('/'))).cloned().collect();
-                    for route in stale {
-                        if matches!(action, connections::Action::GatewaySignedOut(..)) {
-                            self.discard_signed_out(&route);
-                            if let (Some(library), Some(key)) = (&self.library, route.view_key()) {
-                                purge.push(remote::cache(&library.root().join("gateway-views"), &key));
-                            }
-                        }
-                        if let Some(conn) = self.gateway_pool.remove(&route) { conn.close(); }
-                    }
+                    let signout = matches!(action, connections::Action::GatewaySignedOut(..));
+                    for route in stale { self.discard_pooled_route(&route, signout, &mut purge, &mut purges); }
                 }
                 let switch = self.connections.switches_gateway(&action);
                 let connection = connections::update(self, action);
@@ -2558,9 +2548,10 @@ impl Mercury {
                 else if disconnecting { teams::clear(self); }
                 for path in purge {
                     self.draft_outbox.retire_under(&path);
-                    if let Err(error) = remote::remove_cache(&path) { self.error(crate::tr_format!("Could not remove the signed-out gateway cache: {error}", "无法清除已退出登录的网关缓存：{error}", "無法清除已登出閘道的快取：{error}")); }
+                    purges.push(self.purge_gateway_cache(path, false));
                 }
-                return connection;
+                purges.push(connection);
+                return Task::batch(purges);
             }
             Message::Onboarding(action)=>return onboarding::update(self,action),
             Message::Tray(action) => return tray::update(self, action),

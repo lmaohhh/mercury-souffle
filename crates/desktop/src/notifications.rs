@@ -9,7 +9,15 @@ use std::{io::Write, path::{Path, PathBuf}, sync::Mutex, time::{Duration, Instan
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Kind { All, Approval, Ready, Failed, Mute }
 #[derive(Clone,Debug)]
-pub(super) enum Action { Focus(bool), Set(Kind,bool), Test, Receipt(Result<(),String>,bool) }
+pub(super) enum Action {
+    Focus(bool),
+    Set(Kind,bool),
+    Test,
+    Receipt(Result<(),String>,bool),
+    /// A gateway cache purge finished off the UI thread: `notice` set means a failure rides on
+    /// the sign-out notice that is already up, cleared means the explicit sign-out wording.
+    CachePurged(bool,Result<(),String>),
+}
 #[derive(Clone,Serialize,Deserialize)]
 #[serde(default)]
 struct Prefs {enabled:bool,approval:bool,ready:bool,failed:bool,mute:bool}
@@ -113,6 +121,8 @@ fn send(body:&'static str,mute:bool,test:bool)->Task<Message>{
     Task::perform(deliver(body,mute),move|r|Message::Notification(Action::Receipt(r,test)))
 }
 pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
+    // A landed gateway-cache purge only reports; it borrows nothing of the notification state.
+    if let Action::CachePurged(notice,result) = &action { return app.cache_purged(*notice,result.clone()); }
     if matches!(&action,Action::Focus(_)|Action::Test){refresh(app);}
     let state=&mut app.notifications;
     match action{
@@ -135,6 +145,7 @@ pub(super) fn update(app:&mut Mercury,action:Action)->Task<Message>{
         Action::Receipt(Err(e),_)=>state.feedback=Some(Err(e)),
         Action::Receipt(Ok(()),true)=>state.feedback=Some(Ok(tr("Test sent. Check Notification Centre if Focus is enabled.").into())),
         Action::Receipt(Ok(()),false)=>{}
+        Action::CachePurged(..)=>unreachable!("a landed cache purge is intercepted above"),
     } Task::none()
 }
 pub(super) fn view(app:&Mercury)->Element<'_,Message>{
