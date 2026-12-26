@@ -1,10 +1,38 @@
 # Mercury Soufflé
 
-[Soufflé downloads](#downloads) · [First chat](docs/first-chat.md) · [Moving from Hermes](docs/migrate-to-mercury.md) · [Build from source](#build-from-source)
+[Downloads](#downloads) · [Desktop highlights](#desktop-highlights) · [First chat](docs/first-chat.md) · [Moving from Hermes](docs/migrate-to-mercury.md) · [Build from source](#build-from-source)
 
 Mercury Soufflé is our fork of [Mercury](https://github.com/itsflownium/mercury-hermes-rust-rewrite), the native Rust desktop app and agent engine for [Hermes Agent](https://github.com/NousResearch/hermes-agent). With Soufflé, the agent can reuse Python variables across calls, search the web with your profile’s Exa key and work with Windows apps while you’re there to approve input.
 
 [简体中文入门](docs/first-chat.zh-CN.md) · [繁體中文入門](docs/first-chat.zh-TW.md) · [Choose your language](docs/first-chat.md#choose-your-language)
+
+## Downloads
+
+### Windows x64 for AMD Zen 4
+
+**[Download Mercury Soufflé 0.5.0 for Windows](https://github.com/lmaohhh/mercury-souffle/actions/runs/51962195586/artifacts/17920983844)** (GitHub sign-in required) · [Build log](https://github.com/lmaohhh/mercury-souffle/actions/runs/51962195586) · [Source `9c52b234`](https://github.com/lmaohhh/mercury-souffle/commit/9c52b234a914ecb4c7115e32a78f411e9322ead6)
+
+The filenames say `AMD64`, but both packages target **AMD Zen 4** (`znver4`), not generic x64. For other CPUs, [build from source](#build-from-source).
+
+Extract the download, then choose one:
+
+- **Installer:** run `Mercury-windows-AMD64-setup.exe` to install for your account. No administrator rights needed.
+- **Portable:** extract `Mercury-windows-AMD64.zip` and launch `Mercury\Mercury.exe`. Keep the folder together.
+
+To verify the installer, compare its SHA-256 with `SHA256SUMS.txt`. `BUILD-INFO.txt` lists the source commit and CPU target.
+
+The December 26, 2026 build is a GitHub Actions artifact, not a tagged release. Its download expires on **January 25, 2027**. For a newer build, open a successful `main` run in the [Zen 4 workflow](https://github.com/lmaohhh/mercury-souffle/actions/workflows/zen4-windows.yml) and select `mercury-windows-x86_64-znver4-installer` under **Artifacts**.
+
+### Earlier Windows and CachyOS test builds
+
+The [souffle-test-0.4.1 prerelease](https://github.com/lmaohhh/mercury-souffle/releases/tag/souffle-test-0.4.1) predates the v0.5.0 merge. Its Windows installer has the same filename as the one above, but it’s an older build. Use the prerelease’s `SHA256SUMS` to verify these files.
+
+| Platform | File | Requirements |
+| --- | --- | --- |
+| Windows x64 | `Mercury-windows-AMD64-setup.exe` | [AMD Zen 4](https://github.com/lmaohhh/mercury-souffle/commit/b44e6c396c5540418e31d3b7c374bbfebee89925). Includes the computer-use driver. |
+| [CachyOS x86-64-v3](https://github.com/lmaohhh/mercury-souffle/commit/f0668c047e6c6d153ee9dd14d81ddc548f8fec33) | `Mercury-linux-x86_64-v3` | Single executable. Requires an x86-64-v3 CPU, GTK 3 and WebKitGTK 4.1. Run `chmod +x Mercury-linux-x86_64-v3` before launching. |
+
+[Soufflé releases](https://github.com/lmaohhh/mercury-souffle/releases) are separate from [upstream Mercury’s stable builds](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/latest).
 
 <a name="why-mercury"></a>
 <a name="the-soufflé-fork"></a>
@@ -43,23 +71,20 @@ The Windows installer [bundles `cua-driver` 0.76.3](https://github.com/lmaohhh/m
 | Use a CLIProxyAPI preset from a config file | Keeps the file’s selection even if the desktop saved an older choice for that model. | [`4dd5c37c`](https://github.com/lmaohhh/mercury-souffle/commit/4dd5c37cb9178b1fa218c57afe1fdfe06917ff72) |
 | Send a Markdown file through Discord | Falls back to text if Discord’s upload response lacks attachment metadata. A caption alone doesn’t count as delivery. | [`0607f765`](https://github.com/lmaohhh/mercury-souffle/commit/0607f7655b4210786f0f72e51d62f25d3f9d093d) |
 
-## Downloads
+<a name="desktop-changes-on-main-since-souffle-test-041"></a>
 
-[Soufflé releases](https://github.com/lmaohhh/mercury-souffle/releases) are separate from [upstream Mercury’s stable builds](https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases/latest). The [souffle-test-0.4.1 prerelease](https://github.com/lmaohhh/mercury-souffle/releases/tag/souffle-test-0.4.1) includes these two files and `SHA256SUMS` to verify them.
+## Desktop highlights
 
-| Platform | File | Requirements |
-| --- | --- | --- |
-| Windows x64 | `Mercury-windows-AMD64-setup.exe` | Built for [AMD Zen 4](https://github.com/lmaohhh/mercury-souffle/commit/b44e6c396c5540418e31d3b7c374bbfebee89925), not generic x64. Includes the computer-use driver. |
-| [CachyOS x86-64-v3](https://github.com/lmaohhh/mercury-souffle/commit/f0668c047e6c6d153ee9dd14d81ddc548f8fec33) | `Mercury-linux-x86_64-v3` | Single executable. Requires an x86-64-v3 CPU, GTK 3 and WebKitGTK 4.1. Run `chmod +x Mercury-linux-x86_64-v3` before launching. |
+The Windows 0.5.0 build includes these changes since `souffle-test-0.4.1`:
 
-### Desktop changes on `main` since `souffle-test-0.4.1`
-
-That prerelease predates the v0.5.0 merge. [Build from source](#build-from-source) for these desktop changes:
-
-- The **Profiles** screen [filters a cached list](https://github.com/lmaohhh/mercury-souffle/commit/7c6647e25960d0da857a18c6900b737ee27aff57) instead of scanning the library on every keystroke.
-- The **Star map** [reads the skill store once](https://github.com/lmaohhh/mercury-souffle/commit/0c5e329818333e4817d8c090690f133e65468ea2) to build the graph, not once per skill.
-- The **Tools** screen [loads skills in the background](https://github.com/lmaohhh/mercury-souffle/commit/c90c25236bef8c348fa390f64611931a8684231f) and applies **Enable all** or **Disable all** in one batch.
-- The **composer** [caches `@file:` and `@folder:` listings](https://github.com/lmaohhh/mercury-souffle/commit/ec1a07b98a7e0564cadb23622308c64802022ae1) and refreshes slash completions after a turn installs a skill.
+- **Chat backdrop.** In **Settings → Appearance**, turn on **Chat Backdrop** and select **Choose image…**. Soufflé [copies a JPG or PNG into your profile](docs/first-chat.md#choose-a-chat-backdrop), so you can move the original. Drag **Backdrop blend** to preview the effect and release to save it.
+- **Window size.** On Windows, the [first window fits the available screen space](https://github.com/lmaohhh/mercury-souffle/commit/b57b33a4d1e7547745b65ab01b9f1c72a3a7747b) even with display scaling, leaving the taskbar clear.
+- **Settings.** In the classic layout, Settings opens as a card over the dimmed chat. Its close button no longer overlaps the window’s **×**. In the portal, Settings still opens as a page.
+- **Long chats.** As a reply streams in, the transcript [reuses tool summaries](https://github.com/lmaohhh/mercury-souffle/commit/b9ae0b13a07d999565c027096467d8719a6847a8) instead of parsing the same results on every redraw. If two identical requests to [resume a chat](https://github.com/lmaohhh/mercury-souffle/commit/28cef6f5db322967f31a6b11bebeeb56b68e31eb) overlap, Soufflé fetches the conversation once.
+- **Composer.** Created a file while the `@file:` or `@folder:` picker was open? [Reopen the picker](https://github.com/lmaohhh/mercury-souffle/commit/122345baa2d04841d6eecf06cb9d0a5f88b80591) to refresh the list. [Slash completions](https://github.com/lmaohhh/mercury-souffle/commit/ec1a07b98a7e0564cadb23622308c64802022ae1) refresh after a turn installs a skill.
+- **Profiles.** Search [filters a cached list](https://github.com/lmaohhh/mercury-souffle/commit/7c6647e25960d0da857a18c6900b737ee27aff57) instead of scanning the library on every keystroke.
+- **Star map.** Soufflé [reads the skill store once](https://github.com/lmaohhh/mercury-souffle/commit/0c5e329818333e4817d8c090690f133e65468ea2), not once per skill.
+- **Tools.** Soufflé [loads skills in the background](https://github.com/lmaohhh/mercury-souffle/commit/c90c25236bef8c348fa390f64611931a8684231f) and applies **Enable all** or **Disable all** in one batch.
 
 <a name="mercury-vs-stock-hermes-desktop"></a>
 <a name="benchmarks"></a>
