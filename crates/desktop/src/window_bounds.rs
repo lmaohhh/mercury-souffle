@@ -22,10 +22,29 @@ fn screens(main:MainThreadMarker)->Vec<Bounds>{
         Bounds{x:r.origin.x,y:top-r.origin.y-r.size.height,width:r.size.width,height:r.size.height}
     }).collect()
 }
+/// The primary screen's work area, in winit's logical points, with the taskbar left out. Like the
+/// macOS `screens`, it grounds the first window's spawn in the screen it actually opens on; without
+/// it the fixed 1280×820 request outran scaled monitors and the window arrived over their edge.
+#[cfg(target_os = "windows")]
+#[cfg_attr(test, mutants::skip)]
+fn screens()->Vec<Bounds>{
+    use windows_sys::Win32::{Foundation::RECT,UI::{HiDpi::GetDpiForSystem,WindowsAndMessaging::{SPI_GETWORKAREA,SystemParametersInfoW}}};
+    let mut work=RECT{left:0,top:0,right:0,bottom:0};
+    // SAFETY: GetDpiForSystem reads the process DPI alone, and SystemParametersInfoW only writes
+    // the four coordinates of `work`.
+    let dpi=unsafe{GetDpiForSystem()};
+    let queried=unsafe{SystemParametersInfoW(SPI_GETWORKAREA,0,&mut work as *mut RECT as _,0)};
+    if dpi==0||queried==0{return vec![];}
+    let scale=f64::from(dpi)/96.;
+    let px=|v:i32|f64::from(v)/scale;
+    vec![Bounds{x:px(work.left),y:px(work.top),width:px(work.right-work.left),height:px(work.bottom-work.top)}]
+}
 pub(super) fn initial(root:Option<&Path>,ui_scale:f32)->(Size,Position){
     #[cfg(target_os = "macos")]
     let areas = MainThreadMarker::new().map(screens).unwrap_or_default();
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "windows")]
+    let areas = screens();
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     let areas = [];
     initial_on_screens(root,&areas,ui_scale)
 }
@@ -40,9 +59,17 @@ fn initial_on_screens(root:Option<&Path>,areas:&[Bounds],ui_scale:f32)->(Size,Po
         return (size,Position::Specific(Point::new(bounds.x as f32,bounds.y as f32)));
     }
     if let Some(area)=areas.first(){
-        let size=Size::new((area.width*0.88).round().clamp(1280.,1760.).min(area.width) as f32,
-            (area.height*0.88).round().clamp(820.,1100.).min(area.height) as f32);
-        return (size,Position::Centered);
+        // The native window is ~88% of the work area, floors and all, at every UI scale: the
+        // backend multiplies the requested size by the preference, so the request is scaled down
+        // here, as the restored frames above are. The spawn is placed in the area's own points,
+        // centred and clamped to it, so a maximized-looking window never lands over the screen's
+        // edge or under the taskbar, however the backend scales it.
+        let scale=f64::from(ui_scale);
+        let (width,height)=((area.width*0.88).round().clamp(1280.,1760.).min(area.width),
+            (area.height*0.88).round().clamp(820.,1100.).min(area.height));
+        let size=Size::new((width/scale) as f32,(height/scale) as f32);
+        return (size,Position::Specific(Point::new((area.x+(area.width-width)/2.) as f32,
+            (area.y+(area.height-height)/2.) as f32)));
     }
     (Size::new(1280.,820.),Position::Centered)
 }
@@ -127,8 +154,9 @@ mod tests {
                 );
                 assert_eq!(size, Size::new(800.0, 700.0));
             } else {
+                // The default spawn is centred on the work area the window opens on.
                 assert!(
-                    matches!(position, Position::Centered),
+                    matches!(position, Position::Specific(point) if point == Point::new(190.0, 130.0)),
                     "unreachable frame at {x},{y}"
                 );
             }
@@ -146,5 +174,49 @@ mod tests {
         assert!(matches!(position, Position::Specific(point) if point == Point::new(0.0, 24.0)));
         assert!((size.width * scale - 1366.0).abs() < 0.001);
         assert!((size.height * scale - 740.0).abs() < 0.001);
+    }
+
+    /// A 1080p screen at 150%: its work area, in logical points, with the taskbar left out. The old
+    /// fixed 1280×820 spawn was taller than it, and the window arrived over the screen's edge,
+    /// looking maximized but dragged off it. First open and reopen both take this path.
+    #[test]
+    fn the_first_window_fits_the_work_area_at_any_ui_scale() {
+        let areas = [Bounds { x: 0.0, y: 0.0, width: 1280.0, height: 672.0 }];
+        for scale in [0.75, 1.0, 1.25, 1.75] {
+            let (size, position) = initial_on_screens(None, &areas, scale);
+            // The backend multiplies the requested size by the UI scale when it opens the window,
+            // so the scaled request is what has to stay inside the work area.
+            assert!((f64::from(size.width) * f64::from(scale) - 1280.0).abs() < 0.001, "width at {scale}");
+            assert!((f64::from(size.height) * f64::from(scale) - 672.0).abs() < 0.001, "height at {scale}");
+            let Point { x, y } = match position {
+                Position::Specific(point) => point,
+                _ => panic!("the first window is placed on its screen, at {scale}"),
+            };
+            assert!((x, y) == (0.0, 0.0), "the window fills the work area from its corner at {scale}");
+        }
+    }
+
+    #[test]
+    fn a_large_screen_keeps_the_eighty_eight_percent_spawn_centred() {
+        let areas = [Bounds { x: 0.0, y: 0.0, width: 1920.0, height: 1040.0 }];
+        let (size, position) = initial_on_screens(None, &areas, 1.0);
+        assert_eq!(size, Size::new(1690.0, 915.0));
+        assert!(matches!(position, Position::Specific(point) if point == Point::new(115.0, 62.5)));
+    }
+
+    /// The 1280×820 floors outrun a small work area, so the area wins and the spawn still lands
+    /// whole on it, centred, at every UI scale.
+    #[test]
+    fn a_small_work_area_clamps_the_spawn_to_itself() {
+        let areas = [Bounds { x: 40.0, y: 30.0, width: 1300.0, height: 900.0 }];
+        for scale in [0.75, 1.0, 1.25] {
+            let (size, position) = initial_on_screens(None, &areas, scale);
+            assert!((f64::from(size.width) * f64::from(scale) - 1280.0).abs() < 0.001, "width at {scale}");
+            assert!((f64::from(size.height) * f64::from(scale) - 820.0).abs() < 0.001, "height at {scale}");
+            assert!(
+                matches!(position, Position::Specific(point) if point == Point::new(50.0, 70.0)),
+                "the window is centred inside the work area at {scale}"
+            );
+        }
     }
 }
