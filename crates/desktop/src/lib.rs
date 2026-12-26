@@ -680,7 +680,7 @@ struct ArchiveScope {
 }
 
 struct Mercury {
-    intro_width:f32, backdrop: bool, backdrop_image: Option<iced::widget::image::Handle>, portal_connected: bool, draft_revision:u64, draft_save_pending:bool,
+    intro_width:f32, backdrop: bool, backdrop_image: Option<iced::widget::image::Handle>, backdrop_opacity: f32, backdrop_custom: bool, backdrop_busy: bool, portal_connected: bool, draft_revision:u64, draft_save_pending:bool,
     /// Identifies the composer draft. It advances whenever the draft is replaced or ended, so a
     /// delayed clipboard read or attachment capture can tell it no longer belongs here.
     draft_epoch:u64,
@@ -759,8 +759,12 @@ struct Mercury {
 impl Mercury {
     fn new() -> (Self, Task<Message>) {
         free_tier::reserve_on_first_launch();
+        let profile_dir = Session::default_dir().ok();
         let mut app = Self {
-            intro_width: 960.0, backdrop: Session::default_dir().ok().is_some_and(|dir|backdrop::enabled(&dir)), backdrop_image:None, portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
+            intro_width: 960.0, backdrop: profile_dir.as_deref().is_some_and(backdrop::enabled), backdrop_image:None,
+            backdrop_opacity: profile_dir.as_deref().map_or(backdrop::DEFAULT_OPACITY, backdrop::opacity),
+            backdrop_custom: profile_dir.as_deref().is_some_and(backdrop::has_custom), backdrop_busy:false,
+            portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
             library: None, local_search: session_catalog::LocalSearch::default(), sessions: vec![], current: None, project: None, projects: vec![],
             session: None, history: History::default(), mounted_turns: 0..0, rendered: vec![], composer: text_editor::Content::new(),
             tool_summaries: tool_summary::Memo::default(), thinking_folds: chat_scroll::Folds::default(),
@@ -870,7 +874,7 @@ impl Mercury {
             }
             initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(1800)).await; }, |_| Message::Capture));
         }
-        if app.backdrop { initial.push(Self::load_backdrop()); }
+        if app.backdrop { initial.push(app.reload_backdrop()); }
         initial.push(Task::done(Message::UsageStats(usage_stats::Action::Due)));
         initial.push(Task::done(Message::UsageFrames(usage_frames::Action::Deliver)));
         if !app.connections.handoff_uri.is_empty() {
@@ -1057,7 +1061,88 @@ impl Mercury {
         })
     }
     fn load_backdrop() -> Task<Message> {
-        Task::perform(async { tokio::task::spawn_blocking(backdrop::texture).await.map_err(|e|e.to_string()).and_then(|r|r) },Message::BackdropLoaded)
+        Task::perform(async {
+            tokio::task::spawn_blocking(|| Session::default_dir().map_err(|e|e.to_string()).and_then(|dir|backdrop::texture(&dir)))
+                .await.map_err(|e|e.to_string()).and_then(|r|r)
+        },Message::BackdropLoaded)
+    }
+    // Serialize reads and mutations so a slow load cannot replace a newer picture.
+    fn reload_backdrop(&mut self) -> Task<Message> {
+        if self.backdrop_busy { return Task::none(); }
+        self.backdrop_busy = true;
+        Self::load_backdrop()
+    }
+    /// Run one appearance-panel action. The backdrop controls act on the whole
+    /// app, so they are handled here before the panel's own preferences see them.
+    fn appearance_message(&mut self, action: appearance::Action) -> Task<Message> {
+        match action {
+            appearance::Action::PickBackdrop => self.pick_backdrop(picker::choose_image),
+            appearance::Action::BackdropPicked(result) => return self.backdrop_picked(result),
+            appearance::Action::RemoveBackdrop => return self.remove_backdrop(),
+            appearance::Action::BackdropOpacity(opacity) => { self.backdrop_opacity = opacity; Task::none() }
+            appearance::Action::BackdropOpacityCommitted => return self.save_backdrop_opacity(),
+            other => {
+                let Some(library) = &self.library else { self.error(tr("Appearance settings need an open local library.")); return Task::none(); };
+                let language = i18n::language();
+                let result = self.appearance.update(other, library.root());
+                self.dark = self.appearance.preferences.dark(self.system_dark);
+                // Re-arm the existing listener with the new locale on the next wake tick.
+                if language != i18n::language() && self.voice.wake_listening && self.voice.preferences.locale.trim().is_empty() {
+                    self.voice.cancel_input();
+                }
+                return match result { Ok(task) => task.map(Message::Appearance), Err(error) => { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); Task::none() } };
+            }
+        }
+    }
+    /// Both the native dialog and the expensive decode and copy belong off the UI thread.
+    fn pick_backdrop(&mut self, pick: impl FnOnce(&'static str) -> Result<Option<PathBuf>, String> + Send + 'static) -> Task<Message> {
+        if self.backdrop_busy { return Task::none(); }
+        self.backdrop_busy = true;
+        let prompt = tr("Choose a backdrop image");
+        Task::perform(async move {
+            tokio::task::spawn_blocking(move || {
+                let Some(path) = pick(prompt)? else { return Ok(None); };
+                let ext = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase)
+                    .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png"))
+                    .ok_or_else(|| tr("The backdrop needs a JPG or PNG image.").to_owned())?;
+                let dir = Session::default_dir().map_err(|e| e.to_string())?;
+                let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                backdrop::install(&dir, &bytes, &ext).map(Some)
+            }).await.map_err(|e| e.to_string()).and_then(|r| r)
+        }, |result| Message::Appearance(appearance::Action::BackdropPicked(result)))
+    }
+    fn backdrop_picked(&mut self, result: Result<Option<iced::widget::image::Handle>, String>) -> Task<Message> {
+        self.backdrop_busy = false;
+        match result {
+            Ok(Some(handle)) => {
+                self.backdrop_image = Some(handle);
+                self.backdrop_custom = true;
+            }
+            Ok(None) => {}
+            Err(error) => self.error(crate::tr_format!("Could not use the backdrop image: {error}", "无法使用背景图片：{error}", "無法使用背景圖片：{error}")),
+        }
+        Task::none()
+    }
+    /// Delete the profile's custom backdrop picture; the bundled statue returns.
+    fn remove_backdrop(&mut self) -> Task<Message> {
+        if self.backdrop_busy { return Task::none(); }
+        match Session::default_dir().map_err(|e|e.to_string()).and_then(|dir|backdrop::remove_custom(&dir)) {
+            Ok(()) => {
+                self.backdrop_custom = false;
+                self.backdrop_image = None;
+                return self.reload_backdrop();
+            }
+            Err(error) => self.error(error),
+        }
+        Task::none()
+    }
+    /// Persist the backdrop's rendered blend after the slider is released.
+    fn save_backdrop_opacity(&mut self) -> Task<Message> {
+        if let Err(error) = Session::default_dir().map_err(|e|e.to_string())
+            .and_then(|dir|backdrop::save_opacity(&dir, self.backdrop_opacity)) {
+            self.error(error);
+        }
+        Task::none()
     }
     fn draft_timer(&self)->Task<Message> {
         let revision=self.draft_revision;
@@ -1792,9 +1877,12 @@ impl Mercury {
                 let saved=Session::default_dir().map_err(|e|e.to_string()).and_then(|dir|backdrop::save(&dir,new));
                 if let Err(error)=saved { self.error(error); return Task::none(); }
                 self.backdrop=new;
-                if new && self.backdrop_image.is_none(){return Self::load_backdrop();}
+                if new && self.backdrop_image.is_none(){return self.reload_backdrop();}
             }
-            Message::BackdropLoaded(result)=>match result { Ok(image)=>self.backdrop_image=Some(image),Err(e)=>self.error(e) },
+            Message::BackdropLoaded(result) => {
+                self.backdrop_busy = false;
+                match result { Ok(image) => self.backdrop_image = Some(image), Err(e) => self.error(e) }
+            }
             Message::DraftIdle(revision)=>{
                 if revision!=self.draft_revision { return self.draft_timer(); }
                 self.draft_save_pending=false;
@@ -2692,17 +2780,7 @@ impl Mercury {
                     return Task::perform(async { tokio::task::spawn_blocking(statusbar::sample_gpu).await.ok().flatten() }, |gpu| Message::Statusbar(statusbar::Action::Gpu(gpu)));
                 }
             }
-            Message::Appearance(action) => {
-                let Some(library) = &self.library else { self.error(tr("Appearance settings need an open local library.")); return Task::none(); };
-                let language = i18n::language();
-                let result = self.appearance.update(action, library.root());
-                self.dark = self.appearance.preferences.dark(self.system_dark);
-                // Re-arm the existing listener with the new locale on the next wake tick.
-                if language != i18n::language() && self.voice.wake_listening && self.voice.preferences.locale.trim().is_empty() {
-                    self.voice.cancel_input();
-                }
-                return match result { Ok(task) => task.map(Message::Appearance), Err(error) => { self.error(crate::tr_format!("Could not save appearance settings: {error}", "无法保存外观设置：{error}", "無法儲存外觀設定：{error}")); Task::none() } };
-            }
+            Message::Appearance(action) => return self.appearance_message(action),
             Message::Submit(delivery) => return self.deliver_from_composer(delivery),
             Message::QueueResume => {
                 let Some(current) = self.current.as_ref() else { return Task::none(); };

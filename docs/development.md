@@ -34,6 +34,8 @@ The [Code execution focused checks](../.github/workflows/code-execution.yml) wor
 
 The [Responses reasoning deadline focused checks](../.github/workflows/responses-deadline.yml) workflow runs the Mercury engine provider test module on Ubuntu 24.04 and Windows 2022 for matching pull requests and pushes to `main`, and on manual dispatch. It checks provider expiry handling without running the full workspace suite.
 
+The [desktop backdrop checks](../.github/workflows/desktop-slash.yml) use temporary profiles and a headless slider on Ubuntu and Windows. They exercise image replacement, fallback, texture refresh and blend persistence without opening a native file picker.
+
 [Durable turn publication](../.github/workflows/turn-publication.yml) runs on Ubuntu for pull requests that touch the writer or selected gateway publication paths, and on manual dispatch. The **Measure synthetic logical publication work** step reports per-phase test-only counts and WAL file growth. **Observe SQLite writes and flush syscalls** reports whole-fixture Linux `write*`, `pwrite*`, `fsync`, and `fdatasync` totals, including setup and reopen rather than just the sampled commits. Neither WAL growth nor syscall totals measure physical SSD traffic. Other steps select writer, compaction, admission, restricted-reply, hosted-lease, streaming-checkpoint and failed-commit recovery tests without running the engine or gateway suites.
 
 The [desktop slash workflow](../.github/workflows/desktop-slash.yml) also runs `window_bounds::tests::` and `settings_surface_tests::` on Ubuntu and Windows. These tests exercise scaled work areas and both settings layouts without opening a real desktop window.

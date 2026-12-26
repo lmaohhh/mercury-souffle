@@ -68,6 +68,8 @@ python -B scripts/check_semantic_architecture.py --adapters "$LEXICON_ADAPTERS" 
 git diff -- tools/pitlord/complexity-ratchet.json
 ```
 
+Moving appearance dispatch into its own helper lowered `crates/desktop/src/lib.rs#update_message` from 502 to 497. Keep the backdrop tests that call the desktop shell in `backdrop/desktop_tests.rs` so those calls don’t count as production dependencies of `backdrop.rs`.
+
 ## Layer regressions
 
 Standards builds a second Rust graph from the PR base, the previous main revision on push, or the first parent on a manual run. `pitlord diff --full` applies the same [module rules](layers.json) to both complete graphs. Each new forbidden import or resolved call fails, even when another disappears. Once a removal lands, adding that edge back fails. These rules use no checked-in list of allowed violations.
