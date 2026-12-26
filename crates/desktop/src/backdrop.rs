@@ -18,19 +18,30 @@ const USER_IMAGES: [(&str, ::image::ImageFormat); 2] = [
     ("chat-backdrop.png", ::image::ImageFormat::Png),
 ];
 
-/// One decoded backdrop per profile, kept until that profile's picture changes.
-static TEXTURE: OnceLock<Mutex<HashMap<PathBuf, Result<image::Handle, String>>>> = OnceLock::new();
+/// A fresh load must see a picture added after the bundled one was cached.
+struct CachedTexture {
+    stamps: [(Option<std::time::SystemTime>, u64); USER_IMAGES.len()],
+    result: Result<image::Handle, String>,
+}
+
+static TEXTURE: OnceLock<Mutex<HashMap<PathBuf, CachedTexture>>> = OnceLock::new();
 
 pub(super) fn texture(directory: &Path) -> Result<image::Handle, String> {
     let mut cache = TEXTURE
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .expect("the backdrop texture cache is sound");
-    if let Some(result) = cache.get(directory) {
-        return result.clone();
+    let stamps = USER_IMAGES.map(|(name, _)| {
+        std::fs::metadata(directory.join(name))
+            .map_or((None, 0), |meta| (meta.modified().ok(), meta.len()))
+    });
+    if let Some(cached) = cache.get(directory)
+        && cached.stamps == stamps
+    {
+        return cached.result.clone();
     }
     let result = resolve(directory);
-    cache.insert(directory.to_owned(), result.clone());
+    cache.insert(directory.to_owned(), CachedTexture { stamps, result: result.clone() });
     result
 }
 
@@ -152,7 +163,11 @@ fn saved_backdrop_beats_both_environment_aliases() {
 #[cfg(test)]
 fn picture(width: u32, height: u32, format: ::image::ImageFormat) -> Vec<u8> {
     let mut bytes = Vec::new();
-    ::image::RgbaImage::from_fn(width, height, |x, y| ::image::Rgba([x as u8, y as u8, 7, 255]))
+    let pixels = ::image::RgbaImage::from_fn(width, height, |x, y| {
+        ::image::Rgba([x as u8, y as u8, 7, 255])
+    });
+    // DynamicImage converts RGBA to RGB for JPEG and preserves the alpha channel for PNG.
+    ::image::DynamicImage::ImageRgba8(pixels)
         .write_to(&mut std::io::Cursor::new(&mut bytes), format)
         .unwrap();
     bytes
@@ -232,7 +247,7 @@ fn the_blend_persists_and_stays_a_usable_opacity() {
 
 #[test]
 fn the_texture_cache_reuses_one_decode_and_refreshes_after_a_change() {
-    // The only test that touches `texture`: the cache is process-wide state.
+    // Separate profile directories exercise both reuse and isolation.
     let root = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
     let first = texture(root.path()).unwrap();
@@ -242,6 +257,7 @@ fn the_texture_cache_reuses_one_decode_and_refreshes_after_a_change() {
     install(root.path(), &picture(3, 2, ::image::ImageFormat::Jpeg), "jpg").unwrap();
     let custom = texture(root.path()).unwrap();
     assert_eq!(size_of(&custom), (3, 2), "the installed picture replaces the cached bundled one");
+    assert_eq!(texture(root.path()).unwrap().id(), custom.id(), "an unchanged custom picture is reused");
 
     let foreign = texture(other.path()).unwrap();
     assert_ne!(size_of(&foreign), (3, 2), "another profile's cache entry is not reused");
@@ -251,42 +267,5 @@ fn the_texture_cache_reuses_one_decode_and_refreshes_after_a_change() {
     assert_eq!(size_of(&bundled_again), size_of(&first), "removing the picture brings the bundled statue back");
 }
 
-#[test]
-fn the_desktop_starts_with_the_saved_backdrop_preferences() {
-    if !super::interaction_tests::in_isolated_profile() { return; }
-    let profile = PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
-    let (app, _) = super::Mercury::new();
-    assert!(!app.backdrop, "a fresh profile has no backdrop");
-    assert_eq!(app.backdrop_opacity, DEFAULT_OPACITY);
-    assert!(!app.backdrop_custom);
-    drop(app);
-
-    std::fs::write(profile.join("chat-backdrop"), "on\n").unwrap();
-    std::fs::write(profile.join("chat-backdrop-opacity"), "0.4\n").unwrap();
-    std::fs::write(profile.join("chat-backdrop.jpg"), picture(3, 2, ::image::ImageFormat::Jpeg)).unwrap();
-    let (app, _) = super::Mercury::new();
-    assert!(app.backdrop, "the saved switch is on");
-    assert_eq!(app.backdrop_opacity, 0.4, "the saved blend is loaded");
-    assert!(app.backdrop_custom, "the saved picture is detected");
-}
-
-#[tokio::test]
-async fn load_backdrop_decodes_the_profile_picture_into_the_chat() {
-    if !super::interaction_tests::in_isolated_profile() { return; }
-    let profile = PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
-    use iced::futures::StreamExt;
-    let bundled = super::Mercury::load_backdrop();
-    let messages: Vec<_> = iced_runtime::task::into_stream(bundled).unwrap().collect().await;
-    let [iced_runtime::Action::Output(super::Message::BackdropLoaded(Ok(handle)))] = messages[..] else {
-        panic!("loading the backdrop produced {messages:?}");
-    };
-    assert_ne!(size_of(&handle), (3, 2), "an empty profile decodes the bundled statue");
-
-    std::fs::write(profile.join("chat-backdrop.jpg"), picture(3, 2, ::image::ImageFormat::Jpeg)).unwrap();
-    let refreshed = super::Mercury::load_backdrop();
-    let messages: Vec<_> = iced_runtime::task::into_stream(refreshed).unwrap().collect().await;
-    let [iced_runtime::Action::Output(super::Message::BackdropLoaded(Ok(handle)))] = messages[..] else {
-        panic!("refreshing the backdrop produced {messages:?}");
-    };
-    assert_eq!(size_of(&handle), (3, 2), "the profile's picture is what the chat renders");
-}
+#[cfg(test)]
+mod desktop_tests;
