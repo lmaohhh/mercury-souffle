@@ -13,6 +13,12 @@ on:
       - crates/desktop/src/capabilities.rs
       - crates/desktop/src/chat_view.rs
       - crates/desktop/src/attachments.rs
+      - crates/desktop/src/appearance.rs
+      - crates/desktop/src/appearance/tests.rs
+      - crates/desktop/src/backdrop.rs
+      - crates/desktop/src/backdrop/**
+      - crates/desktop/src/picker.rs
+      - crates/desktop/src/picker_portable.rs
       - crates/desktop/src/chat_view/quick_entry_tests.rs
       - crates/desktop/src/chat_view/transcript_resend_tests.rs
       - crates/desktop/src/quick_entry.rs
@@ -34,6 +40,12 @@ on:
       - crates/desktop/src/capabilities.rs
       - crates/desktop/src/chat_view.rs
       - crates/desktop/src/attachments.rs
+      - crates/desktop/src/appearance.rs
+      - crates/desktop/src/appearance/tests.rs
+      - crates/desktop/src/backdrop.rs
+      - crates/desktop/src/backdrop/**
+      - crates/desktop/src/picker.rs
+      - crates/desktop/src/picker_portable.rs
       - crates/desktop/src/chat_view/quick_entry_tests.rs
       - crates/desktop/src/chat_view/transcript_resend_tests.rs
       - crates/desktop/src/quick_entry.rs
@@ -101,3 +113,6 @@ jobs:
           chat_view::transcript_resend_tests::a_retry_of_the_same_resend_reuses_its_submission_id
           chat_view::transcript_resend_tests::a_different_resend_never_reuses_an_earlier_submission_id
           chat_view::transcript_resend_tests::resends_the_original_turn_with_its_attachments_and_preserves_the_composer
+      - name: Check backdrop selection, rendering and blend
+        run: >-
+          cargo test --locked -p mercury-desktop --lib -- --nocapture backdrop:: appearance::tests::backdrop_blend_

@@ -678,7 +678,7 @@ struct ArchiveScope {
 }
 
 struct Mercury {
-    intro_width:f32, backdrop: bool, backdrop_image: Option<iced::widget::image::Handle>, backdrop_opacity: f32, backdrop_custom: bool, backdrop_picking: bool, portal_connected: bool, draft_revision:u64, draft_save_pending:bool,
+    intro_width:f32, backdrop: bool, backdrop_image: Option<iced::widget::image::Handle>, backdrop_opacity: f32, backdrop_custom: bool, backdrop_busy: bool, portal_connected: bool, draft_revision:u64, draft_save_pending:bool,
     /// Identifies the composer draft. It advances whenever the draft is replaced or ended, so a
     /// delayed clipboard read or attachment capture can tell it no longer belongs here.
     draft_epoch:u64,
@@ -761,7 +761,7 @@ impl Mercury {
         let mut app = Self {
             intro_width: 960.0, backdrop: profile_dir.as_deref().is_some_and(backdrop::enabled), backdrop_image:None,
             backdrop_opacity: profile_dir.as_deref().map_or(backdrop::DEFAULT_OPACITY, backdrop::opacity),
-            backdrop_custom: profile_dir.as_deref().is_some_and(backdrop::has_custom), backdrop_picking:false,
+            backdrop_custom: profile_dir.as_deref().is_some_and(backdrop::has_custom), backdrop_busy:false,
             portal_connected:portal::is_available(), draft_revision:0, draft_save_pending:false, draft_epoch:0,
             library: None, local_search: session_catalog::LocalSearch::default(), sessions: vec![], current: None, project: None, projects: vec![],
             session: None, history: History::default(), mounted_turns: 0..0, rendered: vec![], composer: text_editor::Content::new(),
@@ -872,7 +872,7 @@ impl Mercury {
             }
             initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(1800)).await; }, |_| Message::Capture));
         }
-        if app.backdrop { initial.push(Self::load_backdrop()); }
+        if app.backdrop { initial.push(app.reload_backdrop()); }
         initial.push(Task::done(Message::UsageStats(usage_stats::Action::Due)));
         initial.push(Task::done(Message::UsageFrames(usage_frames::Action::Deliver)));
         if !app.connections.handoff_uri.is_empty() {
@@ -1064,19 +1064,17 @@ impl Mercury {
                 .await.map_err(|e|e.to_string()).and_then(|r|r)
         },Message::BackdropLoaded)
     }
-    /// The picture chooser for the chat backdrop, kept apart from the dialog so tests can drive it.
-    fn choose_backdrop(pick: impl FnOnce(&'static str) -> Result<Option<PathBuf>, String>) -> Result<Option<PathBuf>, String> {
-        pick(tr("Choose a backdrop image"))
+    // Serialize reads and mutations so a slow load cannot replace a newer picture.
+    fn reload_backdrop(&mut self) -> Task<Message> {
+        if self.backdrop_busy { return Task::none(); }
+        self.backdrop_busy = true;
+        Self::load_backdrop()
     }
     /// Run one appearance-panel action. The backdrop controls act on the whole
     /// app, so they are handled here before the panel's own preferences see them.
     fn appearance_message(&mut self, action: appearance::Action) -> Task<Message> {
         match action {
-            appearance::Action::PickBackdrop => {
-                if self.backdrop_picking { return Task::none(); }
-                self.backdrop_picking = true;
-                return self.pick_backdrop();
-            }
+            appearance::Action::PickBackdrop => self.pick_backdrop(picker::choose_image),
             appearance::Action::BackdropPicked(result) => return self.backdrop_picked(result),
             appearance::Action::RemoveBackdrop => return self.remove_backdrop(),
             appearance::Action::BackdropOpacity(opacity) => { self.backdrop_opacity = opacity; Task::none() }
@@ -1094,55 +1092,43 @@ impl Mercury {
             }
         }
     }
-    #[cfg_attr(test, mutants::skip)]
-    fn pick_backdrop(&mut self) -> Task<Message> {
-        Task::perform(async {
-            tokio::task::spawn_blocking(|| Self::choose_backdrop(picker::choose_image)).await.map_err(|e|e.to_string()).and_then(|r|r)
-        },|result| Message::Appearance(appearance::Action::BackdropPicked(result)))
+    /// Both the native dialog and the expensive decode and copy belong off the UI thread.
+    fn pick_backdrop(&mut self, pick: impl FnOnce(&'static str) -> Result<Option<PathBuf>, String> + Send + 'static) -> Task<Message> {
+        if self.backdrop_busy { return Task::none(); }
+        self.backdrop_busy = true;
+        let prompt = tr("Choose a backdrop image");
+        Task::perform(async move {
+            tokio::task::spawn_blocking(move || {
+                let Some(path) = pick(prompt)? else { return Ok(None); };
+                let ext = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase)
+                    .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png"))
+                    .ok_or_else(|| tr("The backdrop needs a JPG or PNG image.").to_owned())?;
+                let dir = Session::default_dir().map_err(|e| e.to_string())?;
+                let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+                backdrop::install(&dir, &bytes, &ext).map(Some)
+            }).await.map_err(|e| e.to_string()).and_then(|r| r)
+        }, |result| Message::Appearance(appearance::Action::BackdropPicked(result)))
     }
-    /// The picture chooser answered: install a real picture, ignore a cancellation.
-    fn backdrop_picked(&mut self, result: Result<Option<PathBuf>, String>) -> Task<Message> {
-        self.backdrop_picking = false;
+    fn backdrop_picked(&mut self, result: Result<Option<iced::widget::image::Handle>, String>) -> Task<Message> {
+        self.backdrop_busy = false;
         match result {
-            Ok(Some(path)) => return self.install_backdrop(&path),
-            Ok(None) => {}
-            Err(error) => self.error(error),
-        }
-        Task::none()
-    }
-    /// Validate the chosen picture, copy it into the profile as chat-backdrop.<ext> and show it
-    /// behind the chat at once. A picture that cannot be decoded leaves the profile untouched.
-    fn install_backdrop(&mut self, path: &Path) -> Task<Message> {
-        let ext = path.extension().and_then(|ext| ext.to_str()).map(str::to_ascii_lowercase)
-            .filter(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png"));
-        let Some(ext) = ext else {
-            self.error(tr("The backdrop needs a JPG or PNG image."));
-            return Task::none();
-        };
-        let installed = Session::default_dir().map_err(|e|e.to_string()).and_then(|dir| {
-            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
-            let handle = backdrop::install(&dir, &bytes, &ext)?;
-            Ok((dir, handle))
-        });
-        match installed {
-            Ok((dir, handle)) => {
+            Ok(Some(handle)) => {
                 self.backdrop_image = Some(handle);
                 self.backdrop_custom = true;
-                if !self.backdrop {
-                    if let Err(error) = backdrop::save(&dir, true) { self.error(error); return Task::none(); }
-                    self.backdrop = true;
-                }
             }
+            Ok(None) => {}
             Err(error) => self.error(crate::tr_format!("Could not use the backdrop image: {error}", "无法使用背景图片：{error}", "無法使用背景圖片：{error}")),
         }
         Task::none()
     }
     /// Delete the profile's custom backdrop picture; the bundled statue returns.
     fn remove_backdrop(&mut self) -> Task<Message> {
+        if self.backdrop_busy { return Task::none(); }
         match Session::default_dir().map_err(|e|e.to_string()).and_then(|dir|backdrop::remove_custom(&dir)) {
             Ok(()) => {
                 self.backdrop_custom = false;
-                return Self::load_backdrop();
+                self.backdrop_image = None;
+                return self.reload_backdrop();
             }
             Err(error) => self.error(error),
         }
@@ -1889,9 +1875,12 @@ impl Mercury {
                 let saved=Session::default_dir().map_err(|e|e.to_string()).and_then(|dir|backdrop::save(&dir,new));
                 if let Err(error)=saved { self.error(error); return Task::none(); }
                 self.backdrop=new;
-                if new && self.backdrop_image.is_none(){return Self::load_backdrop();}
+                if new && self.backdrop_image.is_none(){return self.reload_backdrop();}
             }
-            Message::BackdropLoaded(result)=>match result { Ok(image)=>self.backdrop_image=Some(image),Err(e)=>self.error(e) },
+            Message::BackdropLoaded(result) => {
+                self.backdrop_busy = false;
+                match result { Ok(image) => self.backdrop_image = Some(image), Err(e) => self.error(e) }
+            }
             Message::DraftIdle(revision)=>{
                 if revision!=self.draft_revision { return self.draft_timer(); }
                 self.draft_save_pending=false;

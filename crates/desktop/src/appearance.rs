@@ -317,7 +317,7 @@ pub(super) enum Action {
     /// The backdrop controls act on the whole app; Mercury::appearance_message
     /// intercepts them before the panel's preferences see them.
     PickBackdrop,
-    BackdropPicked(Result<Option<PathBuf>, String>),
+    BackdropPicked(Result<Option<iced::widget::image::Handle>, String>),
     RemoveBackdrop,
     BackdropOpacity(f32),
     BackdropOpacityCommitted,
@@ -1057,6 +1057,15 @@ fn color(value: &str) -> Option<Color> {
     })
 }
 
+fn backdrop_blend(opacity: f32) -> Element<'static, Message> {
+    // Iced defaults to a step of one, which would make a 0..=1 slider binary.
+    widget::slider(0.0..=1.0, opacity, |value| Message::Appearance(Action::BackdropOpacity(value)))
+        .step(0.005_f32)
+        .on_release(Message::Appearance(Action::BackdropOpacityCommitted))
+        .width(180)
+        .into()
+}
+
 pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     let p = ui::palette(app.dark);
     let prefs = &app.appearance.preferences;
@@ -1092,16 +1101,20 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         let mut controls = row![].spacing(8).align_y(Alignment::Center);
         controls = controls.push(
             button(text(if app.backdrop_custom { tr("Replace image…") } else { tr("Choose image…") }).size(12))
-                .on_press_maybe((!app.backdrop_picking).then_some(Message::Appearance(Action::PickBackdrop)))
+                .on_press_maybe((!app.backdrop_busy).then_some(Message::Appearance(Action::PickBackdrop)))
                 .padding([6, 10]),
         );
         if app.backdrop_custom {
-            controls = controls.push(button(text(tr("Remove")).size(12)).on_press(Message::Appearance(Action::RemoveBackdrop)).padding([6, 10]));
+            controls = controls.push(
+                button(text(tr("Remove")).size(12))
+                    .on_press_maybe((!app.backdrop_busy).then_some(Message::Appearance(Action::RemoveBackdrop)))
+                    .padding([6, 10]),
+            );
         }
         column![
             row![column![text(tr("Backdrop picture")).size(13),text(tr("Your own picture replaces the bundled statue. JPG or PNG.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),controls].spacing(16).align_y(Alignment::Center),
             row![column![text(tr("Backdrop blend")).size(13),text(tr("How strongly the picture shows behind the conversation.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),
-                widget::slider(0.0..=1.0, app.backdrop_opacity, |opacity| Message::Appearance(Action::BackdropOpacity(opacity))).on_release(Message::Appearance(Action::BackdropOpacityCommitted)).width(180)].spacing(16).align_y(Alignment::Center),
+                backdrop_blend(app.backdrop_opacity)].spacing(16).align_y(Alignment::Center),
         ].spacing(14).into()
     } else {
         Space::new().height(0).into()

@@ -1,5 +1,35 @@
 use super::*;
 
+#[test]
+fn backdrop_blend_accepts_a_fraction_and_saves_it_on_release() {
+    use iced_core::{Event, clipboard, mouse, renderer::Headless};
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let dir = PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
+        let mut renderer = iced::futures::executor::block_on(
+            <iced::Renderer as Headless>::new(UI_FONT, 16.into(), None),
+        ).unwrap();
+        let mut ui = iced_runtime::UserInterface::build(
+            backdrop_blend(app.backdrop_opacity), iced::Size::new(180.0, 24.0),
+            iced_runtime::user_interface::Cache::new(), &mut renderer,
+        );
+        let mut messages = Vec::new();
+        let at = mouse::Cursor::Available(iced::Point::new(72.0, 8.0));
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let _ = ui.update(&[press], at, &mut renderer, &mut clipboard::Null, &mut messages);
+        assert_eq!(messages.len(), 1, "one live adjustment");
+        let _ = app.update(messages.pop().unwrap());
+        assert!((app.backdrop_opacity - 0.4).abs() < 0.001, "the slider is not an on/off switch");
+        assert!(!dir.join("chat-backdrop-opacity").exists());
+
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let _ = ui.update(&[release], at, &mut renderer, &mut clipboard::Null, &mut messages);
+        assert_eq!(messages.len(), 1, "one commit on release");
+        let _ = app.update(messages.pop().unwrap());
+        assert!((crate::backdrop::opacity(&dir) - 0.4).abs() < 0.001);
+    });
+}
+
 fn rgb(value: u32) -> Color {
     Color::from_rgb8((value >> 16) as u8, (value >> 8) as u8, value as u8)
 }

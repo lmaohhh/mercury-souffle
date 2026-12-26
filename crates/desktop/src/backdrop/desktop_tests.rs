@@ -4,6 +4,31 @@ use crate::{Mercury, Message};
 use iced::futures::StreamExt;
 use std::path::PathBuf;
 
+#[tokio::test]
+async fn picking_a_picture_installs_it_and_cancelling_preserves_it() {
+    if !crate::interaction_tests::in_isolated_profile() { return; }
+    let profile = PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
+    let source = profile.join("choice.JPEG");
+    let bytes = picture(5, 3, ::image::ImageFormat::Jpeg);
+    std::fs::write(&source, &bytes).unwrap();
+    let (mut app, _) = Mercury::new();
+    app.backdrop = true;
+    for choice in [Some(source), None] {
+        let task = app.pick_backdrop(move |_| Ok(choice));
+        assert!(app.backdrop_busy);
+        assert!(iced_runtime::task::into_stream(app.pick_backdrop(|_| panic!("second picker"))).is_none());
+        let mut actions = iced_runtime::task::into_stream(task).unwrap();
+        let Some(iced_runtime::Action::Output(message)) = actions.next().await else {
+            panic!("expected a backdrop result");
+        };
+        let _ = app.update(message);
+        assert!(!app.backdrop_busy);
+        assert!(app.backdrop_custom);
+        assert_eq!(size_of(app.backdrop_image.as_ref().unwrap()), (5, 3));
+        assert_eq!(std::fs::read(profile.join("chat-backdrop.jpg")).unwrap(), bytes);
+    }
+}
+
 #[test]
 fn the_desktop_starts_with_the_saved_backdrop_preferences() {
     if !crate::interaction_tests::in_isolated_profile() { return; }

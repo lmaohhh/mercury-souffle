@@ -20,6 +20,10 @@ Use your usual input method. If Chinese characters appear as boxes, install a Ch
 
 The interface language does not select a model region or change where your messages go. Check your provider’s endpoint and region before sending. Some service errors, extension content and operating system dialogs may appear in their original language.
 
+## Choose a chat backdrop
+
+In **Settings → Appearance**, turn on **Chat Backdrop** and select **Choose image…** to copy a JPG or PNG into this profile. You can move the original afterwards. Drag **Backdrop blend** to preview the strength and release to save it. Turning the backdrop off hides the picture without deleting it. **Remove** deletes the profile copy and brings back the bundled statue.
+
 ## Connect a provider and send a message
 
 1. Download the package for your platform from [Mercury downloads](../README.md#downloads), or follow [Build from source](../README.md#build-from-source). Open Mercury. On the welcome screen choose **Make it yours** to continue.

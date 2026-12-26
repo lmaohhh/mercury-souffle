@@ -91,27 +91,31 @@ pub(super) fn install(directory: &Path, bytes: &[u8], ext: &str) -> Result<image
     let picture =
         ::image::load_from_memory_with_format(bytes, format).map_err(|e| e.to_string())?;
     let name = USER_IMAGES.iter().find(|(_, candidate)| *candidate == format).map(|(name, _)| *name).unwrap();
-    // One custom picture at a time: the new file replaces the other kind's leftovers.
-    for (other, _) in USER_IMAGES {
-        if other != name {
-            let _ = std::fs::remove_file(directory.join(other));
-        }
-    }
+    // Do not delete the old format until the replacement has actually landed.
     let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(|e| e.to_string())?;
     temp.write_all(bytes).map_err(|e| e.to_string())?;
     temp.persist(directory.join(name)).map_err(|e| e.to_string())?;
     invalidate(directory);
+    for (other, _) in USER_IMAGES {
+        if other != name {
+            remove_if_present(directory.join(other))?;
+        }
+    }
     Ok(handle(picture))
+}
+
+fn remove_if_present(path: PathBuf) -> Result<(), String> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// Delete the profile's custom backdrop picture so the bundled statue returns.
 pub(super) fn remove_custom(directory: &Path) -> Result<(), String> {
     for (name, _) in USER_IMAGES {
-        if let Err(error) = std::fs::remove_file(directory.join(name))
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            return Err(error.to_string());
-        }
+        remove_if_present(directory.join(name))?;
     }
     invalidate(directory);
     Ok(())
@@ -122,6 +126,7 @@ pub(super) fn opacity(directory: &Path) -> f32 {
     std::fs::read_to_string(directory.join("chat-backdrop-opacity"))
         .ok()
         .and_then(|value| value.trim().parse::<f32>().ok())
+        .filter(|value| value.is_finite())
         .map(|value| value.clamp(0.0, 1.0))
         .unwrap_or(DEFAULT_OPACITY)
 }
@@ -232,6 +237,18 @@ fn install_validates_the_picture_and_replaces_stale_files() {
 }
 
 #[test]
+fn a_failed_format_switch_keeps_the_previous_picture() {
+    let root = tempfile::tempdir().unwrap();
+    let old = picture(5, 3, ::image::ImageFormat::Jpeg);
+    install(root.path(), &old, "jpeg").unwrap();
+    // A directory at the destination makes persist fail on both Windows and Unix.
+    std::fs::create_dir(root.path().join("chat-backdrop.png")).unwrap();
+    assert!(install(root.path(), &picture(3, 2, ::image::ImageFormat::Png), "png").is_err());
+    assert_eq!(std::fs::read(root.path().join("chat-backdrop.jpg")).unwrap(), old);
+    assert_eq!(size_of(&resolve(root.path()).unwrap()), (5, 3));
+}
+
+#[test]
 fn the_blend_persists_and_stays_a_usable_opacity() {
     let root = tempfile::tempdir().unwrap();
     assert_eq!(opacity(root.path()), DEFAULT_OPACITY, "a fresh profile keeps the stock blend");
@@ -243,6 +260,8 @@ fn the_blend_persists_and_stays_a_usable_opacity() {
     assert_eq!(opacity(root.path()), 0.0, "a negative blend is clamped to none");
     std::fs::write(root.path().join("chat-backdrop-opacity"), "garbage").unwrap();
     assert_eq!(opacity(root.path()), DEFAULT_OPACITY, "an unreadable blend falls back to the stock one");
+    std::fs::write(root.path().join("chat-backdrop-opacity"), "NaN").unwrap();
+    assert_eq!(opacity(root.path()), DEFAULT_OPACITY, "NaN cannot reach the renderer");
 }
 
 #[test]
