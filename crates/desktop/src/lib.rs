@@ -1079,7 +1079,7 @@ impl Mercury {
             }
             appearance::Action::BackdropPicked(result) => return self.backdrop_picked(result),
             appearance::Action::RemoveBackdrop => return self.remove_backdrop(),
-            appearance::Action::BackdropOpacity(opacity) => self.backdrop_opacity = opacity,
+            appearance::Action::BackdropOpacity(opacity) => { self.backdrop_opacity = opacity; Task::none() }
             appearance::Action::BackdropOpacityCommitted => return self.save_backdrop_opacity(),
             other => {
                 let Some(library) = &self.library else { self.error(tr("Appearance settings need an open local library.")); return Task::none(); };
@@ -1098,7 +1098,7 @@ impl Mercury {
     fn pick_backdrop(&mut self) -> Task<Message> {
         Task::perform(async {
             tokio::task::spawn_blocking(|| Self::choose_backdrop(picker::choose_image)).await.map_err(|e|e.to_string()).and_then(|r|r)
-        },Message::Appearance(appearance::Action::BackdropPicked))
+        },|result| Message::Appearance(appearance::Action::BackdropPicked(result)))
     }
     /// The picture chooser answered: install a real picture, ignore a cancellation.
     fn backdrop_picked(&mut self, result: Result<Option<PathBuf>, String>) -> Task<Message> {
@@ -1119,8 +1119,11 @@ impl Mercury {
             self.error(tr("The backdrop needs a JPG or PNG image."));
             return Task::none();
         };
-        let installed = Session::default_dir().map_err(|e|e.to_string())
-            .and_then(|dir| Ok((dir, backdrop::install(&dir, &std::fs::read(path).map_err(|e|e.to_string())?, &ext)?)));
+        let installed = Session::default_dir().map_err(|e|e.to_string()).and_then(|dir| {
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            let handle = backdrop::install(&dir, &bytes, &ext)?;
+            Ok((dir, handle))
+        });
         match installed {
             Ok((dir, handle)) => {
                 self.backdrop_image = Some(handle);
