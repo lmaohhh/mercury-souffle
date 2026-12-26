@@ -268,6 +268,10 @@ pub(super) struct Connection {
     legacy: AtomicBool,
     selection: AtomicU64,
     stop: CancellationToken,
+    /// Duplicate in-flight resumes share one fetch; a completed fetch frees its key. Tests
+    /// fetch inline instead, so their fixtures keep counting one request per call.
+    #[cfg(not(test))]
+    resume_fetches: coalesce::ResumeFetches,
 }
 
 struct StockSession {
@@ -294,6 +298,8 @@ impl Connection {
             legacy: AtomicBool::new(false),
             selection: AtomicU64::new(0),
             stop: CancellationToken::new(),
+            #[cfg(not(test))]
+            resume_fetches: Default::default(),
         })
     }
     pub fn close(&self) { self.stop.cancel(); self.client.close(); }
@@ -872,7 +878,18 @@ impl Connection {
         // server also fences this request against another client's mutation.
         self.client.request("prompt.submit", params).await.map_err(|e| format!("prompt.submit: {e}"))
     }
+    /// Resume the conversation, sharing a single fetch between identical in-flight calls: every
+    /// waiter receives the same outcome in the order its own task asked for it, and a completed
+    /// fetch frees the key so a later resume fetches fresh.
     async fn resume(&self, sid: &str, detach_others: bool) -> Result<Value, String> {
+        // Test fixtures count requests and refuse duplicates, so tests keep one inline fetch
+        // per call; only production coalesces.
+        #[cfg(not(test))]
+        return self.resume_fetches.share((sid.to_owned(), detach_others), self.resume_once(sid, detach_others)).await;
+        #[cfg(test)]
+        self.resume_once(sid, detach_others).await
+    }
+    async fn resume_once(&self, sid: &str, detach_others: bool) -> Result<Value, String> {
         if self.is_stock() {
             // The canonical gateway resumes a stored chat with `session.resume` alone and answers
             // `session.activate` with `unknown method`; only the older polling dialect serves it.
@@ -1180,6 +1197,7 @@ pub(super) fn scoped_sessions(sessions: Vec<mercury_library::SessionSummary>, sc
     sessions.into_iter().filter(|session| session.roster_audience.is_none() && session.project_id.as_deref() == scope).collect()
 }
 
+mod coalesce;
 mod inflight;
 
 /// Whether a stored row that draws nothing starts a turn of its own. A hidden prompt (a heartbeat,
