@@ -338,9 +338,10 @@ impl Mercury {
                 Screen::Workspaces => self.workspaces(), _ => self.about(),
             };
             let scrim = self.reveal.scrim(0.22);
-            layers = layers.push(container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
+            // The dimmed chat must not receive clicks through blank parts of the card.
+            layers = layers.push(widget::opaque(container(Space::new().width(Fill).height(Fill)).style(move |_| container::Style {
                 background: Some(Color { a: scrim, ..Color::BLACK }.into()), ..Default::default()
-            })).push(container(self.reveal.surface(card, p.background, 8.0)).width(Fill).height(Fill)
+            }))).push(container(self.reveal.surface(card, p.background, 8.0)).width(Fill).height(Fill)
                 .padding(Padding { top: 32.0 + self.reveal.rise(), right: 46.0, bottom: 46.0 - self.reveal.rise(), left: 46.0 }));
         } else if self.layout_menu {
             let menu = container(column![text(tr("Layout")).size(12).font(medium()),

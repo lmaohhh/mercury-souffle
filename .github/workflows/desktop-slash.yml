@@ -8,6 +8,9 @@ on:
       - Cargo.lock
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
+      - crates/desktop/src/ui.rs
+      - crates/desktop/src/window_bounds.rs
+      - crates/desktop/src/settings_surface_tests.rs
       - crates/desktop/src/slash.rs
       - crates/desktop/src/slash_skill_tests.rs
       - crates/desktop/src/capabilities.rs
@@ -29,6 +32,9 @@ on:
       - Cargo.lock
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
+      - crates/desktop/src/ui.rs
+      - crates/desktop/src/window_bounds.rs
+      - crates/desktop/src/settings_surface_tests.rs
       - crates/desktop/src/slash.rs
       - crates/desktop/src/slash_skill_tests.rs
       - crates/desktop/src/capabilities.rs
@@ -91,6 +97,9 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - name: Check window placement and the settings surface
+        run: >-
+          cargo test --locked -p mercury-desktop --lib -- --nocapture window_bounds::tests:: settings_surface_tests::
       - name: Run Desktop slash regressions
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture

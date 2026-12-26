@@ -48,6 +48,12 @@ pub(super) fn initial(root:Option<&Path>,ui_scale:f32)->(Size,Position){
     let areas = [];
     initial_on_screens(root,&areas,ui_scale)
 }
+/// Iced scales the requested size, but passes the minimum to winit in native
+/// logical points. A fixed minimum would undo the work-area clamp at high DPI.
+pub(super) fn minimum_size(request: Size, ui_scale: f32) -> Size {
+    Size::new((request.width * ui_scale).min(400.0), (request.height * ui_scale).min(620.0))
+}
+
 fn initial_on_screens(root:Option<&Path>,areas:&[Bounds],ui_scale:f32)->(Size,Position){
     let saved=root.and_then(|root|std::fs::File::open(root.join("desktop-window.json")).ok())
         .and_then(|file|serde_json::from_reader::<_,Bounds>(file).ok()).filter(Bounds::valid);
@@ -194,6 +200,18 @@ mod tests {
             };
             assert!((x, y) == (0.0, 0.0), "the window fills the work area from its corner at {scale}");
         }
+    }
+
+    #[test]
+    fn the_native_minimum_cannot_grow_the_window_past_a_short_work_area() {
+        let areas = [Bounds { x: 0.0, y: 0.0, width: 960.0, height: 500.0 }];
+        for scale in [0.9, 1.0, 1.25, 1.75] {
+            let (size, _) = initial_on_screens(None, &areas, scale);
+            let min = minimum_size(size, scale);
+            assert_eq!(min.width, 400.0);
+            assert!((min.height - 500.0).abs() < 0.001, "minimum at {scale}: {min:?}");
+        }
+        assert_eq!(minimum_size(Size::new(800.0, 640.0), 1.25), Size::new(400.0, 620.0));
     }
 
     #[test]
