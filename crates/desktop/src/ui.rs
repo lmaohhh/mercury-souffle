@@ -243,7 +243,8 @@ impl Mercury {
     /// one starts its reveal (motion.rs).
     pub(super) fn floating_surface(&self) -> Option<String> {
         let portal_page = self.portal_page();
-        let overlay = !portal_page && matches!(self.screen, Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron);
+        let overlay = !portal_page && matches!(self.screen, Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron)
+            || self.artwork.is_none() && matches!(self.screen, Screen::Provider | Screen::Import);
         if self.models.picker { return Some("models".into()); }
         if overlay { return Some(format!("{:?}", self.screen)); }
         if self.layout_menu { return Some("layout".into()); }
@@ -310,8 +311,6 @@ impl Mercury {
                 _ => None,
             };
             panes = panes.push(self.portal_frame(stage, chat_stage || (overlay && !settings_page), page_panel));
-        } else if settings_page {
-            panes = panes.push(if self.screen == Screen::Import { settings::imports(self) } else { settings::provider(self) });
         } else {
         if !self.flipped && self.sidebar_open { panes = panes.push(self.sidebar()).push(hairline(p)); }
         if self.flipped && let Some(pane) = self.right_pane { panes = panes.push(self.right_sidebar(pane)).push(hairline(p)); }
@@ -329,9 +328,11 @@ impl Mercury {
         let mut layers = stack![];
         if portal && let Some(artwork) = self.artwork { layers = layers.push(shell_art::layer(shell_art::for_mode(artwork, dark), dark)); }
         let mut layers = layers.push(base);
-        if overlay && !settings_page {
+        // In the classic shell the settings surface is a card over the chat, so its close button
+        // sits inside the window, clear of the frame's own close button; in the portal it is a page.
+        if overlay && (!settings_page || !portal) {
             let card = match self.screen {
-                Screen::Provider => settings::provider(self), Screen::Import => settings::imports(self),
+                Screen::Provider | Screen::Import => if self.screen == Screen::Import { settings::imports(self) } else { settings::provider(self) },
                 Screen::CommandCenter => command_center::view(self), Screen::Agents => command_center::agents(self),
                 Screen::Cron => self.routine_stage(false),
                 Screen::Workspaces => self.workspaces(), _ => self.about(),

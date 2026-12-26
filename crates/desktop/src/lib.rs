@@ -82,6 +82,8 @@ mod interaction_tests;
 #[cfg(test)]
 mod hud_navigation_tests;
 #[cfg(test)]
+mod settings_surface_tests;
+#[cfg(test)]
 mod ui_performance;
 #[cfg(test)]
 mod screens;
