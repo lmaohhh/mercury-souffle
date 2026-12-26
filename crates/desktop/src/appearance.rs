@@ -314,6 +314,13 @@ pub(super) enum Action {
     UiScale(u16),
     ReopenLastChat(bool),
     Persist(u64),
+    /// The backdrop controls act on the whole app; Mercury::appearance_message
+    /// intercepts them before the panel's preferences see them.
+    PickBackdrop,
+    BackdropPicked(Result<Option<PathBuf>, String>),
+    RemoveBackdrop,
+    BackdropOpacity(f32),
+    BackdropOpacityCommitted,
 }
 impl fmt::Debug for Action {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -481,6 +488,12 @@ impl State {
                 }
                 false
             }
+            // The backdrop controls are intercepted by Mercury::appearance_message.
+            Action::PickBackdrop
+            | Action::BackdropPicked(_)
+            | Action::RemoveBackdrop
+            | Action::BackdropOpacity(_)
+            | Action::BackdropOpacityCommitted => false,
         };
         self.activate();
         self.revision = self.revision.wrapping_add(1);
@@ -1074,6 +1087,25 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         grid.into()
     });
     let make_it_yours = make_it_yours(app);
+    // The backdrop picture controls show only while the backdrop itself is on.
+    let backdrop_controls: Element<'_, Message> = if app.backdrop {
+        let mut controls = row![].spacing(8).align_y(Alignment::Center);
+        controls = controls.push(
+            button(text(if app.backdrop_custom { tr("Replace image…") } else { tr("Choose image…") }).size(12))
+                .on_press_maybe((!app.backdrop_picking).then_some(Message::Appearance(Action::PickBackdrop)))
+                .padding([6, 10]),
+        );
+        if app.backdrop_custom {
+            controls = controls.push(button(text(tr("Remove")).size(12)).on_press(Message::Appearance(Action::RemoveBackdrop)).padding([6, 10]));
+        }
+        column![
+            row![column![text(tr("Backdrop picture")).size(13),text(tr("Your own picture replaces the bundled statue. JPG or PNG.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),controls].spacing(16).align_y(Alignment::Center),
+            row![column![text(tr("Backdrop blend")).size(13),text(tr("How strongly the picture shows behind the conversation.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),
+                widget::slider(0.0..=1.0, app.backdrop_opacity, |opacity| Message::Appearance(Action::BackdropOpacity(opacity))).on_release(Message::Appearance(Action::BackdropOpacityCommitted)).width(180)].spacing(16).align_y(Alignment::Center),
+        ].spacing(14).into()
+    } else {
+        Space::new().height(0).into()
+    };
     // Settings only: onboarding shows the same panel above without this row.
     let layout = row![column![text(tr("Layout")).size(13),text(tr("Classic is the earlier Mercury desktop layout, without artwork. Choosing an artwork returns to the current one.")).size(11).color(p.muted)].spacing(3).width(Fill),
         row![layout_button(tr("Current"), false, app.artwork.is_none()), layout_button(tr("Classic"), true, app.artwork.is_none())].spacing(2)].spacing(16).align_y(Alignment::Center);
@@ -1091,6 +1123,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         scale_row(tr("Chat Text Size"),tr("Scales conversation text and the message editor relative to UI Scale. Sidebars and controls stay the same size."),&TEXT_SCALES,prefs.chat_scale,true,app.dark),
         rule::horizontal(1),font_row(app,false),font_row(app,true),rule::horizontal(1),
         row![column![text(tr("Chat Backdrop")).size(13),text(tr("The faint statue image behind the conversation.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),widget::toggler(app.backdrop).on_toggle(|_|Message::ToggleBackdrop).size(18)].spacing(16).align_y(Alignment::Center),
+        backdrop_controls,
         Space::new().height(8),row![column![text(tr("Reopen Last Chat on Launch")).size(13),text(tr("When enabled, the app reopens your most recent chat on cold start. Turn off to always start with a fresh new chat.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),widget::toggler(prefs.reopen_last_chat).on_toggle(|value|Message::Appearance(Action::ReopenLastChat(value))).size(18)].spacing(16).align_y(Alignment::Center),
     ].spacing(18);
     if !query.is_empty()

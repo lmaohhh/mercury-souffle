@@ -1,6 +1,6 @@
 //! Native AppKit open and save panels shared by project selection, history import and downloads.
 use objc2_app_kit::{NSModalResponseOK, NSOpenPanel, NSSavePanel};
-use objc2_foundation::{MainThreadMarker, NSString};
+use objc2_foundation::{MainThreadMarker, NSArray, NSString};
 use std::{
     ffi::{CStr, OsStr},
     os::unix::ffi::OsStrExt,
@@ -36,6 +36,42 @@ pub(super) fn choose(prompt: &'static str, directories: bool) -> Result<Option<P
         let main =
             MainThreadMarker::new().ok_or("Could not open the file picker on the main thread")?;
         show(main, prompt, directories)
+    })
+}
+
+/// The backdrop picture chooser. `allowedFileTypes` is the deprecated spelling of
+/// `allowedContentTypes`, which would need the UniformTypeIdentifiers crate.
+#[cfg_attr(test, mutants::skip)]
+pub(super) fn choose_image(prompt: &'static str) -> Result<Option<PathBuf>, String> {
+    fn show(mtm: MainThreadMarker, prompt: &str) -> Result<Option<PathBuf>, String> {
+        // As `choose`: AppKit confines panels to the main thread, and the selected
+        // NSURL owns the file-system representation until it is copied into a PathBuf.
+        unsafe {
+            let panel = NSOpenPanel::openPanel(mtm);
+            panel.setMessage(Some(&NSString::from_str(prompt)));
+            panel.setCanChooseDirectories(false);
+            panel.setCanChooseFiles(true);
+            panel.setAllowsMultipleSelection(false);
+            #[allow(deprecated)]
+            panel.setAllowedFileTypes(Some(&NSArray::from_retained_slice(&[
+                NSString::from_str("jpg"),
+                NSString::from_str("jpeg"),
+                NSString::from_str("png"),
+            ])));
+            if panel.runModal() != NSModalResponseOK {
+                return Ok(None);
+            }
+            let url = panel.URL().ok_or("The file picker returned no location")?;
+            let path = CStr::from_ptr(url.fileSystemRepresentation().as_ptr());
+            Ok(Some(PathBuf::from(OsStr::from_bytes(path.to_bytes()))))
+        }
+    }
+    if let Some(main) = MainThreadMarker::new() {
+        return show(main, prompt);
+    }
+    dispatch::Queue::main().exec_sync(move || {
+        let main = MainThreadMarker::new().ok_or("Could not open the file picker on the main thread")?;
+        show(main, prompt)
     })
 }
 

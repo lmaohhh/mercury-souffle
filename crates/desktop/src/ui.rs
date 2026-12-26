@@ -283,7 +283,7 @@ impl Mercury {
             _ => self.chat(),
         };
         let body = if self.backdrop && let Some(handle) = &self.backdrop_image {
-            let background=widget::image(handle.clone()).width(Fill).height(Fill).content_fit(iced::ContentFit::Cover).opacity(0.025_f32);
+            let background=widget::image(handle.clone()).width(Fill).height(Fill).content_fit(iced::ContentFit::Cover).opacity(self.backdrop_opacity);
             stack![background,body].width(Fill).height(Fill).into()
         } else {body};
         let portal = self.artwork.is_some(); let dark = self.dark;

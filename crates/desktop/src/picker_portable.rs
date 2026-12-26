@@ -9,3 +9,8 @@ pub(super) fn choose(title:&str,directory:bool)->Result<Option<PathBuf>,String>{
 pub(super) fn save(title:&str,filename:&str)->Result<Option<PathBuf>,String>{
     Ok(rfd::FileDialog::new().set_title(title).set_file_name(filename).save_file())
 }
+/// The backdrop picture chooser, filtered to the formats the profile stores.
+#[cfg_attr(test, mutants::skip)]
+pub(super) fn choose_image(title:&str)->Result<Option<PathBuf>,String>{
+    Ok(rfd::FileDialog::new().set_title(title).add_filter("Images",&["jpg","jpeg","png"]).pick_file())
+}
