@@ -82,6 +82,8 @@ mod interaction_tests;
 #[cfg(test)]
 mod hud_navigation_tests;
 #[cfg(test)]
+mod settings_surface_tests;
+#[cfg(test)]
 mod ui_performance;
 #[cfg(test)]
 mod screens;
@@ -402,7 +404,7 @@ fn window_settings(ui_scale: f32) -> iced::window::Settings {
     let root: Option<std::path::PathBuf> = None;
     let (size, position) = window_bounds::initial(root.as_deref(), ui_scale);
     let settings = iced::window::Settings {
-        size, min_size: Some(iced::Size::new(400.0, 620.0)),
+        size, min_size: Some(window_bounds::minimum_size(size, ui_scale)),
         exit_on_close_request: false, position, ..Default::default()
     };
     #[cfg(feature = "ui-test")]

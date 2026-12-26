@@ -36,6 +36,8 @@ The [Responses reasoning deadline focused checks](../.github/workflows/responses
 
 [Durable turn publication](../.github/workflows/turn-publication.yml) runs on Ubuntu for pull requests that touch the writer or selected gateway publication paths, and on manual dispatch. The **Measure synthetic logical publication work** step reports per-phase test-only counts and WAL file growth. **Observe SQLite writes and flush syscalls** reports whole-fixture Linux `write*`, `pwrite*`, `fsync`, and `fdatasync` totals, including setup and reopen rather than just the sampled commits. Neither WAL growth nor syscall totals measure physical SSD traffic. Other steps select writer, compaction, admission, restricted-reply, hosted-lease, streaming-checkpoint and failed-commit recovery tests without running the engine or gateway suites.
 
+The [desktop slash workflow](../.github/workflows/desktop-slash.yml) also runs `window_bounds::tests::` and `settings_surface_tests::` on Ubuntu and Windows. These tests exercise scaled work areas and both settings layouts without opening a real desktop window.
+
 The [Desktop local chat search](../.github/workflows/desktop-local-search.yml) workflow runs only the local search coalescing and semantic regressions on Ubuntu 24.04 and Windows 2022 when their source, tests or catalog dependencies change.
 The [Native catalog focused checks](../.github/workflows/native-catalog.yml) workflow runs catalog hot-path, snapshot and migration regressions on Ubuntu and Windows for matching pull requests. Look in the hot-path test log for [logical work counts](../crates/library/README.md#storage-and-concurrency), not disk I/O measurements.
 
