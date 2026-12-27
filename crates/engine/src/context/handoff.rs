@@ -116,3 +116,103 @@ pub(super) fn messages(
         json!({"role":"user", "content":request}),
     ]
 }
+
+// Only a non-calling assistant can close the chain of tools in the current
+// turn. A user steer between calls is not a new turn boundary on its own.
+fn settled_end(rows: &[Value]) -> usize {
+    let Some(user) = rows.iter().rposition(|row| row["role"] == "user") else {
+        // A projected slice may have no user anchor. Still protect unread output.
+        return rows.len();
+    };
+    rows[..user]
+        .iter()
+        .rposition(|row| {
+            row["role"] == "assistant" && row["tool_calls"].as_array().is_none_or(Vec::is_empty)
+        })
+        .unwrap_or(0)
+}
+
+fn text_result(row: &Value) -> Option<&str> {
+    if row["role"] != "tool" || row.get("tool_media").is_some() {
+        return None;
+    }
+    row["content"].as_str().filter(|text| !text.starts_with("data:"))
+}
+
+// Match locally to this assistant, not globally: IDs may recur in later turns.
+// A missing, extra or duplicate answer leaves the entire batch untouched.
+fn complete_group(rows: &[Value]) -> bool {
+    let Some(calls) = rows[0]["tool_calls"].as_array() else {
+        return false;
+    };
+    if calls.len() != rows.len() - 1 {
+        return false;
+    }
+    let mut ids = std::collections::HashSet::with_capacity(calls.len());
+    for call in calls {
+        // Don't make loaded instructions or a user's clarification disappear.
+        if matches!(call["function"]["name"].as_str(), Some("skill_view" | "clarify")) {
+            return false;
+        }
+        let Some(id) = call["id"].as_str().filter(|id| !id.is_empty()) else {
+            return false;
+        };
+        if !ids.insert(id) {
+            return false;
+        }
+    }
+    rows[1..].iter().all(|row| {
+        text_result(row).is_some() && row["tool_call_id"].as_str().is_some_and(|id| ids.remove(id))
+    })
+}
+
+fn shorten(row: &mut Value) -> usize {
+    let Some(text) = text_result(row).filter(|text| text.len() > 800) else {
+        return 0;
+    };
+    let before = super::estimate(std::slice::from_ref(row), &[]);
+    // Preserve trailing failures as well as the opening evidence. Keep the
+    // excerpt below the threshold so another fit attempt cannot cut it twice.
+    let head = &text[..text.floor_char_boundary(300)];
+    let tail = &text[text.ceil_char_boundary(text.len() - 100)..];
+    let omitted = super::OMITTED;
+    row["content"] = Value::String(format!("{head}\n[…]\n{tail}{omitted}"));
+    before.saturating_sub(super::estimate(std::slice::from_ref(row), &[]))
+}
+
+/// Fit the outbound copy, never the transcript. Stop between complete groups,
+/// not inside a parallel call. Leave actual overflow to the caller if necessary.
+pub(super) fn prune(messages: &mut [Value], tools: &[Value], budget: usize) {
+    let mut excess = super::estimate(messages, tools).saturating_sub(budget);
+    if excess == 0 {
+        return;
+    }
+    // Only the next assistant reads a result. A notice or queued user row after
+    // a pending batch must not expose any part of that batch to pruning.
+    let Some(last) = messages.iter().rposition(|row| row["role"] == "assistant") else {
+        return;
+    };
+    let settled = settled_end(messages);
+    let mut end = 0;
+    for group in messages[..last].chunk_by_mut(|_, next| next["role"] != "assistant") {
+        end += group.len();
+        let atomic = group[0].get("tool_calls").is_some();
+        if atomic && (end > settled || !complete_group(group)) {
+            continue;
+        }
+        for row in group {
+            excess = excess.saturating_sub(shorten(row));
+            // Legacy orphan results have no owning call batch. Treat each as
+            // its own unit, oldest first, stopping as soon as the request fits.
+            if !atomic && excess == 0 {
+                return;
+            }
+        }
+        if excess == 0 {
+            return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
