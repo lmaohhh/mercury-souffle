@@ -819,6 +819,8 @@ async fn fixture_gateway() -> (String, tokio::sync::mpsc::UnboundedReceiver<serd
                         let _ = seen_tx.send(request.clone());
                         let result = if request["method"] == "commands.catalog" {
                             serde_json::json!({"commands":{},"plugin_commands":{},"plugin_status":[]})
+                        } else if request["params"]["focus_topic"] == "here 3 --preview" {
+                            serde_json::json!({"status":"preview","lines":["Preview — no changes made.","Keeping the last 3 exchanges."]})
                         } else {
                             serde_json::json!({"status":"noop","summary":{"headline":"Nothing to summarize"}})
                         };
@@ -892,6 +894,27 @@ fn manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline() {
                 && request["params"] == serde_json::json!({"session_id":"synthetic-session"})));
             assert_eq!(MANUAL_COMPRESSION_RPC_TIMEOUT, std::time::Duration::from_millis(2_300_000));
             assert_eq!(mercury_gateway::client::DEFAULT_REQUEST_TIMEOUT, std::time::Duration::from_secs(120));
+
+            app.chat.ready = false;
+            let blocked = run_with_origin(&mut app, "/compact --preview", false).unwrap();
+            assert!(iced_runtime::task::into_stream(blocked).is_none());
+            app.chat.ready = true;
+            for (command, args) in [("/COMPACT", "here 3 --preview"), ("/compress", "DB Schema")] {
+                let line = format!("{command}  {args}");
+                let task = run_with_origin(&mut app, &line, false).unwrap();
+                let mut stream = iced_runtime::task::into_stream(task).unwrap();
+                let reply = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                    .await.unwrap().unwrap();
+                let iced_runtime::Action::Output(Message::Slash(Action::PluginFinished(_, _, _, Ok(result)))) = reply else {
+                    panic!("expected a compression reply");
+                };
+                let request = seen_rx.try_recv().unwrap();
+                assert_eq!(request["method"], "session.compress");
+                assert_eq!(request["params"], serde_json::json!({"session_id":"synthetic-session","focus_topic":args}));
+                if command == "/COMPACT" {
+                    assert_eq!(result["output"], "Preview — no changes made.\nKeeping the last 3 exchanges.");
+                }
+            }
 
             connection.close();
             server.abort();

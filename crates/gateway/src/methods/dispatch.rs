@@ -1,5 +1,8 @@
 use super::*;
 
+#[cfg(test)]
+mod manual_tests;
+
 // Legacy startup probes are served before a native session exists. Keep the
 // discovery list and the profile handler on the same transport rules.
 const LEGACY_PROBES: &[&str] = &["onboarding.state", "setup.runtime_check", "setup.status"];
