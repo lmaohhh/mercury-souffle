@@ -1,5 +1,5 @@
-//! Regression cases from Hermes test_prepared_compaction_turn_limit.py. The
-//! caller has ALREADY seen a server rejection. The count is not a trigger.
+//! Regression cases for confirmed server rejection. The caller has ALREADY
+//! seen a rejection. A local turn count is not a trigger.
 use super::*;
 
 #[tokio::test]

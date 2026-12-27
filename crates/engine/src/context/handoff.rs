@@ -60,7 +60,7 @@ the summary on its exact details, decisions and evidence. Condense unrelated mat
 losing constraints or outstanding requests. Redaction still applies.\n";
 
 fn instructions(bytes: usize, update: bool, focused: bool) -> String {
-    // Hermes targets 20% (up to 10k), plus a 4k lean log. Below its 2k narrative
+    // Target 20% (up to 10k), plus a 4k lean log. Below the 2k narrative
     // floor, scale down instead of asking a short piece to expand into a full log.
     let mut target = (bytes.div_ceil(4) / 5).clamp(64, 10_000);
     let mut system = INSTRUCTIONS.to_owned();

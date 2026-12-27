@@ -4411,7 +4411,7 @@ impl Shared {
                     &admission,
                     &summary,
                     prompt,
-                    config,
+                    config.clone(),
                     tx,
                     &rx,
                     cancel.clone(),

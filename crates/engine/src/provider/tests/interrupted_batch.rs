@@ -86,33 +86,24 @@ async fn missing_results_are_unconfirmed_only_in_provider_replay() -> Result<()>
             .await?;
         check_request(&requests.try_recv()?, recorded);
 
-        assert!(crate::context::compress(&mut recovered, 1, &provider, 1, false, dir, None).await?);
-        let evidence = requests.try_recv()?["messages"][1]["content"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        assert_eq!(evidence.matches("saved draft receipt").count(), 1);
-        assert_eq!(evidence.matches("Agent requested write_file").count(), 2);
-        assert!(!evidence.contains("unconfirmed"));
+        let before = recovered.clone();
+        assert!(
+            !crate::context::compress(&mut recovered, 1, &provider, 1, false, dir, None).await?
+        );
+        assert_eq!(recovered, before);
+        assert!(requests.try_recv().is_err());
         writer.save(&recovered)?;
         drop(writer);
 
-        let (_, compacted) = ConversationWriter::open(dir)?;
-        assert_eq!(compacted.turns[0], durable);
-        assert_eq!(compacted.turns[0].entries.len(), 2);
+        let (_, reopened) = ConversationWriter::open(dir)?;
+        assert_eq!(reopened.turns[0], durable);
+        assert_eq!(reopened.turns[0].entries.len(), 2);
+        assert!(!serde_json::to_string(&reopened.turns[0])?.contains("unconfirmed"));
         provider
-            .stream_with_evidence(messages(&compacted, dir)?, &[], |_| Ok(()))
+            .stream_with_evidence(messages(&reopened, dir)?, &[], |_| Ok(()))
             .await?;
         let next = requests.try_recv()?;
-        assert!(
-            next["messages"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .all(|m| m["role"] != "tool" && m.get("tool_calls").is_none())
-        );
-        assert!(next.to_string().contains("Hello"));
-        assert!(!next.to_string().contains("unconfirmed"));
+        check_request(&next, recorded);
         assert!(requests.try_recv().is_err());
     }
     server.abort();
