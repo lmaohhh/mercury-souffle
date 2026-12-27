@@ -24,7 +24,7 @@ const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/btw", &[], "Ask a side question about this conversation without interrupting it", true),
     ("/bundles", &[], "List skill bundles (aliases /<name> for multiple skills)", false),
     ("/codex-runtime", &["/codex_runtime"], "Toggle codex app-server runtime for OpenAI/Codex models", false),
-    ("/compress", &["/compact"], "Compress this conversation context", false),
+    ("/compress", &["/compact"], "Compress this conversation context", true),
     ("/config", &[], "Show current configuration", false),
     ("/context", &["/ctx"], "Show detailed context window view with usage gauge, category breakdown, compression stats, and throughput", false),
     ("/debug", &[], "Debug report (versions, config keys, error counts; no log text): shows the privacy notice; /debug upload shares links", false),
@@ -704,6 +704,10 @@ fn update_picker(app: &mut Mercury, action: Action) -> Task<Message> {
 }
 
 fn compression_result_text(value: &serde_json::Value) -> String {
+    if value["status"] == "preview" && let Some(lines) = value["lines"].as_array() {
+        let report = lines.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join("\n");
+        if !report.is_empty() { return report; }
+    }
     value["summary"]["headline"].as_str()
         .or_else(|| value["status"].as_str())
         .unwrap_or(tr("Compression finished"))
@@ -982,7 +986,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
     let task = match canonical {
         Some("/branch" | "/rewind") => change_history(app, canonical == Some("/branch"), arg, clear),
         Some(command @ ("/archive" | "/archive-tree")) => search_archive(app, arg, command, clear),
-        Some("/compress") => { clear(app); dispatch_manual_compression(app) }
+        Some("/compress") => { clear(app); dispatch_manual_compression(app, arg) }
         Some("/new") => { clear(app); app.update(Message::NewChat) }
         Some("/stop") => { clear(app); app.update(Message::Stop) }
         Some("/retry") => {
@@ -1120,7 +1124,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
     Some(task)
 }
 
-fn dispatch_manual_compression(app: &mut Mercury) -> Task<Message> {
+fn dispatch_manual_compression(app: &mut Mercury, arg: &str) -> Task<Message> {
     let Some(session_id) = app.chat.session_id().filter(|_| app.chat.ready).map(str::to_owned) else {
         app.note(tr("Open a conversation before compressing its context."));
         return Task::none();
@@ -1135,12 +1139,15 @@ fn dispatch_manual_compression(app: &mut Mercury) -> Task<Message> {
     }
     let epoch = app.run_id;
     let request_connection = connection.clone();
-    let request_session_id = session_id.clone();
+    let mut params = serde_json::json!({"session_id":session_id});
+    if !arg.is_empty() {
+        params["focus_topic"] = serde_json::json!(arg);
+    }
     Task::perform(
         async move {
             request_connection.request_with_timeout(
                 "session.compress",
-                serde_json::json!({"session_id":request_session_id}),
+                params,
                 MANUAL_COMPRESSION_RPC_TIMEOUT,
             ).await
         },
