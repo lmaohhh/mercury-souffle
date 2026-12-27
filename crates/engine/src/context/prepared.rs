@@ -333,10 +333,11 @@ impl SummaryPreparation {
             _=cancel.cancelled()=>return Ok(false),
             result=provider.summarize_on_route(&request.messages,request.cap)=>result?,
         };
-        let identity = output
-            .usage
-            .as_ref()
-            .map(|_| crate::inference::effective_identity(provider));
+        let identity = if output.usage.is_some() {
+            Some(crate::inference::effective_identity(provider))
+        } else {
+            None
+        };
         if !job.account(output.usage, request.cap, identity)?
             || cancel.is_cancelled()
             || !authorized(&provider.turn_config(), true)
