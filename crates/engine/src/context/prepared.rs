@@ -304,7 +304,7 @@ impl SummaryPreparation {
 
     /// The durable transcript is reread on a blocking thread, after admission.
     /// A caller may change authorization while the request is running.
-    async fn execute(
+    async fn run(
         self,
         cancel: CancellationToken,
         authorized: impl Fn(&Config, bool) -> bool,
@@ -333,7 +333,11 @@ impl SummaryPreparation {
             _=cancel.cancelled()=>return Ok(false),
             result=provider.summarize_on_route(&request.messages,request.cap)=>result?,
         };
-        if !job.account(output.usage, request.cap)?
+        let identity = output
+            .usage
+            .as_ref()
+            .map(|_| crate::inference::effective_identity(provider));
+        if !job.account(output.usage, request.cap, identity)?
             || cancel.is_cancelled()
             || !authorized(&provider.turn_config(), true)
             || !job.current()
@@ -362,13 +366,19 @@ impl SummaryPreparation {
         )?;
         storage::publish(&job.session, &request.ticket, &candidate)
     }
-    fn account(&self, usage: Option<Usage>, cap: Option<u64>) -> Result<bool> {
+    fn account(
+        &self,
+        usage: Option<Usage>,
+        cap: Option<u64>,
+        identity: Option<crate::inference::ModelIdentity>,
+    ) -> Result<bool> {
         let plan = &self.plan;
         let Some(usage) = usage else {
             return Ok(!plan.capped());
         };
         let micros = plan.price.as_ref().map(|p| cost(p, usage));
-        let identity = inference::effective_identity(&plan.provider);
+        let identity =
+            identity.ok_or_else(|| anyhow::anyhow!("Summary usage identity unavailable"))?;
         usage::append(
             &self.session,
             &usage::Record {

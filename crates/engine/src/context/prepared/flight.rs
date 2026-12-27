@@ -157,7 +157,7 @@ impl ReservedPreparation {
             permit=SLOTS.acquire()=>permit?,
         };
         let _guard = self.guard;
-        self.job.execute(cancel, authorized).await
+        self.job.run(cancel, authorized).await
     }
 }
 impl Drop for Completion {

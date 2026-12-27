@@ -14,13 +14,15 @@ pub(super) struct Draft {
     route: crate::SessionRoute,
     config: Config,
     before: usize,
-    history: History,
-    prior: usize,
-    selected: (Option<String>, Option<String>),
+    pub(super) history: History,
+    pub(super) prior: usize,
+    selected: (Option<String>, mercury_engine::models::NativeRoute),
 }
 
 pub(super) async fn attached_session(
-    owner: &Arc<Shared>, params: &Value, peer: &Peer,
+    owner: &Arc<Shared>,
+    params: &Value,
+    peer: &Peer,
 ) -> Result<Arc<LiveSession>, RpcError> {
     if peer.canonical {
         owner.attached(params, peer).await
@@ -37,7 +39,9 @@ pub(super) fn draft(session: &LiveSession, engine: &Session) -> Result<Draft, Rp
         (view.revision, view.generation, view.authority.route.clone())
     };
     let history = engine.history().clone();
-    let prior = history.active_summary().map_or(0, |summary| summary.through);
+    let prior = history
+        .active_summary()
+        .map_or(0, |summary| summary.through);
     Ok(Draft {
         revision,
         generation,
@@ -50,12 +54,18 @@ pub(super) fn draft(session: &LiveSession, engine: &Session) -> Result<Draft, Rp
     })
 }
 
-fn current_route(session: &LiveSession) -> (Option<String>, Option<String>) {
+fn current_route(session: &LiveSession) -> (Option<String>, mercury_engine::models::NativeRoute) {
     let settings = lock(&session.settings);
-    (settings.generation_options.provider_group.clone(), settings.generation_options.native_route())
+    (
+        settings.generation_options.provider_group.clone(),
+        settings.generation_options.native_route(),
+    )
 }
 
-fn options(engine: &Session, selected: &(Option<String>, Option<String>)) -> mercury_engine::models::GenerationOptions {
+fn options(
+    engine: &Session,
+    selected: &(Option<String>, mercury_engine::models::NativeRoute),
+) -> mercury_engine::models::GenerationOptions {
     let mut options = mercury_engine::models::GenerationOptions::default();
     options.provider_group.clone_from(&selected.0);
     options.fill_native_route(&selected.1);
@@ -73,11 +83,22 @@ pub(super) async fn summarize(
     let options = options(engine, &draft.selected);
     let mut history = draft.history.clone();
     let sealed = request.is_plain()
-        && engine.seal_history(&mut history, draft.config.clone(), options.clone()).await.unwrap_or(false);
-    let changed = sealed || mercury_engine::compress_manual(
-        &mut history, draft.config.clone(), owner.library.root(), &session.dir, options,
-        owner.optimization_plugin, request,
-    ).await.map_err(RpcError::internal)?;
+        && engine
+            .seal_history(&mut history, draft.config.clone(), options.clone())
+            .await
+            .unwrap_or(false);
+    let changed = sealed
+        || mercury_engine::compress_manual(
+            &mut history,
+            draft.config.clone(),
+            owner.library.root(),
+            &session.dir,
+            options,
+            owner.optimization_plugin,
+            request,
+        )
+        .await
+        .map_err(RpcError::internal)?;
     draft.history = history;
     Ok((sealed, changed))
 }
@@ -97,7 +118,8 @@ pub(super) async fn publish(
     let _catalog_order = owner.catalog_edits.lock().await;
     let _admissions = lock(&owner.admissions);
     let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
-    let same_config = *lock(&session.config) == draft.config && current_route(session) == draft.selected;
+    let same_config =
+        *lock(&session.config) == draft.config && current_route(session) == draft.selected;
     let mut view = lock(&session.view);
     view.authority.route.require_unhosted_maintenance()?;
     let waiting = archived_tools::waiting_for_engine(&view, draft.generation, draft.before);
@@ -109,14 +131,23 @@ pub(super) async fn publish(
         view.generation != draft.generation,
         waiting,
     ) {
-        return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
+        return Err(RpcError::fenced(
+            "session_busy",
+            "The conversation changed while it was being summarized",
+            &view,
+        ));
     }
     require_live(owner, peer, deadline)?;
     if refresh_prompt {
         let authority = serde_json::to_value(&view.authority).map_err(RpcError::internal)?;
-        session.writer.commit_refreshing_prompt(Some(&draft.history), &authority).map_err(RpcError::internal)?;
+        session
+            .writer
+            .commit_refreshing_prompt(Some(&draft.history), &authority)
+            .map_err(RpcError::internal)?;
     } else {
-        view.authority.persist(&session.writer, Some(&draft.history)).map_err(RpcError::internal)?;
+        view.authority
+            .persist(&session.writer, Some(&draft.history))
+            .map_err(RpcError::internal)?;
     }
     engine.accept_committed_history(draft.history.clone());
     view.history = draft.history.clone();
@@ -124,14 +155,16 @@ pub(super) async fn publish(
     Ok(())
 }
 
-
-
 pub(super) async fn keep_alive(owner: &Arc<Shared>, params: &Value, peer: &Peer) -> RpcResult {
     // A cache refresh can be billable. Never let it swallow a manual dry run.
-    if RAW_ARGS.into_iter().chain(["preview", "partial", "keep_last", "aggressive"])
+    if RAW_ARGS
+        .into_iter()
+        .chain(["preview", "partial", "keep_last", "aggressive"])
         .any(|key| params.get(key).is_some())
     {
-        return Err(RpcError::invalid("Do not mix keep_alive and compression options"));
+        return Err(RpcError::invalid(
+            "Do not mix keep_alive and compression options",
+        ));
     }
     owner.keep_cache_alive(params, peer).await
 }
@@ -206,9 +239,16 @@ pub(super) fn request(params: &Value) -> Result<ManualCompression, RpcError> {
     }
     let keep = match params.get("keep_last") {
         None => None,
-        Some(n) => Some(n.as_u64().ok_or_else(|| RpcError::invalid("keep_last must be a nonnegative integer"))?),
+        Some(n) => Some(
+            n.as_u64()
+                .ok_or_else(|| RpcError::invalid("keep_last must be a nonnegative integer"))?,
+        ),
     };
-    let args = if flag(params, "aggressive")? { "--aggressive" } else { raw.unwrap_or_default() };
+    let args = if flag(params, "aggressive")? {
+        "--aggressive"
+    } else {
+        raw.unwrap_or_default()
+    };
     ManualCompression::parse(args)
         .map_err(|e| RpcError::new(-32602, "unsupported_compress_options", e.to_string()))?
         .with_options(flag(params, "preview")?, flag(params, "partial")?, keep)
@@ -216,8 +256,13 @@ pub(super) fn request(params: &Value) -> Result<ManualCompression, RpcError> {
 }
 
 pub(super) fn preview(mut report: Value) -> Value {
-    let output = report["lines"].as_array().into_iter().flatten()
-        .filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    let output = report["lines"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
     report["status"] = json!("preview");
     report["compressed"] = json!(false);
     report["checkpoint"] = json!(false);
@@ -229,21 +274,34 @@ pub(super) fn preview(mut report: Value) -> Value {
 }
 
 pub(super) fn receipt(
-    request: &ManualCompression, history: &History, prior: usize, sealed: bool, changed: bool,
+    request: &ManualCompression,
+    history: &History,
+    prior: usize,
+    sealed: bool,
+    changed: bool,
 ) -> Value {
-    let through = history.active_summary().map_or(0, |summary| summary.through);
+    let through = history
+        .active_summary()
+        .map_or(0, |summary| summary.through);
     // Preserve the original turn-based plain RPC. Explicit requests report the
     // same prompt and entry rows as preview, excluding already covered turns.
     let (before, after) = if request.is_plain() {
         (history.turns.len(), history.turns.len() - through)
     } else {
-        let count = |start: usize| history.turns[start..].iter()
-            .map(|turn| 1 + turn.entries.len()).sum::<usize>();
+        let count = |start: usize| {
+            history.turns[start..]
+                .iter()
+                .map(|turn| 1 + turn.entries.len())
+                .sum::<usize>()
+        };
         (count(prior), count(through))
     };
     let headline = match (sealed, changed) {
         (true, _) => "Saved a subscription checkpoint".into(),
-        (false, true) => format!("Summarized {} earlier messages", before.saturating_sub(after)),
+        (false, true) => format!(
+            "Summarized {} earlier messages",
+            before.saturating_sub(after)
+        ),
         (false, false) => "Nothing to summarize".into(),
     };
     json!({

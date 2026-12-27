@@ -20,24 +20,37 @@ fn owner() -> Peer {
 
 fn seed(root: &std::path::Path) -> String {
     let library = Library::open(root).unwrap();
-    let chat = library.create_session(None, Some("Manual compression")).unwrap();
-    let turns: Vec<_> = (0..4).map(|i| json!({
-        "prompt": format!("marker-{i} {}", "earlier work ".repeat(100)),
-        "model": "fixture", "status": {"state": "complete"},
-        "entries": [{"role": "assistant", "text": "done", "calls": []}],
-    })).collect();
-    mercury_engine::restore_conversation(&chat.directory, json!({"version":1,"turns":turns})).unwrap();
+    let chat = library
+        .create_session(None, Some("Manual compression"))
+        .unwrap();
+    let turns: Vec<_> = (0..4)
+        .map(|i| {
+            json!({
+                "prompt": format!("marker-{i} {}", "earlier work ".repeat(100)),
+                "model": "fixture", "status": {"state": "complete"},
+                "entries": [{"role": "assistant", "text": "done", "calls": []}],
+            })
+        })
+        .collect();
+    mercury_engine::restore_conversation(&chat.directory, json!({"version":1,"turns":turns}))
+        .unwrap();
     chat.id
 }
 
 async fn fixture(
     root: &std::path::Path,
-) -> (RunningGateway, mpsc::UnboundedReceiver<Value>, tokio::task::JoinHandle<()>) {
+) -> (
+    RunningGateway,
+    mpsc::UnboundedReceiver<Value>,
+    tokio::task::JoinHandle<()>,
+) {
     let (tx, rx) = mpsc::unbounded_channel();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
-        model: "fixture".into(), api_key: "fixture-key".into(), ..Default::default()
+        model: "fixture".into(),
+        api_key: "fixture-key".into(),
+        ..Default::default()
     };
     let app = Router::new().route("/v1/chat/completions", post(move |Json(body): Json<Value>| {
         tx.send(body).unwrap();
@@ -50,7 +63,9 @@ async fn fixture(
         }
     }));
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let gateway = Gateway::start(GatewayConfig::new(root, config)).await.unwrap();
+    let gateway = Gateway::start(GatewayConfig::new(root, config))
+        .await
+        .unwrap();
     (gateway, rx, server)
 }
 
@@ -63,7 +78,10 @@ async fn preview_is_attached_idle_only_and_writes_nothing_before_an_exact_apply(
     let local = owner();
     let call = async |params: Value| shared.dispatch("session.compress", &params, &local).await;
     let session = json!({"session_id":sid});
-    shared.dispatch("session.resume", &session, &local).await.unwrap();
+    shared
+        .dispatch("session.resume", &session, &local)
+        .await
+        .unwrap();
     let live = shared.session(&sid).await.unwrap();
     let state = || {
         let view = lock(&live.view);
@@ -72,17 +90,26 @@ async fn preview_is_attached_idle_only_and_writes_nothing_before_an_exact_apply(
     let before = state();
     let saved = mercury_engine::read_conversation(&live.dir).unwrap();
     let preview = json!({"session_id":sid,"focus_topic":"here --dry-run"});
-    let denied = shared.dispatch("session.compress", &preview, &owner()).await.unwrap_err();
+    let denied = shared
+        .dispatch("session.compress", &preview, &owner())
+        .await
+        .unwrap_err();
     assert_eq!(denied.data["reason"], "not_attached");
     {
         let _busy = live.engine.lock().await;
-        assert_eq!(call(preview.clone()).await.unwrap_err().data["reason"], "session_busy");
+        assert_eq!(
+            call(preview.clone()).await.unwrap_err().data["reason"],
+            "session_busy"
+        );
     }
     for mixed in [
         json!({"session_id":sid,"action":"keep_alive","preview":true}),
         json!({"session_id":sid,"action":"keep_alive","focus_topic":"--dryrun"}),
     ] {
-        assert_eq!(call(mixed).await.unwrap_err().data["reason"], "invalid_params");
+        assert_eq!(
+            call(mixed).await.unwrap_err().data["reason"],
+            "invalid_params"
+        );
     }
     for params in [
         preview,
@@ -100,12 +127,17 @@ async fn preview_is_attached_idle_only_and_writes_nothing_before_an_exact_apply(
     assert_eq!(mercury_engine::read_conversation(&live.dir).unwrap(), saved);
     assert!(requests.try_recv().is_err(), "preview reached the model");
 
-    let result = call(json!({"session_id":sid,"focus_topic":"here"})).await.unwrap();
+    let result = call(json!({"session_id":sid,"focus_topic":"here"}))
+        .await
+        .unwrap();
     assert_eq!(result["status"], "compressed");
     assert_eq!(result["checkpoint"], false);
     assert_eq!(result["before_messages"], 8);
     assert_eq!(result["after_messages"], 4);
-    assert_eq!(result["summary"]["headline"], "Summarized 4 earlier messages");
+    assert_eq!(
+        result["summary"]["headline"],
+        "Summarized 4 earlier messages"
+    );
     let split = requests.try_recv().unwrap()["messages"].to_string();
     assert!(split.contains("marker-0") && split.contains("marker-1"));
     assert!(!split.contains("marker-2") && !split.contains("marker-3"));
@@ -113,7 +145,9 @@ async fn preview_is_attached_idle_only_and_writes_nothing_before_an_exact_apply(
     assert_eq!(applied.active_summary().unwrap().through, 2);
     assert_eq!(applied.turns, before.0.turns);
 
-    let result = call(json!({"session_id":sid,"focus":"Billing Schema"})).await.unwrap();
+    let result = call(json!({"session_id":sid,"focus":"Billing Schema"}))
+        .await
+        .unwrap();
     assert_eq!(result["status"], "compressed");
     let focused = requests.try_recv().unwrap()["messages"].to_string();
     assert!(focused.contains("Billing Schema") && focused.contains("marker-3"));
@@ -132,7 +166,10 @@ async fn disconnect_while_waiting_to_commit_drops_the_summary_draft() {
     let shared = &gateway.shared;
     let local = owner();
     let params = json!({"session_id":sid,"focus_topic":"here 1"});
-    shared.dispatch("session.resume", &json!({"session_id":sid}), &local).await.unwrap();
+    shared
+        .dispatch("session.resume", &json!({"session_id":sid}), &local)
+        .await
+        .unwrap();
     let live = shared.session(&sid).await.unwrap();
     let saved = mercury_engine::read_conversation(&live.dir).unwrap();
     let revision = lock(&live.view).revision;
@@ -144,7 +181,10 @@ async fn disconnect_while_waiting_to_commit_drops_the_summary_draft() {
     };
     let result = tokio::time::timeout(Duration::from_secs(15), async {
         tokio::join!(shared.dispatch("session.compress", &params, &local), cancel).0
-    }).await.unwrap().unwrap_err();
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
     assert_eq!(result.data["reason"], "cancelled");
     assert_eq!(lock(&live.view).revision, revision);
     assert_eq!(mercury_engine::read_conversation(&live.dir).unwrap(), saved);
@@ -167,10 +207,14 @@ fn manual_compression_fences_changed_state_but_allows_only_waiting_receipt_chang
 #[test]
 fn malformed_options_never_downgrade_to_plain_compression() {
     for params in [
-        json!({"focus_topic":"--aggressive"}), json!({"aggressive":true}),
-        json!({"preview":"true"}), json!({"partial":1}), json!({"keep_last":"3"}),
+        json!({"focus_topic":"--aggressive"}),
+        json!({"aggressive":true}),
+        json!({"preview":"true"}),
+        json!({"partial":1}),
+        json!({"keep_last":"3"}),
         json!({"focus":"--preview", "focus_topic":"topic"}),
-        json!({"focus":"here 2", "keep_last":3}), json!({"action":"preview"}),
+        json!({"focus":"here 2", "keep_last":3}),
+        json!({"action":"preview"}),
     ] {
         assert!(manual::request(&params).is_err(), "{params}");
     }

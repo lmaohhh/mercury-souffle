@@ -2736,8 +2736,6 @@ impl Provider {
     /// A prepared request may outlive a turn. Check the pinned grant without
     /// renewing it, switching accounts or accepting a different access token.
     fn check_summary_access(&self, key: &str) -> Result<()> {
-        ensure!(crate::fallback::cooldown_until(&self.cooldown_identity()).is_none(),
-            "The selected summary route is cooling down");
         let Some(original) = &self.unresolved else { return Ok(()) };
         let base = self.config.base_url.trim_end_matches('/');
         let current = if crate::portal::is_portal(&original.base_url) {
@@ -2757,7 +2755,6 @@ impl Provider {
         failure.message = self.error_message(&failure.message);
         failure.cooldown_route = Some(self.cooldown_identity());
         let error = failure.into();
-        crate::fallback::note_failure(self, &error);
         error
     }
 
