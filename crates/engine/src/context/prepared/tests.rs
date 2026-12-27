@@ -166,7 +166,7 @@ impl Fixture {
     }
     async fn run(&self) -> bool {
         self.job()
-            .run(CancellationToken::new(), |_| true)
+            .execute(CancellationToken::new(), |_| true)
             .await
             .unwrap()
     }
@@ -283,15 +283,27 @@ async fn changing_the_source_owner_tool_identity_or_route_prevents_reuse() {
     })
     .unwrap();
     assert!(!valid(&mut history, &changed, &f.session));
-    let Entry::Assistant { calls, .. } = &mut history.turns[0].entries[0] else {
-        panic!()
-    };
-    calls[0].id.push('2');
+    {
+        let Entry::Assistant { calls, .. } = &mut history.turns[0].entries[0] else {
+            panic!()
+        };
+        calls[0].id.push('2');
+    }
     assert!(!valid(&mut history, &f.provider, &f.session));
-    calls[0].id.pop();
-    calls[0].arguments.push(' ');
+    {
+        let Entry::Assistant { calls, .. } = &mut history.turns[0].entries[0] else {
+            panic!()
+        };
+        calls[0].id.pop();
+        calls[0].arguments.push(' ');
+    }
     assert!(!valid(&mut history, &f.provider, &f.session));
-    calls[0].arguments.pop();
+    {
+        let Entry::Assistant { calls, .. } = &mut history.turns[0].entries[0] else {
+            panic!()
+        };
+        calls[0].arguments.pop();
+    }
     let mut revision = f.history();
     revision.turns[1].prompt.push('!');
     assert!(!valid(&mut revision, &f.provider, &f.session));
@@ -302,9 +314,17 @@ async fn changing_the_source_owner_tool_identity_or_route_prevents_reuse() {
     });
     assert!(!reuse(&mut auto, 3, &f.provider, 3000, redact, &f.session));
     assert!(
-        compress(&mut history, 2, &f.provider, 3000, redact, &f.session, Some(policy()))
-            .await
-            .unwrap()
+        compress(
+            &mut history,
+            2,
+            &f.provider,
+            3000,
+            redact,
+            &f.session,
+            Some(policy())
+        )
+        .await
+        .unwrap()
     );
     assert_eq!(history.active_summary().unwrap().text, "Inline fallback");
     assert_eq!(f.count(), 2);
@@ -371,10 +391,10 @@ async fn disabled_early_native_stopped_queued_and_over_budget_work_never_calls_t
     assert!(eligible(&native, 2400, 3000).is_none());
     let stop = CancellationToken::new();
     stop.cancel();
-    assert!(!f.job().run(stop, |_| true).await.unwrap());
+    assert!(!f.job().execute(stop, |_| true).await.unwrap());
     assert!(
         !f.job()
-            .run(CancellationToken::new(), |_| false)
+            .execute(CancellationToken::new(), |_| false)
             .await
             .unwrap()
     );
@@ -383,7 +403,7 @@ async fn disabled_early_native_stopped_queued_and_over_budget_work_never_calls_t
     assert!(eligible(&f.provider, 2400, 3000).is_none());
     assert!(
         !captured
-            .run(CancellationToken::new(), |_| true)
+            .execute(CancellationToken::new(), |_| true)
             .await
             .unwrap()
     );
@@ -434,7 +454,7 @@ async fn empty_unmetered_oversized_growing_and_stale_replies_cannot_replace_inli
     let f = Fixture::new("Short", true).await;
     assert!(
         !f.job()
-            .run(CancellationToken::new(), |_| f.count() == 0)
+            .execute(CancellationToken::new(), |_| f.count() == 0)
             .await
             .unwrap()
     );
@@ -595,7 +615,7 @@ async fn authorization_and_pricing_are_rechecked_before_sending_and_before_publi
             let checks = Cell::new(0);
             let accepted = f
                 .job()
-                .run(CancellationToken::new(), |_| {
+                .execute(CancellationToken::new(), |_| {
                     checks.set(checks.get() + 1);
                     if checks.get() == revoke_at {
                         match change {
@@ -762,17 +782,37 @@ async fn disabling_the_plugin_prevents_reuse_after_reopening() {
     let f = Fixture::new("Previously prepared", true).await;
     assert!(f.run().await);
     let mut manual = f.history();
-    assert!(compress_history_in(
-        &mut manual, f.provider.config().clone(), f.root.path(), &f.session,
-    ).await.unwrap());
+    assert!(
+        compress_history_in(
+            &mut manual,
+            f.provider.config().clone(),
+            f.root.path(),
+            &f.session,
+        )
+        .await
+        .unwrap()
+    );
     assert_eq!(manual.active_summary().unwrap().text, "Inline fallback");
     // The 4,200-byte first turn spans two 4,000-byte manual requests.
     assert_eq!(f.count(), 3);
     let mut auto = f.history();
-    auto.turns.push(Turn { status: Status::Running, ..turn("More") });
-    assert!(compress(
-        &mut auto, 3, &f.provider, 3000, f.settings().redact_secrets, &f.session, None,
-    ).await.unwrap());
+    auto.turns.push(Turn {
+        status: Status::Running,
+        ..turn("More")
+    });
+    assert!(
+        compress(
+            &mut auto,
+            3,
+            &f.provider,
+            3000,
+            f.settings().redact_secrets,
+            &f.session,
+            None,
+        )
+        .await
+        .unwrap()
+    );
     assert_eq!(auto.active_summary().unwrap().text, "Inline fallback");
     // Automatic compression fits the same turn in one 6,000-byte request.
     assert_eq!(f.count(), 4);
@@ -803,7 +843,11 @@ async fn a_routing_change_during_the_request_is_metered_once_and_never_published
     assert!(job.current());
     f.tighten_on_request
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
+    assert!(
+        !job.execute(CancellationToken::new(), |_| true)
+            .await
+            .unwrap()
+    );
     assert_eq!(f.count(), 1);
     let rows = usage::read(&f.session).unwrap();
     assert_eq!(rows.len(), 1);
