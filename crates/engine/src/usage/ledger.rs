@@ -26,6 +26,7 @@ pub struct Summary {
     pub keep_alives: u64,
     pub prepared_summaries: u64,
     pub prepared_summary_micros: u64,
+    pub unpriced_preparations: u64,
 }
 
 impl Summary {
@@ -50,6 +51,11 @@ impl Summary {
         self.total.add(&record.usage);
         self.metered_requests = self.metered_requests.saturating_add(1);
         // Maintenance traffic must not reset a human's idle timer.
+        if record.unpriced_preparation {
+            self.prepared_summaries = self.prepared_summaries.saturating_add(1);
+            self.unpriced_preparations = self.unpriced_preparations.saturating_add(1);
+            return;
+        }
         if let Some(cost) = record.prepared_summary_micros {
             self.prepared_summaries = self.prepared_summaries.saturating_add(1);
             self.prepared_summary_micros = self.prepared_summary_micros.saturating_add(cost);

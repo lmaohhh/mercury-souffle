@@ -225,8 +225,8 @@ pub(super) const DEFINITIONS: &[Definition] = &[
         Chat,
         Always,
         Idle,
-        None,
-        "",
+        Optional,
+        "[here [N] | topic] [--preview]",
         "Compress conversation history",
         "Context"
     ),

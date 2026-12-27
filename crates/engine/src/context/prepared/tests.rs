@@ -1,5 +1,7 @@
 use super::*;
 
+mod port;
+
 fn policy() -> crate::prompt_cache::OptimizationPlugin {
     crate::prompt_cache::OptimizationPlugin {
         refresh: mercury_optimization_plugin::refresh,
@@ -143,6 +145,14 @@ impl Fixture {
     fn settings(&self) -> ProfileSettings {
         ProfileSettings::load(self.root.path()).unwrap()
     }
+    fn identity(&self) -> ModelIdentity {
+        ModelIdentity {
+            provider: "fixture-route".into(),
+            model: self.provider.config().model.clone(),
+            group: None,
+            wire: None,
+        }
+    }
     fn job(&self) -> SummaryPreparation {
         let plan = Plan::capture(
             Some(policy()),
@@ -159,6 +169,7 @@ impl Fixture {
         SummaryPreparation {
             plan,
             session: self.session.clone(),
+            identity: self.identity(),
             previous: None,
         }
     }
@@ -199,7 +210,10 @@ async fn concurrent_preparation_survives_reopen_and_saves_both_foreground_reques
         (1, 1206)
     );
     assert_eq!((usage.total.input, usage.total.output), (1200, 3));
-    assert_eq!(usage::read(&f.session).unwrap()[0].turn, 2);
+    let ledger = usage::read(&f.session).unwrap();
+    assert_eq!(ledger[0].turn, 2);
+    assert_eq!(ledger[0].route, "fixture-route");
+    assert_eq!(ledger[0].model, f.provider.config().model);
     let (store, mut history) = Store::open(&f.session).unwrap();
     assert!(history.active_summary().is_none());
     history.turns.push(turn("Later"));
@@ -281,11 +295,43 @@ async fn changing_the_source_owner_tool_identity_or_route_prevents_reuse() {
     })
     .unwrap();
     assert!(!valid(&mut history, &changed, &f.session));
-    let Entry::Assistant { calls, .. } = &mut history.turns[0].entries[0] else {
-        panic!()
-    };
-    calls[0].id.push('2');
+    {
+        let Entry::Assistant { calls, .. } = &mut history.turns[0].entries[0] else {
+            panic!()
+        };
+        calls[0].id.push('2');
+    }
     assert!(!valid(&mut history, &f.provider, &f.session));
+    // An unmatched receipt must not be sent to either summary path.
+    assert!(
+        !compress(
+            &mut history,
+            2,
+            &f.provider,
+            3000,
+            redact,
+            &f.session,
+            Some(policy())
+        )
+        .await
+        .unwrap()
+    );
+    assert!(history.active_summary().is_none());
+    assert_eq!(f.count(), 1);
+    {
+        let Entry::Assistant { calls, .. } = &mut history.turns[0].entries[0] else {
+            panic!()
+        };
+        calls[0].id.pop();
+        calls[0].arguments.push(' ');
+    }
+    assert!(!valid(&mut history, &f.provider, &f.session));
+    // The original is still reusable. Keep the changed arguments on the
+    // settled draft through the inline fallback below.
+    let mut original = f.history();
+    assert!(valid(&mut original, &f.provider, &f.session));
+    assert_eq!(original.active_summary().unwrap().text, "Old");
+    assert_eq!(f.count(), 1);
     let mut revision = f.history();
     revision.turns[1].prompt.push('!');
     assert!(!valid(&mut revision, &f.provider, &f.session));
@@ -296,9 +342,17 @@ async fn changing_the_source_owner_tool_identity_or_route_prevents_reuse() {
     });
     assert!(!reuse(&mut auto, 3, &f.provider, 3000, redact, &f.session));
     assert!(
-        compress(&mut history, 2, &f.provider, 3000, redact, &f.session, Some(policy()))
-            .await
-            .unwrap()
+        compress(
+            &mut history,
+            2,
+            &f.provider,
+            3000,
+            redact,
+            &f.session,
+            Some(policy())
+        )
+        .await
+        .unwrap()
     );
     assert_eq!(history.active_summary().unwrap().text, "Inline fallback");
     assert_eq!(f.count(), 2);
@@ -327,6 +381,8 @@ async fn rewind_reset_and_in_flight_edits_retire_the_reservation() {
         through: 1,
         text: "Old".into(),
         proof: [0; 32],
+        lean: true,
+        plugin_only: true,
     };
     assert!(!storage::publish(&f.session, &ticket, &stale).unwrap());
     assert!(f.run().await);
@@ -414,7 +470,13 @@ async fn empty_unmetered_oversized_growing_and_stale_replies_cannot_replace_inli
             .await
             .unwrap()
         );
-        assert_eq!(h.active_summary().unwrap().text, "Inline fallback");
+        let summary = h.active_summary().unwrap().text.clone();
+        if metered {
+            assert_eq!(summary, "Inline fallback");
+        } else {
+            assert!(!summary.contains("Inline fallback"));
+            assert!(summary.contains("The port is 8443."));
+        }
         assert_eq!(f.count(), 2);
     }
     let f = Fixture::new("Short", true).await;
@@ -432,10 +494,10 @@ async fn empty_unmetered_oversized_growing_and_stale_replies_cannot_replace_inli
 async fn summary_limits_include_framing_and_accept_the_exact_budget() {
     let f = Fixture::new("Brief", true).await;
     let mut plan = f.job().plan;
-    plan.price.input = 2.5;
-    plan.price.output = 3.0;
-    plan.price.cache_read = 0.25;
-    plan.price.write_5m = 4.0;
+    plan.price.as_mut().unwrap().input = 2.5;
+    plan.price.as_mut().unwrap().output = 3.0;
+    plan.price.as_mut().unwrap().cache_read = 0.25;
+    plan.price.as_mut().unwrap().write_5m = 4.0;
     let usage = Usage {
         input: 10,
         output: 4,
@@ -443,19 +505,22 @@ async fn summary_limits_include_framing_and_accept_the_exact_budget() {
         cache_write: 3,
     };
     // Round once for the whole request (25 + 12 + 1.25 + 12).
-    assert_eq!(cost(&plan.price, usage), 51);
-    plan.price.prepare_summary_budget_micros = 51;
+    assert_eq!(
+        crate::prompt_cache::summary_cost(plan.price.as_ref().unwrap(), usage),
+        51
+    );
+    plan.price.as_mut().unwrap().prepare_summary_budget_micros = Some(51);
     assert!(plan.permits_result(usage, 4, 51));
     assert!(!plan.permits_result(usage, 3, 51));
     assert!(!plan.permits_result(usage, 4, 52));
     // 100 prompt bytes plus 512 framing tokens at 4, plus 10 outputs at 3.
-    plan.price.prepare_summary_budget_micros = 2478;
+    plan.price.as_mut().unwrap().prepare_summary_budget_micros = Some(2478);
     assert!(plan.permits_request(100, 2990, 10));
     assert!(!plan.permits_request(100, 2991, 10));
     assert!(!plan.permits_request(100, 2990, 0));
-    plan.price.prepare_summary_budget_micros -= 1;
+    plan.price.as_mut().unwrap().prepare_summary_budget_micros = Some(2477);
     assert!(!plan.permits_request(100, 2990, 10));
-    plan.price.prepare_summary_budget_micros = 10_000_000;
+    plan.price.as_mut().unwrap().prepare_summary_budget_micros = Some(10_000_000);
     assert!(plan.permits_request(512 * 1024, 100, 10));
     assert!(!plan.permits_request(512 * 1024 + 1, 100, 10));
     assert!(smaller("done", 2));
@@ -491,7 +556,10 @@ async fn only_a_committed_personal_turn_can_hand_off_one_plan_on_its_own_route()
         s.summary_plan = Some(Box::new(f.job().plan));
         s.take_summary_preparation()
     };
-    assert!(take(&mut session).is_some());
+    assert!(take(&mut session).is_none(), "missing admitted route");
+    session.effective_route = Some(f.identity());
+    let job = take(&mut session).expect("committed personal reply");
+    assert_eq!(job.identity, f.identity());
     assert!(session.take_summary_preparation().is_none());
     session.history.turns[2].status = Status::Running;
     assert!(take(&mut session).is_none());
@@ -539,6 +607,8 @@ async fn candidate_bounds_exclude_the_unseen_tail_and_count_the_running_turn() {
         through: 1,
         text: String::new(),
         proof: [0; 32],
+        lean: true,
+        plugin_only: true,
     };
     assert!(!invalid.valid_range(3, 1, 0));
     let mut history = f.history();
@@ -704,6 +774,8 @@ async fn authentic_candidates_must_also_shrink_the_covered_text() {
         through: 1,
         text: "x".repeat(4 * covered),
         proof: [0; 32],
+        lean: true,
+        plugin_only: true,
     };
     assert!(candidate.text.len() <= MAX_OUTPUT_BYTES);
     candidate.proof = candidate
@@ -744,17 +816,37 @@ async fn disabling_the_plugin_prevents_reuse_after_reopening() {
     let f = Fixture::new("Previously prepared", true).await;
     assert!(f.run().await);
     let mut manual = f.history();
-    assert!(compress_history_in(
-        &mut manual, f.provider.config().clone(), f.root.path(), &f.session,
-    ).await.unwrap());
+    assert!(
+        compress_history_in(
+            &mut manual,
+            f.provider.config().clone(),
+            f.root.path(),
+            &f.session,
+        )
+        .await
+        .unwrap()
+    );
     assert_eq!(manual.active_summary().unwrap().text, "Inline fallback");
     // The 4,200-byte first turn spans two 4,000-byte manual requests.
     assert_eq!(f.count(), 3);
     let mut auto = f.history();
-    auto.turns.push(Turn { status: Status::Running, ..turn("More") });
-    assert!(compress(
-        &mut auto, 3, &f.provider, 3000, f.settings().redact_secrets, &f.session, None,
-    ).await.unwrap());
+    auto.turns.push(Turn {
+        status: Status::Running,
+        ..turn("More")
+    });
+    assert!(
+        compress(
+            &mut auto,
+            3,
+            &f.provider,
+            3000,
+            f.settings().redact_secrets,
+            &f.session,
+            None,
+        )
+        .await
+        .unwrap()
+    );
     assert_eq!(auto.active_summary().unwrap().text, "Inline fallback");
     // Automatic compression fits the same turn in one 6,000-byte request.
     assert_eq!(f.count(), 4);
@@ -770,6 +862,7 @@ async fn no_policy_or_no_budget_leaves_no_background_work() {
     };
     assert!(Plan::capture(None, &f.provider, &f.settings(), full, 3000, 2).is_none());
     let mut session = Session::open_for_profile(&f.session, None, f.root.path()).unwrap();
+    session.effective_route = Some(f.identity());
     session.summary_plan = Some(Box::new(f.job().plan));
     session.set_optimization_plugin(None);
     assert!(session.take_summary_preparation().is_none());

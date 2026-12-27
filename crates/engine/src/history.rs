@@ -520,9 +520,7 @@ struct Saved {
 
 impl Store {
     pub fn default_dir() -> Result<PathBuf> {
-        let (root, pending) = crate::native_root::resolve()?;
-        anyhow::ensure!(pending.is_none(), "Start Mercury or its gateway to finish migrating native profiles");
-        Ok(root)
+        crate::native_root::active_dir()
     }
 
     pub(crate) fn application_dir() -> Result<PathBuf> {
@@ -672,6 +670,13 @@ impl Store {
         let authority = authority.cloned();
         let empty = NativeRecord::default();
         let current = record.as_ref().unwrap_or(&empty);
+        // An inline save checkpoints the active exchange, not a new prompt.
+        // Only a handoff published with authority (or an explicit refresh)
+        // may retire the pinned system and tools in this transaction.
+        let handoff = authority.as_ref().and(history.as_ref());
+        let refresh_prompt = refresh_prompt || handoff.is_some_and(|next| {
+            next.active_summary().is_some() && next.active_summary() != current.history.active_summary()
+        });
         let next = RecordView {
             history: history.as_ref().unwrap_or(&current.history),
             authority: authority.as_ref().or(current.authority.as_ref()),
@@ -1051,6 +1056,63 @@ mod storage_tests {
         assert_eq!(snapshot.with_plugin_prompt("base"), "base");
         snapshot.plugin_prompt = "plugins".into();
         assert_eq!(snapshot.with_plugin_prompt("base"), "base\n\nplugins");
+    }
+
+    #[test]
+    fn inline_compaction_keeps_the_pinned_system_and_tools_across_reopen() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/chat");
+        let mut history = History::default();
+        let mut first = running("first reply");
+        first.status = Status::Complete;
+        history.turns.push(first);
+        history.turns.push(running("continue"));
+        let authority = json!({"version":1,"receipts":[{"id":"one"}]});
+        legacy(&dir, &history, Some(authority.clone()), 1);
+        let (store, _) = Store::open(&dir).unwrap();
+        let snapshot = PromptSnapshot {
+            system: "original instructions".into(), host_system: None,
+            plugin_prompt: String::new(), plugin_references: vec![],
+            tools: vec![json!({"name":"a"})], owners: BTreeMap::from([("a".into(), "owner".into())]),
+        };
+        store.pin_prompt_snapshot("native", snapshot.clone()).unwrap();
+        history.summary = Some(Summary { through: 1, text: "earlier".into(), compressions: 1 });
+        store.save(&history).unwrap();
+        assert_eq!(store.prompt_snapshot("native").as_ref(), Some(&snapshot));
+        history.turns[1].status = Status::Complete;
+        store.save(&history).unwrap();
+        drop(store);
+        let (store, restored) = Store::open(&dir).unwrap();
+        assert_eq!(restored, history);
+        assert_eq!(store.prompt_snapshot("native"), Some(snapshot));
+        assert_eq!(store.authority(), Some(authority));
+    }
+
+    #[test]
+    fn only_a_committed_handoff_refreshes_the_pinned_prompt_and_tools() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("sessions/chat");
+        let mut history = History::default();
+        let mut first = running("first prompt");
+        first.status = Status::Complete;
+        history.turns.push(first);
+        history.turns.push(running("continue"));
+        let authority = json!({"version":1,"receipts":[]});
+        legacy(&dir, &history, Some(authority.clone()), 1);
+        let (store, _) = Store::open(&dir).unwrap();
+        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![json!({"name":"a"})], owners: BTreeMap::from([("a".into(), "owner".into())]) };
+        store.pin_prompt_snapshot("native", snapshot.clone()).unwrap();
+        history.summary = Some(Summary { through: 1, text: "earlier".into(), compressions: 1 });
+        assert!(store.commit_checked(Some(&history), &authority, || anyhow::bail!("fenced")).is_err());
+        assert_eq!(store.prompt_snapshot("native"), Some(snapshot));
+        assert!(read_conversation(&dir).unwrap().0.active_summary().is_none());
+        store.commit(Some(&history), &authority).unwrap();
+        assert!(store.prompt_snapshot("native").is_none());
+        drop(store);
+        let (store, restored) = Store::open(&dir).unwrap();
+        assert!(store.prompt_snapshot("native").is_none());
+        assert_eq!(restored, history);
+        assert_eq!(store.authority(), Some(authority));
     }
 
     #[test]

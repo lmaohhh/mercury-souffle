@@ -1,5 +1,9 @@
 use super::*;
 
+mod manual;
+#[cfg(test)]
+mod manual_tests;
+
 // Legacy startup probes are served before a native session exists. Keep the
 // discovery list and the profile handler on the same transport rules.
 const LEGACY_PROBES: &[&str] = &["onboarding.state", "setup.runtime_check", "setup.status"];
@@ -565,8 +569,8 @@ impl Shared {
                     .ok_or_else(|| RpcError::new(4004, "not_found", "There are no conversations"))?;
                 Ok(json!({"session_id":latest.id,"title":latest.title,"started_at":epoch(&latest.created_at),"source":"rust"}))
             }
-            "session.compress" if params["action"] == "keep_alive" => self.keep_cache_alive(params, peer).await,
-            "session.compress" => self.compress_session(params, peer).await,
+            "session.compress" if params["action"] == "keep_alive" => compression::keep_alive(self, params, peer).await,
+            "session.compress" => compression::dispatch(self, params, peer).await,
             "session.context.refresh" => self.refresh_session_context(params, peer).await,
             "session.usage" | "session.context_breakdown" => {
                 let session = self.resolve(params).await?;
@@ -589,6 +593,7 @@ impl Shared {
                     usage["keep_alives"] = json!(summary.keep_alives);
                     usage["prepared_summaries"] = json!(summary.prepared_summaries);
                     usage["prepared_summary_micros"] = json!(summary.prepared_summary_micros);
+                    usage["unpriced_preparations"] = json!(summary.unpriced_preparations);
                     usage["prompt_cache"] = match session.engine.try_lock() {
                         Ok(engine) => engine.prompt_cache_status(config.clone(),
                             lock(&session.settings).generation_options.clone(), chrono::Utc::now().timestamp_millis()),
@@ -1688,74 +1693,264 @@ impl Shared {
         Ok(json!({"status":"refresh_pending","session_id":summary.id,"cleared":cleared}))
     }
 
-    async fn compress_session(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        let session = if peer.canonical {
-            self.attached(params, peer).await?
-        } else {
-            self.command_chat(params, peer).await?
-        };
-        let _foreground = self.skill_foreground();
+    async fn compress_session(
+        self: &Arc<Self>, params: &Value, peer: &Peer, deadline: tokio::time::Instant,
+    ) -> RpcResult {
+        let session = compression::attached_session(self, params, peer).await?;
+        let request = compression::request(params)?;
+        let _foreground = (!request.is_preview()).then(|| self.skill_foreground());
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
+        let mut draft = compression::draft(&session, &engine)?;
+        if let Some(report) = request.preview(&draft.history) {
+            return Ok(manual::preview(report));
+        }
+        let (sealed, changed) = compression::summarize(self, &session, &mut engine, &mut draft, &request).await?;
+        compression::publish(self, peer, &session, &mut engine, &draft, changed, deadline).await?;
+        let through = draft.history.active_summary().map_or(0, |summary| summary.through);
+        let rows = draft.history.turns.iter().map(|turn| 1 + turn.entries.len());
+        Ok(manual::receipt(request.is_plain(), rows, draft.prior, through, sealed, changed))
+    }
+}
+
+// Keep session admission, cancellation and publication on the existing dispatch
+// boundary; manual owns just the comparison and wire representation.
+mod compression {
+    use super::*;
+    use crate::peer_routes::SessionRoute;
+    use mercury_engine::{ManualCompression, compress_manual};
+    use tokio::time::{Duration, Instant};
+
+    // Leave the desktop's 30-second RPC margin intact, including the wait to commit.
+    const MANUAL_TIMEOUT: Duration = Duration::from_secs(2_270);
+    const RAW_ARGS: [&str; 3] = ["focus_topic", "focus", "args"];
+
+    pub(super) struct Draft {
+        revision: u64,
+        generation: u64,
+        route: SessionRoute,
+        config: Config,
+        before: usize,
+        pub(super) history: History,
+        pub(super) prior: usize,
+        selected: (Option<String>, NativeRoute),
+    }
+
+    pub(super) async fn attached_session(
+        owner: &Arc<Shared>,
+        params: &Value,
+        peer: &Peer,
+    ) -> Result<Arc<LiveSession>, RpcError> {
+        if peer.canonical {
+            owner.attached(params, peer).await
+        } else {
+            owner.command_chat(params, peer).await
+        }
+    }
+
+    pub(super) fn draft(session: &LiveSession, engine: &Session) -> Result<Draft, RpcError> {
         let (revision, generation, route) = {
             let view = lock(&session.view);
             view.authority.route.require_unhosted_maintenance()?;
             require_idle_context(&view)?;
             (view.revision, view.generation, view.authority.route.clone())
         };
-        let config = lock(&session.config).clone();
-        let before = engine.history().turns.len();
-        let mut history = engine.history().clone();
-        // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
-        // generic Chat Completions fallback with a new identity. Only the route travels:
-        // temperature and output limits stay the summarizer's own.
-        let current_route = || {
-            let settings = lock(&session.settings);
-            let options = &settings.generation_options;
-            (options.provider_group.clone(), options.native_route())
-        };
-        let selected = current_route();
-        let mut options = mercury_engine::models::GenerationOptions::default();
+        let history = engine.history().clone();
+        let prior = history
+            .active_summary()
+            .map_or(0, |summary| summary.through);
+        Ok(Draft {
+            revision,
+            generation,
+            route,
+            config: lock(&session.config).clone(),
+            before: history.turns.len(),
+            history,
+            prior,
+            selected: current_route(session),
+        })
+    }
+
+    fn current_route(session: &LiveSession) -> (Option<String>, NativeRoute) {
+        let settings = lock(&session.settings);
+        (
+            settings.generation_options.provider_group.clone(),
+            settings.generation_options.native_route(),
+        )
+    }
+
+    fn options(engine: &Session, selected: &(Option<String>, NativeRoute)) -> GenerationOptions {
+        let mut options = GenerationOptions::default();
         options.provider_group.clone_from(&selected.0);
         options.fill_native_route(&selected.1);
         options.session_id = engine.opencode_session_id();
-        // An opted-in subscription seals the conversation itself. Every other route, and any
-        // sealing failure, keeps the local summary.
-        let sealed = engine.seal_history(&mut history, config.clone(), options.clone()).await.unwrap_or(false);
-        let changed = sealed || mercury_engine::compress_history_with_plugin(
-            &mut history, config.clone(), self.library.root(), &session.dir, options, self.optimization_plugin,
-        ).await.map_err(RpcError::internal)?;
-        if changed {
-            let _catalog_order = self.catalog_edits.lock().await;
-            let _admissions = lock(&self.admissions);
-            let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
-            let same_config = *lock(&session.config) == config && current_route() == selected;
-            let mut view = lock(&session.view);
-            view.authority.route.require_unhosted_maintenance()?;
-            // The engine lock prevents an admitted worker from writing a new turn.
-            // Preserve the latest receipts when the only new work is waiting on us.
-            let waiting = archived_tools::waiting_for_engine(&view, generation, before);
-            if !same_config || view.authority.route != route || &view.history != engine.history()
-                || ((view.revision != revision || view.generation != generation) && !waiting)
-            {
-                return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
-            }
-            if refresh_prompt {
-                let authority = serde_json::to_value(&view.authority).map_err(RpcError::internal)?;
-                session.writer.commit_refreshing_prompt(Some(&history), &authority).map_err(RpcError::internal)?;
-            } else {
-                view.authority.persist(&session.writer, Some(&history)).map_err(RpcError::internal)?;
-            }
-            engine.accept_committed_history(history.clone());
-            view.history = history.clone();
-            view.revision += 1;
+        options
+    }
+
+    pub(super) async fn summarize(
+        owner: &Shared,
+        session: &LiveSession,
+        engine: &mut Session,
+        draft: &mut Draft,
+        request: &ManualCompression,
+    ) -> Result<(bool, bool), RpcError> {
+        let options = options(engine, &draft.selected);
+        let mut history = draft.history.clone();
+        let sealed = request.is_plain()
+            && engine
+                .seal_history(&mut history, draft.config.clone(), options.clone())
+                .await
+                .unwrap_or(false);
+        let changed = sealed
+            || compress_manual(
+                &mut history,
+                draft.config.clone(),
+                owner.library.root(),
+                &session.dir,
+                options,
+                owner.optimization_plugin,
+                request,
+            )
+            .await
+            .map_err(RpcError::internal)?;
+        draft.history = history;
+        Ok((sealed, changed))
+    }
+
+    pub(super) async fn publish(
+        owner: &Shared,
+        peer: &Peer,
+        session: &Arc<LiveSession>,
+        engine: &mut Session,
+        draft: &Draft,
+        changed: bool,
+        deadline: Instant,
+    ) -> Result<(), RpcError> {
+        if !changed {
+            return Ok(());
         }
-        let through = history.active_summary().map_or(0, |summary| summary.through);
-        let headline = match (sealed, changed) {
-            (true, _) => "Saved a subscription checkpoint".into(),
-            (false, true) => format!("Summarized {through} earlier messages"),
-            (false, false) => "Nothing to summarize".into(),
+        let _catalog_order = owner.catalog_edits.lock().await;
+        let _admissions = lock(&owner.admissions);
+        let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
+        let same_config =
+            *lock(&session.config) == draft.config && current_route(session) == draft.selected;
+        let mut view = lock(&session.view);
+        view.authority.route.require_unhosted_maintenance()?;
+        let waiting = archived_tools::waiting_for_engine(&view, draft.generation, draft.before);
+        if manual::outdated(
+            same_config,
+            view.authority.route != draft.route,
+            &view.history != engine.history(),
+            view.revision != draft.revision,
+            view.generation != draft.generation,
+            waiting,
+        ) {
+            return Err(RpcError::fenced(
+                "session_busy",
+                "The conversation changed while it was being summarized",
+                &view,
+            ));
+        }
+        require_live(owner, peer, deadline)?;
+        if refresh_prompt {
+            let authority = serde_json::to_value(&view.authority).map_err(RpcError::internal)?;
+            session
+                .writer
+                .commit_refreshing_prompt(Some(&draft.history), &authority)
+                .map_err(RpcError::internal)?;
+        } else {
+            view.authority
+                .persist(&session.writer, Some(&draft.history))
+                .map_err(RpcError::internal)?;
+        }
+        engine.accept_committed_history(draft.history.clone());
+        view.history = draft.history.clone();
+        view.revision += 1;
+        Ok(())
+    }
+
+    pub(super) async fn keep_alive(owner: &Arc<Shared>, params: &Value, peer: &Peer) -> RpcResult {
+        // A cache refresh can be billable. Never let it swallow a manual dry run.
+        if RAW_ARGS
+            .into_iter()
+            .chain(["preview", "partial", "keep_last", "aggressive"])
+            .any(|key| params.get(key).is_some())
+        {
+            return Err(RpcError::invalid(
+                "Do not mix keep_alive and compression options",
+            ));
+        }
+        owner.keep_cache_alive(params, peer).await
+    }
+
+    fn cancelled() -> RpcError {
+        RpcError::new(4001, "cancelled", "Compression cancelled")
+    }
+
+    fn timed_out() -> RpcError {
+        RpcError::new(4001, "compression_timeout", "Compression timed out")
+    }
+
+    pub(super) async fn dispatch(owner: &Arc<Shared>, params: &Value, peer: &Peer) -> RpcResult {
+        let deadline = Instant::now() + MANUAL_TIMEOUT;
+        // Drop the in-flight operation and its draft on disconnect, including while
+        // waiting for a prepared summary. Never detach a writer from its request.
+        tokio::select! {
+            biased;
+            _ = peer.stop.cancelled() => Err(cancelled()),
+            _ = owner.shutdown.cancelled() => Err(cancelled()),
+            _ = tokio::time::sleep_until(deadline) => Err(timed_out()),
+            result = Box::pin(owner.compress_session(params, peer, deadline)) => result,
+        }
+    }
+
+    // Cancellation can arrive during the last poll of the selected future.
+    pub(super) fn require_live(owner: &Shared, peer: &Peer, deadline: Instant) -> Result<(), RpcError> {
+        if peer.stop.is_cancelled() || owner.shutdown.is_cancelled() {
+            return Err(cancelled());
+        }
+        if Instant::now() >= deadline {
+            return Err(timed_out());
+        }
+        Ok(())
+    }
+
+    fn flag(params: &Value, name: &str) -> Result<bool, RpcError> {
+        match params.get(name) {
+            Some(Value::Bool(value)) => Ok(*value),
+            None => Ok(false),
+            _ => Err(RpcError::invalid(format!("{name} must be a boolean"))),
+        }
+    }
+
+    /// Stock session.compress calls the raw slash argument `focus_topic`; the
+    /// canonical mutation payload calls it `focus`. Both must honor dry-run flags.
+    pub(super) fn request(params: &Value) -> Result<ManualCompression, RpcError> {
+        if !params["action"].is_null() {
+            return Err(RpcError::invalid("Unknown compression action"));
+        }
+        let mut raw = None;
+        for key in RAW_ARGS {
+            if let Some(text) = optional_string(params, key)?
+                && raw.replace(text).is_some()
+            {
+                return Err(RpcError::invalid("Supply one compression argument string"));
+            }
+        }
+        let keep = match params.get("keep_last") {
+            None => None,
+            Some(n) => Some(
+                n.as_u64()
+                    .ok_or_else(|| RpcError::invalid("keep_last must be a nonnegative integer"))?,
+            ),
         };
-        Ok(json!({"status":if changed {"compressed"} else {"noop"},"compressed":changed,"checkpoint":sealed,"removed":0,"before_messages":before,"after_messages":before - through,
-            "summary":{"noop":!changed,"headline":headline}}))
+        let args = if flag(params, "aggressive")? {
+            "--aggressive"
+        } else {
+            raw.unwrap_or_default()
+        };
+        ManualCompression::parse(args)
+            .map_err(|e| RpcError::new(-32602, "unsupported_compress_options", e.to_string()))?
+            .with_options(flag(params, "preview")?, flag(params, "partial")?, keep)
+            .map_err(|e| RpcError::invalid(e.to_string()))
     }
 }

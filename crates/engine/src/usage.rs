@@ -110,18 +110,21 @@ pub struct Record {
     /// Cost computed from metered tokens and this route's configured prices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_summary_micros: Option<u64>,
+    /// A maintenance reply with real token usage, but no configured price.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpriced_preparation: bool,
     #[serde(flatten)]
     pub usage: Usage,
 }
 
-/// Keep what one request spent with the model and route that served it, and tell the client.
+/// Attribute a reply to its admitted route. An append failure is nonfatal: the
+/// caller still gets the usage and the storage warning to publish.
 pub(crate) fn record(
     directory: &Path,
     identity: Option<&crate::inference::ModelIdentity>,
     turn: usize,
     (usage, cache_ttl): (Usage, Option<crate::prompt_cache::Tier>),
-    events: &async_channel::Sender<crate::Event>,
-) -> Result<()> {
+) -> Result<(Record, Option<String>)> {
     let identity = identity.context("A reply arrived before its route was chosen")?;
     let route = match &identity.group {
         Some(group) => format!("{}/{group}", identity.provider),
@@ -135,16 +138,13 @@ pub(crate) fn record(
         cache_ttl,
         keep_alive: false,
         prepared_summary_micros: None,
+        unpriced_preparation: false,
         usage,
     };
-    if let Err(error) = append(directory, &record) {
-        let _ = events.try_send(crate::Event::Warning(crate::storage_cause::refused(
-            "Could not record token usage for this request",
-            &error,
-        )));
-    }
-    let _ = events.try_send(crate::Event::Usage(record));
-    Ok(())
+    let warning = append(directory, &record).err().map(|error| {
+        crate::storage_cause::refused("Could not record token usage for this request", &error)
+    });
+    Ok((record, warning))
 }
 
 pub fn total(records: &[Record]) -> Usage {

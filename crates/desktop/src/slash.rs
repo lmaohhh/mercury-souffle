@@ -24,7 +24,7 @@ const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/btw", &[], "Ask a side question about this conversation without interrupting it", true),
     ("/bundles", &[], "List skill bundles (aliases /<name> for multiple skills)", false),
     ("/codex-runtime", &["/codex_runtime"], "Toggle codex app-server runtime for OpenAI/Codex models", false),
-    ("/compress", &["/compact"], "Compress this conversation context", false),
+    ("/compress", &["/compact"], "Compress this conversation context", true),
     ("/config", &[], "Show current configuration", false),
     ("/context", &["/ctx"], "Show detailed context window view with usage gauge, category breakdown, compression stats, and throughput", false),
     ("/debug", &[], "Debug report (versions, config keys, error counts; no log text): shows the privacy notice; /debug upload shares links", false),
@@ -704,6 +704,10 @@ fn update_picker(app: &mut Mercury, action: Action) -> Task<Message> {
 }
 
 fn compression_result_text(value: &serde_json::Value) -> String {
+    if value["status"] == "preview" && let Some(lines) = value["lines"].as_array() {
+        let report = lines.iter().filter_map(serde_json::Value::as_str).collect::<Vec<_>>().join("\n");
+        if !report.is_empty() { return report; }
+    }
     value["summary"]["headline"].as_str()
         .or_else(|| value["status"].as_str())
         .unwrap_or(tr("Compression finished"))
@@ -819,6 +823,8 @@ async fn fixture_gateway() -> (String, tokio::sync::mpsc::UnboundedReceiver<serd
                         let _ = seen_tx.send(request.clone());
                         let result = if request["method"] == "commands.catalog" {
                             serde_json::json!({"commands":{},"plugin_commands":{},"plugin_status":[]})
+                        } else if request["params"]["focus_topic"] == "here 3 --preview" {
+                            serde_json::json!({"status":"preview","lines":["Preview — no changes made.","Keeping the last 3 exchanges."]})
                         } else {
                             serde_json::json!({"status":"noop","summary":{"headline":"Nothing to summarize"}})
                         };
@@ -893,6 +899,27 @@ fn manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline() {
             assert_eq!(MANUAL_COMPRESSION_RPC_TIMEOUT, std::time::Duration::from_millis(2_300_000));
             assert_eq!(mercury_gateway::client::DEFAULT_REQUEST_TIMEOUT, std::time::Duration::from_secs(120));
 
+            app.chat.ready = false;
+            let blocked = run_with_origin(&mut app, "/compact --preview", false).unwrap();
+            assert!(iced_runtime::task::into_stream(blocked).is_none());
+            app.chat.ready = true;
+            for (command, args) in [("/COMPACT", "here 3 --preview"), ("/compress", "DB Schema")] {
+                let line = format!("{command}  {args}");
+                let task = run_with_origin(&mut app, &line, false).unwrap();
+                let mut stream = iced_runtime::task::into_stream(task).unwrap();
+                let reply = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
+                    .await.unwrap().unwrap();
+                let iced_runtime::Action::Output(Message::Slash(Action::PluginFinished(_, _, _, Ok(result)))) = reply else {
+                    panic!("expected a compression reply");
+                };
+                let request = seen_rx.try_recv().unwrap();
+                assert_eq!(request["method"], "session.compress");
+                assert_eq!(request["params"], serde_json::json!({"session_id":"synthetic-session","focus_topic":args}));
+                if command == "/COMPACT" {
+                    assert_eq!(result["output"], "Preview — no changes made.\nKeeping the last 3 exchanges.");
+                }
+            }
+
             connection.close();
             server.abort();
         });
@@ -959,7 +986,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
     let task = match canonical {
         Some("/branch" | "/rewind") => change_history(app, canonical == Some("/branch"), arg, clear),
         Some(command @ ("/archive" | "/archive-tree")) => search_archive(app, arg, command, clear),
-        Some("/compress") => { clear(app); dispatch_manual_compression(app) }
+        Some("/compress") => { clear(app); dispatch_manual_compression(app, arg) }
         Some("/new") => { clear(app); app.update(Message::NewChat) }
         Some("/stop") => { clear(app); app.update(Message::Stop) }
         Some("/retry") => {
@@ -1097,7 +1124,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
     Some(task)
 }
 
-fn dispatch_manual_compression(app: &mut Mercury) -> Task<Message> {
+fn dispatch_manual_compression(app: &mut Mercury, arg: &str) -> Task<Message> {
     let Some(session_id) = app.chat.session_id().filter(|_| app.chat.ready).map(str::to_owned) else {
         app.note(tr("Open a conversation before compressing its context."));
         return Task::none();
@@ -1112,12 +1139,15 @@ fn dispatch_manual_compression(app: &mut Mercury) -> Task<Message> {
     }
     let epoch = app.run_id;
     let request_connection = connection.clone();
-    let request_session_id = session_id.clone();
+    let mut params = serde_json::json!({"session_id":session_id});
+    if !arg.is_empty() {
+        params["focus_topic"] = serde_json::json!(arg);
+    }
     Task::perform(
         async move {
             request_connection.request_with_timeout(
                 "session.compress",
-                serde_json::json!({"session_id":request_session_id}),
+                params,
                 MANUAL_COMPRESSION_RPC_TIMEOUT,
             ).await
         },

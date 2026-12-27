@@ -75,7 +75,7 @@ pub(super) fn read(session: &Path) -> Result<Option<super::Candidate>> {
     let body: Option<String> = conn
         .query_row(
             "SELECT body FROM conversation_prepared_summaries
-         WHERE conversation=?1 AND length(CAST(body AS BLOB)) <= 65536",
+         WHERE conversation=?1 AND length(CAST(body AS BLOB)) <= 1600000",
             [id],
             |row| row.get(0),
         )

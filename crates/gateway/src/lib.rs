@@ -4411,7 +4411,7 @@ impl Shared {
                     &admission,
                     &summary,
                     prompt,
-                    config,
+                    config.clone(),
                     tx,
                     &rx,
                     cancel.clone(),
@@ -4649,7 +4649,7 @@ impl Shared {
         if status == "complete" && !restricted && !hosted && !cancel.is_cancelled()
             && let Some(work) = preparation
         {
-            self.schedule_summary(&session, &admission, work, cancel.clone());
+            self.schedule_summary(&session, &admission, &config, work, cancel.clone());
         }
         if restricted { session.engine.lock().await.accept_committed_history(history); }
         if admission.loop_occurrence.is_some() { self.scheduler_notify.notify_one(); }

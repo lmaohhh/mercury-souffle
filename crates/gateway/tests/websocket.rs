@@ -2566,7 +2566,7 @@ async fn native_slash_commands_preserve_busy_and_approval_controls() {
     let sid = created["result"]["session_id"].as_str().unwrap();
     client.ok("prompt.submit", json!({"session_id":sid,"text":"Read the clock"})).await;
     let approval = client.event("approval.request").await;
-    for command in ["/compact", "/model another-fixture"] {
+    for command in ["/compact", "/compact here 1 --preview", "/model another-fixture"] {
         let blocked = client.call("slash.exec", json!({"session_id":sid,"command":command})).await;
         assert_eq!(blocked["error"]["data"]["reason"], "session_busy", "{blocked}");
     }
@@ -2588,6 +2588,10 @@ async fn native_slash_commands_preserve_busy_and_approval_controls() {
     assert_eq!(settled["payload"]["prompt_id"], approval["payload"]["prompt_id"]);
     assert_eq!(client.event("message.complete").await["payload"]["text"], "Tool denied.");
 
+    let preview = client.ok("slash.exec", json!({"session_id":sid,"command":"/compact here 1 --preview"})).await;
+    assert_eq!(preview["result"]["status"], "preview");
+    assert_eq!(preview["result"]["compressed"], false);
+    assert!(preview["output"].as_str().unwrap().contains("no changes made"));
     let compacted = client.ok("slash.exec", json!({"session_id":sid,"command":"/compact"})).await;
     assert!(compacted["result"]["compressed"].is_boolean());
     gateway.shutdown().await.unwrap();

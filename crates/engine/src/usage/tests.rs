@@ -11,6 +11,7 @@ fn record(turn: usize, input: u64, cache_read: u64) -> Record {
         cache_ttl: None,
         keep_alive: false,
         prepared_summary_micros: None,
+        unpriced_preparation: false,
         usage: Usage {
             input,
             output: 5,

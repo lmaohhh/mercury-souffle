@@ -10,6 +10,7 @@ fn record(at_ms: i64, cache_ttl: Option<Tier>) -> Record {
         cache_ttl,
         keep_alive: false,
         prepared_summary_micros: None,
+        unpriced_preparation: false,
         usage: Usage::default(),
     }
 }

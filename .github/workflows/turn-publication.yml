@@ -5,9 +5,23 @@ on:
     paths:
       - .github/workflows/turn-publication.yml
       - crates/engine/src/history.rs
+      - crates/engine/src/native_root.rs
+      - crates/engine/src/free_tier.rs
+      - crates/engine/src/models/cliproxyapi.rs
       - crates/engine/src/db.rs
       - crates/engine/src/lib.rs
       - crates/engine/src/context.rs
+      - crates/engine/src/turn_compaction.rs
+      - crates/engine/src/context/**
+      - crates/engine/src/provider/summary*.rs
+      - crates/engine/src/provider/tests/interrupted_batch.rs
+      - crates/engine/src/settings/compression_tests.rs
+      - crates/engine/tests/turn.rs
+      - crates/gateway/src/summary_preparation.rs
+      - crates/gateway/src/methods/dispatch.rs
+      - crates/gateway/src/methods/dispatch/manual.rs
+      - crates/gateway/src/methods/dispatch/manual_tests.rs
+      - crates/gateway/tests/prompt_snapshots/prepared.rs
       - crates/gateway/src/authority.rs
       - crates/gateway/src/authority/**
       - crates/gateway/src/lib.rs
@@ -96,3 +110,19 @@ jobs:
         run: cargo test --locked -p mercury-gateway --test websocket crash_checkpoint_holds_follower_until_fenced_resolution_and_preserves_attachments -- --exact
       - name: Check failed durable commits remain fenced
         run: cargo test --locked -p mercury-gateway --test storage_failure a_failed_commit_marks_the_streamed_reply_unsaved_and_recovery_fences_it -- --exact
+      - name: Exercise compaction, preparation, usage and selected-route transports
+        run: >-
+          cargo test --locked -p mercury-engine --lib --
+          context:: provider::summary_tests:: provider::summary_stream:: provider::tests::interrupted_batch::
+          settings::compression_tests:: prompt_cache:: usage:: native_root::tests::
+      - name: Check provider rejection and overflow with live tool receipts
+        run: >-
+          cargo test --locked -p mercury-engine --test turn --
+          a_chat_that_outgrows_the_model_is_compressed_and_goes_on
+          a_codex_responses_105_turn_limit_compacts_once_without_replaying_a_completed_effect
+      - name: Exercise manual compression and preparation ownership
+        run: 'cargo test --locked -p mercury-gateway-core --lib -- manual_tests:: summary_preparation::'
+      - name: Check prepared handoffs across owner restart
+        run: 'cargo test --locked -p mercury-gateway --test prompt_snapshots prepared::'
+      - name: Check native compression while busy and after settlement
+        run: cargo test --locked -p mercury-gateway --test websocket native_slash_commands_preserve_busy_and_approval_controls -- --exact
