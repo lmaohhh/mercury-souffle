@@ -64,9 +64,11 @@ async fn inline_summary_spending_limit_is_checked_before_send_and_before_accepta
                 .to_string(),
                 "[DONE]".to_owned(),
             ];
-            Sse::new(futures_util::stream::iter(
-                events.map(|data| Ok::<_, Infallible>(Event::default().data(data))),
-            ))
+            async move {
+                Sse::new(futures_util::stream::iter(
+                    events.map(|data| Ok::<_, Infallible>(Event::default().data(data))),
+                ))
+            }
         }),
     );
     let provider = Provider::new(Config {

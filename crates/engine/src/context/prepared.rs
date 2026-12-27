@@ -40,14 +40,7 @@ fn ceiling(price: &Option<Rates>) -> Option<u64> {
     price.as_ref().and_then(|p| p.prepare_summary_budget_micros)
 }
 
-/// Price per million tokens is numerically equal to microdollars per token.
-fn cost(price: &Rates, usage: Usage) -> u64 {
-    (usage.input as f64 * price.input
-        + usage.output as f64 * price.output
-        + usage.cache_read as f64 * price.cache_read
-        + usage.cache_write as f64 * price.write_5m)
-        .ceil() as u64
-}
+use super::summary_cost as cost;
 
 pub(crate) struct Plan {
     provider: Provider,
@@ -272,7 +265,7 @@ impl SummaryPreparation {
             }
         }
         let previous = self.previous.as_ref().map_or("", |s| s.text.as_str());
-        let messages = summary_messages(previous, &piece, plan.redact);
+        let messages = handoff::messages(previous, &piece, plan.redact, None);
         let bytes = serde_json::to_vec(&messages)?.len();
         let cap = plan.output_cap();
         // No made-up price, output cap or 1k ceiling on ordinary routes.

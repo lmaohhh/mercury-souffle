@@ -12,7 +12,7 @@ use crate::{
     provider::Provider,
     usage::Usage,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context as _, Result, ensure};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
