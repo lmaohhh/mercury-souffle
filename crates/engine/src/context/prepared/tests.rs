@@ -145,6 +145,14 @@ impl Fixture {
     fn settings(&self) -> ProfileSettings {
         ProfileSettings::load(self.root.path()).unwrap()
     }
+    fn identity(&self) -> ModelIdentity {
+        ModelIdentity {
+            provider: "fixture-route".into(),
+            model: self.provider.config().model.clone(),
+            group: None,
+            wire: None,
+        }
+    }
     fn job(&self) -> SummaryPreparation {
         let plan = Plan::capture(
             Some(policy()),
@@ -161,6 +169,7 @@ impl Fixture {
         SummaryPreparation {
             plan,
             session: self.session.clone(),
+            identity: self.identity(),
             previous: None,
         }
     }
@@ -201,7 +210,10 @@ async fn concurrent_preparation_survives_reopen_and_saves_both_foreground_reques
         (1, 1206)
     );
     assert_eq!((usage.total.input, usage.total.output), (1200, 3));
-    assert_eq!(usage::read(&f.session).unwrap()[0].turn, 2);
+    let ledger = usage::read(&f.session).unwrap();
+    assert_eq!(ledger[0].turn, 2);
+    assert_eq!(ledger[0].route, "fixture-route");
+    assert_eq!(ledger[0].model, f.provider.config().model);
     let (store, mut history) = Store::open(&f.session).unwrap();
     assert!(history.active_summary().is_none());
     history.turns.push(turn("Later"));
@@ -477,7 +489,10 @@ async fn summary_limits_include_framing_and_accept_the_exact_budget() {
         cache_write: 3,
     };
     // Round once for the whole request (25 + 12 + 1.25 + 12).
-    assert_eq!(cost(plan.price.as_ref().unwrap(), usage), 51);
+    assert_eq!(
+        crate::prompt_cache::summary_cost(plan.price.as_ref().unwrap(), usage),
+        51
+    );
     plan.price.as_mut().unwrap().prepare_summary_budget_micros = Some(51);
     assert!(plan.permits_result(usage, 4, 51));
     assert!(!plan.permits_result(usage, 3, 51));
@@ -525,7 +540,10 @@ async fn only_a_committed_personal_turn_can_hand_off_one_plan_on_its_own_route()
         s.summary_plan = Some(Box::new(f.job().plan));
         s.take_summary_preparation()
     };
-    assert!(take(&mut session).is_some());
+    assert!(take(&mut session).is_none(), "missing admitted route");
+    session.effective_route = Some(f.identity());
+    let job = take(&mut session).expect("committed personal reply");
+    assert_eq!(job.identity, f.identity());
     assert!(session.take_summary_preparation().is_none());
     session.history.turns[2].status = Status::Running;
     assert!(take(&mut session).is_none());
@@ -828,6 +846,7 @@ async fn no_policy_or_no_budget_leaves_no_background_work() {
     };
     assert!(Plan::capture(None, &f.provider, &f.settings(), full, 3000, 2).is_none());
     let mut session = Session::open_for_profile(&f.session, None, f.root.path()).unwrap();
+    session.effective_route = Some(f.identity());
     session.summary_plan = Some(Box::new(f.job().plan));
     session.set_optimization_plugin(None);
     assert!(session.take_summary_preparation().is_none());

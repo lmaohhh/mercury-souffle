@@ -190,6 +190,8 @@ impl Plan {
 /// Held until the gateway has durably committed a normal operator turn.
 pub struct SummaryPreparation {
     plan: Plan,
+    // Charge the route that served the reply, not one re-resolved after handoff.
+    identity: ModelIdentity,
     session: PathBuf,
     previous: Option<Summary>,
 }
@@ -261,6 +263,7 @@ impl Session {
         plan.source?;
         Some(SummaryPreparation {
             plan,
+            identity: self.effective_route.clone()?,
             session: self.directory.clone(),
             previous: self.history.active_summary().cloned(),
         })
@@ -383,12 +386,7 @@ impl SummaryPreparation {
             _=cancel.cancelled()=>return Ok(false),
             result=provider.summarize_on_route(&request.messages,request.cap)=>result?,
         };
-        let identity = if output.usage.is_some() {
-            Some(crate::inference::effective_identity(provider))
-        } else {
-            None
-        };
-        if !job.account(output.usage, request.cap, identity)?
+        if !job.account(output.usage, request.cap)?
             || cancel.is_cancelled()
             || !authorized(&provider.turn_config(), true)
             || !job.current()
@@ -417,12 +415,7 @@ impl SummaryPreparation {
         )?;
         storage::publish(&job.session, &request.ticket, &candidate)
     }
-    fn account(
-        &self,
-        usage: Option<Usage>,
-        cap: Option<u64>,
-        identity: Option<crate::inference::ModelIdentity>,
-    ) -> Result<bool> {
+    fn account(&self, usage: Option<Usage>, cap: Option<u64>) -> Result<bool> {
         let plan = &self.plan;
         let Some(usage) = usage else {
             return Ok(!plan.capped());
@@ -431,15 +424,13 @@ impl SummaryPreparation {
             .price
             .as_ref()
             .map(|p| crate::prompt_cache::summary_cost(p, usage));
-        let identity =
-            identity.ok_or_else(|| anyhow::anyhow!("Summary usage identity unavailable"))?;
         usage::append(
             &self.session,
             &usage::Record {
                 at_ms: chrono::Utc::now().timestamp_millis(),
                 turn: plan.seen - 1,
-                model: identity.model,
-                route: identity.provider,
+                model: self.identity.model.clone(),
+                route: self.identity.provider.clone(),
                 cache_ttl: None,
                 keep_alive: false,
                 prepared_summary_micros: micros,

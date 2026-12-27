@@ -68,6 +68,7 @@ async fn ready_preparation_without_a_price_records_tokens_not_a_free_quote() {
     let job = SummaryPreparation {
         plan,
         session: f.session.clone(),
+        identity: f.identity(),
         previous: None,
     };
     assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
@@ -143,6 +144,7 @@ async fn only_the_final_authorization_can_accept_an_operator_waiter() {
     let job = SummaryPreparation {
         plan,
         session: f.session.clone(),
+        identity: f.identity(),
         previous: None,
     };
     let reserved = job.reserve().unwrap();
@@ -173,6 +175,7 @@ async fn one_idle_pass_advances_exactly_one_exchange_and_never_writes_history_it
     let job = SummaryPreparation {
         plan,
         session: f.session.clone(),
+        identity: f.identity(),
         previous: None,
     };
     assert_eq!(job.delay(), Duration::from_secs(90));
@@ -234,6 +237,7 @@ async fn preparation_is_default_on_without_a_price_or_plugin_but_never_count_tri
     let job = SummaryPreparation {
         plan: pending,
         session: f.session.clone(),
+        identity: f.identity(),
         previous: None,
     };
     assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
@@ -250,6 +254,7 @@ async fn a_budget_of_zero_is_not_an_absent_price_and_a_small_limit_never_dispatc
     let job = SummaryPreparation {
         plan,
         session: f.session.clone(),
+        identity: f.identity(),
         previous: None,
     };
     assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
@@ -267,6 +272,7 @@ async fn selected_route_has_no_small_cap_and_rechecks_opt_out_before_use() {
     let job = SummaryPreparation {
         plan,
         session: f.session.clone(),
+        identity: f.identity(),
         previous: None,
     };
     assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
@@ -364,6 +370,7 @@ async fn exercise_rejection(state: State) {
     let job = SummaryPreparation {
         plan,
         session: f.session.clone(),
+        identity: f.identity(),
         previous: None,
     };
     let task = match state {
