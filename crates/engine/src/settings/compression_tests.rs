@@ -19,6 +19,7 @@ fn existing_profiles_get_local_defaults_without_changing_native_opt_in() {
     assert_eq!(
         json!(settings)["compression"],
         json!({
+            "enabled": true,
             "prepare_ahead": true,
             "lean_tail": true,
             "idle_compact_after_seconds": 0,
@@ -36,6 +37,7 @@ fn partial_settings_and_dotted_edits_preserve_explicit_choices() {
     assert_eq!(
         initial.compression,
         CompressionSettings {
+            enabled: true,
             prepare_ahead: false,
             lean_tail: true,
             idle_compact_after_seconds: 0,
@@ -52,6 +54,7 @@ fn partial_settings_and_dotted_edits_preserve_explicit_choices() {
     assert_eq!(
         json!(saved)["compression"],
         json!({
+            "enabled": true,
             "prepare_ahead": false,
             "lean_tail": false,
             "idle_compact_after_seconds": 60,
@@ -65,6 +68,32 @@ fn partial_settings_and_dotted_edits_preserve_explicit_choices() {
 }
 
 #[test]
+fn disabling_compression_round_trips_without_switching_preparation_or_subscription() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let changes = json!({"compression": {"enabled": false}, "subscription_compaction": true});
+    let disabled = ProfileSettings::update(root, changes.as_object().unwrap()).unwrap();
+    assert!(!disabled.compression.enabled);
+    assert!(disabled.compression.prepare_ahead);
+    assert!(disabled.subscription_compaction);
+    assert_eq!(ProfileSettings::load(root).unwrap(), disabled);
+    let encoded = serde_json::to_value(&disabled).unwrap();
+    assert_eq!(encoded["compression"]["enabled"], json!(false));
+    assert_eq!(
+        serde_json::from_value::<ProfileSettings>(encoded).unwrap(),
+        disabled
+    );
+
+    ProfileSettings::update_dotted(root, "compression.prepare_ahead", json!(false)).unwrap();
+    assert!(!ProfileSettings::load(root).unwrap().compression.enabled);
+    ProfileSettings::update_dotted(root, "compression.enabled", json!(true)).unwrap();
+    let restored = ProfileSettings::load(root).unwrap();
+    assert!(restored.compression.enabled);
+    assert!(!restored.compression.prepare_ahead);
+    assert!(restored.subscription_compaction);
+}
+
+#[test]
 fn invalid_updates_leave_the_last_valid_profile_untouched() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
@@ -72,6 +101,7 @@ fn invalid_updates_leave_the_last_valid_profile_untouched() {
         ProfileSettings::update_dotted(root, "compression.prepare_ahead", json!(false)).unwrap();
     for (key, bad) in [
         ("compression.idle_compact_after_seconds", json!(-1)),
+        ("compression.enabled", json!("false")),
         ("compression.lean_tail", json!("false")),
         ("compression.rolling_summary", json!(1)),
         ("compression.prepare_ahead", json!(null)),

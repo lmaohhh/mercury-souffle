@@ -165,6 +165,8 @@ const FORMER_MAX_TURNS: usize = 8;
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct CompressionSettings {
+    /// Allow automatic local compaction, including preparation and reuse.
+    pub enabled: bool,
     /// Prepare a summary in the background as prompt usage approaches the token threshold.
     pub prepare_ahead: bool,
     /// Keep a smaller verbatim tail, relying on the summary for earlier context.
@@ -178,6 +180,7 @@ pub struct CompressionSettings {
 impl Default for CompressionSettings {
     fn default() -> Self {
         Self {
+            enabled: true,
             prepare_ahead: true,
             lean_tail: true,
             idle_compact_after_seconds: 0,

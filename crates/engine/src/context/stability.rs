@@ -12,7 +12,7 @@ const RECOVERY_WINDOW: Duration = Duration::from_secs(300);
 /// owns the activity timestamp, once-per-gap claim, growth floor and automatic gates.
 pub(crate) fn idle_due(settings: &CompressionSettings, elapsed: Duration) -> bool {
     let seconds = settings.idle_compact_after_seconds;
-    seconds != 0 && elapsed >= Duration::from_secs(seconds)
+    settings.enabled && seconds != 0 && elapsed >= Duration::from_secs(seconds)
 }
 
 #[derive(Clone, Debug, Default)]

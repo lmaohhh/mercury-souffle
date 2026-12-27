@@ -193,3 +193,17 @@ fn idle_timing_is_opt_in_inclusive_and_independent_of_summary_modes() {
     assert!(!idle_due(&settings, Duration::from_secs(u64::MAX - 1)));
     assert!(idle_due(&settings, Duration::MAX));
 }
+
+#[test]
+fn disabling_compression_blocks_idle_even_with_preparation_enabled() {
+    let mut settings = CompressionSettings {
+        enabled: false,
+        idle_compact_after_seconds: 60,
+        ..CompressionSettings::default()
+    };
+    assert!(settings.prepare_ahead);
+    assert!(!idle_due(&settings, Duration::MAX));
+    settings.enabled = true;
+    settings.prepare_ahead = false;
+    assert!(idle_due(&settings, Duration::from_secs(60)));
+}
