@@ -1,5 +1,9 @@
 use super::*;
 
+mod manual;
+#[cfg(test)]
+mod manual_tests;
+
 // Legacy startup probes are served before a native session exists. Keep the
 // discovery list and the profile handler on the same transport rules.
 const LEGACY_PROBES: &[&str] = &["onboarding.state", "setup.runtime_check", "setup.status"];
@@ -565,8 +569,8 @@ impl Shared {
                     .ok_or_else(|| RpcError::new(4004, "not_found", "There are no conversations"))?;
                 Ok(json!({"session_id":latest.id,"title":latest.title,"started_at":epoch(&latest.created_at),"source":"rust"}))
             }
-            "session.compress" if params["action"] == "keep_alive" => self.keep_cache_alive(params, peer).await,
-            "session.compress" => self.compress_session(params, peer).await,
+            "session.compress" if params["action"] == "keep_alive" => manual::keep_alive(self, params, peer).await,
+            "session.compress" => manual::dispatch(self, params, peer).await,
             "session.context.refresh" => self.refresh_session_context(params, peer).await,
             "session.usage" | "session.context_breakdown" => {
                 let session = self.resolve(params).await?;
@@ -1688,13 +1692,16 @@ impl Shared {
         Ok(json!({"status":"refresh_pending","session_id":summary.id,"cleared":cleared}))
     }
 
-    async fn compress_session(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
+    async fn compress_session(
+        self: &Arc<Self>, params: &Value, peer: &Peer, deadline: tokio::time::Instant,
+    ) -> RpcResult {
         let session = if peer.canonical {
             self.attached(params, peer).await?
         } else {
             self.command_chat(params, peer).await?
         };
-        let _foreground = self.skill_foreground();
+        let request = manual::request(params)?;
+        let _foreground = (!request.is_preview()).then(|| self.skill_foreground());
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
         let (revision, generation, route) = {
             let view = lock(&session.view);
@@ -1702,9 +1709,13 @@ impl Shared {
             require_idle_context(&view)?;
             (view.revision, view.generation, view.authority.route.clone())
         };
+        if let Some(report) = request.preview(engine.history()) {
+            return Ok(manual::preview(report));
+        }
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
+        let prior = history.active_summary().map_or(0, |summary| summary.through);
         // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
         // generic Chat Completions fallback with a new identity. Only the route travels:
         // temperature and output limits stay the summarizer's own.
@@ -1718,11 +1729,13 @@ impl Shared {
         options.provider_group.clone_from(&selected.0);
         options.fill_native_route(&selected.1);
         options.session_id = engine.opencode_session_id();
-        // An opted-in subscription seals the conversation itself. Every other route, and any
-        // sealing failure, keeps the local summary.
-        let sealed = engine.seal_history(&mut history, config.clone(), options.clone()).await.unwrap_or(false);
-        let changed = sealed || mercury_engine::compress_history_with_plugin(
-            &mut history, config.clone(), self.library.root(), &session.dir, options, self.optimization_plugin,
+        // Sealing cannot honor a focus or an explicit verbatim tail. Keep the
+        // existing opt-in and local fallback for an ordinary manual request.
+        let sealed = request.is_plain()
+            && engine.seal_history(&mut history, config.clone(), options.clone()).await.unwrap_or(false);
+        let changed = sealed || mercury_engine::compress_manual(
+            &mut history, config.clone(), self.library.root(), &session.dir, options,
+            self.optimization_plugin, &request,
         ).await.map_err(RpcError::internal)?;
         if changed {
             let _catalog_order = self.catalog_edits.lock().await;
@@ -1739,6 +1752,7 @@ impl Shared {
             {
                 return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
             }
+            manual::require_live(self, peer, deadline)?;
             if refresh_prompt {
                 let authority = serde_json::to_value(&view.authority).map_err(RpcError::internal)?;
                 session.writer.commit_refreshing_prompt(Some(&history), &authority).map_err(RpcError::internal)?;
@@ -1749,13 +1763,6 @@ impl Shared {
             view.history = history.clone();
             view.revision += 1;
         }
-        let through = history.active_summary().map_or(0, |summary| summary.through);
-        let headline = match (sealed, changed) {
-            (true, _) => "Saved a subscription checkpoint".into(),
-            (false, true) => format!("Summarized {through} earlier messages"),
-            (false, false) => "Nothing to summarize".into(),
-        };
-        Ok(json!({"status":if changed {"compressed"} else {"noop"},"compressed":changed,"checkpoint":sealed,"removed":0,"before_messages":before,"after_messages":before - through,
-            "summary":{"noop":!changed,"headline":headline}}))
+        Ok(manual::receipt(&request, &history, prior, sealed, changed))
     }
 }
