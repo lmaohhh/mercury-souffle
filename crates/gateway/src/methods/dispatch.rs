@@ -569,7 +569,7 @@ impl Shared {
                     .ok_or_else(|| RpcError::new(4004, "not_found", "There are no conversations"))?;
                 Ok(json!({"session_id":latest.id,"title":latest.title,"started_at":epoch(&latest.created_at),"source":"rust"}))
             }
-            "session.compress" if params["action"] == "keep_alive" => self.keep_cache_alive(params, peer).await,
+            "session.compress" if params["action"] == "keep_alive" => manual::keep_alive(self, params, peer).await,
             "session.compress" => manual::dispatch(self, params, peer).await,
             "session.context.refresh" => self.refresh_session_context(params, peer).await,
             "session.usage" | "session.context_breakdown" => {
@@ -1715,6 +1715,7 @@ impl Shared {
         let config = lock(&session.config).clone();
         let before = engine.history().turns.len();
         let mut history = engine.history().clone();
+        let prior = history.active_summary().map_or(0, |summary| summary.through);
         // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
         // generic Chat Completions fallback with a new identity. Only the route travels:
         // temperature and output limits stay the summarizer's own.
@@ -1762,13 +1763,6 @@ impl Shared {
             view.history = history.clone();
             view.revision += 1;
         }
-        let through = history.active_summary().map_or(0, |summary| summary.through);
-        let headline = match (sealed, changed) {
-            (true, _) => "Saved a subscription checkpoint".into(),
-            (false, true) => format!("Summarized {through} earlier messages"),
-            (false, false) => "Nothing to summarize".into(),
-        };
-        Ok(json!({"status":if changed {"compressed"} else {"noop"},"compressed":changed,"checkpoint":sealed,"removed":0,"before_messages":before,"after_messages":before - through,
-            "summary":{"noop":!changed,"headline":headline}}))
+        Ok(manual::receipt(&request, &history, prior, sealed, changed))
     }
 }

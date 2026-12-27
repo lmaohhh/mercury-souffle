@@ -6,6 +6,17 @@ use tokio::time::{Duration, Instant};
 
 // Leave the desktop's 30-second RPC margin intact, including the wait to commit.
 const MANUAL_TIMEOUT: Duration = Duration::from_secs(2_270);
+const RAW_ARGS: [&str; 3] = ["focus_topic", "focus", "args"];
+
+pub(super) async fn keep_alive(owner: &Arc<Shared>, params: &Value, peer: &Peer) -> RpcResult {
+    // A cache refresh can be billable. Never let it swallow a manual dry run.
+    if RAW_ARGS.into_iter().chain(["preview", "partial", "keep_last", "aggressive"])
+        .any(|key| params.get(key).is_some())
+    {
+        return Err(RpcError::invalid("Do not mix keep_alive and compression options"));
+    }
+    owner.keep_cache_alive(params, peer).await
+}
 
 fn cancelled() -> RpcError {
     RpcError::new(4001, "cancelled", "Compression cancelled")
@@ -54,7 +65,7 @@ pub(super) fn request(params: &Value) -> Result<ManualCompression, RpcError> {
         return Err(RpcError::invalid("Unknown compression action"));
     }
     let mut raw = None;
-    for key in ["focus_topic", "focus", "args"] {
+    for key in RAW_ARGS {
         if let Some(text) = optional_string(params, key)?
             && raw.replace(text).is_some()
         {
@@ -83,4 +94,30 @@ pub(super) fn preview(mut report: Value) -> Value {
     report["after_messages"] = report["message_count"].clone();
     report["output"] = json!(output);
     report
+}
+
+pub(super) fn receipt(
+    request: &ManualCompression, history: &History, prior: usize, sealed: bool, changed: bool,
+) -> Value {
+    let through = history.active_summary().map_or(0, |summary| summary.through);
+    // Preserve the original turn-based plain RPC. Explicit requests report the
+    // same prompt and entry rows as preview, excluding already covered turns.
+    let (before, after) = if request.is_plain() {
+        (history.turns.len(), history.turns.len() - through)
+    } else {
+        let count = |start: usize| history.turns[start..].iter()
+            .map(|turn| 1 + turn.entries.len()).sum::<usize>();
+        (count(prior), count(through))
+    };
+    let headline = match (sealed, changed) {
+        (true, _) => "Saved a subscription checkpoint".into(),
+        (false, true) => format!("Summarized {} earlier messages", before.saturating_sub(after)),
+        (false, false) => "Nothing to summarize".into(),
+    };
+    json!({
+        "status": if changed { "compressed" } else { "noop" },
+        "compressed":changed, "checkpoint":sealed, "removed":0,
+        "before_messages":before, "after_messages":after,
+        "summary":{"noop":!changed,"headline":headline},
+    })
 }

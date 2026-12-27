@@ -78,6 +78,12 @@ async fn preview_is_attached_idle_only_and_writes_nothing_before_an_exact_apply(
         let _busy = live.engine.lock().await;
         assert_eq!(call(preview.clone()).await.unwrap_err().data["reason"], "session_busy");
     }
+    for mixed in [
+        json!({"session_id":sid,"action":"keep_alive","preview":true}),
+        json!({"session_id":sid,"action":"keep_alive","focus_topic":"--dryrun"}),
+    ] {
+        assert_eq!(call(mixed).await.unwrap_err().data["reason"], "invalid_params");
+    }
     for params in [
         preview,
         json!({"session_id":sid,"focus":"--preview here 2"}),
@@ -97,6 +103,9 @@ async fn preview_is_attached_idle_only_and_writes_nothing_before_an_exact_apply(
     let result = call(json!({"session_id":sid,"focus_topic":"here"})).await.unwrap();
     assert_eq!(result["status"], "compressed");
     assert_eq!(result["checkpoint"], false);
+    assert_eq!(result["before_messages"], 8);
+    assert_eq!(result["after_messages"], 4);
+    assert_eq!(result["summary"]["headline"], "Summarized 4 earlier messages");
     let split = requests.try_recv().unwrap()["messages"].to_string();
     assert!(split.contains("marker-0") && split.contains("marker-1"));
     assert!(!split.contains("marker-2") && !split.contains("marker-3"));
