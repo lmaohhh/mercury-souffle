@@ -264,3 +264,42 @@ async fn responses_failure_and_incomplete_frames_preserve_the_bill_not_the_parti
         assert_eq!(peer.only_request("/v1/responses").body["max_output_tokens"], 97);
     }
 }
+
+#[test]
+fn workers_reject_fallback_and_unverified_renewal_without_trying_to_change_grants() {
+    let config = Config {
+        base_url: "http://localhost:8123/v1".into(), model: "m".into(), ..Default::default()
+    };
+    let provider = Provider::new(config.clone()).unwrap().protect_fallback(vec![]);
+    assert!(provider.summary_worker().is_none());
+    let provider = Provider::new(config).unwrap().with_renewal(Some(Arc::new(|| panic!("renewed"))));
+    assert!(provider.summary_worker().is_none());
+}
+
+#[tokio::test]
+async fn missing_over_cap_or_partial_usage_cannot_validate_a_priced_summary() {
+    for usage in [Value::Null, json!({"prompt_tokens":4}), json!({"prompt_tokens":4,"completion_tokens":91})] {
+        let stream = event(json!({"choices":[{"index":0,"delta":{"content":"unsafe"},"finish_reason":"stop"}], "usage":usage}))
+            + "data: [DONE]\n\n";
+        let peer = Peer::serve(200, stream).await;
+        let worker = Provider::new(peer.config()).unwrap().summary_worker().unwrap();
+        let (text, out) = worker.summarize_on_route(&prompt(), Some(90)).await.unwrap();
+        assert!(text.is_empty() && out.maintenance_error.is_some());
+        if usage["completion_tokens"] == 91 {
+            assert_eq!(out.usage.unwrap().output, 91);
+        }
+        peer.only_request("/v1/chat/completions");
+    }
+}
+
+#[tokio::test]
+async fn uncapped_chat_does_not_require_a_meter_or_a_priced_plugin() {
+    let stream = event(json!({"choices":[{"index":0,"delta":{"content":"ready"},"finish_reason":"stop"}]}))
+        + "data: [DONE]\n\n";
+    let peer = Peer::serve(200, stream).await;
+    let worker = Provider::new(peer.config()).unwrap().summary_worker().unwrap();
+    let (text, out) = worker.summarize_on_route(&prompt(), None).await.unwrap();
+    assert_eq!(text, "ready");
+    assert!(out.usage.is_none() && out.final_event && out.maintenance_error.is_none());
+    peer.only_request("/v1/chat/completions");
+}

@@ -44,6 +44,10 @@ mod limits;
 mod dialing;
 pub(crate) use responses_reasoning::{clear_opaque_replay, clear_replay};
 mod responses_reasoning;
+mod summary;
+mod summary_stream;
+#[cfg(test)]
+mod summary_tests;
 
 pub(crate) use responses_reasoning::Part as ResponsePart;
 
@@ -1769,7 +1773,7 @@ impl RequestCredential {
 }
 
 /// Retain the keys used by this provider so later error and fallback redaction covers rotations.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ActiveKeys {
     current: Option<String>,
     grant: Option<String>,
@@ -2729,6 +2733,34 @@ impl Provider {
         Ok(output)
     }
 
+    /// A prepared request may outlive a turn. Check the pinned grant without
+    /// renewing it, switching accounts or accepting a different access token.
+    fn check_summary_access(&self, key: &str) -> Result<()> {
+        ensure!(crate::fallback::cooldown_until(&self.cooldown_identity()).is_none(),
+            "The selected summary route is cooling down");
+        let Some(original) = &self.unresolved else { return Ok(()) };
+        let base = self.config.base_url.trim_end_matches('/');
+        let current = if crate::portal::is_portal(&original.base_url) {
+            crate::portal::grant_for_token(base, key)
+        } else {
+            crate::accounts::for_base_url(&original.base_url)
+                .filter(|account| account.base_url == base)
+                .and_then(|account| crate::accounts::grant_for_token(account.id, key))
+        };
+        let keys = self.keys.lock().map_err(|_| anyhow!("Summary credential unavailable"))?;
+        ensure!(current.is_some() && current == keys.grant, "The selected summary grant changed");
+        Ok(())
+    }
+
+    fn summary_failure(&self, error: anyhow::Error) -> anyhow::Error {
+        let mut failure = Self::request_failure(error);
+        failure.message = self.error_message(&failure.message);
+        failure.cooldown_route = Some(self.cooldown_identity());
+        let error = failure.into();
+        crate::fallback::note_failure(self, &error);
+        error
+    }
+
     /// One priced text-only pass on the selected API-key route. Never retry,
     /// change protocol, renew a login or dispatch calls from its output.
     pub(crate) async fn prepare_summary(&self, messages: &[Value], limit: u64) -> Result<(String, ProviderOutput)> {
@@ -3318,6 +3350,7 @@ fn response_text(block: &Value) -> Option<&str> {
     }
 }
 
+#[derive(Default)]
 pub(crate) struct ProviderOutput {
     /// What the provider reported spending on this request, when it reported anything.
     pub usage: Option<crate::usage::Usage>,
