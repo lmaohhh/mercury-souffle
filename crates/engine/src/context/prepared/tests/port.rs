@@ -2,6 +2,39 @@
 //! caller has ALREADY seen a server rejection. The count is not a trigger.
 use super::*;
 
+#[tokio::test]
+async fn a_price_is_not_a_cap_and_null_is_not_consent() {
+    let f = Fixture::new("Saved summary", true).await;
+    let mut row = serde_json::to_value(&f.settings().prompt_cache_prices[0]).unwrap();
+    row.as_object_mut()
+        .unwrap()
+        .remove("prepare_summary_budget_micros");
+    ProfileSettings::update_dotted(f.root.path(), "prompt_cache_prices", json!([row.clone()]))
+        .unwrap();
+    let p = automatic(&f, 5000, 6000, 2).unwrap();
+    assert_eq!(
+        p.price.as_ref().unwrap().prepare_summary_budget_micros,
+        None
+    );
+    assert!(
+        serde_json::to_value(f.settings()).unwrap()["prompt_cache_prices"][0]
+            .get("prepare_summary_budget_micros")
+            .is_none()
+    );
+    for bad in [Value::Null, json!(-1), json!(10_000_001)] {
+        row["prepare_summary_budget_micros"] = bad;
+        assert!(
+            ProfileSettings::update_dotted(
+                f.root.path(),
+                "prompt_cache_prices",
+                json!([row.clone()])
+            )
+            .is_err()
+        );
+    }
+    assert_eq!(f.count(), 0);
+}
+
 fn unprice(f: &Fixture) {
     ProfileSettings::update_dotted(f.root.path(), "prompt_cache_prices", json!([])).unwrap();
 }

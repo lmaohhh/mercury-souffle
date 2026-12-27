@@ -110,6 +110,9 @@ pub struct Record {
     /// Cost computed from metered tokens and this route's configured prices.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prepared_summary_micros: Option<u64>,
+    /// A maintenance reply with real token usage, but no configured price.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unpriced_preparation: bool,
     #[serde(flatten)]
     pub usage: Usage,
 }
@@ -135,6 +138,7 @@ pub(crate) fn record(
         cache_ttl,
         keep_alive: false,
         prepared_summary_micros: None,
+        unpriced_preparation: false,
         usage,
     };
     if let Err(error) = append(directory, &record) {

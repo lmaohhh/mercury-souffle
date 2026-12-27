@@ -329,6 +329,8 @@ async fn rewind_reset_and_in_flight_edits_retire_the_reservation() {
         through: 1,
         text: "Old".into(),
         proof: [0; 32],
+        lean: true,
+        plugin_only: true,
     };
     assert!(!storage::publish(&f.session, &ticket, &stale).unwrap());
     assert!(f.run().await);
@@ -434,10 +436,10 @@ async fn empty_unmetered_oversized_growing_and_stale_replies_cannot_replace_inli
 async fn summary_limits_include_framing_and_accept_the_exact_budget() {
     let f = Fixture::new("Brief", true).await;
     let mut plan = f.job().plan;
-    plan.price.input = 2.5;
-    plan.price.output = 3.0;
-    plan.price.cache_read = 0.25;
-    plan.price.write_5m = 4.0;
+    plan.price.as_mut().unwrap().input = 2.5;
+    plan.price.as_mut().unwrap().output = 3.0;
+    plan.price.as_mut().unwrap().cache_read = 0.25;
+    plan.price.as_mut().unwrap().write_5m = 4.0;
     let usage = Usage {
         input: 10,
         output: 4,
@@ -445,19 +447,19 @@ async fn summary_limits_include_framing_and_accept_the_exact_budget() {
         cache_write: 3,
     };
     // Round once for the whole request (25 + 12 + 1.25 + 12).
-    assert_eq!(cost(&plan.price, usage), 51);
-    plan.price.prepare_summary_budget_micros = 51;
+    assert_eq!(cost(plan.price.as_ref().unwrap(), usage), 51);
+    plan.price.as_mut().unwrap().prepare_summary_budget_micros = Some(51);
     assert!(plan.permits_result(usage, 4, 51));
     assert!(!plan.permits_result(usage, 3, 51));
     assert!(!plan.permits_result(usage, 4, 52));
     // 100 prompt bytes plus 512 framing tokens at 4, plus 10 outputs at 3.
-    plan.price.prepare_summary_budget_micros = 2478;
+    plan.price.as_mut().unwrap().prepare_summary_budget_micros = Some(2478);
     assert!(plan.permits_request(100, 2990, 10));
     assert!(!plan.permits_request(100, 2991, 10));
     assert!(!plan.permits_request(100, 2990, 0));
-    plan.price.prepare_summary_budget_micros -= 1;
+    plan.price.as_mut().unwrap().prepare_summary_budget_micros = Some(2477);
     assert!(!plan.permits_request(100, 2990, 10));
-    plan.price.prepare_summary_budget_micros = 10_000_000;
+    plan.price.as_mut().unwrap().prepare_summary_budget_micros = Some(10_000_000);
     assert!(plan.permits_request(512 * 1024, 100, 10));
     assert!(!plan.permits_request(512 * 1024 + 1, 100, 10));
     assert!(smaller("done", 2));
@@ -541,6 +543,8 @@ async fn candidate_bounds_exclude_the_unseen_tail_and_count_the_running_turn() {
         through: 1,
         text: String::new(),
         proof: [0; 32],
+        lean: true,
+        plugin_only: true,
     };
     assert!(!invalid.valid_range(3, 1, 0));
     let mut history = f.history();
@@ -706,6 +710,8 @@ async fn authentic_candidates_must_also_shrink_the_covered_text() {
         through: 1,
         text: "x".repeat(4 * covered),
         proof: [0; 32],
+        lean: true,
+        plugin_only: true,
     };
     assert!(candidate.text.len() <= MAX_OUTPUT_BYTES);
     candidate.proof = candidate

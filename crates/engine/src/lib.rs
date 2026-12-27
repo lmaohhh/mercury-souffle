@@ -56,7 +56,8 @@ pub mod native_memory;
 pub mod native_ego;
 mod python_memory;
 pub use python_memory::RecallStatus;
-pub use context::prepared::{SummaryPreparation, discard_prepared_summary};
+pub use context::prepared::{ReservedPreparation, SummaryPreparation, discard_prepared_summary};
+pub use context::{ManualCompression, compress_manual};
 pub use context::{
     compress_history, compress_history_in, compress_history_with_group, compress_history_with_options, compress_history_with_plugin,
     endpoint_window, oneshot, oneshot_on_route, oneshot_with_group, oneshot_with_options,

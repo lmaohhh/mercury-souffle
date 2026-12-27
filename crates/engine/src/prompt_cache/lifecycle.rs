@@ -29,10 +29,14 @@ pub struct Rates {
     pub write_1h: Option<f64>,
     #[serde(default)]
     pub allow_keep_alive: bool,
-    /// Opt-in estimate ceiling for one prepared summary, in millionths of
-    /// a US dollar. Zero disables background summary requests.
-    #[serde(default)]
-    pub prepare_summary_budget_micros: u64,
+    /// Per-attempt estimate ceiling in millionths of a dollar. Omission is
+    /// uncapped; an explicit zero forbids preparation on this model.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "summary_cap")]
+    pub prepare_summary_budget_micros: Option<u64>,
+}
+
+fn summary_cap<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<u64>, D::Error> {
+    u64::deserialize(d).map(Some)
 }
 
 impl Rates {
@@ -40,6 +44,13 @@ impl Rates {
         config.kind == ProviderKind::Auto
             && config.model.trim() == self.model
             && scope_for(&config.base_url, config.kind).is_ok_and(|scope| scope == self.base_url)
+    }
+
+    // Prompt caching is Auto-only, but a different wire or provider kind
+    // must not silently bypass a cap on this same endpoint and model.
+    pub(crate) fn summary_matches(&self, config: &Config) -> bool {
+        config.model.trim() == self.model
+            && scope_for(&config.base_url, ProviderKind::Auto).is_ok_and(|s| s == self.base_url)
     }
 
     fn write(&self, tier: Tier) -> Option<f64> {
@@ -54,7 +65,7 @@ pub(crate) fn validate(rates: &[Rates]) -> Result<()> {
     ensure!(rates.len() <= 32, "Set at most 32 cache prices");
     let mut seen = HashSet::new();
     for rate in rates {
-        ensure!(rate.prepare_summary_budget_micros <= 10_000_000, "Invalid prepared summary budget");
+        ensure!(rate.prepare_summary_budget_micros.is_none_or(|cap| cap <= 10_000_000), "Invalid prepared summary budget");
         ensure!(
             rate.base_url == scope_for(&rate.base_url, ProviderKind::Auto)?
                 && !rate.model.trim().is_empty()
@@ -366,6 +377,7 @@ impl Session {
             cache_ttl: Some(clock.tier),
             keep_alive: true,
             prepared_summary_micros: None,
+            unpriced_preparation: false,
             usage,
         };
         usage::append(&self.directory, &record)?;

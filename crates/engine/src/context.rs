@@ -22,7 +22,12 @@ use std::{
 
 /// Used when neither the provider nor the model's name says otherwise.
 const DEFAULT_WINDOW: usize = 128_000;
+pub(crate) mod policy;
 pub(crate) mod prepared;
+pub(crate) mod stability;
+mod handoff;
+mod manual;
+pub use manual::{ManualCompression, compress_manual};
 /// Leave room for the reply and for the estimate being approximate.
 const FILL: f64 = 0.75;
 /// How much of the window the turns kept in full may use after a summary.
