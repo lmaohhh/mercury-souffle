@@ -216,6 +216,6 @@ fn malformed_options_never_downgrade_to_plain_compression() {
         json!({"focus":"here 2", "keep_last":3}),
         json!({"action":"preview"}),
     ] {
-        assert!(manual::request(&params).is_err(), "{params}");
+        assert!(compression::request(&params).is_err(), "{params}");
     }
 }

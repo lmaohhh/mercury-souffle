@@ -5,12 +5,11 @@
 //! changes only when a summary is written. If the running turn alone is too large, its oldest tool
 //! results are shortened in that request.
 use crate::{
-    CancellationToken, Config, Entry, Event, History, Session, Status, Turn, TurnCompaction,
-    TurnControls,
+    Config, Entry, History, Status, Turn,
     history::Summary,
     inference::{self, ModelIdentity, ProviderRoute},
     models, privacy,
-    provider::{self, Provider},
+    provider::Provider,
     settings::ProfileSettings,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -782,8 +781,6 @@ fn summary_price(
         .into_iter()
         .find(|price| price.summary_matches(provider.config())))
 }
-
-
 
 fn summary_upper_cost(price: &crate::prompt_cache::Rates, bytes: usize, output: u64) -> u64 {
     let input = price

@@ -2,11 +2,12 @@
 //! candidate is auxiliary data. The transcript and its receipts stay authoritative.
 use super::*;
 use crate::{
-    CancellationToken, Session, db,
+    CancellationToken, Event, Session, TurnControls, db,
     prompt_cache::Rates,
     settings::ProfileSettings,
     usage::{self, Usage},
 };
+use async_channel::Sender;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf};
@@ -194,6 +195,58 @@ pub struct SummaryPreparation {
 }
 
 impl Session {
+    /// A prompt reading covers a single completed request, including tool
+    /// rounds. Preparation is admitted only for the final personal reply.
+    pub(crate) fn summary_after_reply(
+        &mut self,
+        provider: &Provider,
+        budget: usize,
+        index: usize,
+        usage: Option<Usage>,
+        estimate: usize,
+        controls: &TurnControls,
+        final_reply: bool,
+        cancel: &CancellationToken,
+        events: &Sender<Event>,
+    ) {
+        self.summary_plan = None;
+        self.compression.bind(provider.route_identity(), budget);
+        if !self.settings.compression.enabled {
+            self.compression = Default::default();
+            return;
+        }
+        self.compression.observe(usage, policy::threshold(budget));
+        if self.compression.take_warning() {
+            let _ = events.try_send(Event::Warning(
+                "Context refilled quickly after compression. Automatic summaries are paused; /compress and overflow recovery remain available.".into(),
+            ));
+        }
+        if self.compression.paused()
+            || !self.can_retain_prompt(controls, final_reply)
+            || !Plan::eligible_turn(
+                controls.unattended,
+                cancel.is_cancelled(),
+                self.bot_chat.is_some(),
+            )
+            || provider.can_replay_checkpoint(&self.history)
+        {
+            return;
+        }
+        let reading = usage.filter(|u| u.prompt() != 0).unwrap_or(Usage {
+            input: estimate as u64,
+            ..Usage::default()
+        });
+        self.summary_plan = Plan::schedule(
+            self.optimization_plugin,
+            provider,
+            &self.settings,
+            reading,
+            budget,
+            index,
+        )
+        .map(Box::new);
+    }
+
     pub fn take_summary_preparation(&mut self) -> Option<SummaryPreparation> {
         let mut plan = *self.summary_plan.take()?;
         let (root, id) = db::place(&self.directory);
@@ -301,7 +354,7 @@ impl SummaryPreparation {
 
     /// The durable transcript is reread on a blocking thread, after admission.
     /// A caller may change authorization while the request is running.
-    async fn run(
+    async fn run_reserved(
         self,
         cancel: CancellationToken,
         authorized: impl Fn(&Config, bool) -> bool,
@@ -374,7 +427,10 @@ impl SummaryPreparation {
         let Some(usage) = usage else {
             return Ok(!plan.capped());
         };
-        let micros = plan.price.as_ref().map(|p| crate::prompt_cache::summary_cost(p, usage));
+        let micros = plan
+            .price
+            .as_ref()
+            .map(|p| crate::prompt_cache::summary_cost(p, usage));
         let identity =
             identity.ok_or_else(|| anyhow::anyhow!("Summary usage identity unavailable"))?;
         usage::append(

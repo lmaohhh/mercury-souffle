@@ -70,11 +70,7 @@ async fn ready_preparation_without_a_price_records_tokens_not_a_free_quote() {
         session: f.session.clone(),
         previous: None,
     };
-    assert!(
-        job.execute(CancellationToken::new(), |_| true)
-            .await
-            .unwrap()
-    );
+    assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
     let rows = usage::read(&f.session).unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].unpriced_preparation);
@@ -182,11 +178,7 @@ async fn one_idle_pass_advances_exactly_one_exchange_and_never_writes_history_it
     assert_eq!(job.delay(), Duration::from_secs(90));
     let project = job.rolling_projection().unwrap();
     let before = f.history();
-    assert!(
-        job.execute(CancellationToken::new(), |_| true)
-            .await
-            .unwrap()
-    );
+    assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
     assert_eq!(f.history(), before);
     let next = project(&before).unwrap();
     assert_eq!(next.turns, before.turns);
@@ -244,11 +236,7 @@ async fn preparation_is_default_on_without_a_price_or_plugin_but_never_count_tri
         session: f.session.clone(),
         previous: None,
     };
-    assert!(
-        !job.execute(CancellationToken::new(), |_| true)
-            .await
-            .unwrap()
-    );
+    assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
     assert_eq!(f.count(), 0);
 }
 
@@ -264,11 +252,7 @@ async fn a_budget_of_zero_is_not_an_absent_price_and_a_small_limit_never_dispatc
         session: f.session.clone(),
         previous: None,
     };
-    assert!(
-        !job.execute(CancellationToken::new(), |_| true)
-            .await
-            .unwrap()
-    );
+    assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
     assert_eq!(f.count(), 0);
     unprice(&f);
     let plan = automatic(&f, 2800, 3000, 2).unwrap();
@@ -285,11 +269,7 @@ async fn selected_route_has_no_small_cap_and_rechecks_opt_out_before_use() {
         session: f.session.clone(),
         previous: None,
     };
-    assert!(
-        job.execute(CancellationToken::new(), |_| true)
-            .await
-            .unwrap()
-    );
+    assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
     let request = f.log.lock().unwrap()[0].clone();
     assert!(request.get("tools").is_none());
     assert!(request.get("max_tokens").is_none());
@@ -390,11 +370,7 @@ async fn exercise_rejection(state: State) {
         State::Absent => None,
         State::Running | State::Failed => Some(job.reserve().expect("single worker")),
         _ => {
-            assert!(
-                job.execute(CancellationToken::new(), |_| true)
-                    .await
-                    .unwrap()
-            );
+            assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
             None
         }
     };

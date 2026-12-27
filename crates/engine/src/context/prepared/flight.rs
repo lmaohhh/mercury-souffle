@@ -2,7 +2,9 @@
 //! database, not this rendezvous, owns the candidate. Cancellation, error,
 //! task abort and success all close the same watch channel.
 use super::*;
+use crate::{history::History, provider::Config};
 use tokio::sync::{Semaphore, watch};
+use tokio_util::sync::CancellationToken;
 
 static SLOTS: Semaphore = Semaphore::const_new(2);
 static RUNNING: LazyLock<Mutex<HashMap<PathBuf, Flight>>> = LazyLock::new(Default::default);
@@ -72,7 +74,8 @@ impl SummaryPreparation {
     pub fn delay(&self) -> Duration {
         self.plan.delay
     }
-    pub async fn execute(
+    /// Reserve and run a preparation without an external scheduler.
+    pub async fn run(
         self,
         cancel: CancellationToken,
         authorized: impl Fn(&Config) -> bool,
@@ -142,7 +145,8 @@ impl ReservedPreparation {
         cancel: CancellationToken,
         authorized: impl Fn(&Config) -> bool,
     ) -> Result<bool> {
-        self.run_guarded(cancel, |config, _| authorized(config)).await
+        self.run_guarded(cancel, |config, _| authorized(config))
+            .await
     }
 
     /// `publishing` is false at both admission checks. It is true only for
@@ -157,7 +161,7 @@ impl ReservedPreparation {
             permit=SLOTS.acquire()=>permit?,
         };
         let _guard = self.guard;
-        self.job.run(cancel, authorized).await
+        self.job.run_reserved(cancel, authorized).await
     }
 }
 impl Drop for Completion {

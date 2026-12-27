@@ -1,6 +1,13 @@
 //! A round can ask the provider for a first checkpoint and still need the
 //! usual local limits. Only a replayable checkpoint can replace those limits.
-use crate::{Session, SessionInput, TurnControls, provider::Provider};
+use crate::{
+    CancellationToken, Event, Session, SessionInput, TurnControls, context, hosted_effects,
+    provider::{self, Provider},
+    settings::ProfileSettings,
+};
+use anyhow::Result;
+use async_channel::Sender;
+use serde_json::Value;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum TurnCompaction {
@@ -82,7 +89,8 @@ impl Session {
             return Ok(false);
         };
         let mut provider =
-            crate::context::open_chat_route(config, &self.profile_root, &self.directory, options).await?;
+            crate::context::open_chat_route(config, &self.profile_root, &self.directory, options)
+                .await?;
         let (messages, tools) = self.seal_request(&settled, &provider, &settings)?;
         tokio::time::timeout(SEAL_TIMEOUT, provider.seal(history, messages, &tools)).await?
     }
@@ -108,7 +116,9 @@ impl Session {
         }
         let credentials = provider.failed_credentials();
         anyhow::ensure!(
-            tools.iter().all(|spec| crate::prompt_snapshot::safe_tool_definition(spec, &credentials)),
+            tools
+                .iter()
+                .all(|spec| crate::prompt_snapshot::safe_tool_definition(spec, &credentials)),
             "The active provider credential conflicts with a saved tool definition"
         );
         if settings.redact_secrets {
@@ -146,7 +156,15 @@ impl Session {
         crate::context::shorten_tool_results(messages, tools, budget);
         if TurnCompaction::Local.needs_summary(crate::context::estimate(messages, tools), budget) {
             self.fit_model_messages(
-                index, provider, messages, tools, budget, None, dispatch_budget, events, defer,
+                index,
+                provider,
+                messages,
+                tools,
+                budget,
+                None,
+                dispatch_budget,
+                events,
+                defer,
             )
             .await?;
         }
@@ -155,5 +173,77 @@ impl Session {
             "The readable turn exceeds the context budget after losing checkpoint replay"
         );
         Ok(())
+    }
+}
+
+impl Session {
+    pub(crate) fn after_compaction(&mut self) {
+        self.clear_prompt_cache();
+        self.summary_plan = None;
+        self.compression.history_changed(true);
+    }
+    pub(crate) fn automatic_enabled(&self) -> bool {
+        self.settings.compression.enabled
+            && ProfileSettings::load(&self.profile_root).is_ok_and(|s| s.compression.enabled)
+    }
+    /// A cold cache can shed old, closed tool groups first. Keep the actual
+    /// transcript, live exchange, and warm prefix intact. Hard fit wins over
+    /// the pause; a replayable checkpoint has its own size contract.
+    pub(crate) async fn round_messages(
+        &mut self,
+        index: usize,
+        provider: &Provider,
+        budget: usize,
+        size: usize,
+        mode: TurnCompaction,
+        tools: &[Value],
+        system: &str,
+        replay: Option<&str>,
+        allowance: &mut context::SummaryDispatchBudget,
+        events: &Sender<Event>,
+        defer: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<Value>> {
+        self.compression.bind(provider.route_identity(), budget);
+        let mut rows = provider::conversation_messages(&self.history, &self.directory, replay)?;
+        rows[0]["content"] = Value::String(system.to_owned());
+        let trigger = context::policy::threshold(budget);
+        let pressure = self.compression.pressure(size);
+        if !mode.needs_summary(pressure, trigger) || !self.automatic_enabled() {
+            return Ok(rows);
+        }
+        let forced = mode.needs_summary(pressure, budget);
+        if self.compression.paused() && !forced {
+            return Ok(rows);
+        }
+        if !self.compression.warm() {
+            let before = context::estimate(&rows, tools);
+            context::shorten_tool_results(&mut rows, tools, trigger);
+            let after = context::estimate(&rows, tools);
+            if after < before
+                && after <= trigger
+                && pressure.saturating_sub(before - after) <= trigger
+            {
+                return Ok(rows);
+            }
+        }
+        let mut candidate = self.history.clone();
+        let changed = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(rows),
+            result = context::compress_with_budget(
+                &mut candidate, index, provider, budget, self.settings.redact_secrets,
+                &self.directory, self.optimization_plugin, allowance,
+            ) => result?,
+        };
+        if changed && !cancel.is_cancelled() && self.automatic_enabled() {
+            hosted_effects::check()?;
+            rows = provider::conversation_messages(&candidate, &self.directory, replay)?;
+            rows[0]["content"] = Value::String(system.to_owned());
+            self.history = candidate;
+            self.publish(events, defer)?;
+            self.after_compaction();
+        }
+        Ok(rows)
     }
 }

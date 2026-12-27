@@ -166,7 +166,7 @@ impl Fixture {
     }
     async fn run(&self) -> bool {
         self.job()
-            .execute(CancellationToken::new(), |_| true)
+            .run(CancellationToken::new(), |_| true)
             .await
             .unwrap()
     }
@@ -391,10 +391,10 @@ async fn disabled_early_native_stopped_queued_and_over_budget_work_never_calls_t
     assert!(eligible(&native, 2400, 3000).is_none());
     let stop = CancellationToken::new();
     stop.cancel();
-    assert!(!f.job().execute(stop, |_| true).await.unwrap());
+    assert!(!f.job().run(stop, |_| true).await.unwrap());
     assert!(
         !f.job()
-            .execute(CancellationToken::new(), |_| false)
+            .run(CancellationToken::new(), |_| false)
             .await
             .unwrap()
     );
@@ -403,7 +403,7 @@ async fn disabled_early_native_stopped_queued_and_over_budget_work_never_calls_t
     assert!(eligible(&f.provider, 2400, 3000).is_none());
     assert!(
         !captured
-            .execute(CancellationToken::new(), |_| true)
+            .run(CancellationToken::new(), |_| true)
             .await
             .unwrap()
     );
@@ -454,7 +454,7 @@ async fn empty_unmetered_oversized_growing_and_stale_replies_cannot_replace_inli
     let f = Fixture::new("Short", true).await;
     assert!(
         !f.job()
-            .execute(CancellationToken::new(), |_| f.count() == 0)
+            .run(CancellationToken::new(), |_| f.count() == 0)
             .await
             .unwrap()
     );
@@ -615,7 +615,7 @@ async fn authorization_and_pricing_are_rechecked_before_sending_and_before_publi
             let checks = Cell::new(0);
             let accepted = f
                 .job()
-                .execute(CancellationToken::new(), |_| {
+                .run(CancellationToken::new(), |_| {
                     checks.set(checks.get() + 1);
                     if checks.get() == revoke_at {
                         match change {
@@ -843,11 +843,7 @@ async fn a_routing_change_during_the_request_is_metered_once_and_never_published
     assert!(job.current());
     f.tighten_on_request
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    assert!(
-        !job.execute(CancellationToken::new(), |_| true)
-            .await
-            .unwrap()
-    );
+    assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
     assert_eq!(f.count(), 1);
     let rows = usage::read(&f.session).unwrap();
     assert_eq!(rows.len(), 1);

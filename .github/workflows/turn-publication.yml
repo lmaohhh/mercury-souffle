@@ -8,6 +8,7 @@ on:
       - crates/engine/src/db.rs
       - crates/engine/src/lib.rs
       - crates/engine/src/context.rs
+      - crates/engine/src/turn_compaction.rs
       - crates/engine/src/context/**
       - crates/engine/src/provider/summary*.rs
       - crates/engine/src/provider/tests/interrupted_batch.rs

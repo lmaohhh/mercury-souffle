@@ -1,7 +1,8 @@
 //! Use token pressure, not a proxy for the server's model-turn counter.
 //! `budget` is Mercury's 75% hard fit allowance. Keep it intact for checkpoint
 //! replay, tools and overflow, and derive the earlier elective trigger separately.
-use super::{History, fold_through, turn_tokens};
+use super::{fold_through, turn_tokens};
+use crate::history::History;
 
 #[cfg(test)]
 mod tests;

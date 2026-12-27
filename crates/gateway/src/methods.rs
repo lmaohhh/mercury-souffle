@@ -1,11 +1,7 @@
 //! Profile-level methods of the published gateway contract, over the native library.
 //! Most reads need a native session. Changes need the private local client.
 use super::*;
-use mercury_engine::{
-    ManualCompression, compress_manual, models::{GenerationOptions, NativeRoute},
-    bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings,
-    skill_catalog, tools,
-};
+use mercury_engine::{bot_desktop, cron, free_tier::{self, FreeTier}, plugins, settings::ProfileSettings, skill_catalog, tools};
 
 pub(super) const METHODS: &[&str] = &[
     "agents.list",
