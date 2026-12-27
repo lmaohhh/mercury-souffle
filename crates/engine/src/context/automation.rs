@@ -1,10 +1,10 @@
 //! A local estimate can justify token fitting. Only a provider error can
 //! justify a turn-limit retry. Never mix the two or use transcript length.
-use super::{Provider, SummaryDispatchBudget, policy, prepared::Plan, stability::Watch};
-use crate::{
-    CancellationToken, Event, Session, TurnCompaction, TurnControls, provider,
-    settings::ProfileSettings, usage::Usage,
+use super::{
+    CancellationToken, Event, Provider, Session, SummaryDispatchBudget, TurnCompaction, TurnControls,
+    policy, prepared::Plan, provider, settings::ProfileSettings, stability::Watch,
 };
+use crate::{hosted_effects, usage::Usage};
 use anyhow::Result;
 use async_channel::Sender;
 use serde_json::Value;
@@ -108,7 +108,7 @@ impl Session {
                 &self.directory,self.optimization_plugin,allowance)=>result?,
         };
         if changed && !cancel.is_cancelled() && self.automatic_enabled() {
-            crate::hosted_effects::check()?;
+            hosted_effects::check()?;
             rows = provider::conversation_messages(&candidate, &self.directory, replay)?;
             rows[0]["content"] = Value::String(system.to_owned());
             self.history = candidate;

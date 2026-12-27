@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Entry, Status, Turn};
+use crate::history::{Entry, Status, Turn};
 
 #[test]
 fn independent_token_bands_and_unknown_windows() {

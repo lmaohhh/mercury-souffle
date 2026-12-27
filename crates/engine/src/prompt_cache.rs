@@ -14,6 +14,7 @@ const UPGRADE_AFTER_MS: i64 = 5 * 60 * 1000;
 
 mod lifecycle;
 pub use lifecycle::Rates;
+pub(crate) use lifecycle::summary_cost;
 
 /// The bundled host may supply a policy. Only counts, rates and durations cross this boundary.
 #[derive(Clone, Copy)]

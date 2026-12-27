@@ -15,8 +15,8 @@ pub(super) fn settled(history: &History, start: usize, through: usize) -> bool {
             .get(start..through)
             .is_some_and(|range| range.iter().all(completed_batches))
 }
-fn completed_batches(turn: &crate::Turn) -> bool {
-    use crate::{Entry, Status};
+fn completed_batches(turn: &crate::history::Turn) -> bool {
+    use crate::history::{Entry, Status};
     if turn.status == Status::Running {
         return false;
     }

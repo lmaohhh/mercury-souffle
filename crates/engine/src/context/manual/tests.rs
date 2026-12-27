@@ -1,5 +1,5 @@
 use super::*;
-use crate::{Entry, Status, ToolCall, Turn, history::Summary};
+use crate::history::{Entry, Status, Summary, ToolCall, Turn};
 
 fn exchanges(count: usize) -> History {
     let mut history = History::default();

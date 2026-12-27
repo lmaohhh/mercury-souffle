@@ -1,7 +1,7 @@
 //! Manual compression on the existing attached-session RPC. This module does
 //! not grant access or construct a new chat, provider or background task.
 use super::*;
-use mercury_engine::ManualCompression;
+
 use tokio::time::{Duration, Instant};
 
 // Leave the desktop's 30-second RPC margin intact, including the wait to commit.
@@ -11,12 +11,12 @@ const RAW_ARGS: [&str; 3] = ["focus_topic", "focus", "args"];
 pub(super) struct Draft {
     revision: u64,
     generation: u64,
-    route: crate::SessionRoute,
+    route: super::SessionRoute,
     config: Config,
     before: usize,
     pub(super) history: History,
     pub(super) prior: usize,
-    selected: (Option<String>, mercury_engine::models::NativeRoute),
+    selected: (Option<String>, NativeRoute),
 }
 
 pub(super) async fn attached_session(
@@ -54,7 +54,7 @@ pub(super) fn draft(session: &LiveSession, engine: &Session) -> Result<Draft, Rp
     })
 }
 
-fn current_route(session: &LiveSession) -> (Option<String>, mercury_engine::models::NativeRoute) {
+fn current_route(session: &LiveSession) -> (Option<String>, NativeRoute) {
     let settings = lock(&session.settings);
     (
         settings.generation_options.provider_group.clone(),
@@ -64,9 +64,9 @@ fn current_route(session: &LiveSession) -> (Option<String>, mercury_engine::mode
 
 fn options(
     engine: &Session,
-    selected: &(Option<String>, mercury_engine::models::NativeRoute),
-) -> mercury_engine::models::GenerationOptions {
-    let mut options = mercury_engine::models::GenerationOptions::default();
+    selected: &(Option<String>, NativeRoute),
+) -> GenerationOptions {
+    let mut options = GenerationOptions::default();
     options.provider_group.clone_from(&selected.0);
     options.fill_native_route(&selected.1);
     options.session_id = engine.opencode_session_id();
@@ -88,7 +88,7 @@ pub(super) async fn summarize(
             .await
             .unwrap_or(false);
     let changed = sealed
-        || mercury_engine::compress_manual(
+        || compress_manual(
             &mut history,
             draft.config.clone(),
             owner.library.root(),

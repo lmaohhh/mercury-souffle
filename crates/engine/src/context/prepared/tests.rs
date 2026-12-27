@@ -442,7 +442,7 @@ async fn empty_unmetered_oversized_growing_and_stale_replies_cannot_replace_inli
             .await
             .unwrap()
         );
-        let summary = h.active_summary().unwrap().text;
+        let summary = h.active_summary().unwrap().text.clone();
         if metered {
             assert_eq!(summary, "Inline fallback");
         } else {

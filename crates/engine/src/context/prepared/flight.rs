@@ -44,7 +44,7 @@ impl SummaryPreparation {
     pub fn reserve(mut self) -> Option<ReservedPreparation> {
         let plan = &mut self.plan;
         if plan.source.is_none() {
-            let history = crate::read_history(&self.session).ok()?;
+            let history = crate::history::read_history(&self.session).ok()?;
             plan.source = source(&history, plan.seen, &plan.provider);
         }
         let (done, rx) = watch::channel(());

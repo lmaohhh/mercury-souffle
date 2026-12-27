@@ -39,9 +39,6 @@ fn rate(settings: &ProfileSettings, provider: &Provider) -> Option<Rates> {
 fn ceiling(price: &Option<Rates>) -> Option<u64> {
     price.as_ref().and_then(|p| p.prepare_summary_budget_micros)
 }
-
-use super::summary_cost as cost;
-
 pub(crate) struct Plan {
     provider: Provider,
     budget: usize,
@@ -377,7 +374,7 @@ impl SummaryPreparation {
         let Some(usage) = usage else {
             return Ok(!plan.capped());
         };
-        let micros = plan.price.as_ref().map(|p| cost(p, usage));
+        let micros = plan.price.as_ref().map(|p| crate::prompt_cache::summary_cost(p, usage));
         let identity =
             identity.ok_or_else(|| anyhow::anyhow!("Summary usage identity unavailable"))?;
         usage::append(

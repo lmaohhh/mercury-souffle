@@ -61,6 +61,15 @@ impl Rates {
     }
 }
 
+pub(crate) fn summary_cost(price: &Rates, usage: Usage) -> u64 {
+    let write = price.write_5m.max(price.write_1h.unwrap_or_default());
+    (usage.input as f64 * price.input
+        + usage.output as f64 * price.output
+        + usage.cache_read as f64 * price.cache_read
+        + usage.cache_write as f64 * write)
+        .ceil() as u64
+}
+
 pub(crate) fn validate(rates: &[Rates]) -> Result<()> {
     ensure!(rates.len() <= 32, "Set at most 32 cache prices");
     let mut seen = HashSet::new();
