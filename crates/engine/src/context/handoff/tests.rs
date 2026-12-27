@@ -200,7 +200,11 @@ fn notices_and_follow_ups_do_not_answer_pending_tools() {
 
 #[test]
 fn incomplete_or_ambiguous_groups_are_not_demoted_as_older_orphans() {
-    for replies in [vec![result("a")], vec![result("a"), result("a")], vec![result("a"), result("other")]] {
+    for replies in [
+        vec![result("a")],
+        vec![result("a"), result("a")],
+        vec![result("a"), result("other")],
+    ] {
         let mut request = vec![ask("earlier"), calls(&["a", "b"])];
         request.extend(replies);
         request.extend([answer(), ask("now")]);
@@ -243,4 +247,35 @@ fn repeated_pruning_does_not_shorten_media_or_rewrite_call_arguments() {
     let once = request.clone();
     prune(&mut request, &[], 0);
     assert_eq!(request, once);
+}
+
+#[test]
+fn a_blank_assistant_placeholder_does_not_settle_a_group_before_a_steer() {
+    let mut request = vec![
+        ask("previous"),
+        calls(&["id"]),
+        result("id"),
+        answer(),
+        ask("live"),
+        calls(&["id"]),
+        result("id"),
+        json!({"role":"assistant", "content":""}),
+        ask("queued instruction"),
+    ];
+    let original = request.clone();
+    prune(&mut request, &[], 0);
+    assert_ne!(request[2], original[2]);
+    assert_eq!(&request[3..], &original[3..]);
+}
+
+#[test]
+fn loaded_instructions_and_clarifications_protect_the_entire_batch() {
+    for name in ["skill_view", "clarify"] {
+        let mut caller = calls(&["file", "context"]);
+        caller["tool_calls"][1]["function"]["name"] = json!(name);
+        let mut request = vec![caller, result("file"), result("context"), answer(), ask("next")];
+        let original = request.clone();
+        prune(&mut request, &[], 0);
+        assert_eq!(request, original);
+    }
 }
