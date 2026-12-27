@@ -130,7 +130,10 @@ impl Pass {
                 }
             }
             Protocol::Responses => {
-                let usage = &event["response"]["usage"];
+                let usage = event.pointer("/response/usage").filter(|value| value.is_object())
+                    .unwrap_or(&event["usage"]);
+                // An in-progress estimate is not a final cost receipt.
+                self.metered = false;
                 if let Some(counts) = Usage::responses(usage) {
                     self.output.usage = Some(counts);
                     self.metered = usage["output_tokens"].is_u64();
@@ -180,18 +183,19 @@ impl Pass {
 
     fn observe_response(&mut self, kind: &str, event: &Value) -> bool {
         if kind.starts_with("response.refusal") || kind.starts_with("response.function_call_arguments")
-            || event.get("item").is_some_and(rejected_item)
-            || completed_output(event).is_some_and(|items| items.iter().any(rejected_item))
+            || event.get("item").is_some_and(|item| rejected_item(item, kind == "response.output_item.done"))
+            || completed_output(event).is_some_and(|items| items.iter().any(|item| rejected_item(item, true)))
         {
             self.discard();
         }
-        let response = &event["response"];
         let finished = matches!(kind, "response.completed" | "response.done");
-        self.output.truncated |= kind == "response.incomplete" || response["status"] == "incomplete"
-            || !response["incomplete_details"].is_null();
+        let envelopes = [event, &event["response"]];
+        self.output.truncated |= kind == "response.incomplete" || envelopes.iter().any(|value| {
+            value["status"] == "incomplete" || !value["incomplete_details"].is_null()
+        });
         if self.output.truncated || matches!(kind, "response.failed" | "response.error" | "response.cancelled")
-            || !response["error"].is_null()
-            || (finished && !response["status"].is_null() && response["status"] != "completed")
+            || !event["response"]["error"].is_null()
+            || (finished && envelopes.iter().any(|value| invalid_status(value)))
         {
             self.discard();
             return true;
@@ -245,10 +249,14 @@ impl Pass {
     }
 }
 
-fn rejected_item(item: &Value) -> bool {
+fn invalid_status(value: &Value) -> bool {
+    !value["status"].is_null() && value["status"] != "completed"
+}
+
+fn rejected_item(item: &Value, done: bool) -> bool {
     match item["type"].as_str() {
         Some("reasoning") => false,
-        Some("message") => item["status"] == "incomplete"
+        Some("message") => (done && invalid_status(item))
             || item["content"].as_array().is_some_and(|parts| parts.iter().any(|part| part["type"] == "refusal")),
         _ => true,
     }
@@ -302,8 +310,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_already_expired_deadline_never_polls_even_a_ready_dispatch() {
-        let old = Instant::now() - Duration::from_secs(1801);
-        let clock = Deadlines::new(old);
+        let mut clock = Deadlines::new(Instant::now());
+        clock.next = Instant::now();
         assert!(clock.wait(async { panic!("polled after the deadline") }).await.is_err());
     }
 }

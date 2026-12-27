@@ -303,3 +303,108 @@ async fn uncapped_chat_does_not_require_a_meter_or_a_priced_plugin() {
     assert!(out.usage.is_none() && out.final_event && out.maintenance_error.is_none());
     peer.only_request("/v1/chat/completions");
 }
+
+#[tokio::test]
+async fn grouped_responses_never_sends_the_source_or_default_key_to_the_billing_route() {
+    let peer = Peer::serve(200, responses()).await;
+    let mut settings = cliproxyapi::CliproxyApiOptions::default();
+    settings.billing = Some(cliproxyapi::BillingGateway {
+        base_url: peer.base.clone(), api_key: "fixture-default".into(),
+    });
+    settings.groups.insert("alpha".into(), cliproxyapi::GroupOverride {
+        models: vec!["selected".into()], billing_api_key: "fixture-group".into(),
+        ..Default::default()
+    });
+    let config = Config {
+        kind: ProviderKind::CliProxyApi,
+        api_key: "fixture-source".into(),
+        cliproxyapi: Some(Arc::new(settings)),
+        ..peer.config()
+    };
+    let catalog = Provider::for_catalog(config.clone()).unwrap();
+    assert!(catalog.summary_worker().is_none(), "catalog lacks an inference credential");
+    let options = crate::models::GenerationOptions {
+        provider_group: Some("alpha".into()), ..Default::default()
+    };
+    let mut provider = Provider::new_with_options(config, options).unwrap()
+        .override_wire(Some(cliproxyapi::Wire::CodexResponses)).unwrap();
+    provider.cliproxyapi_route.context_length = Some(45_000);
+    provider.cliproxyapi_route.max_output_tokens = Some(255);
+    let worker = provider.summary_worker().unwrap();
+    assert_eq!(worker.options.provider_group.as_deref(), Some("alpha"));
+    assert_eq!(worker.model_context_length(), Some(45_000));
+    assert_eq!(worker.route_identity(), provider.route_identity());
+    assert!(worker.summarize_on_route(&prompt(), Some(256)).await.is_err());
+    assert!(peer.seen.lock().unwrap().is_empty());
+    successful(worker.summarize_on_route(&prompt(), Some(255)).await.unwrap());
+    let sent = peer.only_request("/v1/responses");
+    assert_eq!(sent.headers["authorization"], "Bearer fixture-group");
+    assert_eq!(sent.body["max_output_tokens"], 255);
+}
+
+#[tokio::test]
+async fn provisional_usage_and_a_done_marker_cannot_validate_failed_or_unmetered_responses() {
+    let pending = event(json!({"type":"response.created","response":{
+        "usage":{"input_tokens":55,"output_tokens":0}
+    }})) + &event(json!({"type":"response.output_text.delta","delta":"tentative"}));
+    for end in [
+        json!({"type":"response.completed","response":{"status":"completed"}}),
+        json!({"type":"response.completed","response":{"status":"completed",
+            "usage":{"input_tokens":55,"output_tokens":8},"output":[{"type":"message","status":"in_progress"}]}}),
+        json!({"type":"response.done","status":"failed","usage":{"input_tokens":55,"output_tokens":8}}),
+        json!({"type":"response.completed","response":{"status":"completed",
+            "usage":{"input_tokens":55,"output_tokens":8},"output":[{"type":"message","status":"failed"}]}}),
+    ] {
+        let peer = Peer::serve(200, pending.clone() + &event(end.clone())).await;
+        let provider = Provider::new(peer.config()).unwrap().override_wire(Some(cliproxyapi::Wire::CodexResponses)).unwrap();
+        let (text, out) = provider.summarize_on_route(&prompt(), Some(32)).await.unwrap();
+        assert!(text.is_empty() && out.maintenance_error.is_some());
+        if end["usage"].is_object() || end["response"]["usage"].is_object() {
+            assert_eq!(out.usage.unwrap().output, 8);
+        }
+        peer.only_request("/v1/responses");
+    }
+}
+
+#[tokio::test]
+async fn messages_length_limit_is_discarded_but_its_running_usage_survives() {
+    let events = include_str!("fixtures/anthropic_text.sse").replace("end_turn", "max_tokens");
+    let peer = Peer::serve(200, events).await;
+    let config = Config { base_url: format!("{}/messages", peer.base), ..peer.config() };
+    let provider = Provider::new(config).unwrap();
+    let (text, out) = provider.summarize_on_route(&prompt(), None).await.unwrap();
+    assert!(text.is_empty() && out.final_event && out.truncated);
+    assert_eq!(out.usage.unwrap().output, 4);
+    let sent = peer.only_request("/v1/messages");
+    assert!(sent.body["max_tokens"].as_u64().unwrap() > 8192);
+}
+
+#[tokio::test]
+async fn a_detached_managed_grant_cannot_become_an_api_key_or_bypass_verification() {
+    let peer = Peer::serve(200, chat("brief", "stop")).await;
+    let config = Config { api_key: "fixture-managed".into(), ..peer.config() };
+    let mut provider = Provider::new(config).unwrap().with_renewal(Some(Arc::new(|| panic!("renewed"))));
+    provider.unresolved = Some(peer.config());
+    provider.record_credential(&RequestCredential::managed(
+        "fixture-managed".into(), "fixture-grant".into(), |_| panic!("changed credentials"),
+    ));
+    let worker = provider.summary_worker().unwrap();
+    assert!(!provider.can_prepare_summary());
+    assert!(!worker.can_prepare_summary());
+    assert_eq!(worker.cooldown_identity(), provider.cooldown_identity());
+    // This local fixture isn't an account authority: no grant can be verified.
+    assert!(worker.summarize_on_route(&prompt(), None).await.is_err());
+    assert!(peer.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_refusal_is_not_summary_text_even_with_a_normal_stop() {
+    let stream = event(json!({"choices":[{"index":0,"delta":{"refusal":"not a handoff"},"finish_reason":"stop"}]}))
+        + &event(json!({"usage":{"prompt_tokens":53,"completion_tokens":5}})) + "data: [DONE]\n\n";
+    let peer = Peer::serve(200, stream).await;
+    let provider = Provider::new(peer.config()).unwrap();
+    let (text, out) = provider.summarize_on_route(&prompt(), Some(128)).await.unwrap();
+    assert!(text.is_empty() && out.maintenance_error.is_some());
+    assert_eq!(out.usage.unwrap().output, 5);
+    peer.only_request("/v1/chat/completions");
+}

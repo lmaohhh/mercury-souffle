@@ -2795,7 +2795,7 @@ impl Provider {
             && matches!(self.options.api_protocol.as_deref(), None | Some("chat-completions"))
             && self.options.api_base_url.is_none()
             && self.options.openrouter_provider.is_none()
-            && self.fallback_credentials.is_none() && self.renew.is_none()
+            && self.fallback_credentials.is_none() && self.renew.is_none() && self.unresolved.is_none()
     }
 
     pub(crate) fn set_cache_tier(&mut self, tier: crate::prompt_cache::Tier) {

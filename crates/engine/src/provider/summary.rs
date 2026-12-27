@@ -11,6 +11,15 @@ impl Provider {
             return None;
         }
         let keys = self.keys.lock().ok()?.clone();
+        // A catalog-only provider does not carry the selected inference key.
+        // Check the static binding; never substitute a client or management key.
+        let billing = self.config.inference_billing_key(self.options.provider_group.as_deref()).ok()?;
+        if billing.is_some() && billing != keys.current.as_deref() {
+            return None;
+        }
+        if self.config.kind.is_commandcode() && self.config.api_key.trim().is_empty() {
+            return None;
+        }
         if self.renew.is_some() && self.unresolved.is_none() {
             return None;
         }
@@ -111,5 +120,38 @@ impl Provider {
             self.options.max_output_tokens = Some(64_000);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn subscription_cannot_accept_a_priced_cap_or_reuse_a_checkpoint() {
+        let provider = Provider::new(Config {
+            base_url: "https://chatgpt.com/backend-api/codex".into(),
+            model: "fixture".into(),
+            api_key: "fixture-subscription".into(),
+            ..Default::default()
+        }).unwrap();
+        let mut worker = provider.summary_worker().unwrap();
+        let messages = [
+            json!({"role":"system","content":"instructions"}),
+            json!({"role":"assistant","content":"prior", "_responses_reasoning_order":[
+                {"kind":"checkpoint","item":{"type":"compaction","id":"cp_1","encrypted_content":"opaque"}},
+                {"kind":"text"}
+            ]}),
+            json!({"role":"user","content":"request"}),
+        ];
+        // Only build requests, never contact the endpoint.
+        assert!(worker.summary_body(&messages, Some(64)).is_err());
+        let body = worker.summary_body(&messages, None).unwrap();
+        assert_eq!(body["instructions"], "instructions");
+        assert_eq!(body["input"][0]["role"], "assistant");
+        assert_eq!(body["input"][1]["role"], "user");
+        assert!(!body.to_string().contains("opaque"));
+        assert!(body.get("max_output_tokens").is_none());
+        assert!(messages[1].to_string().contains("opaque"));
     }
 }
