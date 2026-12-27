@@ -135,6 +135,70 @@ async fn no_completed_assistant_entry_means_no_recovery() {
     assert_eq!(f.count(), 0);
 }
 
+#[tokio::test]
+async fn only_the_final_authorization_can_accept_an_operator_waiter() {
+    let f = Fixture::new("Handoff", true).await;
+    unprice(&f);
+    let plan = automatic(&f, 2800, 3000, 2).unwrap();
+    let job = SummaryPreparation {
+        plan,
+        session: f.session.clone(),
+        previous: None,
+    };
+    let reserved = job.reserve().unwrap();
+    let phases = std::cell::RefCell::new(Vec::new());
+    let result = reserved
+        .run_guarded(CancellationToken::new(), |_, publishing| {
+            phases.borrow_mut().push((publishing, f.count()));
+            true
+        })
+        .await
+        .unwrap();
+    assert!(result);
+    assert_eq!(phases.into_inner(), vec![(false, 0), (false, 0), (true, 1)]);
+    assert!(f.history().active_summary().is_none());
+}
+
+#[tokio::test]
+async fn one_idle_pass_advances_exactly_one_exchange_and_never_writes_history_itself() {
+    let f = Fixture::new("Idle handoff", true).await;
+    unprice(&f);
+    ProfileSettings::update_dotted(
+        f.root.path(),
+        "compression.idle_compact_after_seconds",
+        json!(90),
+    )
+    .unwrap();
+    let plan = automatic(&f, 1300, 3000, 2).unwrap();
+    let job = SummaryPreparation {
+        plan,
+        session: f.session.clone(),
+        previous: None,
+    };
+    assert_eq!(job.delay(), Duration::from_secs(90));
+    let project = job.rolling_projection().unwrap();
+    let before = f.history();
+    assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
+    assert_eq!(f.history(), before);
+    let next = project(&before).unwrap();
+    assert_eq!(next.turns, before.turns);
+    assert_eq!(next.active_summary().unwrap().through, 1);
+    assert_eq!(f.count(), 1);
+}
+
+#[tokio::test]
+async fn a_cancelled_reservation_unblocks_future_work_without_charging_a_request() {
+    let f = Fixture::new("New summary", true).await;
+    let first = f.job().reserve().unwrap();
+    assert!(f.job().reserve().is_none());
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+    assert!(!first.run(cancel, |_| true).await.unwrap());
+    assert_eq!(f.count(), 0);
+    assert!(f.run().await);
+    assert_eq!(f.count(), 1);
+}
+
 fn unprice(f: &Fixture) {
     ProfileSettings::update_dotted(f.root.path(), "prompt_cache_prices", json!([])).unwrap();
 }

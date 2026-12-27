@@ -7,6 +7,13 @@ use mercury_engine::settings::ProfileSettings;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+fn compression_payload(mut chat: Value, args: &str) -> Value {
+    if !args.is_empty() {
+        chat["focus_topic"] = json!(args);
+    }
+    chat
+}
+
 fn reply(action: Action, args: &str, result: Value) -> Value {
     let output = match action {
         Action::Version => format!(
@@ -309,7 +316,7 @@ impl Shared {
                     Action::Usage => ("session.usage", chat()?),
                     Action::Context => ("session.context_breakdown", chat()?),
                     Action::Archive => ("session.archive", chat()?),
-                    Action::Compress => ("session.compress", chat()?),
+                    Action::Compress => ("session.compress", compression_payload(chat()?, args)),
                     Action::Config => ("config.show", json!({})),
                     Action::Tools => ("tools.list", json!({})),
                     Action::Toolsets => ("toolsets.list", json!({})),

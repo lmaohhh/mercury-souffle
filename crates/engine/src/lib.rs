@@ -446,9 +446,11 @@ impl Session {
     /// Install a snapshot already written through this session's exclusive writer.
     pub fn accept_committed_history(&mut self, history: History) {
         if self.history != history {
+            let compacted = history.active_summary().is_some()
+                && history.active_summary() != self.history.active_summary();
             self.clear_prompt_cache();
-            self.compression = Default::default();
             self.summary_plan = None;
+            self.compression.history_changed(compacted);
         }
         self.history = history;
     }

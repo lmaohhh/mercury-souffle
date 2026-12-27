@@ -314,9 +314,9 @@ impl SummaryPreparation {
     async fn execute(
         self,
         cancel: CancellationToken,
-        authorized: impl Fn(&Config) -> bool,
+        authorized: impl Fn(&Config, bool) -> bool,
     ) -> Result<bool> {
-        if cancel.is_cancelled() || !authorized(self.plan.provider.config()) {
+        if cancel.is_cancelled() || !authorized(&self.plan.provider.turn_config(), false) {
             return Ok(false);
         }
         let (job, request) = tokio::task::spawn_blocking(move || {
@@ -333,7 +333,7 @@ impl SummaryPreparation {
         };
         let plan = &job.plan;
         let provider = &plan.provider;
-        if !authorized(provider.config()) || !job.current() {
+        if !authorized(&provider.turn_config(), false) || !job.current() {
             return Ok(false);
         }
         let (text, output) = tokio::select! { biased;
@@ -342,7 +342,7 @@ impl SummaryPreparation {
         };
         if !job.account(output.usage, request.cap)?
             || cancel.is_cancelled()
-            || !authorized(provider.config())
+            || !authorized(&provider.turn_config(), true)
             || !job.current()
             || !output.calls.is_empty()
             || !output.final_event

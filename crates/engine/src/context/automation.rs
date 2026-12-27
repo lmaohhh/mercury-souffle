@@ -35,6 +35,18 @@ impl State {
         self.cached_at = usage.filter(|u| u.cache_read != 0).map(|_| Instant::now());
         self.watch.note_request(self.last_prompt, trigger);
     }
+    /// A gateway-owned commit can replace history while the engine is idle.
+    /// Preserve refill strikes for a committed summary; other transcript edits
+    /// start a fresh observation window.
+    pub(crate) fn history_changed(&mut self, compacted: bool) {
+        if compacted {
+            self.watch.note_compaction();
+            self.cached_at = None;
+            self.last_prompt = 0;
+        } else {
+            *self = Self::default();
+        }
+    }
 }
 impl Session {
     pub(crate) fn after_compaction(&mut self) {
@@ -158,6 +170,28 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_committed_summary_preserves_refill_brakes_until_an_unrelated_edit() {
+        let mut state = State::default();
+        state.bind([1; 32], 750_000);
+        let threshold = super::policy::threshold(750_000);
+        for _ in 0..2 {
+            state.watch.note_compaction();
+            state.observe(
+                Some(Usage {
+                    input: threshold as u64,
+                    ..Default::default()
+                }),
+                threshold,
+            );
+        }
+        assert!(state.watch.paused());
+        state.history_changed(true);
+        assert!(state.watch.paused());
+        state.history_changed(false);
+        assert!(!state.watch.paused());
+    }
+
     #[test]
     fn unmetered_estimates_are_not_provider_refill_verdicts() {
         let mut state = State::default();

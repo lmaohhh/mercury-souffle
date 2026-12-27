@@ -83,6 +83,55 @@ impl SummaryPreparation {
         work.run(cancel, authorized).await
     }
 }
+impl SummaryPreparation {
+    /// No callback is available for ordinary prepare-ahead. A rolling pass
+    /// produces only a *proposal*: the gateway still owns admission and the
+    /// atomic writer, and must recheck them after the async call returns.
+    pub fn rolling_projection(&self) -> Option<impl FnOnce(&History) -> Option<History> + use<>> {
+        if !self.plan.rolling {
+            return None;
+        }
+        let worker = self.plan.provider.summary_worker()?;
+        let session = self.session.clone();
+        let seen = self.plan.seen;
+        let budget = self.plan.budget;
+        let redact = self.plan.redact;
+        let delay = self.plan.delay;
+        Some(move |history: &History| {
+            let settings = ProfileSettings::load(&db::place(&session).0).ok()?;
+            let cfg = &settings.compression;
+            let due = if delay.is_zero() {
+                cfg.rolling_summary
+            } else {
+                stability::idle_due(cfg, delay)
+            };
+            if !due || seen != history.turns.len() {
+                return None;
+            }
+            let through = history
+                .active_summary()
+                .map_or(0, |s| s.through)
+                .checked_add(1)?;
+            let candidate = storage::read(&session).ok()??;
+            if candidate.seen != seen || candidate.through != through || candidate.plugin_only {
+                return None;
+            }
+            let mut draft = history.clone();
+            candidate
+                .apply(
+                    &mut draft,
+                    seen.checked_sub(1)?,
+                    &worker,
+                    budget,
+                    redact,
+                    &session,
+                )
+                .ok()?
+                .then_some(draft)
+        })
+    }
+}
+
 impl ReservedPreparation {
     #[cfg(test)]
     pub(in crate::context::prepared) fn has_waiter(&self) -> bool {
@@ -92,6 +141,16 @@ impl ReservedPreparation {
         self,
         cancel: CancellationToken,
         authorized: impl Fn(&Config) -> bool,
+    ) -> Result<bool> {
+        self.run_guarded(cancel, |config, _| authorized(config)).await
+    }
+
+    /// `publishing` is false at both admission checks. It is true only for
+    /// the already-paid reply; it can never authorize another request.
+    pub async fn run_guarded(
+        self,
+        cancel: CancellationToken,
+        authorized: impl Fn(&Config, bool) -> bool,
     ) -> Result<bool> {
         let _slot = tokio::select! { biased;
             _=cancel.cancelled()=>return Ok(false),

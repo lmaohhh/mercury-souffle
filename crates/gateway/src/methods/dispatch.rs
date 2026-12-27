@@ -593,6 +593,7 @@ impl Shared {
                     usage["keep_alives"] = json!(summary.keep_alives);
                     usage["prepared_summaries"] = json!(summary.prepared_summaries);
                     usage["prepared_summary_micros"] = json!(summary.prepared_summary_micros);
+                    usage["unpriced_preparations"] = json!(summary.unpriced_preparations);
                     usage["prompt_cache"] = match session.engine.try_lock() {
                         Ok(engine) => engine.prompt_cache_status(config.clone(),
                             lock(&session.settings).generation_options.clone(), chrono::Utc::now().timestamp_millis()),
