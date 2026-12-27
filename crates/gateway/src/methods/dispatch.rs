@@ -1696,74 +1696,16 @@ impl Shared {
     async fn compress_session(
         self: &Arc<Self>, params: &Value, peer: &Peer, deadline: tokio::time::Instant,
     ) -> RpcResult {
-        let session = if peer.canonical {
-            self.attached(params, peer).await?
-        } else {
-            self.command_chat(params, peer).await?
-        };
+        let session = manual::attached_session(self, params, peer).await?;
         let request = manual::request(params)?;
         let _foreground = (!request.is_preview()).then(|| self.skill_foreground());
         let mut engine = session.engine.try_lock().map_err(|_| RpcError::new(4001, "session_busy", "Wait for the current response"))?;
-        let (revision, generation, route) = {
-            let view = lock(&session.view);
-            view.authority.route.require_unhosted_maintenance()?;
-            require_idle_context(&view)?;
-            (view.revision, view.generation, view.authority.route.clone())
-        };
-        if let Some(report) = request.preview(engine.history()) {
+        let mut draft = manual::draft(&session, &engine)?;
+        if let Some(report) = request.preview(&draft.history) {
             return Ok(manual::preview(report));
         }
-        let config = lock(&session.config).clone();
-        let before = engine.history().turns.len();
-        let mut history = engine.history().clone();
-        let prior = history.active_summary().map_or(0, |summary| summary.through);
-        // Compaction runs on the chat's own provider route and `x-opencode-session`, not a
-        // generic Chat Completions fallback with a new identity. Only the route travels:
-        // temperature and output limits stay the summarizer's own.
-        let current_route = || {
-            let settings = lock(&session.settings);
-            let options = &settings.generation_options;
-            (options.provider_group.clone(), options.native_route())
-        };
-        let selected = current_route();
-        let mut options = mercury_engine::models::GenerationOptions::default();
-        options.provider_group.clone_from(&selected.0);
-        options.fill_native_route(&selected.1);
-        options.session_id = engine.opencode_session_id();
-        // Sealing cannot honor a focus or an explicit verbatim tail. Keep the
-        // existing opt-in and local fallback for an ordinary manual request.
-        let sealed = request.is_plain()
-            && engine.seal_history(&mut history, config.clone(), options.clone()).await.unwrap_or(false);
-        let changed = sealed || mercury_engine::compress_manual(
-            &mut history, config.clone(), self.library.root(), &session.dir, options,
-            self.optimization_plugin, &request,
-        ).await.map_err(RpcError::internal)?;
-        if changed {
-            let _catalog_order = self.catalog_edits.lock().await;
-            let _admissions = lock(&self.admissions);
-            let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
-            let same_config = *lock(&session.config) == config && current_route() == selected;
-            let mut view = lock(&session.view);
-            view.authority.route.require_unhosted_maintenance()?;
-            // The engine lock prevents an admitted worker from writing a new turn.
-            // Preserve the latest receipts when the only new work is waiting on us.
-            let waiting = archived_tools::waiting_for_engine(&view, generation, before);
-            if !same_config || view.authority.route != route || &view.history != engine.history()
-                || ((view.revision != revision || view.generation != generation) && !waiting)
-            {
-                return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
-            }
-            manual::require_live(self, peer, deadline)?;
-            if refresh_prompt {
-                let authority = serde_json::to_value(&view.authority).map_err(RpcError::internal)?;
-                session.writer.commit_refreshing_prompt(Some(&history), &authority).map_err(RpcError::internal)?;
-            } else {
-                view.authority.persist(&session.writer, Some(&history)).map_err(RpcError::internal)?;
-            }
-            engine.accept_committed_history(history.clone());
-            view.history = history.clone();
-            view.revision += 1;
-        }
-        Ok(manual::receipt(&request, &history, prior, sealed, changed))
+        let (sealed, changed) = manual::summarize(self, &session, &mut engine, &mut draft, &request).await?;
+        manual::publish(self, peer, &session, &mut engine, &draft, changed, deadline).await?;
+        Ok(manual::receipt(&request, &draft.history, draft.prior, sealed, changed))
     }
 }

@@ -10,9 +10,12 @@ on:
       - crates/engine/src/context.rs
       - crates/engine/src/context/**
       - crates/engine/src/provider/summary*.rs
+      - crates/engine/src/provider/tests/interrupted_batch.rs
       - crates/engine/src/settings/compression_tests.rs
       - crates/engine/tests/turn.rs
       - crates/gateway/src/summary_preparation.rs
+      - crates/gateway/src/methods/dispatch.rs
+      - crates/gateway/src/methods/dispatch/manual.rs
       - crates/gateway/src/methods/dispatch/manual_tests.rs
       - crates/gateway/tests/prompt_snapshots/prepared.rs
       - crates/gateway/src/authority.rs
@@ -106,7 +109,7 @@ jobs:
       - name: Exercise compaction, preparation, usage and selected-route transports
         run: >-
           cargo test --locked -p mercury-engine --lib --
-          context:: provider::summary_tests:: provider::summary_stream::
+          context:: provider::summary_tests:: provider::summary_stream:: provider::tests::interrupted_batch::
           settings::compression_tests:: prompt_cache:: usage::
       - name: Check provider rejection and overflow with live tool receipts
         run: >-

@@ -83,8 +83,9 @@ impl Provider {
         clear_replay(&mut messages);
         let mut body = self.stream_body(&messages, &[])?;
         self.apply_generation_options(&mut body)?;
-        if self.protocol == Protocol::Responses {
-            body.as_object_mut().context("Invalid summary request")?.remove("parallel_tool_calls");
+        let body = body.as_object_mut().context("Invalid summary request")?;
+        for field in ["tools", "tool_choice", "parallel_tool_calls", "context_management", "previous_response_id", "include"] {
+            body.remove(field);
         }
         if let Some(limit) = cap {
             let field = match self.protocol {

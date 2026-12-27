@@ -154,6 +154,17 @@ async fn disconnect_while_waiting_to_commit_drops_the_summary_draft() {
 }
 
 #[test]
+fn manual_compression_fences_changed_state_but_allows_only_waiting_receipt_changes() {
+    assert!(!manual::outdated(true, false, false, false, false, false));
+    assert!(manual::outdated(false, false, false, false, false, false));
+    assert!(manual::outdated(true, true, false, false, false, false));
+    assert!(manual::outdated(true, false, true, false, false, false));
+    assert!(manual::outdated(true, false, false, true, false, false));
+    assert!(manual::outdated(true, false, false, false, true, false));
+    assert!(!manual::outdated(true, false, false, true, true, true));
+}
+
+#[test]
 fn malformed_options_never_downgrade_to_plain_compression() {
     for params in [
         json!({"focus_topic":"--aggressive"}), json!({"aggressive":true}),

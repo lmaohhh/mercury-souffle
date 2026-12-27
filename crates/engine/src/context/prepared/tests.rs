@@ -288,6 +288,10 @@ async fn changing_the_source_owner_tool_identity_or_route_prevents_reuse() {
     };
     calls[0].id.push('2');
     assert!(!valid(&mut history, &f.provider, &f.session));
+    calls[0].id.pop();
+    calls[0].arguments.push(' ');
+    assert!(!valid(&mut history, &f.provider, &f.session));
+    calls[0].arguments.pop();
     let mut revision = f.history();
     revision.turns[1].prompt.push('!');
     assert!(!valid(&mut revision, &f.provider, &f.session));
@@ -418,7 +422,13 @@ async fn empty_unmetered_oversized_growing_and_stale_replies_cannot_replace_inli
             .await
             .unwrap()
         );
-        assert_eq!(h.active_summary().unwrap().text, "Inline fallback");
+        let summary = h.active_summary().unwrap().text;
+        if metered {
+            assert_eq!(summary, "Inline fallback");
+        } else {
+            assert!(!summary.contains("Inline fallback"));
+            assert!(summary.contains("The port is 8443."));
+        }
         assert_eq!(f.count(), 2);
     }
     let f = Fixture::new("Short", true).await;

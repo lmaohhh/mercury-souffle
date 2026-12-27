@@ -53,7 +53,7 @@ impl Peer {
         assert_eq!(sent.path, path);
         assert_eq!(sent.body["model"], "selected");
         assert_eq!(sent.body["stream"], true);
-        for field in ["tools", "tool_choice", "context_management", "previous_response_id", "include"] {
+        for field in ["tools", "tool_choice", "parallel_tool_calls", "context_management", "previous_response_id", "include"] {
             assert!(sent.body.get(field).is_none(), "unexpected {field}");
         }
         sent
@@ -171,6 +171,9 @@ async fn capped_native_responses_preserves_the_route_and_request_headers() {
         }
         assert_eq!(sent.body["max_output_tokens"], 983);
         assert!(sent.body.get("max_tokens").is_none());
+        for field in ["tools", "tool_choice", "parallel_tool_calls", "context_management", "previous_response_id", "include"] {
+            assert!(sent.body.get(field).is_none(), "unexpected {field}");
+        }
         assert_eq!(sent.body["reasoning"]["effort"], "high");
     }
 }
@@ -186,6 +189,9 @@ async fn messages_wire_preserves_system_and_user_roles_and_meters_the_final_usag
     let usage = output.usage.unwrap();
     assert_eq!((usage.input, usage.output), (12, 4));
     let sent = peer.only_request("/v1/messages");
+    for field in ["tools", "tool_choice", "parallel_tool_calls", "context_management", "previous_response_id", "include"] {
+        assert!(sent.body.get(field).is_none(), "unexpected {field}");
+    }
     assert_eq!(sent.headers["anthropic-version"], "2023-06-01");
     assert_eq!(sent.body["system"][0]["text"], "Summarize");
     assert_eq!(sent.body["messages"][0]["role"], "user");
@@ -376,7 +382,13 @@ async fn messages_length_limit_is_discarded_but_its_running_usage_survives() {
     assert!(text.is_empty() && out.final_event && out.truncated);
     assert_eq!(out.usage.unwrap().output, 4);
     let sent = peer.only_request("/v1/messages");
-    assert!(sent.body["max_tokens"].as_u64().unwrap() > 8192);
+    assert!(sent.body.get("tools").is_none());
+    assert!(sent.body.get("tool_choice").is_none());
+    assert!(sent.body.get("parallel_tool_calls").is_none());
+    assert!(sent.body.get("context_management").is_none());
+    assert!(sent.body.get("previous_response_id").is_none());
+    assert!(sent.body.get("include").is_none());
+    assert!(sent.body.get("max_tokens").as_u64().unwrap() > 8192);
 }
 
 #[tokio::test]

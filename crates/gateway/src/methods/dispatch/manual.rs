@@ -8,6 +8,124 @@ use tokio::time::{Duration, Instant};
 const MANUAL_TIMEOUT: Duration = Duration::from_secs(2_270);
 const RAW_ARGS: [&str; 3] = ["focus_topic", "focus", "args"];
 
+pub(super) struct Draft {
+    revision: u64,
+    generation: u64,
+    route: crate::SessionRoute,
+    config: Config,
+    before: usize,
+    history: History,
+    prior: usize,
+    selected: (Option<String>, Option<String>),
+}
+
+pub(super) async fn attached_session(
+    owner: &Arc<Shared>, params: &Value, peer: &Peer,
+) -> Result<Arc<LiveSession>, RpcError> {
+    if peer.canonical {
+        owner.attached(params, peer).await
+    } else {
+        owner.command_chat(params, peer).await
+    }
+}
+
+pub(super) fn draft(session: &LiveSession, engine: &Session) -> Result<Draft, RpcError> {
+    let (revision, generation, route) = {
+        let view = lock(&session.view);
+        view.authority.route.require_unhosted_maintenance()?;
+        require_idle_context(&view)?;
+        (view.revision, view.generation, view.authority.route.clone())
+    };
+    let history = engine.history().clone();
+    let prior = history.active_summary().map_or(0, |summary| summary.through);
+    Ok(Draft {
+        revision,
+        generation,
+        route,
+        config: lock(&session.config).clone(),
+        before: history.turns.len(),
+        history,
+        prior,
+        selected: current_route(session),
+    })
+}
+
+fn current_route(session: &LiveSession) -> (Option<String>, Option<String>) {
+    let settings = lock(&session.settings);
+    (settings.generation_options.provider_group.clone(), settings.generation_options.native_route())
+}
+
+fn options(engine: &Session, selected: &(Option<String>, Option<String>)) -> mercury_engine::models::GenerationOptions {
+    let mut options = mercury_engine::models::GenerationOptions::default();
+    options.provider_group.clone_from(&selected.0);
+    options.fill_native_route(&selected.1);
+    options.session_id = engine.opencode_session_id();
+    options
+}
+
+pub(super) async fn summarize(
+    owner: &Shared,
+    session: &LiveSession,
+    engine: &mut Session,
+    draft: &mut Draft,
+    request: &ManualCompression,
+) -> Result<(bool, bool), RpcError> {
+    let options = options(engine, &draft.selected);
+    let mut history = draft.history.clone();
+    let sealed = request.is_plain()
+        && engine.seal_history(&mut history, draft.config.clone(), options.clone()).await.unwrap_or(false);
+    let changed = sealed || mercury_engine::compress_manual(
+        &mut history, draft.config.clone(), owner.library.root(), &session.dir, options,
+        owner.optimization_plugin, request,
+    ).await.map_err(RpcError::internal)?;
+    draft.history = history;
+    Ok((sealed, changed))
+}
+
+pub(super) async fn publish(
+    owner: &Shared,
+    peer: &Peer,
+    session: &Arc<LiveSession>,
+    engine: &mut Session,
+    draft: &Draft,
+    changed: bool,
+    deadline: Instant,
+) -> Result<(), RpcError> {
+    if !changed {
+        return Ok(());
+    }
+    let _catalog_order = owner.catalog_edits.lock().await;
+    let _admissions = lock(&owner.admissions);
+    let refresh_prompt = peer.local_native && !lock(&session.summary).archived;
+    let same_config = *lock(&session.config) == draft.config && current_route(session) == draft.selected;
+    let mut view = lock(&session.view);
+    view.authority.route.require_unhosted_maintenance()?;
+    let waiting = archived_tools::waiting_for_engine(&view, draft.generation, draft.before);
+    if outdated(
+        same_config,
+        view.authority.route != draft.route,
+        &view.history != engine.history(),
+        view.revision != draft.revision,
+        view.generation != draft.generation,
+        waiting,
+    ) {
+        return Err(RpcError::fenced("session_busy", "The conversation changed while it was being summarized", &view));
+    }
+    require_live(owner, peer, deadline)?;
+    if refresh_prompt {
+        let authority = serde_json::to_value(&view.authority).map_err(RpcError::internal)?;
+        session.writer.commit_refreshing_prompt(Some(&draft.history), &authority).map_err(RpcError::internal)?;
+    } else {
+        view.authority.persist(&session.writer, Some(&draft.history)).map_err(RpcError::internal)?;
+    }
+    engine.accept_committed_history(draft.history.clone());
+    view.history = draft.history.clone();
+    view.revision += 1;
+    Ok(())
+}
+
+
+
 pub(super) async fn keep_alive(owner: &Arc<Shared>, params: &Value, peer: &Peer) -> RpcResult {
     // A cache refresh can be billable. Never let it swallow a manual dry run.
     if RAW_ARGS.into_iter().chain(["preview", "partial", "keep_last", "aggressive"])
@@ -48,6 +166,20 @@ pub(super) fn require_live(owner: &Shared, peer: &Peer, deadline: Instant) -> Re
         return Err(timed_out());
     }
     Ok(())
+}
+
+pub(super) fn outdated(
+    same_config: bool,
+    route_changed: bool,
+    transcript_changed: bool,
+    revision_changed: bool,
+    generation_changed: bool,
+    waiting: bool,
+) -> bool {
+    !same_config
+        || route_changed
+        || transcript_changed
+        || ((revision_changed || generation_changed) && !waiting)
 }
 
 fn flag(params: &Value, name: &str) -> Result<bool, RpcError> {
