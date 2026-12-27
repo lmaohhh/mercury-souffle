@@ -13,7 +13,10 @@ impl Provider {
         let keys = self.keys.lock().ok()?.clone();
         // A catalog-only provider does not carry the selected inference key.
         // Check the static binding; never substitute a client or management key.
-        let billing = self.config.inference_billing_key(self.options.provider_group.as_deref()).ok()?;
+        let billing = self
+            .config
+            .inference_billing_key(self.options.provider_group.as_deref())
+            .ok()?;
         if billing.is_some() && billing != keys.current.as_deref() {
             return None;
         }
@@ -54,7 +57,9 @@ impl Provider {
         cap: Option<u64>,
     ) -> Result<(String, ProviderOutput)> {
         let start = tokio::time::Instant::now();
-        let mut pass = self.summary_worker().context("Summary route is not available")?;
+        let mut pass = self
+            .summary_worker()
+            .context("Summary route is not available")?;
         let body = pass.summary_body(messages, cap)?;
         // build_client's protocol parameter selects only the socket read timeout.
         // Use the long read policy on every wire; the summary clock below owns the
@@ -71,8 +76,15 @@ impl Provider {
     fn summary_post(&self, body: &Value, key: &str) -> RequestBuilder {
         // A custom Responses wire can be selected without an API key. Don't
         // manufacture an empty subscription bearer for a local server.
-        if self.protocol == Protocol::Responses && self.config.kind.is_auto() && key.trim().is_empty() {
-            return self.client.post(self.endpoint.clone()).header("accept", "text/event-stream").json(body);
+        if self.protocol == Protocol::Responses
+            && self.config.kind.is_auto()
+            && key.trim().is_empty()
+        {
+            return self
+                .client
+                .post(self.endpoint.clone())
+                .header("accept", "text/event-stream")
+                .json(body);
         }
         self.post(&self.endpoint, body, "text/event-stream", key)
     }
@@ -83,9 +95,18 @@ impl Provider {
         clear_replay(&mut messages);
         let mut body = self.stream_body(&messages, &[])?;
         self.apply_generation_options(&mut body)?;
-        let body = body.as_object_mut().context("Invalid summary request")?;
-        for field in ["tools", "tool_choice", "parallel_tool_calls", "context_management", "previous_response_id", "include"] {
-            body.remove(field);
+        {
+            let object = body.as_object_mut().context("Invalid summary request")?;
+            for field in [
+                "tools",
+                "tool_choice",
+                "parallel_tool_calls",
+                "context_management",
+                "previous_response_id",
+                "include",
+            ] {
+                object.remove(field);
+            }
         }
         if let Some(limit) = cap {
             let field = match self.protocol {
@@ -93,7 +114,10 @@ impl Provider {
                 Protocol::OpenAi if self.options.max_completion_tokens => "max_completion_tokens",
                 _ => "max_tokens",
             };
-            ensure!(body[field].as_u64() == Some(limit), "Summary budget is not enforceable");
+            ensure!(
+                body[field].as_u64() == Some(limit),
+                "Summary budget is not enforceable"
+            );
             if self.protocol == Protocol::OpenAi {
                 body["stream_options"] = json!({"include_usage": true});
             }
@@ -104,16 +128,32 @@ impl Provider {
 
     fn summary_limit(&mut self, cap: Option<u64>) -> Result<()> {
         if is_codex_subscription_url(&self.endpoint) {
-            ensure!(!self.key().trim().is_empty(), "Missing subscription credential");
-            ensure!(cap.is_none(), "Subscription summaries cannot enforce a token budget");
+            ensure!(
+                !self.key().trim().is_empty(),
+                "Missing subscription credential"
+            );
+            ensure!(
+                cap.is_none(),
+                "Subscription summaries cannot enforce a token budget"
+            );
         }
         if let Some(limit) = cap {
             let value = u32::try_from(limit).context("Invalid summary budget")?;
-            ensure!(value > 0 && self.options.max_output_tokens.is_none_or(|max| value <= max)
-                && self.cliproxyapi_route.max_output_tokens.is_none_or(|max| limit <= max),
-                "Invalid summary budget for this route");
+            ensure!(
+                value > 0
+                    && self
+                        .options
+                        .max_output_tokens
+                        .is_none_or(|max| value <= max)
+                    && self
+                        .cliproxyapi_route
+                        .max_output_tokens
+                        .is_none_or(|max| limit <= max),
+                "Invalid summary budget for this route"
+            );
             self.options.max_output_tokens = Some(value);
-        } else if self.protocol == Protocol::Anthropic && self.options.max_output_tokens.is_none()
+        } else if self.protocol == Protocol::Anthropic
+            && self.options.max_output_tokens.is_none()
             && self.cliproxyapi_route.max_output_tokens.is_none()
         {
             // Messages requires a maximum even for an unpriced request. Prefer
@@ -135,7 +175,8 @@ mod tests {
             model: "fixture".into(),
             api_key: "fixture-subscription".into(),
             ..Default::default()
-        }).unwrap();
+        })
+        .unwrap();
         let mut worker = provider.summary_worker().unwrap();
         let messages = [
             json!({"role":"system","content":"instructions"}),
