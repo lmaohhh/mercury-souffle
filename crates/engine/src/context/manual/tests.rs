@@ -112,3 +112,21 @@ fn degenerate_here_falls_back_to_full_but_never_folds_an_unanswered_tail() {
     assert_eq!(request.through(&history), 0);
     assert_eq!(request.through(&History::default()), 0);
 }
+
+#[tokio::test]
+async fn engine_preview_cannot_start_fresh_or_prepared_work() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("not-a-profile");
+    std::fs::write(&file, b"not a directory").unwrap();
+    let mut history = exchanges(4);
+    let before = history.clone();
+    for args in ["--preview", "here 1 --dryrun", "topic --dry-run"] {
+        let request = ManualCompression::parse(args).unwrap();
+        let changed = compress_manual(
+            &mut history, Config::default(), &file, &file,
+            Default::default(), None, &request,
+        ).await.unwrap();
+        assert!(!changed);
+        assert_eq!(history, before);
+    }
+}
