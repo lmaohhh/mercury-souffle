@@ -1,0 +1,255 @@
+//! Regression cases from Hermes test_prepared_compaction_turn_limit.py. The
+//! caller has ALREADY seen a server rejection. The count is not a trigger.
+use super::*;
+
+fn unprice(f: &Fixture) {
+    ProfileSettings::update_dotted(f.root.path(), "prompt_cache_prices", json!([])).unwrap();
+}
+
+fn automatic(f: &Fixture, prompt: u64, budget: usize, index: usize) -> Option<Plan> {
+    Plan::for_chat(
+        &f.provider,
+        &f.settings(),
+        Usage {
+            input: prompt,
+            ..Usage::default()
+        },
+        budget,
+        index,
+    )
+}
+
+#[tokio::test]
+async fn preparation_is_default_on_without_a_price_or_plugin_but_never_count_triggered() {
+    let f = Fixture::new("Use the saved draft.", true).await;
+    unprice(&f);
+    assert!(f.settings().compression.prepare_ahead);
+    for turn in [1, 80, 90, 100, 105, 106, 1000] {
+        assert!(automatic(&f, 307_999, 750_000, turn).is_none());
+    }
+    assert!(automatic(&f, 308_000, 750_000, 1).is_some());
+    assert!(automatic(&f, 0, 750_000, 106).is_none());
+    assert!(automatic(&f, u64::MAX, usize::MAX, 106).is_none());
+    let pending = automatic(&f, 350_000, 750_000, 2).unwrap();
+    ProfileSettings::update_dotted(f.root.path(), "compression.prepare_ahead", json!(false))
+        .unwrap();
+    assert!(automatic(&f, 350_000, 750_000, 2).is_none());
+    let job = SummaryPreparation {
+        plan: pending,
+        session: f.session.clone(),
+        previous: None,
+    };
+    assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
+    assert_eq!(f.count(), 0);
+}
+
+#[tokio::test]
+async fn a_budget_of_zero_is_not_an_absent_price_and_a_small_limit_never_dispatches() {
+    let f = Fixture::new("Over budget", true).await;
+    f.configure(0);
+    assert!(automatic(&f, 5000, 6000, 2).is_none());
+    f.configure(1);
+    let plan = automatic(&f, 5000, 6000, 2).unwrap();
+    let job = SummaryPreparation {
+        plan,
+        session: f.session.clone(),
+        previous: None,
+    };
+    assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
+    assert_eq!(f.count(), 0);
+    unprice(&f);
+    let plan = automatic(&f, 5000, 6000, 2).unwrap();
+    assert!(plan.price.is_none());
+}
+
+#[tokio::test]
+async fn selected_route_has_no_small_cap_and_rechecks_opt_out_before_use() {
+    let f = Fixture::new("A prepared answer", true).await;
+    unprice(&f);
+    let plan = automatic(&f, 5000, 6000, 2).unwrap();
+    let job = SummaryPreparation {
+        plan,
+        session: f.session.clone(),
+        previous: None,
+    };
+    assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
+    let request = f.log.lock().unwrap()[0].clone();
+    assert!(request.get("tools").is_none());
+    assert!(request.get("max_tokens").is_none());
+    assert!(request.get("max_completion_tokens").is_none());
+    let mut h = f.history();
+    assert!(h.active_summary().is_none());
+    let old = h.turns.clone();
+    assert!(
+        compress(
+            &mut h,
+            2,
+            &f.provider,
+            6000,
+            f.settings().redact_secrets,
+            &f.session,
+            None
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(h.active_summary().unwrap().text, "A prepared answer");
+    assert_eq!(h.turns, old);
+    ProfileSettings::update_dotted(f.root.path(), "compression.prepare_ahead", json!(false))
+        .unwrap();
+    assert!(!reuse(
+        &mut f.history(),
+        2,
+        &f.provider,
+        6000,
+        f.settings().redact_secrets,
+        &f.session
+    ));
+    assert_eq!(f.count(), 1);
+}
+
+fn long_history(f: &Fixture) -> (Store, History) {
+    let (store, mut h) = Store::open(&f.session).unwrap();
+    h.turns = (0..105)
+        .map(|i| turn(&format!("Requirement {i}: {}", "x".repeat(480))))
+        .collect();
+    store.save(&h).unwrap();
+    (store, h)
+}
+
+fn active() -> Turn {
+    let mut t = turn("Keep this request.");
+    t.status = Status::Running;
+    t.entries = vec![
+        Entry::Assistant {
+            text: String::new(),
+            continuation: None,
+            calls: vec![ToolCall {
+                id: "effect".into(),
+                name: "write_file".into(),
+                arguments: "{}".into(),
+            }],
+        },
+        Entry::Tool {
+            id: "effect".into(),
+            name: "write_file".into(),
+            approved: true,
+            result: "completed result".into(),
+            content: None,
+        },
+    ];
+    t
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Ready,
+    Running,
+    Absent,
+    Stale,
+    Failed,
+}
+
+async fn exercise_rejection(state: State) {
+    let f = Fixture::new(
+        if state == State::Failed {
+            ""
+        } else {
+            "Prepared or initial inline"
+        },
+        true,
+    )
+    .await;
+    unprice(&f);
+    let (store, mut history) = long_history(&f);
+    let redact = f.settings().redact_secrets;
+    let plan = automatic(&f, 35000, 60000, 104).unwrap();
+    let job = SummaryPreparation {
+        plan,
+        session: f.session.clone(),
+        previous: None,
+    };
+    let task = match state {
+        State::Absent => None,
+        State::Running | State::Failed => Some(job.reserve().expect("single worker")),
+        _ => {
+            assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
+            None
+        }
+    };
+    if state == State::Stale {
+        history.turns[5].prompt.push_str(" changed branch");
+    }
+    history.turns.push(active());
+    let before = history.turns.clone();
+    let mut allowance = SummaryDispatchBudget::default();
+    let recover = compress_for_turn_limit(
+        &mut history,
+        105,
+        &f.provider,
+        60000,
+        redact,
+        &f.session,
+        &mut allowance,
+    );
+    let worker = async {
+        if let Some(work) = task {
+            // A biased join first polls the recovery future. A missed join
+            // would send an inline request instead of subscribing to this job.
+            assert!(work.has_waiter());
+            let ok = work.run(CancellationToken::new(), |_| true).await.unwrap();
+            assert_eq!(ok, state == State::Running);
+        }
+    };
+    let (result, ()) = tokio::join!(biased; recover, worker);
+    assert!(result.unwrap(), "{state:?}");
+    let missed = matches!(state, State::Absent | State::Stale | State::Failed);
+    assert_eq!(allowance.used, usize::from(missed));
+    assert_eq!(
+        f.count(),
+        if matches!(state, State::Stale | State::Failed) {
+            2
+        } else {
+            1
+        }
+    );
+    store.save(&history).unwrap();
+    for h in [history, f.history()] {
+        assert_eq!(h.turns, before);
+        let sent = crate::provider::messages(&h, &f.session).unwrap();
+        assert!(sent.iter().filter(|row| row["role"] == "assistant").count() < 100);
+        assert_eq!(sent.last().unwrap()["tool_call_id"], "effect");
+        assert_eq!(sent.last().unwrap()["content"], "completed result");
+        assert!(
+            h.active_summary()
+                .unwrap()
+                .text
+                .contains(if f.count() == 2 {
+                    "Inline fallback"
+                } else {
+                    "Prepared"
+                })
+        );
+    }
+}
+
+#[tokio::test]
+async fn server_recovery_ready() {
+    exercise_rejection(State::Ready).await;
+}
+#[tokio::test]
+async fn server_recovery_running() {
+    exercise_rejection(State::Running).await;
+}
+#[tokio::test]
+async fn server_recovery_absent() {
+    exercise_rejection(State::Absent).await;
+}
+#[tokio::test]
+async fn server_recovery_stale() {
+    exercise_rejection(State::Stale).await;
+}
+#[tokio::test]
+async fn server_recovery_failed() {
+    exercise_rejection(State::Failed).await;
+}
