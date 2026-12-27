@@ -11,10 +11,10 @@ use async_channel::Sender;
 use ring::hmac;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf};
+use tokio::sync::{Semaphore, watch};
 
 mod flight;
 mod storage;
-pub use flight::ReservedPreparation;
 #[cfg(test)]
 mod tests;
 
@@ -187,6 +187,176 @@ impl Plan {
     }
 }
 
+static SLOTS: Semaphore = Semaphore::const_new(2);
+static RUNNING: LazyLock<flight::Registry<Flight>> = LazyLock::new(flight::Registry::new);
+
+#[derive(Clone)]
+struct Flight {
+    seen: usize,
+    route: [u8; 32],
+    source: [u8; 32],
+    price: Option<Rates>,
+    redact: bool,
+    lean: bool,
+    plugin_only: bool,
+}
+
+fn source_fingerprint(history: &History, seen: usize, provider: &Provider) -> Option<[u8; 32]> {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, &provider.route_identity());
+    let mut signer = Signer(hmac::Context::with_key(&key));
+    serde_json::to_writer(
+        &mut signer,
+        &(history.active_summary(), history.turns.get(..seen)?),
+    )
+    .ok()?;
+    signer.0.sign().as_ref().try_into().ok()
+}
+
+/// A scheduled summary owns its session slot until completion or cancellation.
+pub struct ReservedPreparation {
+    job: SummaryPreparation,
+    guard: flight::Reservation<'static, Flight>,
+}
+
+impl SummaryPreparation {
+    /// Register before spawn to close the scheduled-but-not-yet-running gap.
+    pub fn reserve(mut self) -> Option<ReservedPreparation> {
+        let plan = &mut self.plan;
+        if plan.source.is_none() {
+            let history = crate::history::read_history(&self.session).ok()?;
+            plan.source = source_fingerprint(&history, plan.seen, &plan.provider);
+        }
+        let flight = Flight {
+            seen: plan.seen,
+            route: plan.provider.route_identity(),
+            source: plan.source?,
+            price: plan.price.clone(),
+            redact: plan.redact,
+            lean: plan.lean,
+            plugin_only: plan.plugin_only,
+        };
+        let guard = RUNNING.reserve(&self.session, flight)?;
+        Some(ReservedPreparation { job: self, guard })
+    }
+    pub fn delay(&self) -> Duration {
+        self.plan.delay
+    }
+    /// Reserve and run a preparation without an external scheduler.
+    pub async fn run(
+        self,
+        cancel: CancellationToken,
+        authorized: impl Fn(&Config) -> bool,
+    ) -> Result<bool> {
+        let Some(work) = self.reserve() else {
+            return Ok(false);
+        };
+        work.run(cancel, authorized).await
+    }
+
+    /// No callback is available for ordinary prepare-ahead. A rolling pass
+    /// produces only a *proposal*: the gateway still owns admission and the
+    /// atomic writer, and must recheck them after the async call returns.
+    pub fn rolling_projection(&self) -> Option<impl FnOnce(&History) -> Option<History> + use<>> {
+        if !self.plan.rolling {
+            return None;
+        }
+        let worker = self.plan.provider.summary_worker()?;
+        let session = self.session.clone();
+        let seen = self.plan.seen;
+        let budget = self.plan.budget;
+        let redact = self.plan.redact;
+        let delay = self.plan.delay;
+        Some(move |history: &History| {
+            let settings = ProfileSettings::load(&db::place(&session).0).ok()?;
+            let cfg = &settings.compression;
+            let due = if delay.is_zero() {
+                cfg.rolling_summary
+            } else {
+                stability::idle_due(cfg, delay)
+            };
+            if !due || seen != history.turns.len() {
+                return None;
+            }
+            let through = history
+                .active_summary()
+                .map_or(0, |s| s.through)
+                .checked_add(1)?;
+            let candidate = storage::read(&session).ok()??;
+            if candidate.seen != seen || candidate.through != through || candidate.plugin_only {
+                return None;
+            }
+            let mut draft = history.clone();
+            candidate
+                .apply(
+                    &mut draft,
+                    seen.checked_sub(1)?,
+                    &worker,
+                    budget,
+                    redact,
+                    &session,
+                )
+                .ok()?
+                .then_some(draft)
+        })
+    }
+}
+
+impl ReservedPreparation {
+    #[cfg(test)]
+    fn has_waiter(&self) -> bool {
+        self.guard.has_waiter()
+    }
+    pub async fn run(
+        self,
+        cancel: CancellationToken,
+        authorized: impl Fn(&Config) -> bool,
+    ) -> Result<bool> {
+        self.run_guarded(cancel, |config, _| authorized(config))
+            .await
+    }
+
+    /// `publishing` is false at both admission checks. It is true only for
+    /// the already-paid reply; it can never authorize another request.
+    pub async fn run_guarded(
+        self,
+        cancel: CancellationToken,
+        authorized: impl Fn(&Config, bool) -> bool,
+    ) -> Result<bool> {
+        let _slot = tokio::select! { biased;
+            _=cancel.cancelled()=>return Ok(false),
+            permit=SLOTS.acquire()=>permit?,
+        };
+        let _guard = self.guard;
+        self.job.run_reserved(cancel, authorized).await
+    }
+}
+
+fn subscribe(
+    history: &History,
+    provider: &Provider,
+    redact: bool,
+    session: &Path,
+    plugin: bool,
+) -> Option<watch::Receiver<()>> {
+    let (flight, done) = RUNNING.subscribe(session)?;
+    if flight.route != provider.route_identity()
+        || flight.redact != redact
+        || (flight.plugin_only && !plugin)
+    {
+        return None;
+    }
+    let settings = ProfileSettings::load(&db::place(session).0).ok()?;
+    if !eligible(&settings, provider)
+        || settings.redact_secrets != redact
+        || settings.compression.lean_tail != flight.lean
+        || rate(&settings, provider) != flight.price
+        || source_fingerprint(history, flight.seen, provider)? != flight.source
+    {
+        return None;
+    }
+    Some(done)
+}
+
 /// Held until the gateway has durably committed a normal operator turn.
 pub struct SummaryPreparation {
     plan: Plan,
@@ -259,7 +429,7 @@ impl Session {
         {
             return None;
         }
-        plan.source = flight::source(&self.history, plan.seen, &plan.provider);
+        plan.source = source_fingerprint(&self.history, plan.seen, &plan.provider);
         plan.source?;
         Some(SummaryPreparation {
             plan,
@@ -288,7 +458,7 @@ impl SummaryPreparation {
         let history = crate::read_history(&self.session)?;
         if history.turns.len() != plan.seen
             || (plan.source.is_some()
-                && flight::source(&history, plan.seen, &plan.provider) != plan.source)
+                && source_fingerprint(&history, plan.seen, &plan.provider) != plan.source)
             || history.active_summary() != self.previous.as_ref()
             || history
                 .turns
@@ -633,7 +803,7 @@ pub(super) async fn consume(
     session: &Path,
     plugin: bool,
 ) -> bool {
-    let mut wait = flight::subscribe(history, provider, redact, session, plugin);
+    let mut wait = subscribe(history, provider, redact, session, plugin);
     if ready(history, running, provider, budget, redact, session, plugin) {
         return true;
     }

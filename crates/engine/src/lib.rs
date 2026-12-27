@@ -248,21 +248,20 @@ pub struct Session { processes: Option<processes::Registry>, code_execution: cod
     dm_chain: bot_relay::DmChain,
 }
 
-/// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
-/// and delegated work use this same value as the chat that spawned them.
-pub(crate) fn opencode_conversation_session(profile_root: &Path, directory: &Path) -> String {
-    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
-    digest.update(profile_root.to_string_lossy().as_bytes());
-    digest.update(&[0]);
-    digest.update(directory.to_string_lossy().as_bytes());
-    let bytes = digest.finish();
-    let mut id = String::with_capacity(4 + bytes.as_ref().len() * 2);
-    id.push_str("ses_");
-    for byte in bytes.as_ref() {
-        use std::fmt::Write;
-        let _ = write!(id, "{byte:02x}");
+/// Usage is still observable when persistence fails. Send the warning first.
+fn record_reply_usage(
+    directory: &Path,
+    identity: Option<&inference::ModelIdentity>,
+    turn: usize,
+    measured: (usage::Usage, Option<prompt_cache::Tier>),
+    events: &Sender<Event>,
+) -> Result<()> {
+    let (record, warning) = usage::record(directory, identity, turn, measured)?;
+    if let Some(warning) = warning {
+        let _ = events.try_send(Event::Warning(warning));
     }
-    id
+    let _ = events.try_send(Event::Usage(record));
+    Ok(())
 }
 
 fn should_retry_context_error(
@@ -435,7 +434,7 @@ impl Session {
     /// root and conversation directory, so compaction cannot change it and delegated children
     /// inherit the parent's value through `GenerationOptions`.
     pub fn opencode_session_id(&self) -> String {
-        opencode_conversation_session(&self.profile_root, &self.directory)
+        provider::opencode_conversation_session(&self.profile_root, &self.directory)
     }
 
     /// The actual conversational route attempted most recently in this turn.
@@ -1460,7 +1459,7 @@ impl Session {
             };
             self.clear_prompt_cache();
             if let Some(usage) = output.usage {
-                usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?;
+                record_reply_usage(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?;
                 if self.can_retain_prompt(controls, output.calls.is_empty()) {
                     self.cache_clock = prompt_cache::Clock::capture(&provider, &self.settings,
                         chrono::Utc::now().timestamp_millis(), index, usage, output.cache_body.filter(|_| self.optimization_plugin.is_some()));

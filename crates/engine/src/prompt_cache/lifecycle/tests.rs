@@ -132,12 +132,15 @@ async fn a_metered_refresh_needs_a_warm_matching_route_and_positive_savings() {
     assert!((estimate["estimated_savings_usd"].as_f64().unwrap() - saved).abs() < 1e-12);
     // Revoke the paid operation while an initially eligible refresh is being prepared.
     let checked = std::cell::Cell::new(false);
-    let revoked = session.keep_alive_at(config.clone(), options.clone(), || {
-        if checked.replace(true) {
-            configure(dir.path(), &base, 0.3, false);
-        }
-        near
-    }).await.unwrap();
+    let revoked = session
+        .keep_alive_at(config.clone(), options.clone(), || {
+            if checked.replace(true) {
+                configure(dir.path(), &base, 0.3, false);
+            }
+            near
+        })
+        .await
+        .unwrap();
     assert_eq!(revoked["sent"], false);
     assert_eq!(revoked["state"], "disabled");
     assert_eq!(seen.lock().unwrap().len(), 1);
@@ -230,7 +233,10 @@ async fn refresh_misses_and_transient_failures_disarm_replay_without_retrying() 
             .await;
         if attempt == 2 {
             let error = result.unwrap_err();
-            assert!(error.to_string().contains("context window limit"), "{error:#}");
+            assert!(
+                error.to_string().contains("context window limit"),
+                "{error:#}"
+            );
             let rows = usage::read(&chat).unwrap();
             assert_eq!(rows.len(), 3);
             assert!(rows[2].keep_alive);
@@ -333,8 +339,8 @@ fn only_personal_chats_use_prior_timing_and_retain_final_prompts() {
     })
     .unwrap();
     let route = crate::inference::effective_identity(&provider);
-    let (events, _receiver) = async_channel::unbounded();
-    usage::record(
+    let (events, receiver) = async_channel::unbounded();
+    crate::record_reply_usage(
         &chat,
         Some(&route),
         0,
@@ -342,6 +348,11 @@ fn only_personal_chats_use_prior_timing_and_retain_final_prompts() {
         &events,
     )
     .unwrap();
+    let crate::Event::Usage(record) = receiver.try_recv().unwrap() else {
+        panic!("expected a usage event, not a storage warning");
+    };
+    assert_eq!(record.cache_ttl, Some(Tier::OneHour));
+    assert_eq!(record.model, route.model);
     let normal = TurnControls::default();
     session.configure_cache_tier(&mut provider, &route);
     assert_eq!(provider.cache_marks(), Some(Tier::OneHour));

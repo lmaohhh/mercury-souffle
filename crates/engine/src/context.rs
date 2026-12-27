@@ -5,11 +5,10 @@
 //! changes only when a summary is written. If the running turn alone is too large, its oldest tool
 //! results are shortened in that request.
 use crate::{
-    Config, Entry, History, Status, Turn,
-    history::Summary,
+    history::{Entry, History, Status, Summary, Turn},
     inference::{self, ModelIdentity, ProviderRoute},
     models, privacy,
-    provider::Provider,
+    provider::{Config, Provider},
     settings::ProfileSettings,
 };
 use anyhow::{Context as _, Result, ensure};
@@ -275,7 +274,7 @@ fn window_key(config: &Config) -> WindowKey {
 
 fn route_window_key(provider: &Provider) -> WindowKey {
     let mut key = window_key(provider.config());
-    if provider.config().kind == crate::ProviderKind::CliProxyApi {
+    if provider.config().kind == crate::provider::ProviderKind::CliProxyApi {
         key.2 = Some(provider.route_identity());
         key.3.clone_from(&provider.options().provider_group);
     }
@@ -293,7 +292,7 @@ async fn window(config: &Config) -> usize {
     if let Some(window) = WINDOWS.lock().expect("context windows").get(&key) {
         return *window;
     }
-    if config.kind == crate::ProviderKind::CliProxyApi {
+    if config.kind == crate::provider::ProviderKind::CliProxyApi {
         return catalog_window(config).unwrap_or_else(|| known_window(&config.model));
     }
     let listed = match tokio::time::timeout(LOOKUP_TIMEOUT, models::discover(config.clone())).await {
@@ -459,7 +458,7 @@ pub(crate) async fn open_chat_route(
         options.fill_native_route(&saved.native_route());
     }
     if options.session_id.is_empty() {
-        options.session_id = crate::opencode_conversation_session(profile, session);
+        options.session_id = crate::provider::opencode_conversation_session(profile, session);
     }
     open_utility_route(utility_route(config, options)).await
 }
@@ -484,7 +483,7 @@ pub async fn oneshot(config: Config, instructions: &str, input: &str) -> Result<
 /// One answer on the chosen provider group, without tools or conversation writes.
 pub async fn oneshot_with_group(config: Config, instructions: &str, input: &str, provider_group: Option<String>) -> Result<String> {
     let mut route = ProviderRoute::new(config, provider_group);
-    let saved = saved_native_options(&route.config, crate::Session::default_dir().ok().as_deref());
+    let saved = saved_native_options(&route.config, crate::history::Store::default_dir().ok().as_deref());
     route.native = saved.native_route();
     oneshot_on_route(route, instructions, input)
         .await
@@ -500,7 +499,7 @@ pub async fn oneshot_with_options(
     response_byte_limit: Option<usize>,
 ) -> Result<String> {
     if options.api_protocol.is_none() {
-        let saved = saved_native_options(&config, crate::Session::default_dir().ok().as_deref());
+        let saved = saved_native_options(&config, crate::history::Store::default_dir().ok().as_deref());
         options.fill_native_route(&saved.native_route());
     }
     let resolved = Provider::resolve_config(config.clone()).await?;
@@ -608,7 +607,7 @@ fn turn_tokens(turn: &Turn) -> usize {
         Entry::Tool { result, content, .. } => content.as_ref().map_or(result.len(), |c| c.estimated_tokens() * 4),
     }).sum();
     (turn.prompt.len() + turn.context.len() + entries).div_ceil(4)
-        + turn.attachments.iter().map(crate::Attachment::estimated_tokens).sum::<usize>()
+        + turn.attachments.iter().map(crate::attachment::Attachment::estimated_tokens).sum::<usize>()
 }
 
 /// The size of the conversation as it would be sent now.
@@ -1088,7 +1087,7 @@ mod tests {
     #[tokio::test]
     async fn a_utility_provider_keeps_the_provider_group() {
         let config = Config {
-            kind: crate::ProviderKind::OpenCodeGo,
+            kind: crate::provider::ProviderKind::OpenCodeGo,
             base_url: crate::provider::OPENCODE_GO.into(),
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
@@ -1101,7 +1100,7 @@ mod tests {
     #[tokio::test]
     async fn oneshot_with_group_reports_a_provider_failure() {
         let config = Config {
-            kind: crate::ProviderKind::OpenCodeGo,
+            kind: crate::provider::ProviderKind::OpenCodeGo,
             base_url: "http://127.0.0.1:1/proxy".into(),
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
@@ -1114,7 +1113,7 @@ mod tests {
     fn attachments_count_toward_the_retained_context_and_reach_the_summary() {
         let dir = tempfile::tempdir().unwrap();
         let requirement = "important attachment detail ".repeat(4_500);
-        let file = crate::Attachment::capture_bytes(dir.path(), "design.txt".into(), requirement.as_bytes()).unwrap();
+        let file = crate::attachment::Attachment::capture_bytes(dir.path(), "design.txt".into(), requirement.as_bytes()).unwrap();
         let mut history = History::default();
         history.turns.push(Turn { attachments: vec![file], ..turn("summarize it", "ok") });
         let on_wire = crate::provider::messages(&history, dir.path()).unwrap();
@@ -1237,7 +1236,7 @@ mod tests {
         active.entries = vec![
             Entry::Assistant {
                 continuation: None, text: String::new(),
-                calls: vec![crate::ToolCall { id: "effect-call".into(), name: "mcp__effect".into(), arguments: "{}".into() }],
+                calls: vec![crate::history::ToolCall { id: "effect-call".into(), name: "mcp__effect".into(), arguments: "{}".into() }],
             },
             Entry::Tool {
                 id: "effect-call".into(), name: "mcp__effect".into(), approved: true,
@@ -1415,7 +1414,7 @@ mod tests {
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = Config {
-            kind: crate::ProviderKind::OpenCodeGo,
+            kind: crate::provider::ProviderKind::OpenCodeGo,
             commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: format!("http://{}", listener.local_addr().unwrap()),
@@ -1465,7 +1464,7 @@ mod tests {
         }));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let config = Config {
-            kind: crate::ProviderKind::OpenCodeGo,
+            kind: crate::provider::ProviderKind::OpenCodeGo,
             commandcode_env_zdr: None,
             cliproxyapi: None,
             base_url: format!("http://{}", listener.local_addr().unwrap()),
@@ -1493,7 +1492,7 @@ mod tests {
         assert!(!seen.is_empty(), "the summarizer was called");
         assert!(seen.iter().all(|(_, session)| session.as_deref() == Some(expected.as_str())),
             "compaction must reuse the chat's x-opencode-session");
-        assert_ne!(expected, crate::opencode_conversation_session(&profile, &root.path().join("another-conversation")));
+        assert_ne!(expected, crate::provider::opencode_conversation_session(&profile, &root.path().join("another-conversation")));
         drop(seen);
         server.abort();
     }

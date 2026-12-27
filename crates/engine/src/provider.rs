@@ -1,4 +1,4 @@
-use crate::{Entry, History, Status, ToolCall, cliproxyapi};
+use crate::{cliproxyapi, history::{Entry, History, Status, ToolCall}};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
@@ -123,7 +123,7 @@ impl Protocol {
 
 impl Config {
     pub fn from_env() -> Self {
-        Self::from_profile_env(crate::Session::default_dir().ok().as_deref())
+        Self::from_profile_env(crate::history::Store::default_dir().ok().as_deref())
     }
 
     pub fn from_profile_env(profile: Option<&std::path::Path>) -> Self {
@@ -538,7 +538,7 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
         };
         let mut batch = replay::Batch::default();
         let prompt = if turn.context.is_empty() { std::borrow::Cow::Borrowed(turn.prompt.as_str()) } else { std::borrow::Cow::Owned(format!("{}{}", turn.prompt, turn.context)) };
-        messages.push(json!({"role":"user","content":crate::Attachment::user_content(directory,&prompt,&turn.attachments)?}));
+        messages.push(json!({"role":"user","content":crate::attachment::Attachment::user_content(directory,&prompt,&turn.attachments)?}));
         for entry in &turn.entries {
             match entry {
                 Entry::User { text } => {
@@ -1716,6 +1716,16 @@ fn apply_commandcode_anthropic_reasoning(body: &mut Value, effort: &str, efforts
     }
 }
 
+/// The conversation identity sent as OpenCode Go's `x-opencode-session`. Compaction
+/// and delegated work use this same value as the chat that spawned them.
+pub(crate) fn opencode_conversation_session(profile_root: &Path, directory: &Path) -> String {
+    let mut digest = ring::digest::Context::new(&ring::digest::SHA256);
+    digest.update(profile_root.to_string_lossy().as_bytes());
+    digest.update(&[0]);
+    digest.update(directory.to_string_lossy().as_bytes());
+    opencode_session_label(digest.finish())
+}
+
 /// A route-stable `x-opencode-session` for inference that belongs to no conversation
 /// (plugin structured calls, embeddings). Conversation turns use `Session`'s ID instead.
 fn opencode_go_route_session(config: &Config) -> String {
@@ -1724,7 +1734,10 @@ fn opencode_go_route_session(config: &Config) -> String {
         digest.update(field.trim().as_bytes());
         digest.update(&[0]);
     }
-    let bytes = digest.finish();
+    opencode_session_label(digest.finish())
+}
+
+fn opencode_session_label(bytes: ring::digest::Digest) -> String {
     let mut id = String::with_capacity(4 + bytes.as_ref().len() * 2);
     id.push_str("ses_");
     for byte in bytes.as_ref() {

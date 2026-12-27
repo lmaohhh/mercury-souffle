@@ -302,6 +302,22 @@ async fn changing_the_source_owner_tool_identity_or_route_prevents_reuse() {
         calls[0].id.push('2');
     }
     assert!(!valid(&mut history, &f.provider, &f.session));
+    // An unmatched receipt must not be sent to either summary path.
+    assert!(
+        !compress(
+            &mut history,
+            2,
+            &f.provider,
+            3000,
+            redact,
+            &f.session,
+            Some(policy())
+        )
+        .await
+        .unwrap()
+    );
+    assert!(history.active_summary().is_none());
+    assert_eq!(f.count(), 1);
     {
         let Entry::Assistant { calls, .. } = &mut history.turns[0].entries[0] else {
             panic!()
@@ -310,12 +326,12 @@ async fn changing_the_source_owner_tool_identity_or_route_prevents_reuse() {
         calls[0].arguments.push(' ');
     }
     assert!(!valid(&mut history, &f.provider, &f.session));
-    {
-        let Entry::Assistant { calls, .. } = &mut history.turns[0].entries[0] else {
-            panic!()
-        };
-        calls[0].arguments.pop();
-    }
+    // The original is still reusable. Keep the changed arguments on the
+    // settled draft through the inline fallback below.
+    let mut original = f.history();
+    assert!(valid(&mut original, &f.provider, &f.session));
+    assert_eq!(original.active_summary().unwrap().text, "Old");
+    assert_eq!(f.count(), 1);
     let mut revision = f.history();
     revision.turns[1].prompt.push('!');
     assert!(!valid(&mut revision, &f.provider, &f.session));
