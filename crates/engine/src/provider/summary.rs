@@ -3,11 +3,19 @@
 use super::*;
 
 impl Provider {
-    /// Freeze the selected endpoint, wire, group, current credential and catalog facts
-    /// together. A fallback or pool member is not the user's selected primary, and a
-    /// detached job cannot carry a pool member's revocation check by copying its key.
+    /// Detached preparation belongs only to the selected primary route.
     pub(crate) fn summary_worker(&self) -> Option<Self> {
-        if self.pool_member.is_some() || self.fallback_credentials.is_some() {
+        if self.fallback_credentials.is_some() {
+            return None;
+        }
+        self.summary_pass()
+    }
+
+    /// Foreground preflight may already be on a fallback. Freeze its endpoint,
+    /// grant and redaction scope together. A copied pool key would lose its
+    /// revocation check, so neither path can use one.
+    fn summary_pass(&self) -> Option<Self> {
+        if self.pool_member.is_some() {
             return None;
         }
         let keys = self.keys.lock().ok()?.clone();
@@ -40,7 +48,7 @@ impl Provider {
             keys: Mutex::new(keys),
             unresolved: self.unresolved.clone(),
             cliproxyapi_route: self.cliproxyapi_route.clone(),
-            fallback_credentials: None,
+            fallback_credentials: self.fallback_credentials.clone(),
             fallback_lacks_pdf: self.fallback_lacks_pdf,
             pool_member: None,
             clock: self.clock.clone(),
@@ -58,7 +66,7 @@ impl Provider {
     ) -> Result<(String, ProviderOutput)> {
         let start = tokio::time::Instant::now();
         let mut pass = self
-            .summary_worker()
+            .summary_pass()
             .context("Summary route is not available")?;
         let body = pass.summary_body(messages, cap)?;
         // build_client's protocol parameter selects only the socket read timeout.
@@ -93,6 +101,7 @@ impl Provider {
         self.summary_limit(cap)?;
         let mut messages = messages.to_vec();
         clear_replay(&mut messages);
+        self.redact_fallback_credentials(&mut messages);
         let mut body = self.stream_body(&messages, &[])?;
         self.apply_generation_options(&mut body)?;
         {

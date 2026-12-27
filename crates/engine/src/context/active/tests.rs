@@ -37,6 +37,44 @@ fn response_refit_removes_only_the_projection_ack_and_preserves_the_active_tail(
     assert_eq!(assistant_rows(&messages), 1);
 }
 #[test]
+fn refit_keeps_the_assembled_prompt_and_receipts_before_or_during_streaming() {
+    let mut messages = vec![
+        json!({"role":"system", "content":"pinned"}),
+        json!({"role":"user", "content":"old"}),
+        json!({"role":"assistant", "content":"answer"}),
+        json!({"role":"user", "content":"next plus recall"}),
+    ];
+    let mut projected = vec![
+        json!({"role":"system"}),
+        json!({"role":"user", "content":"summary"}),
+        json!({"role":"assistant", "content":"ack"}),
+        json!({"role":"user", "content":"next"}),
+    ];
+    for entries in [0, 3] {
+        if entries > 0 {
+            let extra = [
+                json!({"role":"assistant", "tool_calls":[{"id":"a"}]}),
+                json!({"role":"tool", "tool_call_id":"a", "content":"receipt"}),
+                json!({"role":"user", "content":"steer"}),
+            ];
+            messages.extend_from_slice(&extra);
+            projected.extend_from_slice(&extra);
+        }
+        for streaming in [false, true] {
+            let mut earlier = projected.clone();
+            if streaming {
+                earlier.push(json!({"role":"assistant", "content":""}));
+            }
+            let count = entries + usize::from(streaming);
+            let fitted = refit(&mut earlier, &messages, count, false, false).unwrap();
+            assert_eq!(fitted[0], messages[0]);
+            assert_eq!(&fitted[1..3], &projected[1..3]);
+            assert_eq!(&fitted[3..], &messages[3..]);
+        }
+    }
+}
+
+#[test]
 fn no_progress_and_misaligned_tails_are_rejected() {
     let mut earlier = vec![
         json!({"role":"system"}),

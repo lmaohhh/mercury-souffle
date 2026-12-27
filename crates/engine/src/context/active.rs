@@ -20,9 +20,9 @@ fn assistant_rows(messages: &[Value]) -> usize {
         .count()
 }
 
-/// `earlier` includes the current turn plus the streaming placeholder;
-/// the rejected request does not. The summary acknowledgement is generated
-/// solely for role alternation. It must not replace a real Responses turn.
+/// The projected turn has a prompt and one row per entry. Only a streaming
+/// turn has an extra blank assistant row absent from the outbound request.
+/// The summary acknowledgement must not replace a real Responses turn.
 pub(crate) fn refit(
     earlier: &mut Vec<Value>,
     messages: &[Value],
@@ -30,15 +30,27 @@ pub(crate) fn refit(
     server: bool,
     redact: bool,
 ) -> Result<Vec<Value>> {
+    let projected = entries.saturating_add(1);
     let prefix = earlier
         .len()
-        .checked_sub(entries.saturating_add(1))
+        .checked_sub(projected)
         .context("Missing history prefix")?;
+    let placeholder = earlier.last().is_some_and(|row| {
+        row["role"] == "assistant"
+            && row.get("tool_calls").is_none()
+            && (row["content"].is_null() || row["content"] == "")
+    });
     let current = messages
         .len()
-        .checked_sub(entries)
+        .checked_sub(projected - usize::from(placeholder))
         .context("Missing current turn")?;
     ensure!(prefix > 0 && current > 0, "Missing system instructions");
+    ensure!(
+        messages
+            .get(current)
+            .is_some_and(|row| row["role"] == "user"),
+        "Missing current prompt"
+    );
     earlier.truncate(prefix);
     if server {
         ensure!(
