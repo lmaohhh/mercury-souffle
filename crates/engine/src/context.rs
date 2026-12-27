@@ -583,17 +583,33 @@ impl Summarizer<'_> {
     }
 
     async fn request(&mut self, session: &Path, previous: &str, piece: &str) -> Result<String> {
-        anyhow::ensure!(self.dispatch_budget.take(), "Summary dispatch budget exhausted");
-        match tokio::time::timeout(self.timeout, ask(
-            session, self.provider, previous, piece, self.redact, self.dispatch_budget.focus.as_deref(),
-        )).await {
+        anyhow::ensure!(
+            self.dispatch_budget.take(),
+            "Summary dispatch budget exhausted"
+        );
+        match tokio::time::timeout(
+            self.timeout,
+            ask(
+                session,
+                self.provider,
+                previous,
+                piece,
+                self.redact,
+                self.dispatch_budget.focus.as_deref(),
+            ),
+        )
+        .await
+        {
             Ok(result) => result,
             Err(_) => anyhow::bail!("Summary request timed out"),
         }
     }
 }
 
-fn summary_price(session: &Path, provider: &Provider) -> Result<Option<crate::prompt_cache::Rates>> {
+fn summary_price(
+    session: &Path,
+    provider: &Provider,
+) -> Result<Option<crate::prompt_cache::Rates>> {
     let (root, _) = crate::db::place(session);
     Ok(crate::settings::ProfileSettings::load(&root)?
         .prompt_cache_prices
@@ -611,19 +627,26 @@ fn summary_cost(price: &crate::prompt_cache::Rates, usage: Usage) -> u64 {
 }
 
 fn summary_upper_cost(price: &crate::prompt_cache::Rates, bytes: usize, output: u64) -> u64 {
-    let input = price.input
+    let input = price
+        .input
         .max(price.cache_read)
         .max(price.write_5m)
         .max(price.write_1h.unwrap_or_default());
     (input * bytes.saturating_add(512) as f64 + price.output * output as f64).ceil() as u64
 }
 
-fn summary_output_cap(provider: &Provider, price: Option<&crate::prompt_cache::Rates>) -> Result<Option<u64>> {
+fn summary_output_cap(
+    provider: &Provider,
+    price: Option<&crate::prompt_cache::Rates>,
+) -> Result<Option<u64>> {
     let selected = provider.options().max_output_tokens.map(u64::from);
     let Some(limit) = price.and_then(|rate| rate.prepare_summary_budget_micros) else {
         return Ok(selected);
     };
-    ensure!(limit > 0, "The configured summary spending limit forbids this request");
+    ensure!(
+        limit > 0,
+        "The configured summary spending limit forbids this request"
+    );
     Ok(Some(selected.unwrap_or(1024).min(1024)))
 }
 
@@ -632,13 +655,17 @@ fn check_summary_spend(
     provider: &Provider,
     messages: &[Value],
     output_cap: Option<u64>,
-) -> Result<Option<crate::prompt_cache::Rates>> {
+) -> Result<()> {
     let price = summary_price(session, provider)?;
     if let Some(price) = price.as_ref()
         && let Some(limit) = price.prepare_summary_budget_micros
     {
-        ensure!(limit > 0, "The configured summary spending limit forbids this request");
-        let output = output_cap.context("The route cannot enforce the configured summary budget")?;
+        ensure!(
+            limit > 0,
+            "The configured summary spending limit forbids this request"
+        );
+        let output =
+            output_cap.context("The route cannot enforce the configured summary budget")?;
         ensure!(
             summary_upper_cost(price, serde_json::to_vec(messages)?.len(), output) <= limit,
             "The estimated summary request exceeds its configured spending limit"
@@ -648,7 +675,12 @@ fn check_summary_spend(
 }
 
 async fn ask(
-    session: &Path, provider: &Provider, previous: &str, piece: &str, redact: bool, focus: Option<&str>,
+    session: &Path,
+    provider: &Provider,
+    previous: &str,
+    piece: &str,
+    redact: bool,
+    focus: Option<&str>,
 ) -> Result<String> {
     let messages = handoff::messages(previous, piece, redact, focus);
     let before = summary_price(session, provider)?;
@@ -659,16 +691,39 @@ async fn ask(
     if let Some(price) = current.as_ref()
         && let Some(limit) = price.prepare_summary_budget_micros
     {
-        ensure!(limit > 0, "The configured summary spending limit changed during the request");
-        let usage = output.usage.context("The capped summary request did not report usage")?;
-        ensure!(summary_cost(price, usage) <= limit, "The summary response exceeded its configured spending limit");
+        ensure!(
+            limit > 0,
+            "The configured summary spending limit changed during the request"
+        );
+        let usage = output
+            .usage
+            .context("The capped summary request did not report usage")?;
+        ensure!(
+            summary_cost(price, usage) <= limit,
+            "The summary response exceeded its configured spending limit"
+        );
     }
-    ensure!(output.calls.is_empty(), "The summary model requested a tool");
-    ensure!(output.final_event, "The model ended its summary without a final stream event");
+    ensure!(
+        output.calls.is_empty(),
+        "The summary model requested a tool"
+    );
+    ensure!(
+        output.final_event,
+        "The model ended its summary without a final stream event"
+    );
     ensure!(!output.truncated, "The model truncated its summary");
-    ensure!(output.maintenance_error.is_none(), "The summary stream did not complete");
-    ensure!(!text.trim().is_empty(), "The model returned an empty summary");
-    ensure!(text.len() <= 256 * 1024, "The model returned an oversized summary");
+    ensure!(
+        output.maintenance_error.is_none(),
+        "The summary stream did not complete"
+    );
+    ensure!(
+        !text.trim().is_empty(),
+        "The model returned an empty summary"
+    );
+    ensure!(
+        text.len() <= 256 * 1024,
+        "The model returned an oversized summary"
+    );
     Ok(text.trim().to_owned())
 }
 
