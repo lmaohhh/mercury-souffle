@@ -1,9 +1,8 @@
 //! Host interface for the bundled CLIProxyAPI provider.
 use super::Model;
 use crate::{
-    Config, ProviderKind,
     cliproxyapi::{Wire, root},
-    provider::Provider,
+    provider::{Config, Provider, ProviderKind},
 };
 use anyhow::{Context, Result, ensure};
 use futures_util::future::BoxFuture;
@@ -150,7 +149,7 @@ pub(crate) fn cliproxyapi_fallbacks(profile: &std::path::Path) -> crate::fallbac
 
 pub fn catalog_storage_root() -> Result<std::path::PathBuf> {
     let standard = crate::history::Store::application_dir()?;
-    let active = crate::Session::default_dir()?;
+    let active = crate::history::Store::default_dir()?;
     Ok(if active.starts_with(&standard) {
         standard
     } else {

@@ -5,6 +5,9 @@ on:
     paths:
       - .github/workflows/turn-publication.yml
       - crates/engine/src/history.rs
+      - crates/engine/src/native_root.rs
+      - crates/engine/src/free_tier.rs
+      - crates/engine/src/models/cliproxyapi.rs
       - crates/engine/src/db.rs
       - crates/engine/src/lib.rs
       - crates/engine/src/context.rs
@@ -111,7 +114,7 @@ jobs:
         run: >-
           cargo test --locked -p mercury-engine --lib --
           context:: provider::summary_tests:: provider::summary_stream:: provider::tests::interrupted_batch::
-          settings::compression_tests:: prompt_cache:: usage::
+          settings::compression_tests:: prompt_cache:: usage:: native_root::tests::
       - name: Check provider rejection and overflow with live tool receipts
         run: >-
           cargo test --locked -p mercury-engine --test turn --

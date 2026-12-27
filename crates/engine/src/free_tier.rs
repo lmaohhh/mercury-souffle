@@ -9,7 +9,6 @@
 //! Where the Rust app differs: the account service's browser check (`browser-v1`) opens in the
 //! user's browser rather than a hidden window (the desktop has no hidden window to clear it in),
 //! and an optional, measuring-only challenge on a successful exchange is not announced.
-use crate::Session;
 use anyhow::{Context, Result};
 use chrono::Utc;
 use reqwest::{Client, StatusCode};
@@ -179,7 +178,7 @@ impl Status {
 pub struct FreeTier { dir: PathBuf, portal: String, client: Client }
 
 impl FreeTier {
-    pub fn local() -> Result<Self> { Self::at(Session::default_dir()?, PORTAL) }
+    pub fn local() -> Result<Self> { Self::at(crate::native_root::active_dir()?, PORTAL) }
     pub fn at(dir: impl Into<PathBuf>, portal: &str) -> Result<Self> {
         let client = Client::builder().user_agent(user_agent()).timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none()).build()?;

@@ -43,6 +43,13 @@ pub fn populated(root: &Path) -> Result<bool> {
     Ok(false)
 }
 
+/// A caller that cannot perform migration must not initialize a rival profile.
+pub(crate) fn active_dir() -> Result<PathBuf> {
+    let (root, pending) = resolve()?;
+    ensure!(pending.is_none(), "Start Mercury or its gateway to finish migrating native profiles");
+    Ok(root)
+}
+
 /// The gateway owns draining and memory relocation. Other consumers must wait.
 pub fn resolve() -> Result<(PathBuf, Option<PathBuf>)> {
     if let Some(path) = crate::environment::var_os("MERCURY_DATA_DIR") {
@@ -90,11 +97,14 @@ mod tests {
             assert_eq!(old.parent(), Some(dir.as_path()));
             assert_ne!(old, new);
             assert_eq!(resolve()?, (new.clone(), None));
+            assert_eq!(active_dir()?, new);
             fs::create_dir(pending(&old))?;
             assert_eq!(resolve()?, (new.clone(), Some(old.clone())));
+            assert!(active_dir().is_err());
             fs::rename(pending(&old), &old)?;
             fs::write(old.join("SOUL.md"), "profile")?;
             assert_eq!(resolve()?, (new, Some(old)));
+            assert!(active_dir().is_err());
             return Ok(());
         }
         let root = tempfile::tempdir()?;
