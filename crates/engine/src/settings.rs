@@ -109,6 +109,8 @@ pub struct ProfileSettings {
     pub memory_context_enabled: bool,
     /// Allow the signed-in subscription route to compact Responses input.
     pub subscription_compaction: bool,
+    #[serde(default)]
+    pub compression: CompressionSettings,
     pub checkpoints_enabled: bool,
     pub checkpoint_max_snapshots: usize,
     pub redact_secrets: bool,
@@ -159,6 +161,31 @@ const SETTINGS_VERSION: u32 = 1;
 const DEFAULT_MAX_TURNS: usize = 90;
 /// The default before version 1, too few rounds for most tasks.
 const FORMER_MAX_TURNS: usize = 8;
+/// Profile policy for local summaries, independent of subscription checkpoints.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CompressionSettings {
+    /// Prepare a summary in the background as prompt usage approaches the token threshold.
+    pub prepare_ahead: bool,
+    /// Keep a smaller verbatim tail, relying on the summary for earlier context.
+    pub lean_tail: bool,
+    /// Minimum quiet period for elective idle compaction; zero disables it.
+    pub idle_compact_after_seconds: u64,
+    /// Maintain an incremental summary instead of preparing one near the threshold.
+    pub rolling_summary: bool,
+}
+
+impl Default for CompressionSettings {
+    fn default() -> Self {
+        Self {
+            prepare_ahead: true,
+            lean_tail: true,
+            idle_compact_after_seconds: 0,
+            rolling_summary: false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MemoryEmbedding {
     pub endpoint_id: String,
@@ -237,6 +264,7 @@ impl Default for ProfileSettings {
         mcp_server_settings: BTreeMap::new(),
         audio_input: AudioInput::Auto,
         subscription_compaction: false,
+        compression: CompressionSettings::default(),
         warlock: None,
         memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), mcp_reload_confirm:true, max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
@@ -739,6 +767,9 @@ fn largest_text(value:&serde_json::Value)->String {
         _=>String::new(),
     }
 }
+
+#[cfg(test)]
+mod compression_tests;
 
 #[cfg(test)]
 mod memory_provider_tests {
