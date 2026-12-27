@@ -16,7 +16,8 @@ impl TurnCompaction {
         provider: &mut Provider,
         budget: usize,
     ) -> Self {
-        let eligible = session.settings.subscription_compaction
+        let eligible = session.settings.compression.enabled
+            && session.settings.subscription_compaction
             && session.is_personal(input)
             && !controls.unattended
             && !controls.volatile_history;

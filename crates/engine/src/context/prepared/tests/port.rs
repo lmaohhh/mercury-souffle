@@ -11,7 +11,7 @@ async fn a_price_is_not_a_cap_and_null_is_not_consent() {
         .remove("prepare_summary_budget_micros");
     ProfileSettings::update_dotted(f.root.path(), "prompt_cache_prices", json!([row.clone()]))
         .unwrap();
-    let p = automatic(&f, 5000, 6000, 2).unwrap();
+    let p = automatic(&f, 2800, 3000, 2).unwrap();
     assert_eq!(
         p.price.as_ref().unwrap().prepare_summary_budget_micros,
         None
@@ -32,6 +32,106 @@ async fn a_price_is_not_a_cap_and_null_is_not_consent() {
             .is_err()
         );
     }
+    assert_eq!(f.count(), 0);
+}
+
+#[tokio::test]
+async fn no_receipt_is_inferred_for_an_interrupted_batch() {
+    let f = Fixture::new("Must never be dispatched.", true).await;
+    let mut h = f.history();
+    h.turns[0].entries.truncate(1);
+    h.turns[0].status = Status::Interrupted;
+    h.turns.push(active());
+    let before = h.clone();
+    let mut allowance = SummaryDispatchBudget::default();
+    assert!(
+        !compress_for_turn_limit(
+            &mut h,
+            3,
+            &f.provider,
+            6000,
+            false,
+            &f.session,
+            &mut allowance
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(h, before);
+    assert_eq!(f.count(), 0);
+}
+#[tokio::test]
+async fn ready_preparation_without_a_price_records_tokens_not_a_free_quote() {
+    let f = Fixture::new("A handoff", true).await;
+    unprice(&f);
+    let plan = automatic(&f, 2800, 3000, 2).unwrap();
+    let job = SummaryPreparation {
+        plan,
+        session: f.session.clone(),
+        previous: None,
+    };
+    assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
+    let rows = usage::read(&f.session).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].unpriced_preparation);
+    assert_eq!(rows[0].prepared_summary_micros, None);
+    let ledger = usage::summary(&f.session).unwrap();
+    assert_eq!(
+        (
+            ledger.unpriced_preparations,
+            ledger.prepared_summaries,
+            ledger.metered_requests
+        ),
+        (1, 1, 1)
+    );
+}
+#[tokio::test]
+async fn disabling_automatic_compression_stops_both_recovery_and_preparation() {
+    let f = Fixture::new("No dispatch", true).await;
+    unprice(&f);
+    ProfileSettings::update_dotted(f.root.path(), "compression.enabled", json!(false)).unwrap();
+    assert!(automatic(&f, 2800, 3000, 2).is_none());
+    let mut h = f.history();
+    h.turns.push(active());
+    let before = h.clone();
+    assert!(
+        !compress_for_turn_limit(
+            &mut h,
+            3,
+            &f.provider,
+            6000,
+            false,
+            &f.session,
+            &mut SummaryDispatchBudget::default()
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(h, before);
+    assert_eq!(f.count(), 0);
+}
+#[tokio::test]
+async fn no_completed_assistant_entry_means_no_recovery() {
+    let f = Fixture::new("No dispatch", true).await;
+    let mut h = f.history();
+    h.turns.truncate(1);
+    h.turns[0].entries.clear();
+    h.turns.push(active());
+    let before = h.clone();
+    assert!(
+        !compress_for_turn_limit(
+            &mut h,
+            1,
+            &f.provider,
+            6000,
+            false,
+            &f.session,
+            &mut SummaryDispatchBudget::default()
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(h, before);
     assert_eq!(f.count(), 0);
 }
 
@@ -80,9 +180,9 @@ async fn preparation_is_default_on_without_a_price_or_plugin_but_never_count_tri
 async fn a_budget_of_zero_is_not_an_absent_price_and_a_small_limit_never_dispatches() {
     let f = Fixture::new("Over budget", true).await;
     f.configure(0);
-    assert!(automatic(&f, 5000, 6000, 2).is_none());
+    assert!(automatic(&f, 2800, 3000, 2).is_none());
     f.configure(1);
-    let plan = automatic(&f, 5000, 6000, 2).unwrap();
+    let plan = automatic(&f, 2800, 3000, 2).unwrap();
     let job = SummaryPreparation {
         plan,
         session: f.session.clone(),
@@ -91,7 +191,7 @@ async fn a_budget_of_zero_is_not_an_absent_price_and_a_small_limit_never_dispatc
     assert!(!job.run(CancellationToken::new(), |_| true).await.unwrap());
     assert_eq!(f.count(), 0);
     unprice(&f);
-    let plan = automatic(&f, 5000, 6000, 2).unwrap();
+    let plan = automatic(&f, 2800, 3000, 2).unwrap();
     assert!(plan.price.is_none());
 }
 
@@ -99,7 +199,7 @@ async fn a_budget_of_zero_is_not_an_absent_price_and_a_small_limit_never_dispatc
 async fn selected_route_has_no_small_cap_and_rechecks_opt_out_before_use() {
     let f = Fixture::new("A prepared answer", true).await;
     unprice(&f);
-    let plan = automatic(&f, 5000, 6000, 2).unwrap();
+    let plan = automatic(&f, 2800, 3000, 2).unwrap();
     let job = SummaryPreparation {
         plan,
         session: f.session.clone(),

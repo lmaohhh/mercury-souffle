@@ -9,6 +9,8 @@ fn independent_token_bands_and_unknown_windows() {
     assert!(!preparable(u64::MAX, usize::MAX));
     assert!(!preparable(1, 0));
     assert!(!preparable(0, 1));
+    assert!(!preparable(19_199, 24_000));
+    assert!(preparable(19_200, 24_000));
     assert_eq!(tail(750_000, true), 25_000);
     assert_eq!(tail(750_000, false), 225_000);
     assert_eq!(tail(96_000, true), 10_000);

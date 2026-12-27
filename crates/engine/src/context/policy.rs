@@ -46,6 +46,18 @@ fn completed_batches(turn: &crate::Turn) -> bool {
     pending.is_empty()
 }
 
+pub(super) fn enabled(session: &std::path::Path) -> bool {
+    let (root, id) = crate::db::place(session);
+    !id.starts_with("sessions/")
+        || crate::settings::ProfileSettings::load(&root).is_ok_and(|s| s.compression.enabled)
+}
+pub(super) fn retention(session: &std::path::Path, budget: usize) -> usize {
+    let (root, id) = crate::db::place(session);
+    let lean = !id.starts_with("sessions/")
+        || crate::settings::ProfileSettings::load(&root).is_ok_and(|s| s.compression.lean_tail);
+    tail(budget, lean)
+}
+
 pub(crate) fn threshold(budget: usize) -> usize {
     if budget == usize::MAX || budget == 0 {
         return budget;
@@ -60,10 +72,11 @@ pub(crate) fn threshold(budget: usize) -> usize {
 
 pub(super) fn preparable(prompt: u64, budget: usize) -> bool {
     let trigger = threshold(budget);
+    let percent = if budget <= 48_000 { 80 } else { 88 };
     prompt != 0
         && trigger != 0
         && trigger != usize::MAX
-        && u128::from(prompt) >= (trigger as u128 * 88 / 100)
+        && u128::from(prompt) >= (trigger as u128 * percent / 100)
 }
 
 pub(super) fn tail(budget: usize, lean: bool) -> usize {

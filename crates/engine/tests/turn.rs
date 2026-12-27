@@ -1383,6 +1383,12 @@ async fn a_codex_responses_105_turn_limit_compacts_once_without_replaying_a_comp
     assert!(requests[4]["input"].to_string().contains("effect-call"));
     assert!(requests[4]["input"].to_string().contains("effect completed once"));
     assert!(requests[4]["input"].to_string().contains("Prior requirement summarized."));
+    // The fixture has a single prior assistant reply. An acknowledgement
+    // inserted in its place would leave the server with as many turns.
+    let assistant_rows = |body: &serde_json::Value| body["input"].as_array().unwrap().iter()
+        .filter(|item| item["role"] == "assistant").count();
+    assert!(assistant_rows(&requests[4]) < assistant_rows(&requests[2]));
+    assert_eq!(requests[4]["input"].to_string().matches("Prior requirement summarized.").count(), 1);
     server.abort();
 }
 

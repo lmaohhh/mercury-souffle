@@ -240,6 +240,7 @@ pub struct Session { processes: Option<processes::Registry>, code_execution: cod
     cache_clock: Option<prompt_cache::Clock>,
     optimization_plugin: Option<prompt_cache::OptimizationPlugin>,
     summary_plan: Option<Box<context::prepared::Plan>>,
+    compression: context::automation::State,
     delegation: subagents::DelegationControls,
     delegation_grant: Option<subagents::ChildGrant>,
     /// Canonical Bot Chat bot name when the gateway opened this session as one.
@@ -406,7 +407,7 @@ impl Session {
         let memory = Self::open_notes(profile_root,config.clone())?;
         let mut tools=tools::Context::new(&workspace)?.with_checkpoints(profile_root,settings.checkpoints_enabled && input != SessionInput::TextOnly,settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
-        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, code_execution:Default::default(), child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
+        Ok(Self { #[cfg(feature = "warlock")] warlock: None, processes:None, code_execution:Default::default(), child: false, profile_root:profile_root.into(), scheduled, input, settings, directory: dir.into(), store: Arc::new(store), history, tools, memory, notes_config:config, native_enrolled, native_query: None, native_ego: None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, compression:Default::default(), delegation, delegation_grant:None, bot_chat:None, dm_chain: Default::default() })
     }
     /// Create an independently configured profile view over this session's
     /// exclusive writer and transcript. The caller serializes all turns.
@@ -419,7 +420,7 @@ impl Session {
             .with_checkpoints(profile_root, settings.checkpoints_enabled, settings.checkpoint_max_snapshots)?;
         tools.configure(&settings);
         let mut session = Self { #[cfg(feature = "warlock")] warlock: None, processes: None, code_execution:Default::default(), child: false, profile_root: profile_root.into(), scheduled: false, input: SessionInput::Native,
-            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None,
+            settings, directory: self.directory.clone(), store: self.store.clone(), history: self.history.clone(), tools, memory, notes_config, native_enrolled:false, native_query:None, native_ego:None, memory_retention:None, plugin_runtime:None, python_memory:None, reasoning_summaries:Vec::new(), effective_route:None, cache_clock:None, optimization_plugin:None, summary_plan:None, compression:Default::default(),
             delegation: self.delegation.clone(), delegation_grant: None, bot_chat: None, dm_chain: Default::default() };
         // Terminals belong to the gateway's authorized profile while tools and
         // memory continue to use the member's profile.
@@ -444,8 +445,10 @@ impl Session {
 
     /// Install a snapshot already written through this session's exclusive writer.
     pub fn accept_committed_history(&mut self, history: History) {
-        if self.cache_clock.is_some() && self.history != history {
+        if self.history != history {
             self.clear_prompt_cache();
+            self.compression = Default::default();
+            self.summary_plan = None;
         }
         self.history = history;
     }
@@ -745,7 +748,7 @@ impl Session {
         defer_commit: bool,
     ) -> Result<()> {
         let redact = self.settings.redact_secrets;
-        if context::compress_with_budget(
+        if self.automatic_enabled() && context::compress_with_budget(
             &mut self.history, index, provider, budget, redact, &self.directory,
             self.optimization_plugin, dispatch_budget,
         ).await? {
@@ -761,19 +764,10 @@ impl Session {
     ) -> Result<()> {
         let entries = self.history.turns[index].entries.len();
         let mut earlier = provider::conversation_messages(&self.history, &self.directory, replay)?;
-        let prefix = earlier.len().checked_sub(entries + 1).context("Missing history prefix")?;
-        let current = messages.len().checked_sub(entries).context("Missing current turn")?;
-        ensure!(prefix > 0 && current > 0, "Missing system instructions");
-        let current = messages.split_off(current);
-        earlier.truncate(prefix);
-        // The current turn carries its original system snapshot and turn-local input.
-        earlier[0] = std::mem::take(&mut messages[0]);
-        if self.settings.redact_secrets {
-            privacy::redact_messages(&mut earlier);
-        }
-        earlier.extend(current);
-        *messages = earlier;
+        let next = context::active::refit(&mut earlier, messages, entries, false, self.settings.redact_secrets)?;
         self.publish(events, defer_commit)?;
+        *messages = next;
+        self.after_compaction();
         Ok(())
     }
 
@@ -806,21 +800,29 @@ impl Session {
         defer_commit: bool,
         cancel: &CancellationToken,
     ) -> Result<bool> {
-        let before_compaction = self.history.clone();
+        if !self.settings.compression.enabled { return Ok(false); }
+        let mut candidate = self.history.clone();
         let recovered = tokio::select! {
             biased;
-            _ = cancel.cancelled() => None,
+            _ = cancel.cancelled() => return Ok(false),
             result = context::compress_for_turn_limit(
-                &mut self.history, index, provider, budget, self.settings.redact_secrets,
+                &mut candidate, index, provider, budget, self.settings.redact_secrets,
                 &self.directory, summary_dispatch_budget,
-            ) => Some(result),
+            ) => result.unwrap_or(false),
         };
-        let changed = recovered.and_then(|result| result.ok()).is_some_and(|changed| changed);
-        if cancel.is_cancelled() || !changed {
-            self.history.clone_from(&before_compaction);
+        if !recovered || cancel.is_cancelled() { return Ok(false); }
+        let mut earlier = provider::conversation_messages(&candidate, &self.directory, continuation_route)?;
+        let entries = candidate.turns[index].entries.len();
+        let Ok(next) = context::active::refit(&mut earlier, messages, entries, true, self.settings.redact_secrets) else {
+            return Ok(false);
+        };
+        if cancel.is_cancelled() || !settings::ProfileSettings::load(&self.profile_root)?.compression.enabled {
             return Ok(false);
         }
-        self.refresh_compacted_messages(index, messages, continuation_route, events, defer_commit)?;
+        self.history = candidate;
+        self.publish(events, defer_commit)?;
+        *messages = next;
+        self.after_compaction();
         Ok(true)
     }
 
@@ -851,6 +853,8 @@ impl Session {
             ).await? {
                 return Err(error);
             }
+            // Do not let an opaque checkpoint replace the validated readable prefix.
+            *retried = true;
             return Ok(());
         }
         hosted_effects::check()?;
@@ -898,6 +902,7 @@ impl Session {
     ) -> Result<()> {
         self.reasoning_summaries.clear();
         let mut summary_dispatch_budget = context::SummaryDispatchBudget::default();
+        summary_dispatch_budget.plugin = self.optimization_plugin.is_some();
         let mut model_turn_limit_retried = false;
         let mut turn_has_delivered_text = false;
         let mut continuation_route = provider.continuation_route();
@@ -1187,16 +1192,11 @@ impl Session {
             let budget = context::budget(&provider, size).await;
             hosted_effects::check()?;
             let compaction = TurnCompaction::begin(self, input, controls, &mut provider, budget);
-            if compaction.needs_summary(size, budget) {
-                if context::compress_with_budget(
-                    &mut self.history, index, &provider, budget, self.settings.redact_secrets,
-                    &self.directory, self.optimization_plugin, &mut summary_dispatch_budget,
-                ).await? {
-                    self.publish(events, controls.defer_history())?;
-                }
-            }
-            let mut messages = provider::conversation_messages(&self.history, &self.directory, continuation_route.as_deref())?;
-            messages[0]["content"] = Value::String(system.clone());
+            let mut messages = self.round_messages(
+                index, &provider, budget, size, compaction, advertised, &system,
+                continuation_route.as_deref(), &mut summary_dispatch_budget, events,
+                controls.defer_history(), cancel,
+            ).await?;
             let current_entries = self.history.turns[index].entries.len();
             if !memory_results.is_empty() {
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
@@ -1219,13 +1219,13 @@ impl Session {
             }
             let mut retried = false;
             let mut checkpoint_refitted = false;
-            let output = loop {
+            let (output, sent_tokens) = loop {
                 let credentials = provider.failed_credentials();
                 ensure!(advertised.iter().all(|spec| prompt_snapshot::safe_tool_definition(spec, &credentials)),
                     "The active provider credential conflicts with a saved tool definition");
                 let mut request = messages.clone();
                 let current = settings::ProfileSettings::load(&self.profile_root)?;
-                let request_plan = compaction.for_request(&mut provider, current.subscription_compaction, retried);
+                let request_plan = compaction.for_request(&mut provider, current.compression.enabled && current.subscription_compaction, retried);
                 if let Some(host) = &snapshot.host_system {
                     let approved = if let Some(ego) = &ego {
                         native_ego::approved_identity(ego, &self.profile_root, provider.config()).await
@@ -1453,21 +1453,19 @@ impl Session {
                         self.publish(events, controls.defer_history())?;
                         retried = false;
                     }
-                    reply => break reply?,
+                    reply => break (reply?, request_size),
                 }
             };
             self.clear_prompt_cache();
-            self.summary_plan = None;
             if let Some(usage) = output.usage {
                 usage::record(&self.directory, self.effective_route.as_ref(), index, (usage, provider.cache_marks()), events)?;
                 if self.can_retain_prompt(controls, output.calls.is_empty()) {
                     self.cache_clock = prompt_cache::Clock::capture(&provider, &self.settings,
                         chrono::Utc::now().timestamp_millis(), index, usage, output.cache_body.filter(|_| self.optimization_plugin.is_some()));
-                    if context::prepared::Plan::eligible_turn(controls.unattended, cancel.is_cancelled(), self.bot_chat.is_some()) {
-                        self.summary_plan = context::prepared::Plan::capture(self.optimization_plugin,&provider,&self.settings,usage,budget,index).map(Box::new);
-                    }
                 }
             }
+            self.summary_after_reply(&provider, budget, index, output.usage, sent_tokens,
+                controls, output.calls.is_empty(), cancel, events);
             if output.rejected_reasoning && let Some(route) = continuation_route.as_deref() {
                 for entry in self.history.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
                     if let Entry::Assistant { continuation, .. } = entry
