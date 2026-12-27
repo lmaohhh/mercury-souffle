@@ -72,7 +72,7 @@ impl SummaryPreparation {
     pub fn delay(&self) -> Duration {
         self.plan.delay
     }
-    pub async fn run(
+    pub async fn execute(
         self,
         cancel: CancellationToken,
         authorized: impl Fn(&Config) -> bool,
@@ -157,7 +157,7 @@ impl ReservedPreparation {
             permit=SLOTS.acquire()=>permit?,
         };
         let _guard = self.guard;
-        SummaryPreparation::run(self.job, cancel, authorized).await
+        self.job.run(cancel, authorized).await
     }
 }
 impl Drop for Completion {
