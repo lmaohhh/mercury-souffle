@@ -26,7 +26,7 @@ Run the validator tests with `rustc --edition=2021 --test scripts/port-publisher
 
 ## What CI runs
 
-The [desktop regressions](../.github/workflows/desktop-slash.yml) exercise no-reporting startup, affirmative guest signup, fork-only release URLs and checksums, the provider picker, local costs and the gateway inventory on Windows and Linux. Plugin updates stay on by default. Test registration paths use isolated profiles, not a live signup. A passing check is not a release build. The gateway tests need the separate `mercury-python-host` executable, not just a Python interpreter. The workflow builds it and sets `MERCURY_PYTHON_HOST` so a clean runner can discover the fixture provider.
+The [desktop regressions](../.github/workflows/desktop-slash.yml) exercise no-reporting startup, affirmative guest signup, fork-only release URLs and checksums, the provider picker, local costs and the gateway inventory on Windows and Linux. Plugin updates stay on by default. Test registration paths use isolated profiles, not a live signup. A passing check is not a release build. The gateway tests need the separate `mercury-python-host` executable, not just a Python interpreter. The workflow builds it and sets `MERCURY_PYTHON_HOST` so a clean runner can discover the fixture provider. The same job checks Markdown system placement across reopen and refresh, MCP coexistence, approval and private review, and post-commit provider callbacks against the pinned Python host.
 
 ### Owner-agent Rust validation rule
 

@@ -48,7 +48,7 @@ impl Mutation {
 }
 
 pub(super) fn committed(mut items: Vec<Mutation>, body: &str) -> Vec<Mutation> {
-    // Same content version as Hermes: first 16 hex characters over the joined final entries.
+    // Provider scope version: first 16 hex characters over the joined final entries.
     let hash = ring::digest::digest(&ring::digest::SHA256, body.as_bytes());
     let version: String = hash.as_ref()[..8]
         .iter()
