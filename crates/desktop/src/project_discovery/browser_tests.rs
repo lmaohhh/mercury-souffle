@@ -286,3 +286,104 @@ fn reading_explicit_open_rechecks_visibility_and_drops_old_completions() {
         assert!(verify_intent(&updated, &project, open).is_none());
     });
 }
+
+#[test]
+fn reading_scopes_are_bound_to_the_live_advertising_connection() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let root = app.library.as_ref().unwrap().root().to_owned();
+        let origin = "https://projects.invalid";
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        app.connections.config.url = origin.into();
+        let route = crate::remote::Route::Remote {
+            origin: origin.into(),
+            stock_base: None,
+            profile: None,
+            token: String::new(),
+            binding: "fixture-a".into(),
+            tls_ca: None,
+            tls_pin: None,
+        };
+        let connection = crate::remote::Connection::new(root, route.clone(), app.config.clone());
+        app.gateway_pool.insert(route.clone(), connection.clone());
+        app.chat.connection = Some(connection);
+        app.chat.remote_projects = vec![("p".into(), "Advertised".into())];
+        app.chat.scopes_available = true;
+        let _ = browse(&mut app, Browse::Index);
+        assert!(advertised(&app));
+        let ticket = app.project_browser.ticket;
+        let scope = Browse::Scope(ticket, Some("p".into()));
+        let _ = browse(&mut app, Browse::Scope(ticket, Some("invented".into())));
+        assert!(app.chat.scope.is_none());
+        app.running = true;
+        let _ = browse(&mut app, scope.clone());
+        assert!(app.chat.scope.is_none());
+        app.running = false;
+        app.chat.scopes_available = false;
+        assert!(!advertised(&app));
+        app.chat.scopes_available = true;
+        app.connections.config.url = "https://another.invalid".into();
+        assert!(!advertised(&app));
+        app.connections.config.url = origin.into();
+        app.gateway_pool.remove(&route);
+        assert!(!advertised(&app));
+        let _ = browse(&mut app, scope);
+        assert!(app.chat.scope.is_none());
+        assert_eq!(app.screen, crate::Screen::Projects);
+    });
+}
+
+#[test]
+fn reading_draft_edits_cancel_a_checked_send_without_losing_the_new_text() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let folder = tempfile::tempdir().unwrap();
+        let project = registered(&mut app, folder.path(), "Work");
+        let _ = browse(&mut app, Browse::Index);
+        let _ = browse(&mut app, Browse::Detail(project.id.clone()));
+        assert!(app.project_browser.owns(&app, &project.id));
+        let ticket = app.project_browser.ticket;
+        let _ = browse(&mut app, Browse::Loaded(ticket, Some(vec![])));
+        let _ = browse(&mut app, paste(ticket, "message"));
+        let revision = app.project_browser.revision;
+        let _ = browse(&mut app, Browse::Act(ticket, Intent::Send(revision)));
+        let request = app.project_browser.pending.as_ref().unwrap().request;
+        let _ = browse(&mut app, paste(ticket, " edited"));
+        let task = browse(&mut app, Browse::Checked(request, Some(Verified::Start)));
+        assert!(iced_runtime::task::into_stream(task).is_none());
+        assert_eq!(app.project_browser.draft(&project.id), "message edited");
+        assert!(app.project_browser.pending.is_none());
+        assert!(app.project_browser.owns(&app, &project.id));
+    });
+}
+
+#[tokio::test]
+async fn reading_browse_worker_returns_scoped_rows_without_changing_the_active_chat() {
+    use iced::futures::StreamExt;
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let (mut app, _boot) = Mercury::new();
+    let folder = tempfile::tempdir().unwrap();
+    let project = registered(&mut app, folder.path(), "Reading");
+    let library = app.library.clone().unwrap();
+    let chat = saved(&library, &project, "Only this row");
+    let selected = library.selected_project().unwrap();
+    let active = library.active_session().unwrap();
+    let sessions = library.sessions(None).unwrap();
+    let _ = browse(&mut app, Browse::Index);
+    let ticket = app.project_browser.ticket;
+    let task = browse(&mut app, Browse::Pick(ticket, project.id.clone()));
+    let mut results = iced_runtime::task::into_stream(task).expect("catalog worker");
+    let Some(iced_runtime::Action::Output(Message::Reading(crate::ReadingAction::Projects(result))))
+        = results.next().await else { panic!("expected project catalog reply") };
+    assert!(!format!("{result:?}").contains("Only this row"));
+    let _ = browse(&mut app, result);
+    let rows = app.project_browser.recents.as_ref().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].id, chat.id);
+    assert_eq!(library.selected_project().unwrap(), selected);
+    assert_eq!(library.active_session().unwrap(), active);
+    assert_eq!(library.sessions(None).unwrap(), sessions);
+    assert_eq!(app.screen, crate::Screen::Projects);
+}

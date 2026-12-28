@@ -903,6 +903,11 @@ struct Owner {
 impl Owner {
     fn current(app: &Mercury) -> Option<Self> {
         let library = app.library.as_ref()?;
+        if app.chat.connection.as_ref().is_some_and(|connection| {
+            !connection.matches(library.root(), &connection.route)
+        }) {
+            return None;
+        }
         Some(Self {
             machine: app.project_owner(),
             identity: library.identity().map(str::to_owned),
@@ -955,7 +960,6 @@ pub(crate) struct Browser {
     loading: bool,
     recents: Option<Vec<Recent>>,
     pending: Option<Pending>,
-    remote_scopes: bool,
     preview: Option<Arc<Preview>>,
 }
 
@@ -1074,8 +1078,6 @@ fn update_page(browser: &mut Browser, action: Browse) {
 
 fn show_index(app: &mut Mercury) {
     let owner = Owner::current(app);
-    // Resolve the live connection on entry, never from a render callback.
-    let remote_scopes = app.chat.is_remote() && app.inbox_connection().is_some();
     let browser = &mut app.project_browser;
     let query = if browser.owner == owner && app.screen == crate::Screen::Projects {
         std::mem::take(&mut browser.query)
@@ -1086,7 +1088,6 @@ fn show_index(app: &mut Mercury) {
     browser.query = query;
     browser.owner = owner;
     browser.ticket = next_ticket();
-    browser.remote_scopes = remote_scopes;
     app.screen = crate::Screen::Projects;
 }
 
@@ -1096,11 +1097,32 @@ fn busy(app: &Mercury) -> bool {
 }
 
 fn advertised(app: &Mercury) -> bool {
-    app.project_browser.remote_scopes && app.chat.is_remote() && app.chat.scopes_available
+    // Route selection may migrate sign-in files. Browsing only consumes the
+    // already installed socket and its advertised scopes, never credentials.
+    if !app.chat.scopes_available || !app.project_browser.current(app) {
+        return false;
+    }
+    let Some(connection) = app.chat.connection.as_ref() else { return false };
+    let Some(origin) = connection.route.auth_origin() else { return false };
+    if !app.gateway_pool.get(&connection.route).is_some_and(|live| Arc::ptr_eq(live, connection)) {
+        return false;
+    }
+    let config = &app.connections.config;
+    match config.mode {
+        crate::connections::Mode::Local => false,
+        crate::connections::Mode::Ssh => app.connections.tunnel.as_ref().is_some_and(|tunnel| {
+            tunnel.matches(&config.ssh) && tunnel.url == origin
+        }),
+        crate::connections::Mode::Remote | crate::connections::Mode::Cloud => {
+            origin == config.url.trim().trim_end_matches('/')
+                && (!connection.route.is_stock()
+                    || connection.route.profile().unwrap_or("default") == app.connections.stock_profile())
+        }
+    }
 }
 
 fn select_scope(app: &mut Mercury, id: Option<String>) -> Task<Message> {
-    if !advertised(app) || busy(app) || app.inbox_connection().is_none() {
+    if !advertised(app) || busy(app) {
         return Task::none();
     }
     if id.as_ref().is_some_and(|id| {
@@ -1244,11 +1266,14 @@ fn finish_action(app: &mut Mercury, request: u64, result: Option<Verified>) -> T
     };
     let Some(project) = browser.detail.as_ref() else { return Task::none() };
     let id = project.id.clone();
-    if pending.run != app.run_id || !permitted(browser, &pending.intent) || busy(app) {
+    if pending.run != app.run_id || !permitted(browser, &pending.intent)
+        || busy(app) || !app.project_browser.owns(app, &id)
+    {
         return Task::none();
     }
     match (pending.intent, result) {
-        (Intent::Open(expected), Some(Verified::Existing(chat))) if chat.id == expected => {
+        (Intent::Open(expected), Some(Verified::Existing(chat)))
+            if chat.id == expected && chat.project_id.as_deref() == Some(id.as_str()) => {
             app.open_chat((*chat).clone());
         }
         (Intent::Blank | Intent::Send(_), Some(Verified::Start)) => {
