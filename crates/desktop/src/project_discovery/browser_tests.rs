@@ -215,3 +215,74 @@ fn reading_project_search_matches_names_and_paths_but_not_archives() {
     project.archived = true;
     assert!(!matches_project(&project, ""));
 }
+
+#[test]
+fn reading_access_is_bounded_and_never_creates_or_edits_instructions() {
+    let home = tempfile::tempdir().unwrap();
+    let work = tempfile::tempdir().unwrap();
+    let library = Library::open(home.path()).unwrap();
+    let project = library.create_project(work.path(), Some("Work"), false).unwrap();
+    let folder = open_registered(&project.path).unwrap();
+    assert!(instruction_preview(&folder).unwrap().is_none());
+    assert!(work.path().read_dir().unwrap().next().is_none());
+    let agents = work.path().join("AGENTS.md");
+    fs::write(&agents, "Project notes").unwrap();
+    let (name, contents) = instruction_preview(&folder).unwrap().unwrap();
+    assert_eq!(name, "AGENTS.md");
+    assert_eq!(contents, "Project notes");
+    assert!(folder_preview(&folder).unwrap().contains("AGENTS.md"));
+    assert_eq!(fs::read_to_string(&agents).unwrap(), "Project notes");
+    fs::write(work.path().join("MERCURY.md"), "Local rules").unwrap();
+    assert_eq!(instruction_preview(&folder).unwrap().unwrap().1, "Local rules");
+    fs::write(work.path().join("MERCURY.md"), vec![b'x'; 65_537]).unwrap();
+    assert!(instruction_preview(&folder).is_err());
+    let catalog = checked_catalog(&library, &project).unwrap();
+    assert!(verify_intent(&catalog, &project, Intent::Folder(1)).is_none());
+    library.set_project_archived(&project.id, true).unwrap();
+    assert!(checked_catalog(&library, &project).is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn reading_instruction_preview_refuses_links_and_replaced_roots() {
+    use std::os::unix::fs::symlink;
+    let work = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let path = work.path().canonicalize().unwrap();
+    let outside = other.path().join("AGENTS.md");
+    fs::write(&outside, "not in the project").unwrap();
+    symlink(&outside, path.join("AGENTS.md")).unwrap();
+    let folder = open_registered(&path).unwrap();
+    assert!(instruction_preview(&folder).is_err());
+    symlink(other.path(), path.join("linked")).unwrap();
+    assert!(open_registered(&path.join("linked")).is_none());
+}
+
+#[test]
+fn reading_explicit_open_rechecks_visibility_and_drops_old_completions() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let folder = tempfile::tempdir().unwrap();
+        let project = registered(&mut app, folder.path(), "Work");
+        let library = app.library.clone().unwrap();
+        let chat = saved(&library, &project, "Chat");
+        let catalog = library.catalog_snapshot().unwrap();
+        let open = Intent::Open(chat.id.clone());
+        let existing = verify_intent(&catalog, &project, open.clone()).unwrap();
+        let _ = browse(&mut app, Browse::Index);
+        let _ = browse(&mut app, Browse::Detail(project.id.clone()));
+        let ticket = app.project_browser.ticket;
+        let rows = recent_chats(&catalog, &project.id);
+        let _ = browse(&mut app, Browse::Loaded(ticket, rows));
+        let _ = browse(&mut app, Browse::Act(ticket, open.clone()));
+        let request = app.project_browser.pending.as_ref().unwrap().request;
+        let before = app.current.clone();
+        let _ = browse(&mut app, Browse::Index);
+        let _ = browse(&mut app, Browse::Checked(request, Some(existing)));
+        assert_eq!(app.current, before);
+        assert_eq!(app.screen, crate::Screen::Projects);
+        library.set_archived(&chat.id, true).unwrap();
+        let updated = library.catalog_snapshot().unwrap();
+        assert!(verify_intent(&updated, &project, open).is_none());
+    });
+}

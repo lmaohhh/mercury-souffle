@@ -863,6 +863,7 @@ pub(crate) enum Browse {
     Scope(u64, Option<String>),
     Act(u64, Intent),
     Checked(u64, Option<Verified>),
+    HidePreview(u64),
     Filter(u64, String),
     Edit(u64, text_editor::Action),
     Loaded(u64, Option<Vec<Recent>>),
@@ -877,6 +878,7 @@ impl fmt::Debug for Browse {
             Self::Scope(..) => "GatewayProjectScope",
             Self::Act(..) => "ProjectAction",
             Self::Checked(..) => "ProjectActionChecked",
+            Self::HidePreview(_) => "CloseProjectPreview",
             Self::Filter(..) => "FilterProjects",
             Self::Edit(..) => "EditProjectDraft",
             Self::Loaded(..) => "ProjectRecentsLoaded",
@@ -917,12 +919,15 @@ pub(crate) enum Intent {
     Blank,
     Send(u64),
     Open(String),
+    Folder(usize),
+    Instructions,
 }
 
 #[derive(Clone)]
 pub(crate) enum Verified {
     Start,
     Existing(Arc<mercury_library::SessionSummary>),
+    Preview(Arc<Preview>),
 }
 
 struct Pending {
@@ -951,6 +956,7 @@ pub(crate) struct Browser {
     recents: Option<Vec<Recent>>,
     pending: Option<Pending>,
     remote_scopes: bool,
+    preview: Option<Arc<Preview>>,
 }
 
 // A fresh Browser after leaving the page must not reuse a worker's ticket.
@@ -1057,6 +1063,7 @@ fn update_page(browser: &mut Browser, action: Browse) {
             browser.query = value;
         }
         Browse::Edit(ticket, edit) if ticket == browser.ticket => browser.edit(edit),
+        Browse::HidePreview(ticket) if ticket == browser.ticket => browser.preview = None,
         Browse::Loaded(ticket, rows) if ticket == browser.ticket && browser.loading => {
             browser.recents = rows;
             browser.loading = false;
@@ -1114,6 +1121,7 @@ fn show_detail(app: &mut Mercury, id: &str) -> Task<Message> {
     let browser = &mut app.project_browser;
     browser.ticket = ticket;
     browser.pending = None;
+    browser.preview = None;
     browser.detail = Some(project.clone());
     browser.editor = Some(text_editor::Content::with_text(browser.draft(id)));
     browser.revision = next_ticket();
@@ -1165,6 +1173,8 @@ fn permitted(browser: &Browser, intent: &Intent) -> bool {
         Intent::Blank => draft.is_empty(),
         Intent::Send(revision) => *revision == browser.revision && !draft.trim().is_empty(),
         Intent::Open(id) => rows.iter().any(|row| row.id == *id),
+        Intent::Folder(index) => *index < project.folders.len().max(1),
+        Intent::Instructions => true,
     }
 }
 
@@ -1202,6 +1212,20 @@ fn verify_intent(
 ) -> Option<Verified> {
     match intent {
         Intent::Blank | Intent::Send(_) => Some(Verified::Start),
+        Intent::Folder(index) => {
+            let folders = project.folder_list();
+            let path = &folders.get(index)?.path;
+            let folder = open_registered(path)?;
+            Some(preview(path.to_string_lossy().into_owned(), folder_preview(&folder).ok()?))
+        }
+        Intent::Instructions => {
+            let folder = open_registered(&project.primary_path())?;
+            match instruction_preview(&folder).ok()? {
+                Some((file, text)) => Some(preview(file.to_owned(), text)),
+                None => Some(preview(tr("Instructions").into(),
+                    tr("No supported instruction file in the primary folder.").into())),
+            }
+        }
         Intent::Open(id) => {
             let chat = catalog.session(&id)?;
             (chat.project_id.as_deref() == Some(project.id.as_str())
@@ -1230,6 +1254,13 @@ fn finish_action(app: &mut Mercury, request: u64, result: Option<Verified>) -> T
         (Intent::Blank | Intent::Send(_), Some(Verified::Start)) => {
             let text = app.project_browser.draft(&id).to_owned();
             return app.start_project_chat(id, text);
+        }
+        (Intent::Instructions | Intent::Folder(_), Some(Verified::Preview(contents))) => {
+            app.project_browser.preview = Some(contents);
+        }
+        (Intent::Instructions | Intent::Folder(_), _) => {
+            app.project_browser.preview = None;
+            app.error(tr("Could not preview this folder or file. Instructions must be regular UTF-8 files up to 64 KiB."));
         }
         _ => app.error(tr("This project or conversation is no longer available. Refresh Projects.")),
     }
@@ -1440,11 +1471,101 @@ fn conversations(app: &Mercury) -> Element<'_, Message> {
 
 fn project_resources<'a>(app: &'a Mercury, project: &'a Project) -> Element<'a, Message> {
     let p = ui::palette(app.dark);
-    let mut folders = column![text(tr("Folders")).size(14).font(semibold())].spacing(10);
-    for folder in project.folder_list() {
-        folders = folders.push(row![ui::icon("folder", 15, p.muted),
-            text(folder.path.to_string_lossy().into_owned()).size(12).color(p.muted).width(Fill),
-        ].spacing(8));
+    let state = &app.project_browser;
+    let enabled = !busy(app) && state.pending.is_none() && state.recents.is_some();
+    let action = |intent| enabled.then(|| project_message(Browse::Act(state.ticket, intent)));
+    let mut folders = column![text(tr("Folders")).size(14).font(semibold())].spacing(6);
+    for (index, folder) in project.folder_list().into_iter().enumerate() {
+        let label = row![ui::icon("folder", 15, p.muted),
+            text(folder.path.to_string_lossy().into_owned()).size(12).width(Fill),
+            ui::icon("chevron-right", 13, p.muted),
+        ].spacing(8).align_y(Alignment::Center);
+        folders = folders.push(button(label).width(Fill).style(ui::quiet_button)
+            .padding([8, 4]).on_press_maybe(action(Intent::Folder(index))));
     }
-    column![folders, manage(app)].spacing(20).width(Fill).into()
+    let instructions = column![
+        text(tr("Instructions")).size(14).font(semibold()),
+        text(tr("Preview the first supported file in the primary folder.")).size(12).color(p.muted),
+        button(row![ui::icon("file", 15, p.muted), text(tr("View instructions")).size(13)]
+            .spacing(8).align_y(Alignment::Center))
+            .padding([8, 4]).style(ui::quiet_button)
+            .on_press_maybe(action(Intent::Instructions)),
+    ].spacing(8);
+    let mut resources = column![folders, instructions].spacing(20).width(Fill);
+    if let Some(preview) = &state.preview {
+        let close = button(ui::icon("close", 14, p.muted)).padding(5).style(ui::quiet_button)
+            .on_press(project_message(Browse::HidePreview(state.ticket)));
+        let label = row![text(&preview.label).size(12).font(semibold()).width(Fill), close]
+            .spacing(8).align_y(Alignment::Center);
+        let body = text(&preview.body).size(13).width(Fill);
+        let panel = column![label, scrollable(body).height(220)].spacing(12);
+        resources = resources.push(container(panel).padding(12).width(Fill)
+            .style(move |_| ui::panel(p.card, 10.0, Some(p.border))));
+    }
+    resources.push(manage(app)).into()
+}
+
+pub(crate) struct Preview {
+    label: String,
+    body: String,
+}
+
+fn preview(label: String, body: String) -> Verified {
+    Verified::Preview(Arc::new(Preview { label, body }))
+}
+
+// Use the same directory capability as the native Files pane. Only take the
+// catalog's canonical folder as ambient authority; never a path from a message.
+fn open_registered(path: &Path) -> Option<cap_std::fs::Dir> {
+    if !path.is_absolute() || path.canonicalize().ok()? != path {
+        return None;
+    }
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_dir() { return None; }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & REPARSE_POINT != 0 { return None; }
+    }
+    cap_std::fs::Dir::open_ambient_dir(path, cap_std::ambient_authority()).ok()
+}
+
+fn folder_preview(folder: &cap_std::fs::Dir) -> std::io::Result<String> {
+    let mut names = Vec::new();
+    let mut entries = folder.entries()?;
+    for entry in entries.by_ref().take(64) {
+        let name = entry?.file_name();
+        let label = name.to_string_lossy();
+        if label.chars().any(char::is_control) { continue; }
+        names.push(label.into_owned());
+    }
+    names.sort();
+    if entries.next().is_some() { names.push(tr("More entries not shown.").into()); }
+    if names.is_empty() { names.push(tr("No entries to show.").into()); }
+    Ok(names.join("\n"))
+}
+
+// Plain text only. This preview is deliberately local to the primary folder,
+// not a reconstruction of the engine's inherited project context.
+fn instruction_preview(folder: &cap_std::fs::Dir) -> std::io::Result<Option<(&'static str, String)>> {
+    const LIMIT: u64 = 64 * 1024;
+    for name in [".mercury.md", "MERCURY.md", "AGENTS.override.md", "AGENTS.md", "CLAUDE.md", ".cursorrules"] {
+        let metadata = match folder.symlink_metadata(name) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            result => result?,
+        };
+        if !metadata.is_file() || metadata.len() > LIMIT || folder.canonicalize(name)? != Path::new(name) {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        let file = folder.open(name)?;
+        if !file.metadata()?.is_file() { return Err(std::io::ErrorKind::InvalidData.into()); }
+        let mut text = String::new();
+        file.take(LIMIT + 1).read_to_string(&mut text)?;
+        if text.len() as u64 > LIMIT || text.contains('\0') {
+            return Err(std::io::ErrorKind::InvalidData.into());
+        }
+        return Ok(Some((name, text)));
+    }
+    Ok(None)
 }
