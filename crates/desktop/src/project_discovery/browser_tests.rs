@@ -102,17 +102,116 @@ fn reading_project_drafts_survive_navigation_and_clear_individually() {
         let _ = browse(&mut app, Browse::Index);
         let _ = browse(&mut app, Browse::Detail(second.id.clone()));
         let _ = browse(&mut app, paste(old, "stale"));
-        assert!(app.project_browser.draft().is_none());
+        assert_eq!(app.project_browser.draft(&second.id), "");
         let ticket = app.project_browser.ticket;
         let _ = browse(&mut app, paste(ticket, "private second"));
         app.project_browser.leave();
+        assert_eq!(app.project_browser.draft(&first.id), "private first");
         let _ = browse(&mut app, Browse::Index);
         let _ = browse(&mut app, Browse::Detail(first.id.clone()));
-        assert_eq!(app.project_browser.draft().unwrap().text().trim(), "private first");
+        assert_eq!(app.project_browser.draft(&first.id), "private first");
+        assert_eq!(app.project_browser.draft(&second.id), "private second");
         app.project_browser.clear_draft(&first.id);
-        assert!(app.project_browser.draft().is_none());
+        assert_eq!(app.project_browser.draft(&first.id), "");
         let _ = browse(&mut app, Browse::Index);
-        let _ = browse(&mut app, Browse::Detail(second.id));
-        assert_eq!(app.project_browser.draft().unwrap().text().trim(), "private second");
+        let _ = browse(&mut app, Browse::Detail(second.id.clone()));
+        assert_eq!(app.project_browser.draft(&second.id), "private second");
+        assert_eq!(app.project_browser.editor.as_ref().unwrap().text(), "private second");
     });
+}
+
+#[test]
+fn reading_stale_or_busy_actions_never_start_a_chat_or_open_a_session() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let folder = tempfile::tempdir().unwrap();
+        let project = registered(&mut app, folder.path(), "Work");
+        let library = app.library.clone().unwrap();
+        let chat = saved(&library, &project, "Keep closed");
+        let current = app.current.clone();
+        let _ = browse(&mut app, Browse::Index);
+        let _ = browse(&mut app, Browse::Detail(project.id.clone()));
+        let ticket = app.project_browser.ticket;
+        let rows = recent_chats(&library.catalog_snapshot().unwrap(), &project.id);
+        let _ = browse(&mut app, Browse::Loaded(ticket, rows));
+        let _ = browse(&mut app, paste(ticket, "keep this"));
+        let revision = app.project_browser.revision;
+        let send = Browse::Act(ticket, Intent::Send(revision));
+        let open = Browse::Act(ticket, Intent::Open(chat.id));
+        let blocked = |app: &mut Mercury, action| {
+            let task = browse(app, action);
+            assert!(iced_runtime::task::into_stream(task).is_none());
+            assert!(app.project_browser.pending.is_none());
+        };
+        blocked(&mut app, Browse::Act(ticket, Intent::Blank));
+        blocked(&mut app, Browse::Act(ticket, Intent::Open("unknown".into())));
+        app.running = true;
+        blocked(&mut app, send.clone());
+        blocked(&mut app, open.clone());
+        app.running = false;
+        app.chat.submitting = true;
+        blocked(&mut app, send.clone());
+        blocked(&mut app, open.clone());
+        app.chat.submitting = false;
+        let _ = browse(&mut app, paste(ticket, "!"));
+        blocked(&mut app, send);
+        let _ = browse(&mut app, open.clone());
+        assert!(app.project_browser.pending.is_some());
+        let _ = browse(&mut app, Browse::Index);
+        blocked(&mut app, open);
+        assert_eq!(app.current, current);
+        assert_eq!(app.project_browser.draft(&project.id), "keep this!");
+    });
+}
+
+#[test]
+fn reading_remote_and_switched_owners_refuse_local_actions_and_late_results() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let folder = tempfile::tempdir().unwrap();
+        let project = registered(&mut app, folder.path(), "Private");
+        let _ = browse(&mut app, Browse::Index);
+        let _ = browse(&mut app, Browse::Detail(project.id.clone()));
+        let ticket = app.project_browser.ticket;
+        let _ = browse(&mut app, paste(ticket, "private draft"));
+        let original = app.library.take();
+        let other = tempfile::tempdir().unwrap();
+        app.library = Some(Library::open(other.path()).unwrap());
+        assert!(!app.project_browser.current(&app));
+        let _ = browse(&mut app, Browse::Loaded(ticket, Some(vec![])));
+        assert!(app.project_browser.recents.is_none());
+        let _ = browse(&mut app, Browse::Index);
+        assert_eq!(app.project_browser.draft(&project.id), "");
+        app.library = original;
+        app.connections.config.mode = crate::connections::Mode::Remote;
+        app.chat.scopes_available = true;
+        app.chat.remote_projects = vec![(project.id.clone(), "Remote".into())];
+        let _ = browse(&mut app, Browse::Index);
+        let remote_ticket = app.project_browser.ticket;
+        let _ = browse(&mut app, Browse::Detail(project.id.clone()));
+        let _ = browse(&mut app, Browse::Manage(remote_ticket));
+        let _ = browse(&mut app, Browse::Scope(remote_ticket, Some("unknown".into())));
+        let _ = browse(&mut app, Browse::Act(ticket, Intent::Blank));
+        assert!(app.project_browser.detail.is_none());
+        assert_eq!(app.project_browser.draft(&project.id), "");
+        assert!(app.chat.scope.is_none());
+        assert_eq!(app.screen, crate::Screen::Projects);
+        assert!(app.library.as_ref().unwrap().selected_project().unwrap().is_none());
+    });
+}
+
+#[test]
+fn reading_project_search_matches_names_and_paths_but_not_archives() {
+    let mut project = Project {
+        id: "p".into(),
+        name: "Bücher".into(),
+        path: "Some/Other/Folder".into(),
+        folders: vec![],
+        archived: false,
+    };
+    assert!(matches_project(&project, "büch"));
+    assert!(matches_project(&project, "other"));
+    assert!(!matches_project(&project, "missing"));
+    project.archived = true;
+    assert!(!matches_project(&project, ""));
 }
