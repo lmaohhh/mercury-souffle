@@ -22,6 +22,9 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+mod controls;
+pub(crate) use controls::{Control, Controls, Placement};
+
 pub(super) const MONO_FONT_BYTES: &[u8] =
     include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 const TEXT_SCALES: [u16; 6] = [90, 100, 110, 125, 150, 175];
@@ -190,6 +193,8 @@ pub(super) struct Preferences {
     pub serif: Option<bool>,
     pub show_greeting: bool,
     pub greeting_name: String,
+    #[serde(default)]
+    pub controls: Controls,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -206,6 +211,7 @@ impl Default for Preferences {
             serif: None,
             show_greeting: true,
             greeting_name: String::new(),
+            controls: Controls::default(),
         }
     }
 }
@@ -350,6 +356,9 @@ pub(super) enum Action {
     Serif(Option<bool>),
     ShowGreeting(bool),
     GreetingName(String),
+    ToggleCustomize,
+    Place(Control, Placement),
+    RestoreControls,
     Search(String),
     FontFamily(String),
     TerminalFont(String),
@@ -377,6 +386,7 @@ pub(super) struct State {
     pub preferences: Preferences,
     saved: Preferences,
     reading: bool,
+    pub customize: bool,
     pub query: String,
     font_options: combo_box::State<String>,
     terminal_options: combo_box::State<String>,
@@ -389,6 +399,7 @@ impl Default for State {
             saved: preferences.clone(),
             preferences,
             reading: false,
+            customize: false,
             query: String::new(),
             font_options: combo_box::State::new(
                 FONT_SUGGESTIONS.into_iter().map(str::to_owned).collect(),
@@ -497,6 +508,14 @@ impl State {
                 self.query = query;
                 return Ok(Task::none());
             }
+            Action::ToggleCustomize => {
+                self.customize = !self.customize;
+                return Ok(Task::none());
+            }
+            Action::Place(control, placement) => {
+                self.preferences.controls.set(control, placement);
+            }
+            Action::RestoreControls => self.preferences.controls = Controls::default(),
             Action::Language(language) => self.preferences.language = language,
             Action::Mode(mode) => self.preferences.mode = mode,
             Action::Skin(skin) => self.select_skin(skin),
@@ -1241,6 +1260,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         row![text(tr("Interface language")).size(13), Space::new().width(Fill), language_picker(app)]
             .spacing(12).align_y(Alignment::Center),
         layout_row(app),
+        customize_interface(app),
         reading_options(app),
         make_it_yours,
         rule::horizontal(1),
@@ -1328,6 +1348,64 @@ fn style_picker(choice: Option<bool>, change: fn(Option<bool>) -> Action) -> Ele
         options = options.push(choice_button(label, value == choice, Message::Appearance(change(value))));
     }
     options.into()
+}
+
+fn customize_interface(app: &Mercury) -> Element<'static, Message> {
+    let open = app.appearance.customize;
+    let muted = ui::palette(app.dark).muted;
+    let heading = button(
+        row![
+            ui::icon(if open { "chevron-down" } else { "chevron-right" }, 12, muted),
+            text(tr("Customize interface")).size(14),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 12])
+    .width(Fill)
+    .style(ui::quiet_button)
+    .on_press(Message::Appearance(Action::ToggleCustomize));
+    if !open {
+        return heading.into();
+    }
+
+    let restore = button(text(tr("Restore defaults")).size(12))
+        .padding([6, 10])
+        .style(button::text)
+        .on_press(Message::Appearance(Action::RestoreControls));
+    let help = row![
+        text(tr("Show shortcuts directly, move them to More, or hide them. Hidden shortcuts can be restored here."))
+            .size(12)
+            .color(muted)
+            .width(Fill),
+        restore,
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let prefs = &app.appearance.preferences;
+    let mut rows = Vec::new();
+    for control in Control::ALL.iter().copied() {
+        let selected = prefs.controls.placement(control, app.reading);
+        let choices = placement_picker(control, selected);
+        rows.push(super::settings::card_row(control.label(), "", choices, app.dark));
+    }
+    column![heading, help, super::settings::card(rows, app.dark)].spacing(10).into()
+}
+
+fn placement_picker(control: Control, selected: Placement) -> Element<'static, Message> {
+    let mut choices = row![].spacing(2);
+    for (label, placement) in [
+        (tr("Visible"), Placement::Visible),
+        (tr("More"), Placement::More),
+        (tr("Hidden"), Placement::Hidden),
+    ] {
+        choices = choices.push(choice_button(
+            label,
+            placement == selected,
+            Message::Appearance(Action::Place(control, placement)),
+        ));
+    }
+    choices.into()
 }
 
 fn reading_options(app: &Mercury) -> Element<'_, Message> {

@@ -440,3 +440,62 @@ fn reading_style_choices_route_to_their_own_preferences_in_every_layout() {
         }
     });
 }
+
+#[test]
+fn reading_controls_persist_and_restore_without_resetting_other_preferences() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("appearance-preferences.json");
+        std::fs::write(&path, r#"{"mode":"dark"}"#).unwrap();
+        let mut state = State::load(root);
+        assert_eq!(state.preferences.controls, Controls::default());
+        assert!(!state.customize);
+        let _ = state.update(Action::ToggleCustomize, root).unwrap();
+        assert!(state.customize);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"mode":"dark"}"#);
+        let hide = Action::Place(Control::Projects, Placement::Hidden);
+        let _ = state.update(hide, root).unwrap();
+        state = State::load(root);
+        assert!(!state.customize, "disclosure is not a preference");
+        for reading in [true, false] {
+            assert_eq!(state.preferences.controls.placement(Control::Projects, reading), Placement::Hidden);
+        }
+        assert!(state.update(Action::RestoreControls, &root.join("absent")).is_err());
+        assert_eq!(state.preferences.controls.placement(Control::Projects, true), Placement::Hidden);
+        let _ = state.update(Action::RestoreControls, root).unwrap();
+        let restored = State::load(root).preferences;
+        assert_eq!(restored.controls, Controls::default());
+        assert_eq!(restored.controls.placement(Control::Projects, true), Placement::Visible);
+        assert_eq!(restored.mode, Mode::Dark);
+    });
+}
+
+#[test]
+fn reading_customize_interface_exposes_all_controls_and_recovers_hidden_shortcuts() {
+    use crate::interaction_tests::{click_label, element_texts};
+    isolated(|| {
+        let (mut app, _) = Mercury::new();
+        assert!(!element_texts(view(&app)).iter().any(|s| s == "Restore defaults"));
+        let mut toggle = click_label(view(&app), "Customize interface");
+        assert!(matches!(toggle.as_slice(), [Message::Appearance(Action::ToggleCustomize)]));
+        let _ = app.update(toggle.pop().unwrap());
+        let labels = element_texts(customize_interface(&app));
+        for control in Control::ALL.iter().copied() {
+            assert!(labels.iter().any(|s| s == control.label()), "{control:?}");
+        }
+        let first = Control::ALL[0];
+        for (label, choice) in [("More", Placement::More), ("Hidden", Placement::Hidden)] {
+            let mut messages = click_label(view(&app), label);
+            assert!(matches!(messages.as_slice(), [Message::Appearance(Action::Place(c, p))] if *c == first && *p == choice));
+            let _ = app.update(messages.pop().unwrap());
+            assert_eq!(app.appearance.preferences.controls.placement(first, app.reading), choice);
+        }
+        let mut restore = click_label(view(&app), "Restore defaults");
+        assert!(matches!(restore.as_slice(), [Message::Appearance(Action::RestoreControls)]));
+        let _ = app.update(restore.pop().unwrap());
+        assert_eq!(app.appearance.preferences.controls, Controls::default());
+        let _ = app.update(Message::Appearance(Action::ToggleCustomize));
+        assert!(!app.appearance.customize);
+    });
+}
