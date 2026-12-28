@@ -1664,7 +1664,7 @@ impl Session {
                     let guarded = controls.unattended || self.child || controls.hosted_lease_expires_at_ms.is_some();
                     let mut protected = provider.failed_credentials();
                     protected.extend(provider.config().credential_values().map(str::to_owned));
-                    self.write_notes(&call, events, guarded, observer, &protected).await?
+                    self.dispatch_notes(&call, events, guarded, observer, &protected).await?
                 } else if let Some(memory) = python_tool {
                     let (approved, summary, content) = memory.invoke(
                         &call, &self.profile_root, events, provider.config(), runtime.as_ref().expect("memory has a plugin runtime"),

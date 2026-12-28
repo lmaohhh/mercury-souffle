@@ -1,10 +1,6 @@
-//! The built-in memory tool: validation -> optional review -> atomic edit -> optional notification.
+//! Only the store commit can produce these deltas. No provider runs under its lock.
 use super::*;
-use crate::{
-    Event, ToolCall, hosted_effects, plugins::PluginRuntime, python_memory::TurnMemory,
-    request_approval, settings::ProfileSettings,
-};
-use async_channel::Sender;
+use crate::settings::ProfileSettings;
 
 pub(crate) struct Mutation {
     pub(crate) action: &'static str,
@@ -60,126 +56,32 @@ pub(super) fn committed(mut items: Vec<Mutation>, body: &str) -> Vec<Mutation> {
     items
 }
 
-fn needs_review(settings: &ProfileSettings) -> bool {
-    settings.memory_write_approval || settings.approval_mode == "manual"
+impl PreparedWrite {
+    pub(crate) fn destructive(&self) -> bool {
+        self.operations.iter().any(|op| op.action != Action::Add)
+    }
 }
 
-impl crate::Session {
-    pub(crate) async fn write_notes(
+impl MemoryStore {
+    pub(crate) fn commit_or_stage(
         &mut self,
-        call: &ToolCall,
-        events: &Sender<Event>,
-        unattended: bool,
-        observer: Option<(&TurnMemory, &PluginRuntime)>,
+        prepared: PreparedWrite,
+        stage: bool,
+        generation: u64,
         protected: &[String],
-    ) -> Result<(bool, String)> {
-        let unavailable = || (false, crate::unavailable_tool().to_string());
-        let Some(store) = self.memory.as_mut() else {
-            return Ok(unavailable());
-        };
-        let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
-        let prepared = match store.prepare(&args) {
-            Ok(write) => write,
-            Err(err) => return Ok((false, error_result(&err).to_string())),
-        };
-        let review = needs_review(&self.settings);
-        let stage = unattended
-            && (review
-                || prepared
-                    .operations
-                    .iter()
-                    .any(|op| op.action != Action::Add));
-        if review && !stage {
-            let prompt = ToolCall {
-                arguments: prepared.review_payload().to_string(),
-                ..call.clone()
-            };
-            if !request_approval(prompt, events, self.settings.approval_timeout).await? {
-                return Ok(crate::denied());
-            }
+        committed: &mut Vec<Mutation>,
+    ) -> Result<Value> {
+        if stage {
+            pending::stage(self, prepared, generation, protected)
+        } else {
+            self.apply_observed(prepared, committed)
         }
-        let mut result = None;
-        let mut committed = Vec::new();
-        // Never hold settings or file locks across the approval or a plugin callback.
-        let outcome = ProfileSettings::transact_at(self.profile_root.as_path(), |_, current| {
-            ensure!(
-                current.memory_tool
-                    && current.memory_provider_revision == self.settings.memory_provider_revision
-                    && current.memory_config(false, self.native_enrolled) == self.notes_config
-                    && (review || !needs_review(current)),
-                "Memory permissions changed; no write applied"
-            );
-            let _effect = hosted_effects::enter()?;
-            result = Some(if stage {
-                pending::stage(store, prepared, current.memory_provider_revision, protected)?
-            } else {
-                store.apply_observed(prepared, &mut committed)?
-            });
-            Ok(current.clone())
-        });
-        if let Err(error) = outcome {
-            return Ok((false, error_result(&error).to_string()));
-        }
-        let Some(result) = result else {
-            return Ok(unavailable());
-        };
-        if !committed.is_empty()
-            && let Some((provider, runtime)) = observer
-        {
-            provider
-                .notify_writes(&self.profile_root, runtime, protected, committed)
-                .await;
-        }
-        Ok((true, result.to_string()))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Session;
-    #[tokio::test]
-    async fn unattended_destructive_batches_require_private_review_and_cannot_replay() -> Result<()>
-    {
-        let dir = tempfile::tempdir()?;
-        let home = dir.path();
-        let notes = home.join("memories");
-        std::fs::create_dir_all(&notes)?;
-        std::fs::write(notes.join("USER.md"), "Green tea")?;
-        let mut session = Session::open_for_profile(&home.join("sessions/test"), None, home)?;
-        let (events, rx) = async_channel::unbounded();
-        let call = ToolCall {
-            id: "memory-1".into(),
-            name: "memory".into(),
-            arguments: json!({"target":"user","operations":[
-                {"action":"patch","old_text":"Green","content":"Black"},
-                {"action":"add","content":"Coffee"}
-            ]})
-            .to_string(),
-        };
-        let (_, body) = session.write_notes(&call, &events, true, None, &[]).await?;
-        let result: Value = serde_json::from_str(&body)?;
-        assert_eq!(result["staged"], true);
-        assert!(rx.is_empty());
-        assert_eq!(std::fs::read_to_string(notes.join("USER.md"))?, "Green tea");
-        let manage = |action: &str| {
-            review::manage(
-                home,
-                false,
-                &json!({"action":action,"target":"user","id":result["pending_id"]}),
-            )
-        };
-        let list = || review::manage(home, false, &json!({"action":"pending","target":"user"}));
-        assert_eq!(list()?["pending"][0]["id"], result["pending_id"]);
-        assert_eq!(manage("approve")?["approved"], true);
-        assert!(manage("approve").is_err());
-        assert_eq!(list()?["pending"], json!([]));
-        assert_eq!(
-            std::fs::read_to_string(notes.join("USER.md"))?,
-            "Black tea\n§\nCoffee"
-        );
-        Ok(())
-    }
     #[test]
     fn stale_reviews_never_overwrite_an_independent_change() -> Result<()> {
         let dir = tempfile::tempdir()?;

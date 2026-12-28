@@ -1,8 +1,8 @@
 //! Persist the static parts of memory with the chat, never in a user turn.
 //! Separate fields let opt-out take effect even on retries without mutating the pin.
 use crate::{
-    Config, History,
-    history::PromptSnapshot,
+    history::{History, PromptSnapshot},
+    provider::Config,
     memory::{MemoryConfig, MemoryStore},
     privacy,
     python_memory::TurnMemory,

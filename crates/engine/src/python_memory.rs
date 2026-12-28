@@ -84,6 +84,92 @@ pub(crate) async fn active_for_request<'a>(
     }
     Some((memory, memory.active_selection(profile)?))
 }
+fn needs_review(settings: &ProfileSettings) -> bool {
+    settings.memory_write_approval || settings.approval_mode == "manual"
+}
+
+impl crate::Session {
+    pub(crate) async fn write_notes(
+        &mut self,
+        call: &ToolCall,
+        events: &Sender<Event>,
+        unattended: bool,
+        committed: &mut Vec<crate::memory::changes::Mutation>,
+        protected: &[String],
+    ) -> Result<(bool, String)> {
+        let unavailable = || (false, crate::unavailable_tool().to_string());
+        let Some(store) = self.memory.as_mut() else {
+            return Ok(unavailable());
+        };
+        let args = serde_json::from_str::<Value>(&call.arguments).unwrap_or_default();
+        let prepared = match store.prepare(&args) {
+            Ok(write) => write,
+            Err(err) => return Ok((false, crate::memory::error_result(&err).to_string())),
+        };
+        let review = needs_review(&self.settings);
+        let stage = unattended && (review || prepared.destructive());
+        if review && !stage {
+            let prompt = ToolCall {
+                arguments: prepared.review_payload().to_string(),
+                ..call.clone()
+            };
+            if !request_approval(prompt, events, self.settings.approval_timeout).await? {
+                return Ok(crate::denied());
+            }
+        }
+        let mut result = None;
+        // Never hold settings or file locks across the approval or a plugin callback.
+        let outcome = ProfileSettings::transact_at(self.profile_root.as_path(), |_, current| {
+            anyhow::ensure!(
+                current.memory_tool
+                    && current.memory_provider_revision == self.settings.memory_provider_revision
+                    && current.memory_config(false, self.native_enrolled) == self.notes_config
+                    && (review || !needs_review(current)),
+                "Memory permissions changed; no write applied"
+            );
+            let _effect = crate::hosted_effects::enter()?;
+            result = Some(store.commit_or_stage(
+                prepared,
+                stage,
+                current.memory_provider_revision,
+                protected,
+                committed,
+            )?);
+            Ok(current.clone())
+        });
+        if let Err(error) = outcome {
+            return Ok((false, crate::memory::error_result(&error).to_string()));
+        }
+        let Some(result) = result else {
+            return Ok(unavailable());
+        };
+        Ok((true, result.to_string()))
+    }
+}
+
+impl crate::Session {
+    pub(crate) async fn dispatch_notes(
+        &mut self,
+        call: &ToolCall,
+        events: &Sender<Event>,
+        unattended: bool,
+        observer: Option<(&TurnMemory, &PluginRuntime)>,
+        protected: &[String],
+    ) -> Result<(bool, String)> {
+        let mut committed = Vec::new();
+        let result = self
+            .write_notes(call, events, unattended, &mut committed, protected)
+            .await?;
+        if !committed.is_empty()
+            && let Some((provider, runtime)) = observer
+        {
+            provider
+                .notify_writes(&self.profile_root, runtime, protected, committed)
+                .await;
+        }
+        Ok(result)
+    }
+}
 
 impl TurnMemory {
     pub(crate) fn selection_matches(provider: &PythonMemory, settings: &ProfileSettings) -> bool {
@@ -376,6 +462,49 @@ fn scrub(value: &mut Value, protected: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Session, memory::review};
+    #[tokio::test]
+    async fn unattended_destructive_batches_require_private_review_and_cannot_replay() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path();
+        let notes = home.join("memories");
+        std::fs::create_dir_all(&notes)?;
+        std::fs::write(notes.join("USER.md"), "Green tea")?;
+        let mut session = Session::open_for_profile(&home.join("sessions/test"), None, home)?;
+        let (events, rx) = async_channel::unbounded();
+        let call = ToolCall {
+            id: "memory-1".into(),
+            name: "memory".into(),
+            arguments: json!({"target":"user","operations":[
+                {"action":"patch","old_text":"Green","content":"Black"},
+                {"action":"add","content":"Coffee"}
+            ]})
+            .to_string(),
+        };
+        let (_, body) = session.write_notes(&call, &events, true, &mut Vec::new(), &[]).await?;
+        let result: Value = serde_json::from_str(&body)?;
+        assert_eq!(result["staged"], true);
+        assert!(rx.is_empty());
+        assert_eq!(std::fs::read_to_string(notes.join("USER.md"))?, "Green tea");
+        let manage = |action: &str| {
+            review::manage(
+                home,
+                false,
+                &json!({"action":action,"target":"user","id":result["pending_id"]}),
+            )
+        };
+        let list = || review::manage(home, false, &json!({"action":"pending","target":"user"}));
+        assert_eq!(list()?["pending"][0]["id"], result["pending_id"]);
+        assert_eq!(manage("approve")?["approved"], true);
+        assert!(manage("approve").is_err());
+        assert_eq!(list()?["pending"], json!([]));
+        assert_eq!(
+            std::fs::read_to_string(notes.join("USER.md"))?,
+            "Black tea\n§\nCoffee"
+        );
+        Ok(())
+    }
 
     #[test]
     fn provider_tools_cannot_shadow_another_owner() {
