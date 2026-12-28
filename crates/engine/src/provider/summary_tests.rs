@@ -400,6 +400,35 @@ async fn responses_failure_and_incomplete_frames_preserve_the_bill_not_the_parti
     }
 }
 
+#[tokio::test]
+async fn inline_fallback_summaries_protect_both_routes_and_cannot_be_detached() {
+    let peer = Peer::serve(200, chat("brief", "stop")).await;
+    let provider = Provider::new(peer.config())
+        .unwrap()
+        .protect_fallback(vec!["previous-marker".into()]);
+    provider.record_credential(&RequestCredential::borrowed("selected-marker".into()));
+    let mut messages = prompt();
+    messages[1]["content"] = json!("keep previous-marker and selected-marker");
+    assert!(provider.summary_worker().is_none());
+    successful(
+        provider
+            .summarize_on_route(&messages, Some(127))
+            .await
+            .unwrap(),
+    );
+    let sent = peer.only_request("/v1/chat/completions");
+    assert_eq!(sent.body["max_tokens"], 127);
+    assert_eq!(
+        sent.body["messages"][1]["content"],
+        "keep [REDACTED] and [REDACTED]"
+    );
+    assert_eq!(
+        messages[1]["content"],
+        "keep previous-marker and selected-marker"
+    );
+    assert!(provider.summary_worker().is_none());
+}
+
 #[test]
 fn workers_reject_fallback_and_unverified_renewal_without_trying_to_change_grants() {
     let config = Config {

@@ -125,4 +125,4 @@ jobs:
           chat_view::transcript_resend_tests::resends_the_original_turn_with_its_attachments_and_preserves_the_composer
       - name: Check backdrop selection, rendering and blend
         run: >-
-          cargo test --locked -p mercury-desktop --lib -- --nocapture backdrop:: appearance::tests::backdrop_blend_
+          cargo test --locked -p mercury-desktop --lib -- --nocapture backdrop:: appearance::tests::backdrop_blend_ ui::user_bubble_tests::portal_bubble_has_a_theme_aware_outline_and_distinct_fill

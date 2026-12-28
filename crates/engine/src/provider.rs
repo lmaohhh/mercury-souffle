@@ -2246,6 +2246,14 @@ impl Provider {
         Ok(output)
     }
 
+    fn redact_fallback_credentials(&self, messages: &mut [Value]) {
+        if self.fallback_credentials.is_some() {
+            let protected = self.failed_credentials();
+            let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
+            crate::privacy::redact_known_credentials(messages, &keys);
+        }
+    }
+
     /// Reject or rewrite messages the saved route cannot stream: fallback models without
     /// PDF input, transcripts carrying known credentials and refused audio attachments.
     async fn normalize_stream_messages(&self, messages: &mut Vec<Value>) -> Result<()> {
@@ -2255,11 +2263,7 @@ impl Provider {
                 FailureKind::UnsupportedInput, "Fallback model does not advertise PDF input",
             ).into());
         }
-        if self.fallback_credentials.is_some() {
-            let protected = self.failed_credentials();
-            let keys = protected.iter().map(String::as_str).collect::<Vec<_>>();
-            crate::privacy::redact_known_credentials(messages, &keys);
-        }
+        self.redact_fallback_credentials(messages);
         if messages.iter().any(crate::attachment::has_audio)
             && let Some(reason) = self.audio_refusal().await
         {

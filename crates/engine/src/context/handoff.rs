@@ -120,6 +120,18 @@ pub(super) fn messages(
     ]
 }
 
+// Responses continuations split assistant text into phased parts. A progress
+// update alone does not settle a batch, even if a user steer follows it.
+fn has_answer(content: &Value) -> bool {
+    let nonblank = |value: &Value| value.as_str().is_some_and(|s| !s.trim().is_empty());
+    nonblank(content)
+        || content.as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["type"] == "text" && part["phase"] != "commentary" && nonblank(&part["text"])
+            })
+        })
+}
+
 // Only a non-calling assistant can close the chain of tools in the current
 // turn. A user steer between calls is not a new turn boundary on its own.
 fn settled_end(rows: &[Value]) -> usize {
@@ -129,7 +141,7 @@ fn settled_end(rows: &[Value]) -> usize {
         .rposition(|row| {
             row["role"] == "assistant"
                 && row["tool_calls"].as_array().is_none_or(Vec::is_empty)
-                && row["content"].as_str().is_some_and(|s| !s.trim().is_empty())
+                && has_answer(&row["content"])
         })
         .unwrap_or(0)
 }

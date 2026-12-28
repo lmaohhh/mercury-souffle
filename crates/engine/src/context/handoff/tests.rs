@@ -250,6 +250,31 @@ fn repeated_pruning_does_not_shorten_media_or_rewrite_call_arguments() {
 }
 
 #[test]
+fn only_answer_text_in_a_responses_array_settles_a_tool_group() {
+    for (content, settled) in [
+        (json!([{"type":"text", "text":"Done"}]), true),
+        (
+            json!([{"type":"text", "phase":"final_answer", "text":"Done"}]),
+            true,
+        ),
+        (
+            json!([{"type":"text", "phase":"commentary", "text":"Working"}]),
+            false,
+        ),
+        (json!([{"type":"text", "text":"  "}]), false),
+        (json!([{"type":"reasoning", "text":"Working"}]), false),
+    ] {
+        let mut reply = answer();
+        reply["content"] = content;
+        let mut rows = vec![ask("old"), calls(&["id"]), result("id"), reply, ask("next")];
+        let original = rows.clone();
+        prune(&mut rows, &[], 0);
+        assert_eq!(rows[2] != original[2], settled);
+        assert_eq!(&rows[3..], &original[3..]);
+    }
+}
+
+#[test]
 fn a_blank_assistant_placeholder_does_not_settle_a_group_before_a_steer() {
     let mut request = vec![
         ask("previous"),
