@@ -31,14 +31,29 @@ async fn shoot_at_width(
     image::save_buffer(out.join(format!("{name}.png")), &pixels, width, 800, image::ColorType::Rgba8).unwrap();
 }
 
-async fn desktop_renderer() -> iced::Renderer {
-    {
-        let mut fonts = iced::advanced::graphics::text::font_system().write().unwrap();
-        for bytes in [include_bytes!("../assets/fonts/codicon.ttf").as_slice(), welcome::FONT_BYTES, appearance::MONO_FONT_BYTES, appearance::UI_FONT_FILES[0], appearance::UI_FONT_FILES[1], appearance::UI_FONT_FILES[2], appearance::UI_FONT_FILES[3]] {
-            fonts.load_font(std::borrow::Cow::Borrowed(bytes));
-        }
+pub(super) fn register_desktop_fonts() {
+    let mut fonts = iced::advanced::graphics::text::font_system().write().unwrap();
+    for bytes in [include_bytes!("../assets/fonts/codicon.ttf").as_slice(), welcome::FONT_BYTES, appearance::MONO_FONT_BYTES, appearance::UI_FONT_FILES[0], appearance::UI_FONT_FILES[1], appearance::UI_FONT_FILES[2], appearance::UI_FONT_FILES[3]] {
+        fonts.load_font(std::borrow::Cow::Borrowed(bytes));
     }
+}
+
+async fn desktop_renderer() -> iced::Renderer {
+    register_desktop_fonts();
     <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap()
+}
+
+pub(super) fn populate_sample_history(app: &mut Mercury, count: usize) {
+    app.history.turns = (0..count).map(|_| mercury_engine::Turn {
+        message_times: vec![], context: String::new(), attachments: vec![],
+        prompt: "What can I grow next to the tomatoes?".into(), model: "m".into(),
+        entries: vec![mercury_engine::Entry::Assistant {
+            continuation: None, calls: vec![],
+            text: "Try **basil** along the sunny edge and chives near the path.\n\n### Saturday\n\n- Leave space for air to circulate.\n- Mark each row before planting.\n\n| Plant | Spacing |\n|---|---|\n| Basil | 25 cm |\n| Chives | 15 cm |\n\nKeep a note of `soil moisture` after watering.".into(),
+        }],
+        status: mercury_engine::Status::Complete,
+    }).collect();
+    app.rebuild_markdown();
 }
 
 #[tokio::test]
@@ -84,16 +99,7 @@ async fn capture_reading() {
     app.fresh_draft = false;
     app.chat.ready = true;
     app.dark = false;
-    app.history.turns = vec![mercury_engine::Turn {
-        message_times: vec![], context: String::new(), attachments: vec![],
-        prompt: "What can I grow next to the tomatoes?".into(), model: "m".into(),
-        entries: vec![mercury_engine::Entry::Assistant {
-            continuation: None, calls: vec![],
-            text: "Try **basil** along the sunny edge and chives near the path.\n\n### Saturday\n\n- Leave space for air to circulate.\n- Mark each row before planting.\n\n| Plant | Spacing |\n|---|---|\n| Basil | 25 cm |\n| Chives | 15 cm |\n\nKeep a note of `soil moisture` after watering.".into(),
-        }],
-        status: mercury_engine::Status::Complete,
-    }];
-    app.rebuild_markdown();
+    populate_sample_history(&mut app, 1);
     shoot(&app, &mut renderer, "reading-chat").await;
     shoot_at_width(app.view(), &app, &mut renderer, "reading-narrow", 780).await;
     let _ = app.update(Message::Reading(ReadingAction::Customize));
