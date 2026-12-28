@@ -168,8 +168,13 @@ async fn sample_case(app: &mut Mercury, dark: bool, turns: usize, csv: &mut Stri
 }
 
 #[tokio::test]
-#[ignore = "requires two empty profile directories and a new timings file"]
+#[ignore = "requires a new timings file; runs in a temporary desktop profile"]
 async fn compare_native_layouts() {
+    if !crate::interaction_tests::in_isolated_profile() {
+        return;
+    }
+    let home = PathBuf::from(std::env::var_os(ISOLATED_HOME).expect("isolated home"));
+    std::fs::create_dir(&home).unwrap();
     for key in ["MERCURY_DATA_DIR", ISOLATED_HOME] {
         let root = PathBuf::from(std::env::var_os(key).expect("isolated profile"));
         assert!(root.is_absolute() && root.read_dir().unwrap().next().is_none());

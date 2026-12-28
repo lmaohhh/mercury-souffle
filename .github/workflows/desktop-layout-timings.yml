@@ -56,12 +56,9 @@ jobs:
       - name: Measure warmed native presentation in a single release binary
         shell: pwsh
         env:
-          MERCURY_DATA_DIR: ${{ runner.temp }}/timing-profile
-          HERMES_HOME: ${{ runner.temp }}/timing-home
           MERCURY_TIMINGS: ${{ runner.temp }}/layout-samples.csv
         run: |
           $ErrorActionPreference = 'Stop'
-          New-Item -ItemType Directory -Path $env:MERCURY_DATA_DIR, $env:HERMES_HOME | Out-Null
           rustc -Vv
           cargo test --locked --release -p mercury-desktop --lib ui_performance::compare_native_layouts -- --ignored --exact --nocapture
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
