@@ -39,6 +39,8 @@ async fn probe(
         .map(|m| m["content"].as_str().unwrap())
         .collect::<Vec<_>>()
         .join("\n");
+    assert_eq!(system.matches(PROFILE_NOTE).count(), usize::from(visible), "{submission}");
+    assert!(!messages.iter().any(|m| m["role"] == "user" && m.to_string().contains(PROFILE_NOTE)));
     for marker in [FIRST, SECOND] {
         assert_eq!(
             system.contains(marker),

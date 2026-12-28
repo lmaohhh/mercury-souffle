@@ -33,6 +33,10 @@ class Provider(MemoryProvider):
         return "fixture provider context"
     def prefetch(self, query, **kwargs):
         return "fixture memory loaded" if self.path.exists() else ""
+    def on_memory_write(self, action, target, content, *, metadata):
+        with self.path.with_name("writes.jsonl").open("a", encoding="utf-8") as writer:
+            writer.write(json.dumps([action,target,content,metadata]) + "\n")
+        if action == "replace": raise RuntimeError("synthetic callback failure")
     def sync_turn(self, user_content, assistant_content, *, session_id, messages, **kwargs):
         assert self.sid == session_id
         with self.path.open("a", encoding="utf-8") as writer:
@@ -66,7 +70,17 @@ async fn reply(
         fixture.waiting.notify_one();
         fixture.release.notified().await;
     }
-    let (delta, finish) = if latest["role"] == "user" && prompt == "Use the memory tool." {
+    let (delta, finish) = if latest["role"] == "user" && prompt == "Update built-in notes." {
+        let args = json!({"target":"user", "operations":[
+            {"action":"add","content":"Tea with milk"},
+            {"action":"add","content":"Tea with milk"},
+            {"action":"patch","old_text":"milk","content":"honey"},
+            {"action":"remove","old_text":"Blue"},
+        ]});
+        (json!({"tool_calls":[{"index":0,"id":"local-notes","type":"function","function":{
+            "name":"memory","arguments":args.to_string()
+        }}]}), "tool_calls")
+    } else if latest["role"] == "user" && prompt == "Use the memory tool." {
         (
             json!({"tool_calls":[{"index":0,"id":"check-memory","type":"function","function":{
                 "name":"remember_fixture","arguments":"{}"
@@ -173,6 +187,75 @@ async fn wait_for_handoffs(root: &Path, count: usize) -> Vec<Value> {
         );
         sleep(Duration::from_millis(30)).await;
     }
+}
+
+#[tokio::test]
+async fn mirrors_only_committed_changes_to_the_selected_provider() {
+    let home = TempDir::new().unwrap();
+    install_provider(home.path());
+    let notes = home.path().join("memories");
+    fs::create_dir_all(&notes).unwrap();
+    fs::write(notes.join("MEMORY.md"), "No backfill").unwrap();
+    fs::write(notes.join("USER.md"), "Blue mug").unwrap();
+    ProfileSettings::update(home.path(), json!({"mcp_tools":false}).as_object().unwrap()).unwrap();
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let fixture = ModelFixture::default();
+    let config = Config {
+        kind: Default::default(),
+        commandcode_env_zdr: None,
+        cliproxyapi: None,
+        base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+        model: "fixture-model".into(),
+        api_key: "local-gateway-fixture-secret".into(),
+    };
+    let router = Router::new()
+        .route("/v1/chat/completions", post(reply))
+        .with_state(fixture.clone());
+    let model = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let gateway = Gateway::start(GatewayConfig::new(home.path(), config.clone()))
+        .await
+        .unwrap();
+    let (owner, events) = peer();
+    call(&gateway.shared, &owner, "memory.provider.set", json!({"provider":format!("plugin:{FIXTURE_ID}")})).await;
+    let id = create(&gateway.shared, &owner).await;
+    send_prompt(&gateway.shared, &owner, &id, "Update built-in notes.").await;
+    completed(&events).await;
+    let path = home.path().join("writes.jsonl");
+    let raw = fs::read_to_string(&path).unwrap();
+    let writes: Vec<Value> = raw.lines().map(|s| serde_json::from_str(s).unwrap()).collect();
+    assert_eq!(writes.len(), 3, "{raw}");
+    assert!(!raw.contains("No backfill"));
+    assert_eq!(writes[0][0], "add");
+    assert_eq!(writes[0][2], "Tea with milk");
+    assert_eq!(writes[1][0], "replace");
+    assert_eq!(writes[1][2], "Tea with honey");
+    assert_eq!(writes[1][3]["previous_content"], "Tea with milk");
+    assert_eq!(writes[1][3]["old_text"], "milk");
+    assert_eq!(writes[2][0], "remove");
+    assert_eq!(writes[2][3]["previous_content"], "Blue mug");
+    for write in &writes {
+        assert_eq!(write[1], "user");
+        assert_eq!(write[3]["scope_version"].as_str().unwrap().len(), 16);
+        assert_eq!(write[3]["scope_version"], writes[0][3]["scope_version"]);
+    }
+    assert_eq!(fs::read_to_string(notes.join("USER.md")).unwrap().trim(), "Tea with honey");
+    {
+        let requests = lock(&fixture.requests);
+        let first = &requests[0];
+        for name in ["memory", "remember_fixture"] {
+            assert_eq!(first["tools"].as_array().unwrap().iter().filter(|tool| tool["function"]["name"] == name).count(), 1);
+        }
+        let system = first["messages"][0]["content"].as_str().unwrap();
+        assert!(system.find("No backfill").unwrap() < system.find("Blue mug").unwrap());
+        assert!(system.find("Blue mug").unwrap() < system.find("fixture provider context").unwrap());
+        assert_eq!(first["messages"][0], requests[1]["messages"][0]);
+    }
+    // Repeating the batch now fails validation, and must send no partial notification.
+    send_prompt(&gateway.shared, &owner, &id, "Update built-in notes.").await;
+    completed(&events).await;
+    assert_eq!(fs::read_to_string(path).unwrap(), raw);
+    gateway.shutdown().await.unwrap();
+    model.abort();
 }
 
 #[tokio::test]
@@ -292,7 +375,8 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
         let requests = lock(&fixture.requests);
         let stale = &requests[stale_start..];
         assert_eq!(stale.len(), 2, "the mock called the cached tool");
-        assert_eq!(stale[0]["messages"][0], requests[0]["messages"][0]);
+        assert!(requests[0]["messages"][0].to_string().contains("fixture provider context"));
+        assert!(!stale[0]["messages"][0].to_string().contains("fixture provider context"));
         assert_eq!(stale[0]["tools"], requests[0]["tools"]);
         assert!(stale[0]["tools"].as_array().unwrap().iter().any(|tool| {
             tool["function"]["name"] == "remember_fixture"
@@ -326,14 +410,14 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
         let refreshed = &requests[refreshed_start..];
         assert_eq!(refreshed.len(), 2);
         let messages = refreshed[0]["messages"].as_array().unwrap();
-        assert!(messages[..messages.len() - 1].iter().all(|message| {
-            !message.to_string().contains("fixture provider context")
-                && !message.to_string().contains("fixture memory loaded")
-        }));
+        assert_eq!(messages[0]["role"], "system");
+        assert!(messages[0].to_string().contains("fixture provider context"));
+        assert!(messages[1..].iter().all(|m| !m.to_string().contains("fixture provider context")));
+        assert!(messages[..messages.len() - 1].iter().all(|m| !m.to_string().contains("fixture memory loaded")));
         let user = messages.last().unwrap();
         assert_eq!(user["role"], "user");
         let user = user["content"].as_str().unwrap();
-        assert!(user.contains("fixture provider context"));
+        assert!(!user.contains("fixture provider context"));
         assert!(user.contains("fixture memory loaded"));
         let followup = refreshed[1]["messages"].as_array().unwrap().last().unwrap();
         assert_eq!(followup["role"], "tool");

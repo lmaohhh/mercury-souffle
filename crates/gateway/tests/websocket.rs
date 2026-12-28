@@ -396,7 +396,7 @@ async fn model(
         let report = json!({
             "memory_requests": memory_requests.load(Ordering::Relaxed),
             "included_fact": messages.iter().any(|message| message.to_string().contains(PROJECT_FACT)),
-            "notes_visible": last["content"].as_str().unwrap().contains(PROFILE_NOTE),
+            "notes_visible": messages.iter().any(|m| m["role"] == "system" && m["content"].as_str().is_some_and(|text| text.contains(PROFILE_NOTE))),
             "notes_tool": has_tool("memory"),
             "query_tool": has_tool("memory_query"),
         });

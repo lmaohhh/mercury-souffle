@@ -20,6 +20,16 @@ on:
       - crates/gateway/src/python_memory.rs
       - crates/engine/src/settings.rs
       - crates/engine/src/memory.rs
+      - crates/engine/src/memory/**
+      - crates/engine/src/history.rs
+      - crates/engine/src/lib.rs
+      - crates/engine/src/python_memory.rs
+      - crates/engine/src/prompt_snapshot.rs
+      - crates/engine/src/turn_compaction.rs
+      - crates/engine/tests/turn.rs
+      - crates/gateway/tests/websocket/profile_notes.rs
+      - crates/python-host/src/host.py
+      - crates/python-host/src/compat.py
       - crates/engine/src/memory/review.rs
       - crates/engine/src/memory/review/tests.rs
       - crates/gateway/src/python_memory_tests.rs
@@ -81,6 +91,16 @@ on:
       - crates/gateway/src/python_memory.rs
       - crates/engine/src/settings.rs
       - crates/engine/src/memory.rs
+      - crates/engine/src/memory/**
+      - crates/engine/src/history.rs
+      - crates/engine/src/lib.rs
+      - crates/engine/src/python_memory.rs
+      - crates/engine/src/prompt_snapshot.rs
+      - crates/engine/src/turn_compaction.rs
+      - crates/engine/tests/turn.rs
+      - crates/gateway/tests/websocket/profile_notes.rs
+      - crates/python-host/src/host.py
+      - crates/python-host/src/compat.py
       - crates/engine/src/memory/review.rs
       - crates/engine/src/memory/review/tests.rs
       - crates/gateway/src/python_memory_tests.rs
@@ -182,6 +202,11 @@ jobs:
           memory::tests:: memory::review::tests:: free_tier::tests:: usage::tests::
           existing_profile_keeps_its_notes_preferences_when_switching_providers
           only_a_designated_memory_connector_follows_the_provider_choice
+          python_memory::tests:: prompt_snapshot::tests:: prompt_snapshots_ memory_prompt::tests::
+      - name: Check memory placement, refresh, approvals and MCP coexistence
+        run: >-
+          cargo test --locked -p mercury-engine --test turn -- --nocapture
+          profile_memory_ external_connector_revocation_keeps_the_advertised_prefix_until_refresh
       - name: Build the Python plugin host for the provider fixtures
         run: cargo build --locked -p mercury-python-host
       - name: Verify default gateway method inventory and private trial consent
@@ -195,6 +220,8 @@ jobs:
           cargo test --locked -p mercury-gateway-core --lib -- --nocapture souffle_privacy_ private_notes_check_profile_revision_and_provider_without_a_timeline deleting_a_profile_never_follows_a_retired_storage_registration python_memory::tests:: client_hello::
           cargo test --locked -p mercury-gateway-core --lib owner::migration::
           cargo test --locked -p mercury-gateway --test owner the_free_tier_answers_from_local_state_and_only_its_owner_changes_it -- --exact
+          cargo test --locked -p mercury-gateway --test websocket -- --nocapture profile_notes:: disabled_memory_ignores_broken_enrollment_and_profile_notes
+          cargo test --locked -p mercury-gateway --test prompt_snapshots
       - name: Check window placement and the settings surface
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture window_bounds::tests:: settings_surface_tests::

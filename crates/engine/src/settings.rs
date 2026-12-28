@@ -797,14 +797,14 @@ mod memory_provider_tests {
         assert!(ProfileSettings::update_dotted(profile.path(), "memory_provider", json!("reliquary")).is_err());
         assert_eq!(ProfileSettings::load(profile.path()).unwrap().memory_provider, MemoryProvider::Auto);
 
-        for name in ["off", "external", "notes"] {
+        for name in ["off", "external", "plugin:journal", "notes"] {
             let changes = json!({"memory_provider": name});
             ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
             let saved = ProfileSettings::load(profile.path()).unwrap();
             assert_eq!(json!(saved.memory_provider), name);
             for enrolled in [false, true] {
                 let notes = saved.memory_config(false, enrolled);
-                assert_eq!(notes.memory_enabled, name == "notes");
+                assert_eq!(notes.memory_enabled, name != "off");
                 assert!(!notes.user_profile_enabled);
                 assert!(!saved.memory_config(true, enrolled).memory_enabled);
             }

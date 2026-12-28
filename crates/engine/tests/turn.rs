@@ -137,7 +137,7 @@ async fn external_connector_revocation_keeps_the_advertised_prefix_until_refresh
             (json!({"content":"found"}), "stop")
         } else if matches!(last["content"].as_str(), Some("external" | "rotated" | "off")) {
             assert!(offers("mcp__lookup"));
-            assert!(!offers("memory"));
+            assert_eq!(offers("memory"), last["content"] != "off");
             (json!({"tool_calls":[{"index":0,"id":"lookup-1","type":"function","function":{
                 "name":"mcp__lookup","arguments":"{}"
             }}]}), "tool_calls")
@@ -187,9 +187,11 @@ async fn external_connector_revocation_keeps_the_advertised_prefix_until_refresh
     }
     let requests = model_requests.lock().unwrap();
     assert_eq!(requests.len(), 7);
-    for body in &requests[..6] {
+    for (index, body) in requests[..6].iter().enumerate() {
         assert_eq!(body["messages"][0], requests[0]["messages"][0]);
-        assert_eq!(body["tools"], requests[0]["tools"]);
+        let mut expected = requests[0]["tools"].clone();
+        if index >= 4 { expected.as_array_mut().unwrap().retain(|tool| tool["function"]["name"] != "memory"); }
+        assert_eq!(body["tools"], expected);
     }
     assert!(requests[6]["messages"][0]["content"].as_str().unwrap().contains("New fixture persona"));
     assert_ne!(requests[6]["tools"], requests[0]["tools"]);
@@ -874,6 +876,15 @@ async fn cancelling_at_approval_never_executes_or_resends_tool() {
 
 #[tokio::test]
 async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
+    check_profile_notes(true).await;
+}
+
+#[tokio::test]
+async fn profile_memory_writes_default_to_automatic_without_mutating_the_prompt() {
+    check_profile_notes(false).await;
+}
+
+async fn check_profile_notes(review_required: bool) {
     async fn memory_model(State(seen): State<Requests>, Json(body): Json<Value>) -> Sse<impl futures_util::Stream<Item=Result<SseEvent,Infallible>>> {
         let mut requests=seen.lock().unwrap();
         let i=requests.len();
@@ -891,6 +902,12 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
     let config=Config{kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(),api_key:String::new()};
     tokio::spawn(async move { axum::serve(listener,router).await.unwrap(); });
     let profile=tempdir().unwrap(); let first=tempdir().unwrap(); let second=tempdir().unwrap();
+    if review_required {
+        mercury_engine::settings::ProfileSettings::update(profile.path(),
+            json!({"memory_write_approval":true}).as_object().unwrap()).unwrap();
+    }
+    std::fs::create_dir_all(profile.path().join("memories")).unwrap();
+    std::fs::write(profile.path().join("memories/MEMORY.md"), "Map atlas fixture.").unwrap();
     let mut session=Session::open_for_profile(first.path(),None,profile.path()).unwrap();
     let (tx,rx)=async_channel::unbounded(); let model=config.clone();
     let task=tokio::spawn(async move{session.turn(model,"Save my preference".into(),tx,CancellationToken::new()).await.unwrap(); session});
@@ -905,21 +922,37 @@ async fn profile_memory_write_is_reviewed_and_context_is_frozen_until_reopen() {
             approved=true; answer.send(true).await.unwrap();
         }
     }
-    assert!(approved);
+    assert_eq!(approved, review_required);
     let session=task.await.unwrap();
     assert_eq!(session.history().turns[0].status,Status::Complete);
     let mut changes = serde_json::Map::new();
     changes.insert("skill_tools".into(), serde_json::json!(false));
     mercury_engine::settings::ProfileSettings::update(profile.path(), &changes).unwrap();
-    let mut reopened=Session::open_for_profile(second.path(),None,profile.path()).unwrap();
+    assert_eq!(std::fs::read_to_string(profile.path().join("memories/USER.md")).unwrap().trim(), "Synthetic fixture prefers blue.");
+    drop(session);
+    let mut same=Session::open_for_profile(first.path(),None,profile.path()).unwrap();
     let (tx,_rx)=async_channel::unbounded();
+    same.turn(config.clone(),"Resume".into(),tx.clone(),CancellationToken::new()).await.unwrap();
+    assert!(same.writer().clear_prompt_snapshots().unwrap());
+    same.turn(config.clone(),"Refresh".into(),tx.clone(),CancellationToken::new()).await.unwrap();
+    let mut reopened=Session::open_for_profile(second.path(),None,profile.path()).unwrap();
     reopened.turn(config,"Recall my preference".into(),tx,CancellationToken::new()).await.unwrap();
     let req=requests.lock().unwrap();
-    assert_eq!(req.len(),3);
-    assert!(!req[1]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
-    assert!(!req[2]["messages"][0]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
-    assert!(req[2]["messages"][1]["content"].as_str().unwrap().contains("Synthetic fixture prefers blue."));
-    for (request, skills_enabled) in [(&req[0], true), (&req[1], true), (&req[2], false)] {
+    assert_eq!(req.len(),5);
+    for (i, request) in req.iter().enumerate() {
+        let system = &request["messages"][0];
+        assert_eq!(system["role"], "system");
+        let text = system["content"].as_str().unwrap();
+        assert_eq!(text.matches("Map atlas fixture.").count(), 1);
+        assert_eq!(text.contains("Synthetic fixture prefers blue."), i >= 3);
+        if i < 3 { assert_eq!(system, &req[0]["messages"][0]); }
+        if i >= 3 { assert!(text.find("Map atlas fixture.").unwrap() < text.find("Synthetic fixture prefers blue.").unwrap()); }
+        for user in request["messages"].as_array().unwrap().iter().filter(|m| m["role"] == "user") {
+            assert!(!user.to_string().contains("Map atlas fixture."));
+            assert!(!user.to_string().contains("Synthetic fixture prefers blue."));
+        }
+    }
+    for (request, skills_enabled) in [(&req[0], true), (&req[1], true), (&req[2], false), (&req[3], false), (&req[4], false)] {
         let tools = request["tools"].as_array().unwrap();
         let description = tools.iter()
             .find(|tool| tool["function"]["name"] == "memory")

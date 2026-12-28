@@ -147,10 +147,14 @@ fn disabled_providers_do_not_reveal_create_or_reuse_note_revisions() -> Result<(
     assert_eq!(list(home, "memory")?, before);
     for provider in ["off", "external", "plugin:journal"] {
         set(json!({"memory_provider":provider}))?;
-        assert_eq!(
-            list(home, "memory")?,
-            json!({"target":"memory","active":false,"entries":[]})
-        );
+        let page = list(home, "memory")?;
+        if provider == "off" {
+            assert_eq!(page, json!({"target":"memory","active":false,"entries":[]}));
+        } else {
+            assert_eq!(page["active"], true);
+            assert_eq!(page["entries"][0]["text"], "evergreen");
+            assert_ne!(page["revision"], before["revision"]);
+        }
         assert!(manage(home, false, &change).is_err());
     }
     set(json!({"memory_provider":"auto"}))?;
