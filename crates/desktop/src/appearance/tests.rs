@@ -499,3 +499,85 @@ fn reading_customize_interface_exposes_all_controls_and_recovers_hidden_shortcut
         assert!(!app.appearance.customize);
     });
 }
+
+#[test]
+fn reading_name_edits_are_bounded_single_line_and_ignore_stale_saves() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::load(root);
+        let via_name = |s: &str| Action::GreetingName(s.to_owned());
+        let _ = state.update(via_name("not final"), root).unwrap();
+        let stale = state.revision;
+        let _ = state.update(via_name("林\r\n👩‍💻\u{2028}✦"), root).unwrap();
+        let _ = state.update(Action::Persist(stale), root).unwrap();
+        assert!(!root.join("appearance-preferences.json").exists());
+        let _ = state.update(Action::Persist(state.revision), root).unwrap();
+        assert_eq!(State::load(root).preferences.greeting_name, "林👩‍💻✦");
+        assert_eq!(greeting_name(&"林".repeat(50)), "林".repeat(48));
+        // One grapheme can be arbitrarily long. Don't split it or save the tail.
+        assert_eq!(greeting_name(&format!("Ada X{}!", "\u{0301}".repeat(200))), "Ada ");
+    });
+}
+
+#[test]
+fn reading_prefers_installed_regional_serifs_without_changing_custom_fonts() {
+    use iced::advanced::graphics::text::font_system;
+    isolated(|| {
+        // Alias the same face under known family names so CI needs no system fonts.
+        {
+            let mut system = font_system().write().unwrap();
+            let db = system.raw().db_mut();
+            db.load_font_data(UI_FONT_FILES[0].to_vec());
+            let face = db.faces().next().unwrap().clone();
+            for name in ["Georgia", "Songti SC", "Songti TC"] {
+                let mut alias = face.clone();
+                alias.families[0].0 = name.to_owned();
+                db.push_face_info(alias);
+            }
+        }
+        let mut state = State::default();
+        state.preferences.font_family = "Lexend".into();
+        state.preferences.terminal_font_family = "Menlo".into();
+        for (language, family) in [
+            (Language::English, "Georgia"),
+            (Language::Simplified, "Songti SC"),
+            (Language::Traditional, "Songti TC"),
+        ] {
+            state.preferences.language = InterfaceLanguage(Some(language));
+            state.set_reading(true);
+            assert_eq!(reply_font(), Font::with_name(family));
+            assert_eq!(font(), Font::with_name("Lexend"));
+            assert_eq!(terminal_font(), Font::with_name("Menlo"));
+            state.set_reading(false);
+            assert_eq!(reply_font(), Font::with_name("Lexend"));
+        }
+    });
+}
+
+#[test]
+fn reading_font_edits_remain_debounced_and_keep_invalid_scales_out() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::load(root);
+        state.set_reading(true);
+        let _ = state.update(Action::FontFamily("Lexend".into()), root).unwrap();
+        let _ = state.update(Action::TerminalFont("Menlo".into()), root).unwrap();
+        assert_eq!(font(), Font::with_name("Lexend"));
+        assert_eq!(terminal_font(), Font::with_name("Menlo"));
+        let pending = state.revision;
+        let _ = state.update(Action::FontFamily("a".repeat(257)), root).unwrap();
+        assert_eq!(state.revision, pending);
+        assert!(!root.join("appearance-preferences.json").exists());
+        let _ = state.update(Action::ChatScale(125), root).unwrap();
+        let _ = state.update(Action::ChatScale(0), root).unwrap();
+        let _ = state.update(Action::UiScale(175), root).unwrap();
+        let _ = state.update(Action::UiScale(900), root).unwrap();
+        let saved = State::load(root).preferences;
+        assert_eq!(saved.font_family, "Lexend");
+        assert_eq!(saved.terminal_font_family, "Menlo");
+        assert_eq!(saved.chat_scale, 125);
+        assert_eq!(saved.ui_scale, 175);
+    });
+}

@@ -502,7 +502,6 @@ impl State {
     }
 
     pub fn update(&mut self, action: Action, root: &Path) -> Result<Task<Action>, String> {
-        let mut delayed = false;
         match action {
             Action::Search(query) => {
                 self.query = query;
@@ -524,32 +523,16 @@ impl State {
             Action::ShowGreeting(show) => self.preferences.show_greeting = show,
             Action::GreetingName(value) => {
                 self.preferences.greeting_name = greeting_name(&value);
-                delayed = true;
+                return Ok(self.save_later());
             }
-            Action::FontFamily(value) => {
-                if value.len() > 256 {
-                    return Ok(Task::none());
-                }
-                self.preferences.font_family = value;
-                delayed = true;
-            }
-            Action::TerminalFont(value) => {
-                if value.len() > 256 {
-                    return Ok(Task::none());
-                }
-                self.preferences.terminal_font_family = value;
-                delayed = true;
-            }
+            Action::FontFamily(value) => return Ok(self.edit_font(value, false)),
+            Action::TerminalFont(value) => return Ok(self.edit_font(value, true)),
             Action::ResetFont => self.preferences.font_family.clear(),
             Action::ResetTerminalFont => self.preferences.terminal_font_family.clear(),
             Action::ChatScale(value) => set_scale(&mut self.preferences.chat_scale, value, &TEXT_SCALES),
             Action::UiScale(value) => set_scale(&mut self.preferences.ui_scale, value, &UI_SCALES),
             Action::ReopenLastChat(value) => self.preferences.reopen_last_chat = value,
-            Action::Persist(revision) => {
-                if revision != self.revision {
-                    return Ok(Task::none());
-                }
-            }
+            Action::Persist(revision) => return self.save_revision(root, revision),
             // The backdrop controls are intercepted by Mercury::appearance_message.
             Action::PickBackdrop
             | Action::BackdropPicked(_)
@@ -557,22 +540,43 @@ impl State {
             | Action::BackdropOpacity(_)
             | Action::BackdropOpacityCommitted => {}
         }
-        self.persist_change(root, delayed)
+        self.save_revision(root, self.revision)
     }
 
-    fn persist_change(&mut self, root: &Path, delayed: bool) -> Result<Task<Action>, String> {
+    fn edit_font(&mut self, value: String, terminal: bool) -> Task<Action> {
+        if value.len() > 256 {
+            return Task::none();
+        }
+        if terminal {
+            self.preferences.terminal_font_family = value;
+        } else {
+            self.preferences.font_family = value;
+        }
+        self.save_later()
+    }
+
+    fn activate_revision(&mut self) {
         self.activate();
         self.revision = self.revision.wrapping_add(1);
-        if delayed {
-            let revision = self.revision;
-            return Ok(Task::perform(
-                async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(550)).await;
-                    revision
-                },
-                Action::Persist,
-            ));
+    }
+
+    fn save_later(&mut self) -> Task<Action> {
+        self.activate_revision();
+        let revision = self.revision;
+        Task::perform(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                revision
+            },
+            Action::Persist,
+        )
+    }
+
+    fn save_revision(&mut self, root: &Path, revision: u64) -> Result<Task<Action>, String> {
+        if revision != self.revision {
+            return Ok(Task::none());
         }
+        self.activate_revision();
         if let Err(error) = self.save(root) {
             self.preferences = self.saved.clone();
             self.activate();
@@ -591,11 +595,16 @@ fn set_scale(scale: &mut u16, value: u16, allowed: &[u16]) {
 // Keep pasted and previously saved names to one short line. Leave surrounding
 // spaces intact while editing so a second word can still be typed.
 fn greeting_name(value: &str) -> String {
-    value
-        .graphemes(true)
-        .take(48)
-        .filter(|g| !g.contains(char::is_control) && !g.contains(['\u{2028}', '\u{2029}']))
-        .collect()
+    let mut name = String::new();
+    for cluster in value.graphemes(true).take(48) {
+        if name.len() + cluster.len() > 256 {
+            break;
+        }
+        if !cluster.contains(char::is_control) && !cluster.contains(['\u{2028}', '\u{2029}']) {
+            name.push_str(cluster);
+        }
+    }
+    name
 }
 
 pub(super) fn font() -> Font {
