@@ -237,7 +237,10 @@ fn portal_chat_rows_show_elapsed_time_since_the_latest_activity() {
     }
 }
 
-use crate::appearance::text;
+use crate::appearance::{Control, Placement, text};
+
+#[cfg(test)]
+mod controls_tests;
 use iced::{Alignment, Border, Color, Fill, Font, Length, Padding, Shadow, Vector,
     widget::{button, column, container, mouse_area, row, scrollable, text_input, tooltip, Space}};
 use ui::{icon, medium, panel, quiet_button};
@@ -575,6 +578,135 @@ fn sign_in_square<'a>() -> Element<'a, Message> {
             text_color: Color::WHITE, border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default()
         });
     tooltip(face, text(tr("Sign in")).size(11), tooltip::Position::Right).gap(RAIL_LABEL_GAP).into()
+}
+
+const PANE_CONTROLS: [Control; 3] = [Control::Files, Control::Terminal, Control::Review];
+
+impl Mercury {
+    pub(crate) fn control_placement(&self, control: appearance::Control) -> appearance::Placement {
+        self.appearance.preferences.controls.placement(control, self.reading)
+    }
+
+    /// Hiding a shortcut never disables the corresponding recovery command.
+    pub(crate) fn control_message(&self, control: appearance::Control) -> Message {
+        match control {
+            Control::Projects => Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)),
+            Control::Artifacts => Message::Navigate(Screen::Artifacts),
+            Control::Routines => Message::Navigate(Screen::Cron),
+            Control::Inbox => Message::Tray(tray::Action::Toggle),
+            Control::Capabilities | Control::Plugins => Message::Navigate(Screen::Tools),
+            Control::Messaging => Message::Navigate(Screen::Messaging),
+            Control::Webhooks => Message::Navigate(Screen::Webhooks),
+            Control::Profiles => Message::Navigate(Screen::Profiles),
+            Control::StarMap => Message::Navigate(Screen::Starmap),
+            Control::Agents => Message::Navigate(Screen::Agents),
+            Control::Usage => Message::SettingsView(settings::View::Billing),
+            Control::Files => Message::Navigate(Screen::Files),
+            Control::Terminal => Message::Navigate(Screen::Terminal),
+            Control::Review => Message::Navigate(Screen::Git),
+            Control::Hud => Message::Hud(hud::Action::Toggle),
+            Control::CommandCenter => Message::Navigate(Screen::CommandCenter),
+            Control::Pets => Message::Navigate(Screen::Pets),
+        }
+    }
+
+    /// Use the live cached page list; never persist page IDs or discover plugins while drawing.
+    fn control_links<'a>(&'a self, control: Control) -> impl Iterator<Item = (&'a str, Message)> + 'a {
+        let native: Option<(&'a str, Message)> = (control != Control::Plugins)
+            .then(|| (control.label(), self.control_message(control)));
+        let pages = if control == Control::Plugins { self.capabilities.plugin_pages() } else { &[] };
+        native.into_iter().chain(pages.iter().map(|page| {
+            (page.id.as_str(), Message::OpenPluginPage(page.clone()))
+        }))
+    }
+
+    fn shortcut_selected(&self, message: &Message) -> bool {
+        match message {
+            Message::Reading(ReadingAction::Projects(_)) => self.screen == Screen::Projects,
+            Message::Reading(ReadingAction::More) => self.more_open,
+            Message::Navigate(Screen::Files) => self.right_pane == Some(RightPane::Files),
+            Message::Navigate(Screen::Terminal) => self.right_pane == Some(RightPane::Terminal),
+            Message::Navigate(Screen::Git) => self.right_pane == Some(RightPane::Review),
+            Message::Navigate(screen) => *screen == self.screen,
+            Message::OpenPluginPage(page) => self.screen == Screen::PluginPage
+                && self.plugin_page.as_ref().is_some_and(|(id, _)| *id == page.id),
+            Message::Tray(_) => self.tray.open,
+            Message::SettingsView(view) => self.screen == Screen::Provider && *view == self.settings_view,
+            Message::Hud(_) => self.hud.on,
+            _ => false,
+        }
+    }
+
+    fn shortcut_row<'a>(&self, glyph: &str, label: &'a str, message: Message) -> Element<'a, Message> {
+        let selected = self.shortcut_selected(&message);
+        let inbox = matches!(&message, Message::Tray(_));
+        let p = ui::palette(self.dark);
+        let line = row![
+            icon(glyph, 15, if selected { p.foreground } else { p.muted }),
+            text(label).size(13).width(Fill),
+        ].spacing(9).align_y(Alignment::Center);
+        let face = button(line).width(Fill).padding([6, 8]).on_press(message)
+            .style(move |theme, status| {
+                let mut style = quiet_button(theme, status);
+                if selected {
+                    style.background = Some(appearance::srgb_mix(p.sidebar, p.foreground, 0.10).into());
+                }
+                style.border.radius = 6.0.into();
+                style
+            }).into();
+        if inbox { tray::bell(self, face) } else { face }
+    }
+
+    fn shortcut_rows(&self, placement: Placement) -> widget::Column<'_, Message> {
+        let mut rows = column![].width(Fill).spacing(1);
+        for &control in Control::ALL {
+            if self.control_placement(control) != placement { continue; }
+            for (label, message) in self.control_links(control) {
+                rows = rows.push(self.shortcut_row(control.glyph(), label, message));
+            }
+        }
+        rows
+    }
+
+    fn more_rows(&self) -> Element<'_, Message> {
+        self.shortcut_rows(Placement::More).push(self.shortcut_row(
+            "settings", tr("Customize interface"), Message::Reading(ReadingAction::Customize),
+        )).into()
+    }
+
+    /// The owning sidebar scrolls the whole list, including the expanded section.
+    pub(crate) fn interface_nav(&self) -> Element<'_, Message> {
+        let toggle = self.shortcut_row(if self.more_open { "chevron-down" } else { "ellipsis" },
+            tr("More"), Message::Reading(ReadingAction::More));
+        let mut rows = self.shortcut_rows(Placement::Visible).push(toggle);
+        if self.more_open {
+            rows = rows.push(container(self.more_rows()).padding(Padding { left: 12.0, ..Padding::ZERO }));
+        }
+        rows.into()
+    }
+
+    fn pane_shortcut(&self, control: Control) -> Element<'_, Message> {
+        let message = self.control_message(control);
+        let selected = self.shortcut_selected(&message);
+        rail_button(control.glyph(), control.label(), Some(message), selected,
+            self.dark, 30.0, tooltip::Position::Left)
+    }
+
+    /// An explicitly expanded tool strip is a secondary path for More items,
+    /// not a way around Hidden. Collapsing the strip leaves the active pane alone.
+    pub(crate) fn reading_tools(&self) -> Element<'_, Message> {
+        if !self.developer_open || self.artwork.is_some() { return Space::new().into(); }
+        let collapse = rail_button("chevron-right", tr("Hide developer tools"),
+            Some(Message::Reading(ReadingAction::Developer)), false, self.dark, 30.0, tooltip::Position::Left);
+        let mut tools = column![collapse].spacing(6).align_x(Alignment::Center);
+        for control in PANE_CONTROLS {
+            if self.control_placement(control) != Placement::Hidden {
+                tools = tools.push(self.pane_shortcut(control));
+            }
+        }
+        container(tools).center_x(42).height(Fill)
+            .padding(Padding { top: 40.0, ..Padding::ZERO }).into()
+    }
 }
 
 impl Mercury {
