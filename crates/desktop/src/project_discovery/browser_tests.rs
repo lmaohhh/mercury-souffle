@@ -357,6 +357,57 @@ fn reading_draft_edits_cancel_a_checked_send_without_losing_the_new_text() {
     });
 }
 
+#[test]
+fn reading_breadcrumb_opens_its_own_detail_and_retires_late_results() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let folder = tempfile::tempdir().unwrap();
+        let project = registered(&mut app, folder.path(), "Garden");
+        let library = app.library.clone().unwrap();
+        let chat = saved(&library, &project, "In Garden");
+        app.current = Some(chat.clone());
+        app.screen = crate::Screen::Chat;
+        app.onboarding.open = false;
+        let _ = app.update(project_message(Browse::Detail(project.id.clone())));
+        assert!(app.project_browser.owns(&app, &project.id));
+        let ticket = app.project_browser.ticket;
+        let _ = app.update(project_message(paste(ticket, "project only")));
+        let _ = app.update(Message::Navigate(crate::Screen::Chat));
+        let _ = app.update(Message::Reading(crate::ReadingAction::More));
+        let _ = app.update(project_message(Browse::Loaded(ticket, Some(Vec::new()))));
+        assert!(app.more_open, "a worker result must not close a menu");
+        assert!(app.project_browser.detail.is_none());
+        assert_eq!(app.project_browser.draft(&project.id), "project only");
+        assert_eq!(app.current, Some(chat));
+        assert!(!app.chat.submitting);
+    });
+}
+
+#[test]
+fn reading_restoring_identical_text_cannot_revive_an_old_creation() {
+    isolated_ui_test(|| {
+        let (mut app, _boot) = Mercury::new();
+        let folder = tempfile::tempdir().unwrap();
+        let project = registered(&mut app, folder.path(), "Garden");
+        let _ = app.update(project_message(Browse::Index));
+        let _ = app.update(project_message(Browse::Detail(project.id.clone())));
+        let ticket = app.project_browser.ticket;
+        let _ = app.update(project_message(paste(ticket, "hello")));
+        let _ = app.start_project_chat(project.id.clone(), "hello".into());
+        let request = app.project_start.as_ref().expect("explicit local start").request;
+        let chat = app.library.as_ref().unwrap().create_session(Some(&project.id), None).unwrap();
+        let _ = app.update(project_message(paste(ticket, "!")));
+        let delete = text_editor::Action::Edit(text_editor::Edit::Backspace);
+        let _ = app.update(project_message(Browse::Edit(ticket, delete)));
+        assert_eq!(app.project_browser.draft(&project.id), "hello");
+        let _ = app.update(Message::Reading(crate::ReadingAction::Created(request, Ok(chat.id.clone()))));
+        assert_eq!(app.screen, crate::Screen::Projects);
+        assert!(app.project_start.is_none());
+        assert_ne!(app.chat.session_id(), Some(chat.id.as_str()));
+        assert_eq!(app.project_browser.draft(&project.id), "hello");
+    });
+}
+
 #[tokio::test]
 async fn reading_browse_worker_returns_scoped_rows_without_changing_the_active_chat() {
     use iced::futures::StreamExt;

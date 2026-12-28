@@ -142,8 +142,9 @@ fn reading_a_project_reply_is_consumed_once_by_its_request_only() {
         let library = app.library.clone().unwrap();
         let project = library.create_project(folder.path(), Some("Garden"), false).unwrap();
         app.projects = library.projects().unwrap();
-        app.screen = Screen::Projects;
-        app.browser_owner = Some(app.project_owner());
+        let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)));
+        let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Detail(project.id.clone()))));
+        assert!(app.project_browser.owns(&app, &project.id));
         // This is an admission test. The returned network task is never executed.
         let _ = app.start_project_chat(project.id.clone(), String::new());
         let request = app.project_start.as_ref().expect("admitted local project").request;
@@ -202,5 +203,46 @@ fn reading_search_and_extras_do_not_replace_the_editor_or_change_the_chat() {
             assert_eq!(app.composer.text().trim_end(), "keep this text");
         }
         assert!(app.chat_search && app.composer_tools);
+    });
+}
+
+#[test]
+fn reading_more_dismisses_on_the_tray_and_on_same_screen_navigation() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.onboarding.open = false;
+        for layout in [Message::PortalLayout { classic: false }, Message::PortalLayout { classic: true },
+            Message::Reading(ReadingAction::Layout)] {
+            let _ = app.update(layout);
+            app.screen = Screen::Chat;
+            let _ = app.update(Message::Reading(ReadingAction::More));
+            assert!(app.more_open);
+            let _ = app.update(Message::Navigate(Screen::Chat));
+            assert!(!app.more_open);
+            let _ = app.update(Message::Reading(ReadingAction::More));
+            let _ = app.update(Message::Tray(tray::Action::Toggle));
+            assert!(app.tray.open && !app.more_open);
+            let _ = app.update(Message::Tray(tray::Action::Close));
+        }
+    });
+}
+
+#[test]
+fn reading_keeps_a_working_stop_next_to_an_unsent_followup_in_all_layouts() {
+    use crate::interaction_tests::click_label;
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.onboarding.open = false;
+        for layout in [Message::PortalLayout { classic: false }, Message::PortalLayout { classic: true },
+            Message::Reading(ReadingAction::Layout)] {
+            let _ = app.update(layout);
+            app.running = true;
+            for &control in appearance::Control::ALL {
+                app.appearance.preferences.controls.set(control, appearance::Placement::Hidden);
+            }
+            app.composer = text_editor::Content::with_text("follow-up");
+            assert!(matches!(click_label(app.composer_view(), "Stop").as_slice(), [Message::Stop]));
+            assert_eq!(app.composer.text(), "follow-up");
+        }
     });
 }

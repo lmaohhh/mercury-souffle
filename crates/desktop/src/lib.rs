@@ -697,6 +697,7 @@ struct ProjectStart {
     request: uuid::Uuid,
     connection: Arc<remote::Connection>,
     epoch: u64,
+    revision: u64,
     project: Project,
     prompt: String,
     session: Option<String>,
@@ -1148,20 +1149,35 @@ impl Mercury {
                 self.appearance.customize = true;
                 return self.update(Message::SettingsView(settings::View::Appearance));
             }
-            ReadingAction::Projects(action) => {
-                self.more_open = false;
-                self.layout_menu = false;
-                self.attach_menu = false;
-                if self.hud.on {
-                    let leave = self.hud.update(self.webview.window, false, hud::Action::Toggle, Message::Hud);
-                    return Task::batch([leave, Task::done(Message::Reading(ReadingAction::Projects(action)))]);
-                }
-                self.shortcuts.cancel_capture();
-                self.browser_owner = Some(self.project_owner());
-                return project_discovery::browse(self, action);
-            }
+            ReadingAction::Projects(action) => return self.project_navigation(action),
         }
         Task::none()
+    }
+
+    fn project_navigation(&mut self, action: project_discovery::Browse) -> Task<Message> {
+        use project_discovery::Browse;
+        // Worker results and editor events are not requests to navigate. In particular,
+        // a late folder read must not take the user out of HUD or close a menu.
+        if !matches!(action, Browse::Index | Browse::Detail(_)) {
+            return project_discovery::browse(self, action);
+        }
+        if let Browse::Detail(id) = &action && self.screen != Screen::Projects
+            && (self.screen != Screen::Chat || self.chat_project().is_none_or(|p| p.id != *id || p.archived)) {
+            return Task::none();
+        }
+        self.more_open = false;
+        self.layout_menu = false;
+        self.attach_menu = false;
+        if self.hud.on {
+            let leave = self.hud.update(self.webview.window, false, hud::Action::Toggle, Message::Hud);
+            return Task::batch([leave, Task::done(Message::Reading(ReadingAction::Projects(action)))]);
+        }
+        self.shortcuts.cancel_capture();
+        self.browser_owner = Some(self.project_owner());
+        if self.screen != Screen::Projects && matches!(action, Browse::Detail(_)) {
+            let _ = project_discovery::browse(self, Browse::Index);
+        }
+        project_discovery::browse(self, action)
     }
 
     fn retire_project_browser(&mut self) {
@@ -1333,7 +1349,7 @@ impl Mercury {
             self.note(tr("Wait for the current action to finish before starting a project chat."));
             return Task::none();
         }
-        if !prompt.is_empty() && self.project_browser.draft(&id).trim() != prompt.trim() {
+        if !self.project_browser.owns(self, &id) || self.project_browser.draft(&id) != prompt {
             return Task::none();
         }
         let Some(project) = self.library.as_ref().and_then(|library| library.projects().ok())
@@ -1351,6 +1367,7 @@ impl Mercury {
         let mut params = self.local_chat_params(Some(&project));
         params["request_id"] = serde_json::json!(request.to_string());
         self.project_start = Some(ProjectStart {
+            revision: self.project_browser.revision(),
             request, connection: connection.clone(), epoch: self.run_id, project, prompt, session: None,
         });
         Task::perform(Self::request_new_chat(connection, params), move |result| {
@@ -1359,9 +1376,9 @@ impl Mercury {
     }
 
     fn project_start_current(&self, start: &ProjectStart) -> bool {
-        start.epoch == self.run_id && self.idle_for_project()
+        self.project_page_matches(start) && self.idle_for_project()
             && self.chat.connection.as_ref().is_some_and(|c| Arc::ptr_eq(c, &start.connection))
-            && (start.prompt.is_empty() || self.project_browser.draft(&start.project.id).trim() == start.prompt.trim())
+            && self.project_browser.draft(&start.project.id) == start.prompt
     }
 
     fn project_created(&mut self, request: uuid::Uuid, result: Result<String, String>) -> Task<Message> {
@@ -1390,6 +1407,7 @@ impl Mercury {
         if !start.prompt.trim().is_empty() {
             start.epoch = self.run_id;
             start.session = Some(id);
+            start.revision = self.draft_revision;
             self.project_start = Some(start);
         }
         widget::operation::focus(COMPOSER_ID)
@@ -1980,16 +1998,42 @@ impl Mercury {
             Task::none()
         }
     }
+    fn dismiss_shortcuts(&mut self, message: &Message) {
+        if matches!(message, Message::Navigate(_) | Message::SettingsView(_) | Message::OpenPluginPage(_)
+            | Message::Tray(tray::Action::Toggle) | Message::Hud(hud::Action::Toggle) | Message::OpenCommands
+            | Message::SelectChat(_) | Message::NewChat | Message::ToggleSidebar | Message::ToggleLayout) {
+            self.more_open = false;
+        }
+    }
+
+    fn finish_project_navigation(&mut self, previous: Screen) {
+        if previous != self.screen {
+            self.more_open = false;
+            if previous == Screen::Projects { self.project_browser.leave(); }
+        }
+        if self.project_start.as_ref().is_some_and(|start| !self.project_page_matches(start)) {
+            self.project_start = None;
+        }
+        self.retire_project_browser();
+    }
+
+    fn project_page_matches(&self, start: &ProjectStart) -> bool {
+        if self.run_id != start.epoch { return false; }
+        match &start.session {
+            Some(id) => self.screen == Screen::Chat && self.chat.session_id() == Some(id.as_str())
+                && self.draft_revision == start.revision,
+            None => self.project_browser.owns(self, &start.project.id)
+                && self.project_browser.revision() == start.revision,
+        }
+    }
+
     fn update_inner(&mut self, message: Message) -> Task<Message> {
         let before_layout = self.chat_layout_key();
         self.retire_project_browser();
         let previous_screen = self.screen;
+        self.dismiss_shortcuts(&message);
         let task = self.update_message(message);
-        if previous_screen != self.screen { self.more_open = false; }
-        if self.project_start.as_ref().is_some_and(|start| {
-            start.epoch != self.run_id || self.screen != if start.session.is_some() { Screen::Chat } else { Screen::Projects }
-        }) { self.project_start = None; }
-        self.retire_project_browser();
+        self.finish_project_navigation(previous_screen);
         if self.screen != Screen::Provider || self.settings_view != settings::View::Vault { self.vault.dismiss(); }
         if self.commands.is_open() { self.refresh_palette_context(); }
         if self.chat_mounted() && self.chat_layout_key() != before_layout {

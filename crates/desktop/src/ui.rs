@@ -657,6 +657,9 @@ impl Mercury {
             && self.sessions.iter().all(|s| !self.visible_session(s))
     }
 
+    fn show_review_shortcut(&self) -> bool {
+        self.direct(appearance::Control::Review) && self.chat_project().is_some()
+    }
     fn direct(&self, control: appearance::Control) -> bool {
         self.control_placement(control) == appearance::Placement::Visible
     }
@@ -733,9 +736,7 @@ impl Mercury {
         container(column![Space::new().height(34), content].height(Fill)).width(237).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into()
     }
 
-    pub(super) fn statusbar(&self) -> Element<'_, Message> {
-        let p = palette(self.dark);
-        if !self.statusbar.preferences.visible { return Space::new().height(0).width(Fill).into(); }
+    fn statusbar_navigation(&self, p: Palette) -> Element<'_, Message> {
         let sb = &self.statusbar;
         let backend_ready = self.library.is_some() && self.chat.ready;
         // Left: command center, backend health, workspace, agents, scheduled jobs.
@@ -753,6 +754,13 @@ impl Mercury {
         }
         if self.direct(appearance::Control::Agents) && sb.shows("agents") { left = left.push(bar_item("robot", tr("Agents").into(), tr("Open agents"), Message::Navigate(Screen::Agents), self.screen == Screen::Agents, p)); }
         if self.direct(appearance::Control::Routines) && sb.shows("cron") { left = left.push(bar_item("watch", tr("Scheduled").into(), tr("Scheduled jobs"), Message::Navigate(Screen::Cron), self.screen == Screen::Cron, p)); }
+        left.into()
+    }
+    pub(super) fn statusbar(&self) -> Element<'_, Message> {
+        let p = palette(self.dark);
+        if !self.statusbar.preferences.visible { return Space::new().height(0).width(Fill).into(); }
+        let sb = &self.statusbar;
+        let left = self.statusbar_navigation(p);
         // Right: live turn metrics, resources, approval mode, terminal, version.
         let mut right = row![].spacing(2).height(20).align_y(Alignment::Center);
         if sb.shows("running-timer") && let Some(started) = sb.turn_started {
@@ -1026,6 +1034,12 @@ impl Mercury {
             .style(move |_| panel(p.card, 8.0, Some(p.border))).into())
     }
 
+    fn centered_intro(&self) -> Option<Element<'_, Message>> {
+        super::starter::greeting(self).or_else(|| {
+            (self.current.is_some() && !self.fresh_draft && !self.chat.ready).then(||
+                container(text(tr("Opening conversation…")).size(13).color(palette(self.dark).muted)).center_x(Fill).into())
+        })
+    }
     fn chat(&self) -> Element<'_, Message> {
         let mut content = column![].height(Fill);
         if let Some(banner) = &self.banner { content = content.push(self.banner_view(banner)); }
@@ -1033,7 +1047,7 @@ impl Mercury {
         #[cfg(feature = "onboarding-guide")]
         // Keep the editor at the same child index when a delayed guide reply arrives.
         { content = content.push(column![].extend(onboarding::guide_panel(self))); }
-        let portal = self.reading || self.artwork.is_some();
+        let portal = self.centered_conversation();
         // The redesign's new chat is the composer alone, centred on the artwork.
         let fresh = self.history.turns.is_empty() && !self.running && self.approvals.is_empty();
         if !(portal && fresh) { content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) }); }
@@ -1070,17 +1084,7 @@ impl Mercury {
         if portal {
             let width = if fresh { portal_shell::COMPOSER_WIDTH } else { portal_shell::CONVERSATION_WIDTH };
             let width = reading::column_width(self.reading, width);
-            if fresh {
-                match super::starter::greeting(self) {
-                    Some(greeting) => content = content.push(greeting),
-                    // An opened chat whose transcript has not landed yet says so instead of
-                    // drawing the welcome screen over it.
-                    None if self.current.is_some() && !self.fresh_draft && !self.chat.ready =>
-                        content = content.push(container(text(tr("Opening conversation…")).size(13)
-                            .color(palette(self.dark).muted)).center_x(Fill)),
-                    None => {}
-                }
-            }
+            if fresh { content = content.extend(self.centered_intro()); }
             content = content.push(container(container(self.composer_view()).max_width(width + 32.0)).center_x(Fill));
             if fresh && let Some(ideas) = super::starter::ideas_view(self) { content = content.push(ideas); }
             if fresh { content = content.push(Space::new().height(iced::Length::FillPortion(1))); }
@@ -1371,6 +1375,10 @@ impl Mercury {
         Some(row![icon("warning", 12, p.muted), text(reason).size(11).color(p.muted)].spacing(6).align_y(Alignment::Center).into())
     }
 
+    fn queue_stop(&self, show_stop: bool) -> Option<Element<'_, Message>> {
+        (self.can_stop() && !show_stop).then(|| button(text(tr("Stop")).size(12))
+            .on_press(Message::Stop).padding([3, 8]).style(quiet_button).into())
+    }
     fn centered_conversation(&self) -> bool { self.reading || self.artwork.is_some() }
     fn reply_size(&self) -> f32 { if self.reading { 15.0 } else { 13.0 } }
 
@@ -1437,7 +1445,7 @@ impl Mercury {
             .on_press_maybe((dictation_busy || self.voice.dictation_unavailable().is_none()).then_some(Message::Voice(dictation_action)));
         controls=controls.push(tooltip(microphone,text(dictation_label).size(11),tooltip::Position::Top));
         // Empty and idle, the action is the voice-conversation button (the round waveform).
-        if !has_payload && !self.running && self.voice.dictation_unavailable().is_none() {
+        if !has_payload && !self.can_stop() && self.voice.dictation_unavailable().is_none() {
             let on = self.voice.conversation;
             let voice = button(icon("pulse", 14, if on { shell_art::accent().on() } else { p.background })).width(26).height(26).padding(6)
                 .on_press(Message::Voice(voice::Action::Conversation(!on)))
@@ -1449,7 +1457,7 @@ impl Mercury {
         let has_selection = self.composer.selection().is_some();
         let editor = mouse_area(crate::wayland::composer_input(editor)).on_right_press(Message::ComposerMenu);
         let surface = self.composer_surface(editor.into(), controls.into(), options.into(), has_payload, show_stop, p);
-        let mut dock = column![].spacing(6);
+        let mut dock = column![].spacing(6).extend(self.queue_stop(show_stop));
         if self.voice.conversation {
             let state = if self.voice.speaking.is_some() { tr("Speaking…") } else if self.running { tr("Thinking…") } else if self.voice.recording { tr("Listening… pause to send") } else { tr("Voice conversation") };
             dock = dock.push(row![icon("pulse", 12, p.accent), text(state).size(12).color(p.muted), Space::new().width(Fill),
@@ -1473,7 +1481,7 @@ impl Mercury {
                 dock = dock.push(item);
             }
         }
-        if self.chat_project().is_some() {
+        if self.show_review_shortcut() {
             let branch = self.git.branch_label().unwrap_or(self.chat_project().map(|p| p.name.as_str()).unwrap_or(tr("No workspace")));
             dock = dock.push(button(row![icon("git-branch", 12, hex(0x1f8a65)), text(branch).size(11).color(p.muted)].spacing(5).align_y(Alignment::Center))
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));

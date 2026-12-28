@@ -1015,6 +1015,8 @@ impl Browser {
         }
     }
 
+    pub(crate) fn revision(&self) -> u64 { self.revision }
+
     pub(crate) fn owns(&self, app: &Mercury, id: &str) -> bool {
         self.current(app) && self.detail.as_ref().is_some_and(|project| project.id == id)
     }
@@ -1092,7 +1094,8 @@ fn show_index(app: &mut Mercury) {
 }
 
 fn busy(app: &Mercury) -> bool {
-    app.can_stop() || app.stopping || !app.approvals.is_empty() || app.chat.held.applying
+    app.can_stop() || app.stopping || !app.approvals.is_empty() || app.chat.project_busy()
+        || app.project_start.is_some()
         || app.draft_files.pending > 0 || app.picking_file()
 }
 
