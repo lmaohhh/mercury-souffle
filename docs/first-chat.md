@@ -20,6 +20,18 @@ Use your usual input method. If Chinese characters appear as boxes, install a Ch
 
 The interface language does not select a model region or change where your messages go. Check your provider’s endpoint and region before sending. Some service errors, extension content and operating system dialogs may appear in their original language.
 
+## Choose a layout and arrange your shortcuts
+
+Go to **Settings → Appearance**. **Current** keeps the artwork and rails. **Classic** uses the flat sidebar. **Reading** puts replies in a narrower column, with the model and reasoning controls below the editor. The arrow beside Send expands the composer tools. Switching layouts does not start a chat or replace your saved artwork or backdrop.
+
+Use **Customize interface** in Appearance to keep a shortcut visible, put it in **More**, or hide it. Hiding a shortcut does not disable the feature. If you hide the wrong one, search for **Customize interface** in the command palette and restore the defaults. You can also use the neutral palette and serif replies without switching layouts.
+
+## Browse projects before starting a chat
+
+Choose **Projects** or find it in the command palette. Opening a local project's page does not switch your workspace, resume its last conversation, or send anything. Pick a recent chat to continue it or use the project's message box to start a new one. The current chat's draft stays with that chat. Wait for an active reply or attachment to finish before switching.
+
+A remote gateway controls the project scopes you can choose. Mercury does not use local project folders as a substitute for an unavailable remote scope.
+
 ## Choose a chat backdrop
 
 In **Settings → Appearance**, turn on **Chat Backdrop** and select **Choose image…** to copy a JPG or PNG into this profile. You can move the original afterwards. Drag **Backdrop blend** to preview the strength and release to save it. Turning the backdrop off hides the picture without deleting it. **Remove** deletes the profile copy and brings back the bundled statue.

@@ -253,6 +253,11 @@ fn opened_chat(app: &Mercury) -> bool { app.current.is_some() && !app.fresh_draf
 /// The greeting over the composer.
 pub(super) fn greeting(app: &Mercury) -> Option<Element<'_, Message>> {
     if app.starter.held.is_some() { return held_view(app); }
+    if app.reading && !opened_chat(app) && !(check_in_due(app) && matches!(moment(app), Some(Moment::Back | Moment::Away))) {
+        let title = app.appearance.preferences.greeting()?;
+        return Some(container(text(title).size(32).font(crate::appearance::reply_font()).line_height(1.2))
+            .center_x(Fill).padding(iced::Padding { bottom: 20.0, ..iced::Padding::ZERO }).into());
+    }
     let moment = moment(app)?;
     // The check-in is a welcome-screen card. It reads as the app jumping somewhere else when it
     // covers a chat you just clicked, so an auto-due one waits for the welcome screen; one brought

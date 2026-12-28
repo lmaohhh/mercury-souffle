@@ -31,17 +31,71 @@ async fn shoot_at_width(
     image::save_buffer(out.join(format!("{name}.png")), &pixels, width, 800, image::ColorType::Rgba8).unwrap();
 }
 
-#[tokio::test]
-#[ignore = "writes PNG captures of the main screens"]
-async fn capture_screens() {
+async fn desktop_renderer() -> iced::Renderer {
     {
         let mut fonts = iced::advanced::graphics::text::font_system().write().unwrap();
         for bytes in [include_bytes!("../assets/fonts/codicon.ttf").as_slice(), welcome::FONT_BYTES, appearance::MONO_FONT_BYTES, appearance::UI_FONT_FILES[0], appearance::UI_FONT_FILES[1], appearance::UI_FONT_FILES[2], appearance::UI_FONT_FILES[3]] {
             fonts.load_font(std::borrow::Cow::Borrowed(bytes));
         }
     }
+    <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires an empty profile and an explicit screenshot directory"]
+async fn capture_reading() {
+    let profile = PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
+    assert!(std::fs::read_dir(&profile).unwrap().next().is_none());
+    let mut renderer = desktop_renderer().await;
+    let (mut app, _boot) = Mercury::new();
+    app.onboarding.open = false;
+    app.sidebar_open = true;
+    app.backdrop = false;
+    let _ = app.update(Message::Reading(ReadingAction::Layout));
+    assert!(app.reading && app.artwork.is_none());
+    let folder = tempfile::tempdir().unwrap();
+    let library = app.library.clone().unwrap();
+    let project = library.create_project(folder.path(), Some("Garden"), false).unwrap();
+    let chat = library.create_session(Some(&project.id), Some("Companion planting")).unwrap();
+    app.projects = library.projects().unwrap();
+    app.sessions = library.sessions(Some(&project.id)).unwrap();
+    app.screen = Screen::Chat;
+    app.current = None;
+    app.dark = true;
+    shoot(&app, &mut renderer, "reading-start").await;
+    let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)));
+    assert_eq!(app.screen, Screen::Projects);
+    let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Detail(project.id))));
+    assert!(app.current.is_none());
+    app.dark = true;
+    shoot(&app, &mut renderer, "reading-project").await;
+    app.tabs.activate(&chat, false);
+    app.current = Some(chat);
+    app.screen = Screen::Chat;
+    app.fresh_draft = false;
+    app.chat.ready = true;
+    app.dark = false;
+    app.history.turns = vec![mercury_engine::Turn {
+        message_times: vec![], context: String::new(), attachments: vec![],
+        prompt: "What can I grow next to the tomatoes?".into(), model: "m".into(),
+        entries: vec![mercury_engine::Entry::Assistant {
+            continuation: None, calls: vec![],
+            text: "Try **basil** along the sunny edge and chives near the path.\n\n### Saturday\n\n- Leave space for air to circulate.\n- Mark each row before planting.\n\n| Plant | Spacing |\n|---|---|\n| Basil | 25 cm |\n| Chives | 15 cm |\n\nKeep a note of `soil moisture` after watering.".into(),
+        }],
+        status: mercury_engine::Status::Complete,
+    }];
+    app.rebuild_markdown();
+    shoot(&app, &mut renderer, "reading-chat").await;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-narrow", 780).await;
+    let _ = app.update(Message::Reading(ReadingAction::Customize));
+    shoot(&app, &mut renderer, "reading-controls").await;
+}
+
+#[tokio::test]
+#[ignore = "writes PNG captures of the main screens"]
+async fn capture_screens() {
+    let mut renderer = desktop_renderer().await;
     let (mut app, _) = Mercury::new();
-    let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     assert!(app.onboarding.open, "a new library opens the welcome splash");
     shoot(&app, &mut renderer, "00-welcome").await;
     let _ = app.update(Message::Onboarding(onboarding::Action::Next));

@@ -8,6 +8,8 @@ use super::chat_scroll::Direction;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
+mod reading;
+
 mod remote_inbox {
     use super::{Element, Fill, button, column, container, row, scrollable, text, tr};
     use crate::remote::inbox::{Action, Inbox};
@@ -251,6 +253,29 @@ impl Mercury {
         self.statusbar.menu.map(|menu| format!("{menu:?}"))
     }
 
+    fn project_page(&self) -> Element<'_, Message> {
+        let mut page = column![].height(Fill);
+        if let Some(banner) = &self.banner { page = page.push(self.banner_view(banner)); }
+        page.push(project_discovery::browser(self)).into()
+    }
+
+    fn pending_chat_bar(&self) -> Option<Element<'_, Message>> {
+        if self.screen == Screen::Chat || !(self.running || self.chat.submitting || !self.approvals.is_empty()) { return None; }
+        let p = palette(self.dark);
+        let mut bar = row![button(text(tr("Return to chat")).size(12)).on_press(Message::Navigate(Screen::Chat))
+            .style(quiet_button), Space::new().width(Fill)].spacing(8).align_y(Alignment::Center);
+        if !self.approvals.is_empty() { bar = bar.push(text(tr("Approval required")).size(12)); }
+        if self.running || self.chat.submitting { bar = bar.push(button(tr("Stop")).on_press(Message::Stop).style(quiet_button)); }
+        Some(container(bar).padding([4, 10]).width(Fill).style(move |_| panel(p.card, 0.0, Some(p.border))).into())
+    }
+
+    fn workspace_columns<'a>(&'a self, main: Element<'a, Message>, p: Palette) -> Element<'a, Message> {
+        let side = self.sidebar_open.then(|| self.sidebar());
+        let detail = self.right_pane.filter(|_| self.screen != Screen::Projects).map(|pane| self.right_sidebar(pane));
+        let tools = self.developer_open.then(|| self.reading_tools());
+        reading::main_panes(main, side, detail, tools, self.flipped, move || hairline(p).into())
+    }
+
     pub(super) fn view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let portal_page = self.portal_page();
@@ -281,6 +306,7 @@ impl Mercury {
             Screen::Artifacts if self.artwork.is_some() => page_stage(self.artifacts.portal_stage(self.dark).map(Message::Artifacts)),
             Screen::Artifacts => self.artifacts(),
             Screen::Bots => bots::view(self),
+            Screen::Projects => self.project_page(),
             _ => self.chat(),
         };
         let body = if self.backdrop && let Some(handle) = &self.backdrop_image {
@@ -293,7 +319,7 @@ impl Mercury {
         let chat_stage = matches!(self.screen, Screen::Chat | Screen::Files | Screen::Git | Screen::Terminal);
         let chat: Element<'_, Message> = if portal && !overlay && !chat_stage { body }
             else { container(column![if portal { self.portal_header() } else { self.header(overlay) }, body].width(Fill).height(Fill)).into() };
-        let main: Element<'_, Message> = if let Some(preview) = self.files.preview_view() {
+        let main: Element<'_, Message> = if let Some(preview) = self.files.preview_view().filter(|_| self.screen != Screen::Projects) {
             row![container(chat).width(iced::Length::FillPortion(1)), hairline(p),
                 container(preview.map(Message::Files)).width(iced::Length::FillPortion(1))].height(Fill).into()
         } else { chat };
@@ -312,15 +338,12 @@ impl Mercury {
             };
             panes = panes.push(self.portal_frame(stage, chat_stage || (overlay && !settings_page), page_panel));
         } else {
-        if !self.flipped && self.sidebar_open { panes = panes.push(self.sidebar()).push(hairline(p)); }
-        if self.flipped && let Some(pane) = self.right_pane { panes = panes.push(self.right_sidebar(pane)).push(hairline(p)); }
-        panes = panes.push(main);
-        if !self.flipped && let Some(pane) = self.right_pane { panes = panes.push(hairline(p)).push(self.right_sidebar(pane)); }
-        if self.flipped && self.sidebar_open { panes = panes.push(hairline(p)).push(self.sidebar()); }
+            panes = panes.push(self.workspace_columns(main, p));
         }
         // Above the panes of every screen, so a window that opens on a settings page shows it too.
         let mut parts: Vec<Element<'_, Message>> = self.recovery_notice.as_deref()
             .map(|notice| self.recovery_notice_view(notice)).into_iter().collect();
+        parts.extend(self.pending_chat_bar());
         parts.push(panes.into());
         if !portal { parts.push(self.statusbar()); }
         let base = container(iced::widget::Column::with_children(parts)).width(Fill).height(Fill)
@@ -350,6 +373,7 @@ impl Mercury {
                 menu_action("git-branch", tr("Review"), Message::Navigate(Screen::Git), p),
                 menu_action("terminal", tr("Terminal"), Message::Navigate(Screen::Terminal), p),
                 menu_action("arrow-swap", tr("Flip panes"), Message::FlipPanes, p),
+                menu_action("settings-gear", tr("Customize interface"), Message::Reading(ReadingAction::Customize), p),
             ].spacing(4)).padding(8).width(200).style(move |_| panel(p.background, 6.0, Some(p.border)));
             layers = layers.push(container(self.reveal.surface(menu.into(), p.background, 6.0)).width(Fill).height(Fill).align_right(Fill)
                 .padding(Padding { top: 34.0 + self.reveal.rise(), right: 14.0, bottom: 0.0, left: 0.0 }));
@@ -367,7 +391,7 @@ impl Mercury {
                     .padding(Padding { top: 24.0 + 2.0 * self.reveal.rise(), right: 24.0, bottom: 24.0, left: 24.0 }));
         }
         if let Some(anchor)=self.reasoning.anchor && self.screen==Screen::Chat {layers=layers.push(reasoning::overlay(self,anchor,false));}
-        if portal && let Some(tray) = { let (left, bottom) = Self::tray_anchor(); super::tray::popover(self, left, bottom) } { layers = layers.push(tray); }
+        if let Some(tray) = { let (left, bottom) = Self::tray_anchor(); super::tray::popover(self, left, bottom) } { layers = layers.push(tray); }
         if let Some(dialog) = super::usage_stats::dialog(self) { layers = layers.push(dialog); }
         if let Some(pane) = super::bot_screen::pane(self) { layers = layers.push(pane); }
         // The Library's full-window image view covers the whole window, rails included.
@@ -449,12 +473,10 @@ impl Mercury {
         container(col).padding(Padding { top: 10.0, right: 0.0, bottom: 6.0, left: 0.0 }).into()
     }
 
-    fn sidebar(&self) -> Element<'_, Message> {
-        let p = palette(self.dark);
-        let top = row![Space::new().width(75), icon_button("layout-sidebar-left", tr("Hide sidebar"), Message::ToggleSidebar, p), Space::new().width(Fill)].height(34).align_y(Alignment::Center);
+    fn session_navigation(&self, p: Palette) -> Element<'_, Message> {
         let mut new_label = row![
-            icon("robot", 16, p.muted),
-            text(tr("New session")).size(13),
+            icon(if self.reading { "add" } else { "robot" }, 16, p.muted),
+            text(if self.reading { tr("New") } else { tr("New session") }).size(13),
             Space::new().width(Fill),
         ].spacing(8).align_y(Alignment::Center);
         if let Some(shortcut) = self.shortcuts.shortcut_label(shortcuts::Action::NewSession) {
@@ -463,13 +485,22 @@ impl Mercury {
         let mut new_session = button(new_label)
             .height(28).padding([0, 8]).width(Fill).style(quiet_button);
         if !self.running { new_session = new_session.on_press(Message::NewChat); }
-        let nav = column![new_session,
-            self.nav("symbol-misc", tr("Capabilities"), Screen::Tools), self.nav("comment", tr("Messaging"), Screen::Messaging),
-            self.nav("files", tr("Artifacts"), Screen::Artifacts), self.nav("watch", tr("Routines"), Screen::Cron), self.nav("plug", tr("Webhooks"), Screen::Webhooks), self.nav("account", tr("Profiles"), Screen::Profiles), self.nav("sparkle", tr("Star map"), Screen::Starmap),
-        ].spacing(1);
+        let mut nav = column![new_session].spacing(1);
+        if self.reading {
+            nav = nav.push(menu_action("search", tr("Search"), Message::ToggleChatSearch, p));
+        }
+        nav.push(self.interface_nav()).into()
+    }
+    fn show_pins(&self) -> bool { !self.reading || !self.pinned_collapsed || !self.search.is_empty() }
+
+    fn sidebar(&self) -> Element<'_, Message> {
+        let p = palette(self.dark);
+        let top = row![Space::new().width(if self.reading { 10 } else { 75 }), icon_button("layout-sidebar-left", tr("Hide sidebar"), Message::ToggleSidebar, p), Space::new().width(Fill)].height(34).align_y(Alignment::Center);
+        let nav = self.session_navigation(p);
         let search = row![icon("search", 14, p.muted), text_input(tr("Search sessions…"), &self.search).id("mercury-session-search").on_input(Message::Search).size(13).padding([5, 0]).style(search_input)]
             .spacing(7).align_y(Alignment::Center);
-        let mut pinned = column![section_label(tr("PINNED"), None, p)].spacing(2);
+        let mut pinned = column![self.list_heading(if self.reading { tr("Pinned") } else { tr("PINNED") }, None,
+            self.pinned_collapsed, Message::TogglePinnedSection)].spacing(2);
         let mut chats = column![].spacing(1);
         let query = self.search.to_lowercase();
         let visible: Vec<_> = self.sessions.iter().filter(|s| self.visible_session(s)).collect();
@@ -498,19 +529,21 @@ impl Mercury {
             Some(times) if query.is_empty() => date_groups::dividers(&times, chrono::Utc::now().timestamp_millis()),
             _ => vec![None; recents.len()],
         };
-        for summary in visible.iter().filter(|s| s.pinned) { pinned = pinned.push(self.session_row(summary)); }
+        if self.show_pins() {
+            for summary in visible.iter().filter(|s| s.pinned) { pinned = pinned.push(self.session_row(summary)); }
+            if !self.sessions.iter().any(|summary| summary.pinned) {
+                pinned = pinned.push(container(row![icon("pinned", 11, p.muted), text(tr("Shift-click a chat to pin")).size(12).color(p.muted)].spacing(7)).padding([4, 8]));
+            }
+        }
         for (summary, label) in recents.into_iter().zip(labels) {
             if let Some(label) = label {
                 chats = chats.push(container(text(label).size(11).color(p.muted)).padding(Padding { top: 10.0, right: 8.0, bottom: 3.0, left: 8.0 }));
             }
             chats = chats.push(self.session_row(summary));
         }
-        if !self.sessions.iter().any(|summary| summary.pinned) {
-            pinned = pinned.push(container(row![icon("pinned", 11, p.muted), text(tr("Shift-click a chat to pin")).size(12).color(p.muted)].spacing(7)).padding([4, 8]));
-        }
         let count = format!("{}", self.sessions.iter().filter(|s| !s.pinned && self.visible_session(s)).count());
         let projects_label = if self.chat.is_remote() { tr("Gateway scopes") } else { tr("New project") };
-        let sessions_header = row![section_label(if self.search.is_empty() { tr("SESSIONS") } else { tr("RESULTS") }, Some(count), p),
+        let sessions_header = row![self.recent_heading(count),
             Space::new().width(Fill), icon_button("add", projects_label, Message::Navigate(Screen::Workspaces), p),
             icon_button("list-filter", tr("Session filters"), Message::ToggleSessionFilter, p)].align_y(Alignment::Center);
         let rail = row![
@@ -522,35 +555,26 @@ impl Mercury {
             icon_button("plug", tr("Backend"), Message::Statusbar(statusbar::Action::Backend), p),
         ].spacing(2).align_y(Alignment::Center).height(29);
         let roster = self.bots.roster;
-        let tab = |label: &'static str, active: bool, message: Message| button(column![
-                container(text(spaced(label)).size(11).font(medium()).color(if active { p.foreground } else { p.muted })).padding([0, 8]).height(26).center_y(26),
-                container(Space::new().height(2)).width(Fill).style(move |_| panel(if active { p.accent } else { Color::TRANSPARENT }, 0.0, None))].spacing(0))
-            .on_press(message).padding(0).width(Length::Shrink).style(quiet_button);
-        let tabs = row![tab(tr("SESSIONS"), !roster, Message::Bot(bots::Action::Roster(false))), tab(tr("BOTS"), roster, Message::Bot(bots::Action::Roster(true)))]
-            .height(28).spacing(0).align_y(Alignment::Start);
+        let tabs = self.session_tabs(roster, p);
         if roster {
             let body = column![top, tabs, bots::sidebar(self), container(rail).padding([2, 12])];
             return container(body).width(SIDEBAR_WIDTH).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into();
         }
-        let no_sessions = self.connections.config.mode == connections::Mode::Local
-            && !self.has_archived_sessions
-            && self.search.is_empty()
-            && self.archive_filter == ArchiveFilter::Active
-            && self.sessions.iter().all(|s| !self.visible_session(s));
-        let mut body = column![top, tabs, container(nav).padding(Padding { top: 4.0, right: 10.0, bottom: 8.0, left: 10.0 })];
+        let mut body = column![container(nav).padding(Padding { top: 4.0, right: 10.0, bottom: 8.0, left: 10.0 })];
         if self.has_other_machines() {
             body = body.push(container(self.machine_toggle()).padding([0, 10]));
         }
         if self.show_machine_chats() {
-            body = body.push(scrollable(self.machine_chats()).height(Fill));
-        } else if no_sessions {
+            body = body.push(self.machine_chats());
+        } else if self.no_local_sessions() {
             body = body.push(container(column![icon("root-folder", 20, p.ink(0.36)),
                 text(tr("No sessions yet")).size(12).color(p.ink(0.54)),
                 button(row![icon("add", 12, p.muted), text(tr("New project")).size(12).color(p.muted)].spacing(5).align_y(Alignment::Center))
                     .on_press(Message::Navigate(Screen::Workspaces)).padding([6, 9]).style(quiet_button),
-            ].spacing(8).align_x(Alignment::Center)).center_x(Fill).center_y(Fill).height(Fill));
+            ].spacing(8).align_x(Alignment::Center)).center_x(Fill).padding([16, 0]));
         } else {
-            body = body.push(container(search).padding([6, 18])).push(container(pinned).padding([4, 10])).push(Space::new().height(8))
+            if self.search_box_visible() { body = body.push(container(search).padding([6, 18])); }
+            body = body.push(container(pinned).padding([4, 10])).push(Space::new().height(8))
                 .push(container(sessions_header).padding([0, 10]));
             if self.session_filter_menu {
                 let current = self.archive_filter;
@@ -572,9 +596,10 @@ impl Mercury {
             }
             // Cron jobs sit at the bottom of the list, as in the redesign; hidden while searching.
             let chats = if self.search.trim().is_empty() && self.has_local_jobs() { chats.push(self.cron_section()) } else { chats };
-            body = body.push(scrollable(container(chats).padding([0, 10])).height(Fill));
+            if self.show_recents() { body = body.push(container(chats).padding([0, 10])); }
         }
-        container(body.push(container(rail).padding([2, 12]))).width(SIDEBAR_WIDTH).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into()
+        let body = column![top, tabs, scrollable(body).height(Fill), container(rail).padding([2, 12])];
+        container(body).width(SIDEBAR_WIDTH).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into()
     }
 
     fn session_row<'a>(&self, summary: &'a SessionSummary) -> Element<'a, Message> {
@@ -599,23 +624,66 @@ impl Mercury {
         row.into()
     }
 
-    fn nav<'a>(&self, glyph: &'a str, label: &'a str, screen: Screen) -> Element<'a, Message> {
-        let p = palette(self.dark); let selected = self.screen == screen;
-        button(row![icon(glyph, 16, p.muted), text(label).size(13)].spacing(8).align_y(Alignment::Center)).on_press(Message::Navigate(screen))
-            .height(28).padding([0, 8]).width(Fill).style(move |theme, status| nav_button(theme, status, selected)).into()
+    fn search_box_visible(&self) -> bool { !self.reading || self.chat_search || !self.search.is_empty() }
+    fn show_recents(&self) -> bool { !self.reading || !self.recents_collapsed || !self.search.is_empty() }
+
+    fn session_tabs(&self, roster: bool, p: Palette) -> Element<'_, Message> {
+        let tab = |label: &'static str, active: bool, message: Message| button(column![
+                container(text(if self.reading { label.to_owned() } else { spaced(label) }).size(11).font(medium()).color(if active { p.foreground } else { p.muted })).padding([0, 8]).height(26).center_y(26),
+                container(Space::new().height(2)).width(Fill).style(move |_| panel(if active { p.accent } else { Color::TRANSPARENT }, 0.0, None))].spacing(0))
+            .on_press(message).padding(0).width(Length::Shrink).style(quiet_button);
+        row![tab(if self.reading { tr("Sessions") } else { tr("SESSIONS") }, !roster, Message::Bot(bots::Action::Roster(false))), tab(if self.reading { tr("Bots") } else { tr("BOTS") }, roster, Message::Bot(bots::Action::Roster(true)))]
+            .height(28).spacing(0).align_y(Alignment::Start).into()
+    }
+    fn list_heading<'a>(&self, label: &'static str, count: Option<String>, collapsed: bool, action: Message) -> Element<'a, Message> {
+        let p = palette(self.dark);
+        if !self.reading { return section_label(label, count, p); }
+        button(row![text(label).size(12).color(p.muted), icon(if collapsed { "chevron-right" } else { "chevron-down" }, 11, p.muted)]
+            .align_y(Alignment::Center).spacing(5)).padding([7, 8]).style(quiet_button).on_press(action).into()
+    }
+
+    fn recent_heading(&self, count: String) -> Element<'_, Message> {
+        let label = match (self.search.is_empty(), self.reading) {
+            (false, _) => tr("RESULTS"), (true, true) => tr("Recents"), _ => tr("SESSIONS"),
+        };
+        self.list_heading(label, Some(count), self.recents_collapsed, Message::Reading(ReadingAction::Recents))
+    }
+
+    fn no_local_sessions(&self) -> bool {
+        !self.reading && self.connections.config.mode == connections::Mode::Local
+            && !self.has_archived_sessions
+            && self.search.is_empty()
+            && self.archive_filter == ArchiveFilter::Active
+            && self.sessions.iter().all(|s| !self.visible_session(s))
+    }
+
+    fn direct(&self, control: appearance::Control) -> bool {
+        self.control_placement(control) == appearance::Placement::Visible
+    }
+
+    fn tab_crumb<'a>(&'a self, tabs: Element<'a, Message>, p: Palette) -> Element<'a, Message> {
+        if !self.reading || self.screen != Screen::Chat { return tabs; }
+        let Some(project) = self.chat_project() else { return tabs; };
+        let open = ReadingAction::Projects(project_discovery::Browse::Detail(project.id.clone()));
+        row![button(text(short(&project.name, 18)).size(13)).style(quiet_button).padding([2, 4])
+            .on_press(Message::Reading(open)), text("/").size(12).color(p.muted), tabs]
+            .align_y(Alignment::Center).spacing(4).into()
     }
 
     fn header(&self, overlay: bool) -> Element<'_, Message> {
         let p = palette(self.dark);
         let mut tab_menu_target: Option<(String, usize)> = None;
-        let title:Element<'_,Message>=if self.screen==Screen::Tools {Space::new().width(Fill).into()}
+        let title:Element<'_,Message>=if self.screen==Screen::Projects {icon_button("arrow-left", tr("Return to chat"), Message::Navigate(Screen::Chat), p)}
+        else if self.screen==Screen::Tools {Space::new().width(Fill).into()}
         else if let Some(rename)=&self.rename {
             row![text_input(tr("Session title"),rename).on_input(Message::RenameChanged).on_submit(Message::RenameSave).width(180),button(tr("Save")).on_press(Message::RenameSave)].into()
         }else{
             let mut strip=row![].align_y(Alignment::Center);
             for tab in &self.tabs.entries {
                 let active=self.tabs.active.as_ref()==Some(&tab.id);
-                let label=spaced(&if tab.draft{tr("NEW SESSION").to_owned()}else{short(&tab.title,19).to_uppercase()});
+                let label = if self.reading {
+                    if tab.draft { tr("New session").to_owned() } else { short(&tab.title, 24) }
+                } else { spaced(&if tab.draft { tr("NEW SESSION").to_owned() } else { short(&tab.title,19).to_uppercase() }) };
                 // Pressing selects the tab and starts a drag; ⌘-press closes it.
                 let label=mouse_area(container(row![tab_dot(active, p), text(label).size(11).font(medium()).color(if active{p.foreground}else{p.muted})].spacing(6).align_y(Alignment::Center))
                     .width(Fill).height(30).padding([0,5]).align_y(Alignment::Center)).on_press(Message::Tab(tabs::Action::Press(tab.id.clone())));
@@ -634,7 +702,7 @@ impl Mercury {
                 .width(visible),
                 icon_button("add",tr("New session"),Message::NewChat,p)].align_y(Alignment::Center);
             tab_menu_target = self.tabs.menu.as_ref().and_then(|id|self.tabs.entries.iter().position(|tab|&tab.id==id).map(|index|(id.clone(),index)));
-            tabs_row.into()
+            self.tab_crumb(tabs_row.into(), p)
         };
         let mut controls = row![].spacing(0).align_y(Alignment::Center);
         if !overlay {
@@ -642,13 +710,12 @@ impl Mercury {
             controls = controls.push(icon_button("settings-gear", tr("Settings"), Message::Navigate(Screen::Provider), p))
                 .push(icon_button("layout", tr("Layout"), Message::ToggleLayout, p))
                 .push(icon_button("arrow-swap", tr("Flip panes"), Message::FlipPanes, p))
-                .push(icon_button("layout-sidebar-right", tr("Files"), Message::Navigate(Screen::Files), p))
-                .push(icon_button(
-                    "comment-discussion",
-                    shortcut_tooltip(tr("Enter HUD mode"), self.shortcuts.shortcut_label(shortcuts::Action::Hud)),
-                    Message::Hud(super::hud::Action::Toggle),
-                    p,
-                ));
+                .push(icon_button("tools", tr("Toggle developer tools"), Message::Reading(ReadingAction::Developer), p));
+            if self.direct(appearance::Control::Files) { controls = controls.push(icon_button("layout-sidebar-right", tr("Files"), Message::Navigate(Screen::Files), p)); }
+            if self.direct(appearance::Control::Hud) {
+                controls = controls.push(icon_button("comment-discussion", shortcut_tooltip(tr("Enter HUD mode"),
+                    self.shortcuts.shortcut_label(shortcuts::Action::Hud)), Message::Hud(super::hud::Action::Toggle), p));
+            }
         }
         let top = super::window_frame::drag_area(container(row![title, Space::new().width(Fill), controls, Space::new().width(super::window_frame::CLASSIC_HEADER_END)].align_y(Alignment::Center))
             .padding([0.0, tabs::HEADER_PADDING_X]).height(34).width(Fill));
@@ -676,15 +743,16 @@ impl Mercury {
                 .on_press(Message::Navigate(Screen::CommandCenter)).padding(0).width(28).height(20)
                 .style(move |t, s| bar_button(t, s, self.screen == Screen::CommandCenter)),
             text(tr("Open Command Center")).size(11), tooltip::Position::Top);
-        let mut left = row![command].spacing(2).height(20).align_y(Alignment::Center);
+        let mut left = row![].spacing(2).height(20).align_y(Alignment::Center);
+        if self.direct(appearance::Control::CommandCenter) { left = left.push(command); }
         if sb.shows("gateway-health") {
             left = left.push(bar_item(if backend_ready { "pulse" } else { "warning" }, if backend_ready { tr("Backend ready") } else { tr("Backend unavailable") }.into(), tr("Backend"), Message::Statusbar(statusbar::Action::Backend), false, p));
         }
         if sb.shows("workspace-cwd") && let Some((label, cwd)) = self.statusbar_workspace() {
             left = left.push(bar_item("folder-opened", label, &cwd, Message::Navigate(Screen::Workspaces), false, p));
         }
-        if sb.shows("agents") { left = left.push(bar_item("robot", tr("Agents").into(), tr("Open agents"), Message::Navigate(Screen::Agents), self.screen == Screen::Agents, p)); }
-        if sb.shows("cron") { left = left.push(bar_item("watch", tr("Scheduled").into(), tr("Scheduled jobs"), Message::Navigate(Screen::Cron), self.screen == Screen::Cron, p)); }
+        if self.direct(appearance::Control::Agents) && sb.shows("agents") { left = left.push(bar_item("robot", tr("Agents").into(), tr("Open agents"), Message::Navigate(Screen::Agents), self.screen == Screen::Agents, p)); }
+        if self.direct(appearance::Control::Routines) && sb.shows("cron") { left = left.push(bar_item("watch", tr("Scheduled").into(), tr("Scheduled jobs"), Message::Navigate(Screen::Cron), self.screen == Screen::Cron, p)); }
         // Right: live turn metrics, resources, approval mode, terminal, version.
         let mut right = row![].spacing(2).height(20).align_y(Alignment::Center);
         if sb.shows("running-timer") && let Some(started) = sb.turn_started {
@@ -718,7 +786,7 @@ impl Mercury {
             let label = self.approval_label();
             right = right.push(bar_item("zap", label.into(), tr("Approval mode"), Message::Statusbar(statusbar::Action::Approval), self.approval_highlighted(), p));
         }
-        if sb.shows("terminal") && self.screen == Screen::Chat {
+        if self.direct(appearance::Control::Terminal) && sb.shows("terminal") && self.screen == Screen::Chat {
             right = right.push(bar_item("terminal", String::new(), tr("Show terminal"), Message::Navigate(Screen::Terminal), false, p));
         }
         if let Some((label, title)) = statusbar::build_label() {
@@ -965,9 +1033,9 @@ impl Mercury {
         #[cfg(feature = "onboarding-guide")]
         // Keep the editor at the same child index when a delayed guide reply arrives.
         { content = content.push(column![].extend(onboarding::guide_panel(self))); }
-        let portal = self.artwork.is_some();
+        let portal = self.reading || self.artwork.is_some();
         // The redesign's new chat is the composer alone, centred on the artwork.
-        let fresh = self.history.turns.is_empty() && !self.running;
+        let fresh = self.history.turns.is_empty() && !self.running && self.approvals.is_empty();
         if !(portal && fresh) { content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) }); }
         else { content = content.push(Space::new().height(Fill)); }
         if self.attach_menu {
@@ -1001,6 +1069,7 @@ impl Mercury {
         }
         if portal {
             let width = if fresh { portal_shell::COMPOSER_WIDTH } else { portal_shell::CONVERSATION_WIDTH };
+            let width = reading::column_width(self.reading, width);
             if fresh {
                 match super::starter::greeting(self) {
                     Some(greeting) => content = content.push(greeting),
@@ -1103,7 +1172,7 @@ impl Mercury {
     }
 
     fn transcript(&self, hud: bool) -> Element<'_, Message> {
-        let portal = self.artwork.is_some();
+        let portal = self.centered_conversation();
         let p = palette(self.dark);
         let imported = self.current.as_ref().is_some_and(|s| matches!(s.source, mercury_library::SessionSource::Upstream { .. }));
         let mut messages = column![].spacing(18).padding([20, 24]);
@@ -1112,8 +1181,8 @@ impl Mercury {
         if visible_turns.start > 0 {
             messages = messages.push(self.history_button(Direction::Earlier, tr("Show earlier messages")));
         }
-        let mut settings = markdown::Settings::with_text_size(appearance::chat_size(13.0), theme_for(self.dark));
-        settings.style.font = appearance::font();
+        let mut settings = markdown::Settings::with_text_size(appearance::chat_size(self.reply_size()), theme_for(self.dark));
+        settings.style.font = appearance::reply_font();
         settings.style.inline_code_font = Font::with_name("JetBrains Mono");
         settings.style.code_block_font = Font::with_name("JetBrains Mono");
         for turn_index in visible_turns.clone() {
@@ -1249,7 +1318,7 @@ impl Mercury {
         messages = self.append_routine_status(messages, p);
         for approval in &self.approvals { messages = messages.push(self.approval_view(approval)); }
         // The portal stage reads as one centred column (--portal conversation width), like the composer.
-        let column: Element<'_, Message> = if self.artwork.is_some() && !hud { container(container(messages).max_width(portal_shell::CONVERSATION_WIDTH + 48.0)).center_x(Fill).into() } else { container(messages).width(Fill).into() };
+        let column: Element<'_, Message> = if portal && !hud { container(container(messages).max_width(reading::column_width(self.reading, portal_shell::CONVERSATION_WIDTH) + 48.0)).center_x(Fill).into() } else { container(messages).width(Fill).into() };
         scrollable(column).id(super::chat_scroll::scroll_id(hud)).height(Fill)
             .on_scroll(move |viewport| Message::Scrolled(hud, viewport.absolute_offset_reversed().y < 48.0, viewport.absolute_offset())).into()
     }
@@ -1302,6 +1371,32 @@ impl Mercury {
         Some(row![icon("warning", 12, p.muted), text(reason).size(11).color(p.muted)].spacing(6).align_y(Alignment::Center).into())
     }
 
+    fn centered_conversation(&self) -> bool { self.reading || self.artwork.is_some() }
+    fn reply_size(&self) -> f32 { if self.reading { 15.0 } else { 13.0 } }
+
+    fn reading_extras(&self, p: Palette) -> Element<'_, Message> {
+        if !self.composer_tools { return Space::new().into(); }
+        row![icon_button("symbol-misc", tr("Skills & Tools"), Message::Navigate(Screen::Tools), p),
+            icon_button("folder", tr("Folders"), Message::Navigate(Screen::Workspaces), p),
+            icon_button("settings-gear", tr("Customize interface"), Message::Reading(ReadingAction::Customize), p)]
+            .spacing(3).into()
+    }
+
+    fn composer_surface<'a>(&'a self, editor: Element<'a, Message>, controls: Element<'a, Message>,
+        options: Element<'a, Message>, has_payload: bool, show_stop: bool, p: Palette) -> Element<'a, Message> {
+        if self.artwork.is_some() { return self.portal_composer(editor, has_payload, show_stop); }
+        let attach = icon_button("add", tr("Attach"), Message::ToggleAttach, p);
+        if self.reading && !self.hud.on {
+            let toggle = icon_button(if self.composer_tools { "chevron-up" } else { "chevron-down" },
+                tr("Composer tools"), Message::Reading(ReadingAction::ComposerTools), p);
+            return reading::composer(attach, editor, controls, options, self.reading_extras(p), toggle,
+                p.card, p.ink(if has_payload { 0.32 } else { 0.19 }));
+        }
+        container(row![attach, editor, options, controls].spacing(4).align_y(Alignment::Center))
+            .padding([8, 10]).width(Fill).style(move |_| panel(p.card, 4.0,
+                Some(if has_payload || self.running { p.accent } else if self.dark { Color { a: 0.4, ..p.accent } } else { p.border }))).into()
+    }
+
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
@@ -1321,10 +1416,11 @@ impl Mercury {
         let shown = self.composer_config();
         let model = self.models.model_label(&shown);
         let pill = self.model_pill(&short(model, 24), p);
-        let mut controls = row![pill].spacing(4).align_y(Alignment::Center);
+        let mut options = row![pill].spacing(4).align_y(Alignment::Center);
         if reasoning::supports(self) {
-            controls=controls.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press(Message::Reasoning(reasoning::Action::Open)).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
+            options=options.push(container(button(row![text(reasoning::label(self)).size(12).color(p.muted),icon("chevron-down",11,p.muted)].spacing(4)).on_press(Message::Reasoning(reasoning::Action::Open)).padding([3,7]).style(quiet_button)).id(reasoning::TRIGGER));
         }
+        let mut controls = row![].spacing(4).align_y(Alignment::Center);
         if self.offers_queue(has_payload) {
             controls = controls.push(icon_button(
                 "layers",
@@ -1352,14 +1448,7 @@ impl Mercury {
         }
         let has_selection = self.composer.selection().is_some();
         let editor = mouse_area(crate::wayland::composer_input(editor)).on_right_press(Message::ComposerMenu);
-        let surface: Element<'_, Message> = if self.artwork.is_some() {
-            self.portal_composer(editor.into(), has_payload, show_stop)
-        } else {
-            container(row![
-                icon_button("add", tr("Attach"), Message::ToggleAttach, p), editor, controls,
-            ].spacing(4).align_y(Alignment::Center)).padding([8, 10]).width(Fill).style(move |_| panel(p.card, 4.0,
-                Some(if has_payload || self.running { p.accent } else if self.dark { Color { a: 0.4, ..p.accent } } else { p.border }))).into()
-        };
+        let surface = self.composer_surface(editor.into(), controls.into(), options.into(), has_payload, show_stop, p);
         let mut dock = column![].spacing(6);
         if self.voice.conversation {
             let state = if self.voice.speaking.is_some() { tr("Speaking…") } else if self.running { tr("Thinking…") } else if self.voice.recording { tr("Listening… pause to send") } else { tr("Voice conversation") };
@@ -1722,43 +1811,7 @@ fn portal_user_bubble_style(p: Palette) -> container::Style {
 }
 
 #[cfg(test)]
-mod user_bubble_tests {
-    use super::*;
-
-    #[test]
-    fn portal_bubble_has_a_theme_aware_outline_and_distinct_fill() {
-        let palettes = [
-            Palette {
-                background: Color::from_rgb8(250, 250, 250),
-                sidebar: Color::from_rgb8(244, 244, 244),
-                foreground: Color::from_rgb8(30, 30, 30),
-                secondary: Color::from_rgb8(238, 238, 238),
-                muted: Color::from_rgb8(110, 110, 110),
-                accent: Color::from_rgb8(50, 100, 200),
-                border: Color::from_rgb8(205, 205, 205),
-                card: Color::WHITE,
-            },
-            Palette {
-                background: Color::from_rgb8(13, 17, 23),
-                sidebar: Color::from_rgb8(20, 24, 30),
-                foreground: Color::from_rgb8(230, 237, 243),
-                secondary: Color::from_rgb8(28, 32, 38),
-                muted: Color::from_rgb8(135, 145, 155),
-                accent: Color::from_rgb8(80, 145, 255),
-                border: Color::from_rgb8(95, 105, 120),
-                card: Color::from_rgb8(24, 28, 34),
-            },
-        ];
-
-        for p in palettes {
-            let style = portal_user_bubble_style(p);
-            assert_eq!(style.background, Some(Background::Color(p.ink(0.10))));
-            assert_eq!(style.border.color, Color { a: 0.5, ..p.border });
-            assert_eq!(style.border.width, 1.0);
-            assert_eq!(style.border.radius, 12.0.into());
-        }
-    }
-}
+mod user_bubble_tests;
 
 const CONVERSATION_BUBBLE: f32 = 560.0;
 
@@ -1772,10 +1825,11 @@ impl<'a> markdown::Viewer<'a, Message> for Reply {
 
     fn paragraph(&self, settings: markdown::Settings, text: &markdown::Text) -> Element<'a, Message> {
         let spans: Vec<_> = text.spans(settings.style).iter().cloned().map(|mut span| {
-            if let Some(font) = span.font.as_mut() && font.weight == iced::font::Weight::Bold { font.weight = iced::font::Weight::Semibold; }
+            if let Some(font) = span.font.as_mut() && font.family == appearance::font().family
+                && font.weight == iced::font::Weight::Bold { font.weight = iced::font::Weight::Semibold; }
             span
         }).collect();
-        widget::rich_text(spans).size(settings.text_size).on_link_click(Message::Link).into()
+        widget::rich_text(spans).font(settings.style.font).size(settings.text_size).on_link_click(Message::Link).into()
     }
 }
 

@@ -95,6 +95,10 @@ fn reading_protected_controls_cannot_be_hidden_by_navigation_preferences() {
         let texts = element_texts(app.view());
         assert!(texts.iter().any(|line| line.contains("Provider warning")));
         assert!(!texts.iter().any(|line| line == "Projects"));
+        app.screen = Screen::Projects;
+        let status = element_texts(app.view());
+        assert!(status.iter().any(|line| line == "Stop"));
+        assert!(status.iter().any(|line| line == "Return to chat"));
         let _ = app.update(Message::Reading(ReadingAction::Customize));
         assert!(app.appearance.customize);
         let _ = app.update(Message::Appearance(appearance::Action::RestoreControls));
@@ -151,5 +155,52 @@ fn reading_a_project_reply_is_consumed_once_by_its_request_only() {
         let _ = app.project_created(request, Ok("unrelated".into()));
         assert!(!app.chat.submitting);
         assert_eq!(app.screen, Screen::Projects);
+    });
+}
+
+#[test]
+fn reading_places_projects_in_the_sidebar_more_or_neither_and_can_recover_it() {
+    isolated_ui_test(|| {
+        use appearance::{Action, Control, Placement};
+        let (mut app, _) = Mercury::new();
+        app.onboarding.open = false;
+        app.screen = Screen::Chat;
+        app.sidebar_open = true;
+        let _ = app.update(Message::Reading(ReadingAction::Layout));
+        let visible = |app: &Mercury| element_texts(app.view()).iter().any(|s| s == "Projects");
+        assert!(visible(&app));
+        let _ = app.update(Message::Appearance(Action::Place(Control::Projects, Placement::More)));
+        assert!(!visible(&app));
+        let _ = app.update(Message::Reading(ReadingAction::More));
+        assert!(visible(&app));
+        let _ = app.update(Message::Appearance(Action::Place(Control::Projects, Placement::Hidden)));
+        assert!(!visible(&app));
+        let _ = app.update(Message::Appearance(Action::RestoreControls));
+        assert!(visible(&app));
+        let _ = app.update(Message::Reading(ReadingAction::Developer));
+        assert!(app.developer_open);
+        let _ = app.update(Message::Reading(ReadingAction::Recents));
+        assert!(app.recents_collapsed);
+        let _ = app.update(Message::TogglePinnedSection);
+        assert!(app.pinned_collapsed);
+    });
+}
+
+#[test]
+fn reading_search_and_extras_do_not_replace_the_editor_or_change_the_chat() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.screen = Screen::Chat;
+        app.onboarding.open = false;
+        let _ = app.update(Message::Reading(ReadingAction::Layout));
+        app.composer = text_editor::Content::with_text("keep this text");
+        let current = app.current.as_ref().map(|chat| chat.id.clone());
+        for action in [Message::ToggleChatSearch, Message::Reading(ReadingAction::ComposerTools)] {
+            let _ = app.update(action);
+            let _ = element_texts(app.view());
+            assert_eq!(app.current.as_ref().map(|chat| chat.id.clone()), current);
+            assert_eq!(app.composer.text().trim_end(), "keep this text");
+        }
+        assert!(app.chat_search && app.composer_tools);
     });
 }

@@ -9,6 +9,16 @@ on:
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
       - crates/desktop/src/ui.rs
+      - crates/desktop/src/screens.rs
+      - crates/desktop/src/ui/**
+      - crates/desktop/src/portal_shell.rs
+      - crates/desktop/src/portal_shell/**
+      - crates/desktop/src/project_discovery.rs
+      - crates/desktop/src/project_discovery/**
+      - crates/desktop/src/commands.rs
+      - crates/desktop/src/appearance/**
+      - crates/desktop/src/shell_art.rs
+      - crates/desktop/assets/zh.json
       - crates/desktop/src/window_bounds.rs
       - crates/desktop/src/settings_surface_tests.rs
       - crates/desktop/src/slash.rs
@@ -39,6 +49,16 @@ on:
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
       - crates/desktop/src/ui.rs
+      - crates/desktop/src/screens.rs
+      - crates/desktop/src/ui/**
+      - crates/desktop/src/portal_shell.rs
+      - crates/desktop/src/portal_shell/**
+      - crates/desktop/src/project_discovery.rs
+      - crates/desktop/src/project_discovery/**
+      - crates/desktop/src/commands.rs
+      - crates/desktop/src/appearance/**
+      - crates/desktop/src/shell_art.rs
+      - crates/desktop/assets/zh.json
       - crates/desktop/src/window_bounds.rs
       - crates/desktop/src/settings_surface_tests.rs
       - crates/desktop/src/slash.rs
@@ -112,6 +132,12 @@ jobs:
       - name: Check window placement and the settings surface
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture window_bounds::tests:: settings_surface_tests::
+      - name: Check Reading, project browsing and cross-layout controls
+        run: >-
+          cargo test --locked -p mercury-desktop --lib -- --nocapture
+          reading_ appearance::controls:: portal_shell::controls_tests::
+          appearance::tests::appearance_switches_between_the_current_and_classic_layouts
+          commands::tests::
       - name: Run Desktop slash regressions
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture
@@ -126,3 +152,21 @@ jobs:
       - name: Check backdrop selection, rendering and blend
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture backdrop:: appearance::tests::backdrop_blend_ ui::user_bubble_tests::portal_bubble_has_a_theme_aware_outline_and_distinct_fill
+      - name: Render the native Reading layout in an empty profile
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MERCURY_DATA_DIR="$(mktemp -d)"
+          export MERCURY_SHOTS="$RUNNER_TEMP/reading-shots"
+          mkdir -p "$MERCURY_SHOTS"
+          cargo test --locked -p mercury-desktop --lib screens::capture_reading -- --ignored --exact
+          for frame in start project chat narrow controls; do test -s "$MERCURY_SHOTS/reading-$frame.png"; done
+      - name: Upload the Reading layout captures
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mercury-reading-screens
+          path: ${{ runner.temp }}/reading-shots/reading-*.png
+          if-no-files-found: error
+          retention-days: 7

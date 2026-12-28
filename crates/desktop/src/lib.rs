@@ -1337,7 +1337,7 @@ impl Mercury {
             return Task::none();
         }
         let Some(project) = self.library.as_ref().and_then(|library| library.projects().ok())
-            .and_then(|rows| rows.into_iter().find(|p| p.id == id)) else {
+            .and_then(|rows| rows.into_iter().find(|p| p.id == id && !p.archived)) else {
             self.error(tr("This project is no longer available."));
             return Task::none();
         };
@@ -1380,7 +1380,7 @@ impl Mercury {
             self.error(tr("The new session is missing from the selected profile."));
             return Task::none();
         };
-        if !library.projects().is_ok_and(|rows| rows.iter().any(|p| p.id == start.project.id && p.path == start.project.path)) {
+        if !library.projects().is_ok_and(|rows| rows.iter().any(|p| !p.archived && p.id == start.project.id && p.path == start.project.path)) {
             self.error(tr("This project is no longer available."));
             return Task::none();
         }
