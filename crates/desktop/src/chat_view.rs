@@ -748,6 +748,7 @@ impl Mercury {
         // The route decides this, not the connection: a remote chat exists on the host the moment
         // it is created, so opening one is never a draft (a hidden draft row reads as a bug).
         self.fresh_draft = draft_after_open(summary.is_empty_draft(), remote);
+        starter::bind_greeting(self, &summary.id);
         self.refresh_archived_availability_with(catalog);
         self.tabs.activate(&summary, self.fresh_draft);
         if remote && !self.sessions.iter().any(|known| known.id == summary.id) {

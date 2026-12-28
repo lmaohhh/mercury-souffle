@@ -930,6 +930,7 @@ impl Mercury {
         let (free_tier, claim) = free_tier::boot(&app.config);
         app.free_tier = free_tier;
         initial.push(claim);
+        starter::prepare_greeting(&mut app);
         (app, Task::batch(initial))
     }
     fn subscription(&self) -> Subscription<Message> {
@@ -1456,6 +1457,7 @@ impl Mercury {
             && self.draft_files.pending == 0
             && self.current.as_ref().is_some_and(|current| current.project_id.as_deref() == self.project.as_ref().map(|project| project.id.as_str())) {
             self.fresh_draft = true; self.screen = Screen::Chat;
+            self.appearance.reset_greeting();
             if let Some(current) = &self.current { self.tabs.activate(current, true); } self.save_tabs(); return;
         }
         let Some(library) = self.library.clone() else { return; };
@@ -2040,6 +2042,7 @@ impl Mercury {
         self.dismiss_shortcuts(&message);
         let task = self.update_message(message);
         self.finish_project_navigation(previous_screen);
+        starter::prepare_greeting(self);
         if self.screen != Screen::Provider || self.settings_view != settings::View::Vault { self.vault.dismiss(); }
         if self.commands.is_open() { self.refresh_palette_context(); }
         if self.chat_mounted() && self.chat_layout_key() != before_layout {

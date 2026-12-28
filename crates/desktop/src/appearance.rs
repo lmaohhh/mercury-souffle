@@ -23,6 +23,8 @@ use std::{
 use unicode_segmentation::UnicodeSegmentation;
 
 mod controls;
+mod greetings;
+pub(crate) use greetings::GreetingMode;
 pub(crate) use controls::{Control, Controls, Placement};
 
 pub(super) const MONO_FONT_BYTES: &[u8] =
@@ -193,6 +195,8 @@ pub(super) struct Preferences {
     pub serif: Option<bool>,
     pub show_greeting: bool,
     pub greeting_name: String,
+    greeting_mode: GreetingMode,
+    greeting_pool: String,
     #[serde(default)]
     pub controls: Controls,
 }
@@ -211,6 +215,8 @@ impl Default for Preferences {
             serif: None,
             show_greeting: true,
             greeting_name: String::new(),
+            greeting_mode: GreetingMode::default(),
+            greeting_pool: String::new(),
             controls: Controls::default(),
         }
     }
@@ -356,6 +362,8 @@ pub(super) enum Action {
     Serif(Option<bool>),
     ShowGreeting(bool),
     GreetingName(String),
+    GreetingMode(GreetingMode),
+    GreetingPool(String),
     ToggleCustomize,
     Place(Control, Placement),
     RestoreControls,
@@ -385,6 +393,7 @@ impl fmt::Debug for Action {
 pub(super) struct State {
     pub preferences: Preferences,
     saved: Preferences,
+    rotation: greetings::Rotation,
     reading: bool,
     pub customize: bool,
     pub query: String,
@@ -397,6 +406,7 @@ impl Default for State {
         let preferences = Preferences::default();
         Self {
             saved: preferences.clone(),
+            rotation: greetings::Rotation::default(),
             preferences,
             reading: false,
             customize: false,
@@ -423,6 +433,32 @@ impl Default for State {
     }
 }
 impl State {
+    pub fn reset_greeting(&mut self) {
+        self.rotation.title = None;
+    }
+
+    pub fn needs_greeting(&self) -> bool {
+        self.reading && self.preferences.show_greeting
+            && self.preferences.greeting_mode != GreetingMode::Fixed
+            && self.rotation.title.is_none()
+    }
+
+    pub fn prepare_greeting(&mut self, root: &Path, returning: bool) {
+        if !self.needs_greeting() { return; }
+        let prefs = &self.preferences;
+        let pool = (prefs.greeting_mode == GreetingMode::Custom).then_some(prefs.greeting_pool.as_str());
+        self.rotation.select(root, i18n::language(), prefs.greeting_name.trim(), pool, returning);
+        // Cache the fallback too: an empty custom list must not retry on each edit.
+        if self.rotation.title.is_none() {
+            self.rotation.title = prefs.greeting();
+        }
+    }
+
+    pub fn reading_greeting(&self) -> Option<String> {
+        if !self.preferences.show_greeting { return None; }
+        self.rotation.title.clone().or_else(|| self.preferences.greeting())
+    }
+
     pub fn load(root: &Path) -> Self {
         let mut state = Self::default();
         if let Ok(bytes) = std::fs::read(root.join("appearance-preferences.json"))
@@ -437,6 +473,7 @@ impl State {
             limit_family(&mut prefs.font_family);
             limit_family(&mut prefs.terminal_font_family);
             prefs.greeting_name = greeting_name(&prefs.greeting_name);
+            prefs.greeting_pool = greetings::bounded_pool(&prefs.greeting_pool);
             state.saved = prefs.clone();
             state.preferences = prefs;
         }
@@ -502,6 +539,9 @@ impl State {
     }
 
     pub fn update(&mut self, action: Action, root: &Path) -> Result<Task<Action>, String> {
+        if matches!(&action, Action::Language(_) | Action::GreetingMode(_) | Action::GreetingName(_) | Action::GreetingPool(_)) {
+            self.reset_greeting();
+        }
         match action {
             Action::Search(query) => {
                 self.query = query;
@@ -521,6 +561,11 @@ impl State {
             Action::Neutral(choice) => self.preferences.neutral = choice,
             Action::Serif(choice) => self.preferences.serif = choice,
             Action::ShowGreeting(show) => self.preferences.show_greeting = show,
+            Action::GreetingMode(mode) => self.preferences.greeting_mode = mode,
+            Action::GreetingPool(value) => {
+                self.preferences.greeting_pool = greetings::bounded_pool(&value);
+                return Ok(self.save_later());
+            }
             Action::GreetingName(value) => {
                 self.preferences.greeting_name = greeting_name(&value);
                 return Ok(self.save_later());
@@ -579,6 +624,7 @@ impl State {
         self.activate_revision();
         if let Err(error) = self.save(root) {
             self.preferences = self.saved.clone();
+            self.reset_greeting();
             self.activate();
             return Err(error);
         }
@@ -1441,6 +1487,25 @@ fn reading_options(app: &Mercury) -> Element<'_, Message> {
         ),
     ];
     if prefs.show_greeting {
+        let choice = |label, mode| choice_button(label, prefs.greeting_mode == mode,
+            Message::Appearance(Action::GreetingMode(mode)));
+        let modes = row![
+            choice(tr("Rotating"), GreetingMode::Rotating),
+            choice(tr("Fixed"), GreetingMode::Fixed),
+            choice(tr("Custom"), GreetingMode::Custom),
+        ].spacing(2);
+        rows.push(super::settings::card_row(
+            tr("Greeting style"), tr("A different greeting for each new chat, or a simple hello."), modes.into(), dark,
+        ));
+        if prefs.greeting_mode == GreetingMode::Custom {
+            let pool = text_input(tr("Custom greetings"), &prefs.greeting_pool)
+                .on_input(|value| Message::Appearance(Action::GreetingPool(value)))
+                .font(font()).padding(8).size(13).width(210)
+                .style(super::settings::field_style(dark));
+            rows.push(super::settings::card_row(
+                tr("Custom greetings"), tr("Separate greetings with |. Use {name} for your name."), pool.into(), dark,
+            ));
+        }
         let name = text_input(tr("Name (optional)"), &prefs.greeting_name)
             .on_input(|value| Message::Appearance(Action::GreetingName(value)))
             .font(font())

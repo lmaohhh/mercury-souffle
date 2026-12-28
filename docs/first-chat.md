@@ -24,6 +24,8 @@ The interface language does not select a model region or change where your messa
 
 Go to **Settings → Appearance**. **Current** keeps the artwork and rails. **Classic** uses the flat sidebar. **Reading** puts replies in a narrower column, with the model and reasoning controls below the editor. The arrow beside Send expands the composer tools. Switching layouts does not start a chat or replace your saved artwork or backdrop.
 
+In **Reading**, the greeting changes on a new chat, not while you type. In **Appearance → Reading greeting**, choose **Rotating** for local, time-aware greetings, **Fixed** for “Hello” with your optional name, or **Custom** for your own list. Separate custom lines with `|`, for example `What’s next? | Hello, {name}`. Lines with `{name}` need a greeting name. An empty list falls back to “Hello”. Turn the greeting off to hide it. Greetings stay on this device and never enter the conversation.
+
 Use **Customize interface** in Appearance to keep a shortcut visible, put it in **More**, or hide it. Hiding a shortcut does not disable the feature. If you hide the wrong one, search for **Customize interface** in the command palette and restore the defaults. You can also use the neutral palette and serif replies without switching layouts.
 
 ## Browse projects before starting a chat

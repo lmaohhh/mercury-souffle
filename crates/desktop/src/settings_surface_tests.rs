@@ -209,6 +209,37 @@ fn reading_places_projects_in_the_sidebar_more_or_neither_and_can_recover_it() {
 }
 
 #[test]
+fn reading_new_chat_selects_once_and_typing_does_not_rotate_or_submit_it() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.onboarding.open = false;
+        settle_local_startup(&mut app);
+        app.screen = Screen::Chat;
+        let _ = app.update(Message::Reading(ReadingAction::Layout));
+        let title = app.appearance.reading_greeting().expect("enabled");
+        assert_ne!(title, "Hello");
+        assert!(!title.contains("{name}"));
+        assert!(app.composer.text().is_empty());
+        assert!(element_texts(starter::greeting(&app).unwrap()).contains(&title));
+        let _ = app.update(Message::NewChat);
+        let next = app.appearance.reading_greeting().unwrap();
+        assert_ne!(
+            next, title,
+            "even reusing a blank tab starts a new greeting"
+        );
+        let _ = app.update(Message::Edit(text_editor::Action::Edit(
+            text_editor::Edit::Insert('x'),
+        )));
+        let _ = app.update(Message::Reading(ReadingAction::ComposerTools));
+        let _ = app.update(Message::Reading(ReadingAction::ComposerTools));
+        assert_eq!(app.appearance.reading_greeting(), Some(next));
+        assert_eq!(app.composer.text(), "x");
+        assert!(app.history.turns.is_empty());
+        assert!(!app.chat.submitting);
+    });
+}
+
+#[test]
 fn reading_search_and_extras_do_not_replace_the_editor_or_change_the_chat() {
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();

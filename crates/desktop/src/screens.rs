@@ -79,6 +79,8 @@ async fn capture_reading() {
     app.screen = Screen::Chat;
     app.current = None;
     app.dark = true;
+    starter::prepare_greeting(&mut app);
+    assert_ne!(app.appearance.reading_greeting().as_deref(), Some("Hello"));
     shoot(&app, &mut renderer, "reading-start").await;
     let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)));
     assert_eq!(app.screen, Screen::Projects);

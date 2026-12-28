@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/desktop-slash.yml
+      - crates/desktop/assets/reading-greetings.tsv
       - Cargo.toml
       - Cargo.lock
       - crates/desktop/Cargo.toml
@@ -44,6 +45,7 @@ on:
   push:
     paths:
       - .github/workflows/desktop-slash.yml
+      - crates/desktop/assets/reading-greetings.tsv
       - Cargo.toml
       - Cargo.lock
       - crates/desktop/Cargo.toml

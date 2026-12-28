@@ -380,6 +380,61 @@ fn reading_palette_and_serif_overrides_are_independent_and_persist() {
 }
 
 #[test]
+fn reading_rotation_respects_fixed_custom_disabled_and_language_preferences() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::load(root);
+        state.set_reading(true);
+        let _ = state
+            .update(Action::GreetingMode(GreetingMode::Fixed), root)
+            .unwrap();
+        let _ = state
+            .update(Action::GreetingName("Lin".into()), root)
+            .unwrap();
+        state.prepare_greeting(root, false);
+        assert_eq!(state.reading_greeting().as_deref(), Some("Hello, Lin"));
+        let _ = state
+            .update(
+                Action::Language(InterfaceLanguage(Some(Language::Traditional))),
+                root,
+            )
+            .unwrap();
+        state.prepare_greeting(root, false);
+        assert_eq!(state.reading_greeting().as_deref(), Some("你好，Lin"));
+        let _ = state
+            .update(Action::GreetingMode(GreetingMode::Custom), root)
+            .unwrap();
+        let action = Action::GreetingPool("Private {name} | Welcome | Welcome".into());
+        assert!(!format!("{action:?}").contains("Private"));
+        let _ = state.update(action, root).unwrap();
+        state.flush(root).unwrap();
+        state.prepare_greeting(root, false);
+        let first = state.reading_greeting().unwrap();
+        assert!(matches!(first.as_str(), "Private Lin" | "Welcome"));
+        state = State::load(root);
+        state.set_reading(true);
+        state.prepare_greeting(root, false);
+        let second = state.reading_greeting().unwrap();
+        assert!(matches!(second.as_str(), "Private Lin" | "Welcome"));
+        assert_ne!(first, second);
+        let _ = state.update(Action::ShowGreeting(false), root).unwrap();
+        assert_eq!(state.reading_greeting(), None);
+        let _ = state.update(Action::ShowGreeting(true), root).unwrap();
+        let _ = state
+            .update(Action::GreetingName(String::new()), root)
+            .unwrap();
+        state.prepare_greeting(root, true);
+        assert_eq!(state.reading_greeting().as_deref(), Some("Welcome"));
+        let _ = state
+            .update(Action::GreetingPool("  |   ".into()), root)
+            .unwrap();
+        state.prepare_greeting(root, true);
+        assert_eq!(state.reading_greeting().as_deref(), Some("你好"));
+    });
+}
+
+#[test]
 fn reading_greeting_is_optional_local_and_preserves_the_name_while_disabled() {
     isolated(|| {
         let dir = tempfile::tempdir().unwrap();

@@ -250,11 +250,37 @@ pub(super) fn held_view(app: &Mercury) -> Option<Element<'_, Message>> {
 /// conversation, not an invitation to look around.
 fn opened_chat(app: &Mercury) -> bool { app.current.is_some() && !app.fresh_draft }
 
+/// An initial session ID binds the draft already on screen. A different chat
+/// needs a separate title, but a late startup reply must not pick one twice.
+pub(super) fn bind_greeting(app: &mut Mercury, id: &str) {
+    if app.current.as_ref().is_some_and(|old| old.id != id) {
+        app.appearance.reset_greeting();
+    }
+}
+
+fn reading_title_visible(app: &Mercury) -> bool {
+    app.reading && !opened_chat(app)
+        && !(check_in_due(app) && matches!(moment(app), Some(Moment::Back | Moment::Away)))
+}
+
+/// Only select on a visible, unsent Reading draft. Drawing the view is read-only.
+pub(super) fn prepare_greeting(app: &mut Mercury) {
+    if !app.appearance.needs_greeting() || app.screen != super::Screen::Chat
+        || app.onboarding.open || app.starter.held.is_some() || app.running
+        || !app.history.turns.is_empty() || !app.approvals.is_empty() || !reading_title_visible(app) {
+        return;
+    }
+    if let Some(library) = &app.library {
+        let returning = app.sessions.iter().any(|session| session.last_active.is_some());
+        app.appearance.prepare_greeting(library.root(), returning);
+    }
+}
+
 /// The greeting over the composer.
 pub(super) fn greeting(app: &Mercury) -> Option<Element<'_, Message>> {
     if app.starter.held.is_some() { return held_view(app); }
-    if app.reading && !opened_chat(app) && !(check_in_due(app) && matches!(moment(app), Some(Moment::Back | Moment::Away))) {
-        let title = app.appearance.preferences.greeting()?;
+    if reading_title_visible(app) {
+        let title = app.appearance.reading_greeting()?;
         return Some(container(text(title).size(32).font(crate::appearance::reply_font()).line_height(1.2))
             .center_x(Fill).padding(iced::Padding { bottom: 20.0, ..iced::Padding::ZERO }).into());
     }
