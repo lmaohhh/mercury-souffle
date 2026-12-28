@@ -401,3 +401,42 @@ fn reading_greeting_is_optional_local_and_preserves_the_name_while_disabled() {
         assert_eq!(state.preferences.greeting().as_deref(), Some("Hello"));
     });
 }
+
+#[test]
+fn reading_layout_button_enters_reading_and_preserves_both_original_routes() {
+    use crate::interaction_tests::{click_label, element_texts};
+    isolated(|| {
+        let (mut app, _) = Mercury::new();
+        assert!(!app.reading);
+        assert!(!element_texts(make_it_yours(&app)).iter().any(|s| s == "Reading"));
+        let mut messages = click_label(view(&app), "Reading");
+        assert!(matches!(messages.as_slice(), [Message::Reading(crate::ReadingAction::Layout)]));
+        let _ = app.update(messages.pop().unwrap());
+        assert!(app.reading && app.artwork.is_none());
+        assert_eq!(ui::palette(true).background, rgb(0x191919));
+        let (mut reopened, _) = Mercury::new();
+        assert!(reopened.reading && reopened.artwork.is_none());
+        assert_ne!(reply_font(), font());
+        for (label, expected) in [("Classic", true), ("Current", false)] {
+            let mut messages = click_label(view(&reopened), label);
+            assert!(matches!(messages.as_slice(), [Message::PortalLayout { classic }] if *classic == expected));
+            let _ = reopened.update(messages.pop().unwrap());
+            assert!(!reopened.reading);
+            assert_eq!(reopened.artwork.is_none(), expected);
+            assert_eq!(reply_font(), font());
+        }
+    });
+}
+
+#[test]
+fn reading_style_choices_route_to_their_own_preferences_in_every_layout() {
+    use crate::interaction_tests::click_label;
+    isolated(|| {
+        for (label, expected) in [("Layout default", None), ("On", Some(true)), ("Off", Some(false))] {
+            let neutral = click_label(style_picker(None, Action::Neutral), label);
+            assert!(matches!(neutral.as_slice(), [Message::Appearance(Action::Neutral(value))] if *value == expected));
+            let serif = click_label(style_picker(None, Action::Serif), label);
+            assert!(matches!(serif.as_slice(), [Message::Appearance(Action::Serif(value))] if *value == expected));
+        }
+    });
+}

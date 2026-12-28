@@ -1196,13 +1196,15 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         .into_iter()
         .filter(|skin| query.is_empty() || skin.label().to_lowercase().contains(&query))
         .collect();
+    let neutral = prefs.style(app.reading).neutral;
     let gallery = responsive(move |size| {
         let per_row = if size.width > 900.0 { 3 } else { 2 };
         let mut grid = column![].spacing(12);
         for group in themes.chunks(per_row) {
             let mut items = row![].spacing(12);
             for skin in group {
-                items = items.push(theme_card(*skin, prefs.skin, app.dark));
+                let selected = !neutral && *skin == prefs.skin;
+                items = items.push(theme_card(*skin, selected, app.dark));
             }
             if group.len() < per_row {
                 items = items.push(Space::new().width(Fill));
@@ -1235,18 +1237,26 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     } else {
         Space::new().height(0).into()
     };
-    // Settings only: onboarding shows the same panel above without this row.
-    let layout = row![column![text(tr("Layout")).size(13),text(tr("Classic is the earlier Mercury desktop layout, without artwork. Choosing an artwork returns to the current one.")).size(11).color(p.muted)].spacing(3).width(Fill),
-        row![layout_button(tr("Current"), false, app.artwork.is_none()), layout_button(tr("Classic"), true, app.artwork.is_none())].spacing(2)].spacing(16).align_y(Alignment::Center);
     let mut content=column![
         row![text(tr("Interface language")).size(13), Space::new().width(Fill), language_picker(app)]
             .spacing(12).align_y(Alignment::Center),
+        layout_row(app),
+        reading_options(app),
         make_it_yours,
-        layout,
         rule::horizontal(1),
         text(tr("Appearance")).size(14).font(Font{weight:iced::font::Weight::Semibold,..font()}),
         text(tr("Desktop-only. Mode is brightness; theme is palette and chat chrome.")).size(12).color(p.muted),
-        row![column![text(tr("Theme")).size(13),text(tr("Desktop palettes only. The selected mode is applied on top.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),modes].spacing(16).align_y(Alignment::Center),
+        row![
+            column![
+                text(tr("Theme")).size(13),
+                text(if neutral {
+                    tr("Neutral palette is on. Choose a theme to use it instead.")
+                } else {
+                    tr("Desktop palettes only. The selected mode is applied on top.")
+                }).size(11).color(p.muted),
+            ].spacing(3).width(Fill),
+            modes,
+        ].spacing(16).align_y(Alignment::Center),
         text_input(tr("Search your themes…"),&app.appearance.query).on_input(|value|Message::Appearance(Action::Search(value))).padding(8).size(12),gallery,
         rule::horizontal(1),scale_row(tr("UI Scale"),&crate::tr_format!("Scales text and controls across the whole app. Current: {}%.", "缩放整个应用的文字和控件。目前为 {}%。", "縮放整個應用程式的文字和控制項。目前為 {}%。",prefs.ui_scale),&UI_SCALES,prefs.ui_scale,false,app.dark),
         scale_row(tr("Chat Text Size"),tr("Scales conversation text and the message editor relative to UI Scale. Sidebars and controls stay the same size."),&TEXT_SCALES,prefs.chat_scale,true,app.dark),
@@ -1281,13 +1291,79 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     .height(Fill)
     .into()
 }
-/// One side of the layout switch; `classic_now` says which layout is showing.
-fn layout_button(label: &'static str, classic: bool, classic_now: bool) -> Element<'static, Message> {
+// Settings only: the first-run artwork panel doesn't change the layout directly.
+fn layout_row(app: &Mercury) -> Element<'static, Message> {
+    let original = |label, classic| {
+        choice_button(
+            label,
+            !app.reading && layout_showing(classic, app.artwork.is_none()),
+            Message::PortalLayout { classic },
+        )
+    };
+    let choices = row![
+        original(tr("Current"), false),
+        original(tr("Classic"), true),
+        choice_button(tr("Reading"), app.reading, Message::Reading(super::ReadingAction::Layout)),
+    ]
+    .spacing(2);
+    super::settings::card_row(
+        tr("Layout"),
+        tr("Classic removes artwork. Reading centers the conversation. Choosing artwork returns to Current."),
+        choices.into(),
+        app.dark,
+    )
+}
+
+fn choice_button(label: &'static str, selected: bool, press: Message) -> Element<'static, Message> {
     button(text(label).size(12))
-        .on_press(Message::PortalLayout { classic })
+        .on_press(press)
         .padding([6, 10])
-        .style(layout_style(layout_showing(classic, classic_now)))
+        .style(layout_style(selected))
         .into()
+}
+
+fn style_picker(choice: Option<bool>, change: fn(Option<bool>) -> Action) -> Element<'static, Message> {
+    let mut options = row![].spacing(2);
+    for (label, value) in [(tr("Layout default"), None), (tr("On"), Some(true)), (tr("Off"), Some(false))] {
+        options = options.push(choice_button(label, value == choice, Message::Appearance(change(value))));
+    }
+    options.into()
+}
+
+fn reading_options(app: &Mercury) -> Element<'_, Message> {
+    let prefs = &app.appearance.preferences;
+    let dark = app.dark;
+    let mut rows = vec![
+        super::settings::card_row(
+            tr("Neutral palette"),
+            tr("On by default in Reading. Choosing a theme below turns this off."),
+            style_picker(prefs.neutral, Action::Neutral),
+            dark,
+        ),
+        super::settings::card_row(
+            tr("Serif replies and titles"),
+            tr("On by default in Reading. Your interface and terminal fonts stay the same."),
+            style_picker(prefs.serif, Action::Serif),
+            dark,
+        ),
+        super::settings::card_row(
+            tr("Reading greeting"),
+            tr("Show a greeting in new Reading chats. It is never sent as a message."),
+            super::settings::switch(prefs.show_greeting, |v| Message::Appearance(Action::ShowGreeting(v)), dark),
+            dark,
+        ),
+    ];
+    if prefs.show_greeting {
+        let name = text_input(tr("Name (optional)"), &prefs.greeting_name)
+            .on_input(|value| Message::Appearance(Action::GreetingName(value)))
+            .font(font())
+            .padding(8)
+            .size(13)
+            .width(180)
+            .style(super::settings::field_style(dark));
+        rows.push(super::settings::card_row(tr("Greeting name"), tr("Saved on this device."), name.into(), dark));
+    }
+    super::settings::card(rows, dark)
 }
 
 /// Whether the button for `classic` stands for the layout showing.
@@ -1325,7 +1401,7 @@ fn mode_button(mode: Mode, selected: Mode) -> Element<'static, Message> {
         })
         .into()
 }
-fn theme_card(skin: Skin, selected: Skin, dark: bool) -> Element<'static, Message> {
+fn theme_card(skin: Skin, selected: bool, dark: bool) -> Element<'static, Message> {
     let p = palette_for(skin, dark);
     button(
         column![
@@ -1375,8 +1451,8 @@ fn theme_card(skin: Skin, selected: Skin, dark: bool) -> Element<'static, Messag
         background: Some(p.background.into()),
         text_color: p.foreground,
         border: Border {
-            color: if skin == selected { p.accent } else { p.border },
-            width: if skin == selected { 2.0 } else { 1.0 },
+            color: if selected { p.accent } else { p.border },
+            width: if selected { 2.0 } else { 1.0 },
             radius: 7.0.into(),
         },
         ..Default::default()
@@ -1570,11 +1646,22 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
         for _ in group.len()..5 { line = line.push(Space::new().width(Fill)); }
         tiles = tiles.push(line);
     }
+    let (accent_hint, ground_hint) = if app.reading || prefs.style(app.reading).neutral {
+        (
+            tr("Button and switch color. Other accents follow the palette."),
+            tr("Used in Current and Classic when the neutral palette is off."),
+        )
+    } else {
+        (
+            tr("The accent for buttons, switches, links and selection."),
+            tr("The base colour behind the shell and artwork."),
+        )
+    };
     let mut content = column![
         super::settings::section_title(tr("Make it yours"), app.dark),
         super::settings::card(vec![
-            super::settings::card_row(tr("Color"), tr("The accent for buttons, switches, links and selection."), swatches.into(), app.dark),
-            super::settings::card_row(tr("Background"), tr("The base colour behind the shell and artwork."), grounds.into(), app.dark),
+            super::settings::card_row(tr("Color"), accent_hint, swatches.into(), app.dark),
+            super::settings::card_row(tr("Background"), ground_hint, grounds.into(), app.dark),
             super::settings::card_row(tr("Light or dark"), "", row![mode_button(Mode::Light, prefs.mode), mode_button(Mode::Dark, prefs.mode), mode_button(Mode::System, prefs.mode)].spacing(2).into(), app.dark),
         ], app.dark),
     ].spacing(10);
