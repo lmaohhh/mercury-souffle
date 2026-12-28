@@ -311,3 +311,273 @@ fn installed_chinese_ui_fonts_shape_both_scripts_without_missing_glyphs() {
         assert!(!glyphs.is_empty() && glyphs.iter().all(|glyph| glyph.glyph_id != 0), "{name}: {sample}");
     }
 }
+
+#[test]
+fn reading_defaults_are_runtime_only_and_restore_the_previous_appearance() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("appearance-preferences.json");
+        let old = r#"{"skin":"catppuccin","font_family":"Lexend","terminal_font_family":"Menlo","chat_scale":125,"ui_scale":150}"#;
+        std::fs::write(&path, old).unwrap();
+        let mut state = State::load(dir.path());
+        assert_eq!(state.preferences.neutral, None);
+        assert_eq!(state.preferences.serif, None);
+        assert_eq!(reply_font(), Font::with_name("Lexend"));
+        let original = palette(true);
+        state.set_reading(true);
+        assert_eq!(palette(false).background, rgb(0xfdfdfd));
+        assert_eq!(palette(false).sidebar, rgb(0xf4f4f4));
+        assert_eq!(palette(true).background, rgb(0x191919));
+        assert_eq!(palette(true).sidebar, rgb(0x202020));
+        assert_ne!(reply_font(), font());
+        assert_eq!(font(), Font::with_name("Lexend"));
+        assert_eq!(terminal_font(), Font::with_name("Menlo"));
+        assert_eq!(chat_size(16.0), 20.0);
+        assert_eq!(state.preferences.ui_scale, 150);
+        state.set_reading(false);
+        assert_eq!(reply_font(), font());
+        assert_eq!(palette(true).background, original.background);
+        assert_eq!(palette(true).foreground, rgb(0xcdd6f4));
+        assert_eq!(palette(true).accent, original.accent);
+        state.flush(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    });
+}
+
+#[test]
+fn reading_palette_and_serif_overrides_are_independent_and_persist() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::load(root);
+        let _ = state.update(Action::Neutral(Some(true)), root).unwrap();
+        let _ = state.update(Action::Serif(Some(false)), root).unwrap();
+        state = State::load(root);
+        for reading in [false, true] {
+            state.set_reading(reading);
+            assert_eq!(palette(true).background, rgb(0x191919));
+            assert_eq!(reply_font(), font());
+        }
+        // Choosing a theme must have an immediate effect, even in Reading.
+        let _ = state.update(Action::Skin(Skin::Catppuccin), root).unwrap();
+        let _ = state.update(Action::Serif(Some(true)), root).unwrap();
+        state = State::load(root);
+        assert_ne!(reply_font(), font());
+        assert_eq!(palette(true).background, crate::shell_art::roles::NAVY_STAGE);
+        state.set_reading(true);
+        assert_eq!(palette(true).background, rgb(0x1e1e2e));
+        assert_eq!(palette(false).background, rgb(0xeff1f5));
+        assert_ne!(reply_font(), font());
+        assert!(state.update(Action::Neutral(None), &root.join("absent")).is_err());
+        assert_eq!(palette(true).background, rgb(0x1e1e2e), "failed change rolled back");
+        let _ = state.update(Action::Neutral(None), root).unwrap();
+        let _ = state.update(Action::Serif(None), root).unwrap();
+        assert_eq!(palette(true).background, rgb(0x191919));
+        state.set_reading(false);
+        assert_eq!(reply_font(), font());
+        assert_eq!(state.preferences.skin, Skin::Catppuccin);
+    });
+}
+
+#[test]
+fn reading_greeting_is_optional_local_and_preserves_the_name_while_disabled() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::load(root);
+        assert_eq!(state.preferences.greeting().as_deref(), Some("Hello"));
+        let action = Action::GreetingName("  Lin 林  ".into());
+        assert!(!format!("{action:?}").contains("Lin"));
+        let _ = state.update(action, root).unwrap();
+        assert_eq!(state.preferences.greeting().as_deref(), Some("Hello, Lin 林"));
+        state.flush(root).unwrap();
+        state = State::load(root);
+        let _ = state.update(Action::ShowGreeting(false), root).unwrap();
+        state = State::load(root);
+        assert_eq!(state.preferences.greeting(), None);
+        let _ = state.update(Action::ShowGreeting(true), root).unwrap();
+        assert_eq!(state.preferences.greeting().as_deref(), Some("Hello, Lin 林"));
+        let _ = state.update(Action::GreetingName("   ".into()), root).unwrap();
+        assert_eq!(state.preferences.greeting().as_deref(), Some("Hello"));
+    });
+}
+
+#[test]
+fn reading_layout_button_enters_reading_and_preserves_both_original_routes() {
+    use crate::interaction_tests::{click_label, element_texts};
+    isolated(|| {
+        let (mut app, _) = Mercury::new();
+        assert!(!app.reading);
+        assert!(!element_texts(make_it_yours(&app)).iter().any(|s| s == "Reading"));
+        let mut messages = click_label(view(&app), "Reading");
+        assert!(matches!(messages.as_slice(), [Message::Reading(crate::ReadingAction::Layout)]));
+        let _ = app.update(messages.pop().unwrap());
+        assert!(app.reading && app.artwork.is_none());
+        assert_eq!(ui::palette(true).background, rgb(0x191919));
+        let (mut reopened, _) = Mercury::new();
+        assert!(reopened.reading && reopened.artwork.is_none());
+        assert_ne!(reply_font(), font());
+        for (label, expected) in [("Classic", true), ("Current", false)] {
+            let mut messages = click_label(view(&reopened), label);
+            assert!(matches!(messages.as_slice(), [Message::PortalLayout { classic }] if *classic == expected));
+            let _ = reopened.update(messages.pop().unwrap());
+            assert!(!reopened.reading);
+            assert_eq!(reopened.artwork.is_none(), expected);
+            assert_eq!(reply_font(), font());
+        }
+    });
+}
+
+#[test]
+fn reading_style_choices_route_to_their_own_preferences_in_every_layout() {
+    use crate::interaction_tests::click_label;
+    isolated(|| {
+        for (label, expected) in [("Layout default", None), ("On", Some(true)), ("Off", Some(false))] {
+            let neutral = click_label(style_picker(None, Action::Neutral), label);
+            assert!(matches!(neutral.as_slice(), [Message::Appearance(Action::Neutral(value))] if *value == expected));
+            let serif = click_label(style_picker(None, Action::Serif), label);
+            assert!(matches!(serif.as_slice(), [Message::Appearance(Action::Serif(value))] if *value == expected));
+        }
+    });
+}
+
+#[test]
+fn reading_controls_persist_and_restore_without_resetting_other_preferences() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let path = root.join("appearance-preferences.json");
+        std::fs::write(&path, r#"{"mode":"dark"}"#).unwrap();
+        let mut state = State::load(root);
+        assert_eq!(state.preferences.controls, Controls::default());
+        assert!(!state.customize);
+        let _ = state.update(Action::ToggleCustomize, root).unwrap();
+        assert!(state.customize);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), r#"{"mode":"dark"}"#);
+        let hide = Action::Place(Control::Projects, Placement::Hidden);
+        let _ = state.update(hide, root).unwrap();
+        state = State::load(root);
+        assert!(!state.customize, "disclosure is not a preference");
+        for reading in [true, false] {
+            assert_eq!(state.preferences.controls.placement(Control::Projects, reading), Placement::Hidden);
+        }
+        assert!(state.update(Action::RestoreControls, &root.join("absent")).is_err());
+        assert_eq!(state.preferences.controls.placement(Control::Projects, true), Placement::Hidden);
+        let _ = state.update(Action::RestoreControls, root).unwrap();
+        let restored = State::load(root).preferences;
+        assert_eq!(restored.controls, Controls::default());
+        assert_eq!(restored.controls.placement(Control::Projects, true), Placement::Visible);
+        assert_eq!(restored.mode, Mode::Dark);
+    });
+}
+
+#[test]
+fn reading_customize_interface_exposes_all_controls_and_recovers_hidden_shortcuts() {
+    use crate::interaction_tests::{click_label, element_texts};
+    isolated(|| {
+        let (mut app, _) = Mercury::new();
+        assert!(!element_texts(view(&app)).iter().any(|s| s == "Restore defaults"));
+        let mut toggle = click_label(view(&app), "Customize interface");
+        assert!(matches!(toggle.as_slice(), [Message::Appearance(Action::ToggleCustomize)]));
+        let _ = app.update(toggle.pop().unwrap());
+        let labels = element_texts(customize_interface(&app));
+        for control in Control::ALL.iter().copied() {
+            assert!(labels.iter().any(|s| s == control.label()), "{control:?}");
+        }
+        let first = Control::ALL[0];
+        for (label, choice) in [("More", Placement::More), ("Hidden", Placement::Hidden)] {
+            let mut messages = click_label(view(&app), label);
+            assert!(matches!(messages.as_slice(), [Message::Appearance(Action::Place(c, p))] if *c == first && *p == choice));
+            let _ = app.update(messages.pop().unwrap());
+            assert_eq!(app.appearance.preferences.controls.placement(first, app.reading), choice);
+        }
+        let mut restore = click_label(view(&app), "Restore defaults");
+        assert!(matches!(restore.as_slice(), [Message::Appearance(Action::RestoreControls)]));
+        let _ = app.update(restore.pop().unwrap());
+        assert_eq!(app.appearance.preferences.controls, Controls::default());
+        let _ = app.update(Message::Appearance(Action::ToggleCustomize));
+        assert!(!app.appearance.customize);
+    });
+}
+
+#[test]
+fn reading_name_edits_are_bounded_single_line_and_ignore_stale_saves() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::load(root);
+        let via_name = |s: &str| Action::GreetingName(s.to_owned());
+        let _ = state.update(via_name("not final"), root).unwrap();
+        let stale = state.revision;
+        let _ = state.update(via_name("林\r\n👩‍💻\u{2028}✦"), root).unwrap();
+        let _ = state.update(Action::Persist(stale), root).unwrap();
+        assert!(!root.join("appearance-preferences.json").exists());
+        let _ = state.update(Action::Persist(state.revision), root).unwrap();
+        assert_eq!(State::load(root).preferences.greeting_name, "林👩‍💻✦");
+        assert_eq!(greeting_name(&"林".repeat(50)), "林".repeat(48));
+        // One grapheme can be arbitrarily long. Don't split it or save the tail.
+        assert_eq!(greeting_name(&format!("Ada X{}!", "\u{0301}".repeat(200))), "Ada ");
+    });
+}
+
+#[test]
+fn reading_prefers_installed_regional_serifs_without_changing_custom_fonts() {
+    use iced::advanced::graphics::text::font_system;
+    isolated(|| {
+        // Alias the same face under known family names so CI needs no system fonts.
+        {
+            let mut system = font_system().write().unwrap();
+            let db = system.raw().db_mut();
+            db.load_font_data(UI_FONT_FILES[0].to_vec());
+            let face = db.faces().next().unwrap().clone();
+            for name in ["Georgia", "Songti SC", "Songti TC"] {
+                let mut alias = face.clone();
+                alias.families[0].0 = name.to_owned();
+                db.push_face_info(alias);
+            }
+        }
+        let mut state = State::default();
+        state.preferences.font_family = "Lexend".into();
+        state.preferences.terminal_font_family = "Menlo".into();
+        for (language, family) in [
+            (Language::English, "Georgia"),
+            (Language::Simplified, "Songti SC"),
+            (Language::Traditional, "Songti TC"),
+        ] {
+            state.preferences.language = InterfaceLanguage(Some(language));
+            state.set_reading(true);
+            assert_eq!(reply_font(), Font::with_name(family));
+            assert_eq!(font(), Font::with_name("Lexend"));
+            assert_eq!(terminal_font(), Font::with_name("Menlo"));
+            state.set_reading(false);
+            assert_eq!(reply_font(), Font::with_name("Lexend"));
+        }
+    });
+}
+
+#[test]
+fn reading_font_edits_remain_debounced_and_keep_invalid_scales_out() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::load(root);
+        state.set_reading(true);
+        let _ = state.update(Action::FontFamily("Lexend".into()), root).unwrap();
+        let _ = state.update(Action::TerminalFont("Menlo".into()), root).unwrap();
+        assert_eq!(font(), Font::with_name("Lexend"));
+        assert_eq!(terminal_font(), Font::with_name("Menlo"));
+        let pending = state.revision;
+        let _ = state.update(Action::FontFamily("a".repeat(257)), root).unwrap();
+        assert_eq!(state.revision, pending);
+        assert!(!root.join("appearance-preferences.json").exists());
+        let _ = state.update(Action::ChatScale(125), root).unwrap();
+        let _ = state.update(Action::ChatScale(0), root).unwrap();
+        let _ = state.update(Action::UiScale(175), root).unwrap();
+        let _ = state.update(Action::UiScale(900), root).unwrap();
+        let saved = State::load(root).preferences;
+        assert_eq!(saved.font_family, "Lexend");
+        assert_eq!(saved.terminal_font_family, "Menlo");
+        assert_eq!(saved.chat_scale, 125);
+        assert_eq!(saved.ui_scale, 175);
+    });
+}
