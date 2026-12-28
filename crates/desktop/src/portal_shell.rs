@@ -737,11 +737,10 @@ impl Mercury {
         });
         let middle = column![container(frame).padding(Padding { top: FRAME_TOP, ..Default::default() }).height(Fill), self.portal_status_band()];
         let body = row![self.global_rail(), middle.width(Fill), self.developer_rail()].height(Fill);
-        if self.more_open {
-            widget::stack![body, self.portal_more()].into()
-        } else {
-            body.into()
-        }
+        // Keep the stage at the same tree path when the flyout opens or closes.
+        let mut layers = widget::stack![body];
+        if self.more_open { layers = layers.push(self.portal_more()); }
+        layers.into()
     }
 
     /// A page's panel (page-sidebar.tsx): the chat sidebar's ground and head, its title on the

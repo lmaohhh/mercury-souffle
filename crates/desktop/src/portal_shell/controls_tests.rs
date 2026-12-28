@@ -209,6 +209,30 @@ fn reading_portal_moved_destinations_leave_both_rails_and_open_from_the_drawer()
 }
 
 #[test]
+fn reading_portal_more_preserves_keyboard_focus_in_the_stage() {
+    use iced::advanced::widget::{Tree, tree::Tag};
+    type Input = text_input::State<<iced::Renderer as iced::advanced::text::Renderer>::Paragraph>;
+    fn input(tree: &mut Tree) -> Option<&mut Input> {
+        if tree.tag == Tag::of::<Input>() { return Some(tree.state.downcast_mut::<Input>()); }
+        tree.children.iter_mut().find_map(input)
+    }
+    fn frame(app: &Mercury) -> Element<'_, Message> {
+        let field = text_input("", "").on_input(Message::Search);
+        app.portal_frame(field.into(), false, None)
+    }
+    isolated_ui_test(|| {
+        let mut app = portal_app();
+        let mut tree = Tree::new(frame(&app).as_widget());
+        input(&mut tree).unwrap().focus();
+        for open in [true, false] {
+            app.more_open = open;
+            tree.diff(frame(&app).as_widget());
+            assert!(input(&mut tree).unwrap().is_focused(), "focus lost with More open={open}");
+        }
+    });
+}
+
+#[test]
 fn reading_portal_bell_stays_level_with_the_tray_when_usage_moves() {
     isolated_ui_test(|| {
         let mut app = portal_app();
