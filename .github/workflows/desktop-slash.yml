@@ -18,6 +18,14 @@ on:
       - crates/gateway/tests/owner.rs
       - crates/gateway/src/profile_memory.rs
       - crates/gateway/src/python_memory.rs
+      - crates/engine/src/settings.rs
+      - crates/engine/src/memory.rs
+      - crates/engine/src/memory/review.rs
+      - crates/engine/src/memory/review/tests.rs
+      - crates/gateway/src/python_memory_tests.rs
+      - crates/engine/src/plugins.rs
+      - crates/engine/src/plugins/runtime.rs
+      - crates/python-host/Cargo.toml
       - crates/gateway/src/gateway_inventory.rs
       - crates/gateway/Cargo.toml
       - crates/gateway/core/Cargo.toml
@@ -71,6 +79,14 @@ on:
       - crates/gateway/tests/owner.rs
       - crates/gateway/src/profile_memory.rs
       - crates/gateway/src/python_memory.rs
+      - crates/engine/src/settings.rs
+      - crates/engine/src/memory.rs
+      - crates/engine/src/memory/review.rs
+      - crates/engine/src/memory/review/tests.rs
+      - crates/gateway/src/python_memory_tests.rs
+      - crates/engine/src/plugins.rs
+      - crates/engine/src/plugins/runtime.rs
+      - crates/python-host/Cargo.toml
       - crates/gateway/src/gateway_inventory.rs
       - crates/gateway/Cargo.toml
       - crates/gateway/core/Cargo.toml
@@ -166,10 +182,15 @@ jobs:
           memory::tests:: memory::review::tests:: free_tier::tests:: usage::tests::
           existing_profile_keeps_its_notes_preferences_when_switching_providers
           only_a_designated_memory_connector_follows_the_provider_choice
+      - name: Build the Python plugin host for the provider fixtures
+        run: cargo build --locked -p mercury-python-host
       - name: Verify default gateway method inventory and private trial consent
         shell: bash
+        env:
+          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           set -euo pipefail
+          test -f "$MERCURY_PYTHON_HOST"
           cargo test --locked -p mercury-gateway-core --lib gateway_inventory::
           cargo test --locked -p mercury-gateway-core --lib -- --nocapture souffle_privacy_ private_notes_check_profile_revision_and_provider_without_a_timeline deleting_a_profile_never_follows_a_retired_storage_registration python_memory::tests:: client_hello::
           cargo test --locked -p mercury-gateway-core --lib owner::migration::
