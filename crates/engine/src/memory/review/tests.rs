@@ -137,7 +137,10 @@ fn disabled_providers_do_not_reveal_create_or_reuse_note_revisions() -> Result<(
     assert_eq!(manage(home, true, &request)?["active"], false);
     assert!(!home.join("memories").exists());
     add(home, "memory", "evergreen")?;
+    let hidden = manage(home, true, &request)?;
+    assert_eq!(hidden, json!({"target":"memory","active":false,"entries":[]}));
     let before = list(home, "memory")?;
+    assert_eq!(before["entries"][0]["text"], "evergreen");
     let change = change(&before, 0, None);
     let set = |change: Value| ProfileSettings::update(home, change.as_object().unwrap());
     assert!(set(json!({"memory_provider":"reliquary"})).is_err());

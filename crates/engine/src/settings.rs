@@ -19,8 +19,10 @@ pub enum MemoryProvider {
 }
 
 impl MemoryProvider {
-    pub fn resolve(&self, _native_enrolled: bool) -> Self {
+    pub fn resolve(&self, native_active: bool) -> Self {
         match self {
+            // An occupied slot is a privacy boundary, never a cue to open a second store.
+            Self::Auto if native_active => Self::Off,
             Self::Auto => Self::Notes,
             explicit => explicit.clone(),
         }
@@ -785,7 +787,10 @@ mod memory_provider_tests {
         assert_eq!(settings.memory_provider, MemoryProvider::Auto);
         assert!(settings.memory_config(false, false).memory_enabled);
         assert!(!settings.memory_config(false, false).user_profile_enabled);
-        assert!(settings.memory_config(false, true).memory_enabled);
+        assert!(!settings.memory_config(false, true).memory_enabled);
+        assert!(!settings.memory_config(false, true).user_profile_enabled);
+        assert_eq!(settings.memory_provider.resolve(true), MemoryProvider::Off);
+        assert_eq!(settings.memory_provider.resolve(false), MemoryProvider::Notes);
         assert!(settings.plugin_auto_update);
         let retired = json!({"memory_provider":"reliquary"});
         assert!(ProfileSettings::update(profile.path(), retired.as_object().unwrap()).is_err());
