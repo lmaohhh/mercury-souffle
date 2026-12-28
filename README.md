@@ -8,6 +8,8 @@ Mercury Soufflé is our fork of [Mercury](https://github.com/itsflownium/mercury
 
 ## Downloads
 
+**Source version: 0.5.5.** [What’s new in Mercury Soufflé 0.5.5](releases/v0.5.5.md). The Windows download below is still **0.5.0**. It predates Reading and the new greetings.
+
 ### Windows x64 for AMD Zen 4
 
 **[Download Mercury Soufflé 0.5.0 for Windows](https://github.com/lmaohhh/mercury-souffle/actions/runs/51962195586/artifacts/17920983844)** (GitHub sign-in required) · [Build log](https://github.com/lmaohhh/mercury-souffle/actions/runs/51962195586) · [Source `9c52b234`](https://github.com/lmaohhh/mercury-souffle/commit/9c52b234a914ecb4c7115e32a78f411e9322ead6)
@@ -74,6 +76,8 @@ The Windows installer [bundles `cua-driver` 0.76.3](https://github.com/lmaohhh/m
 <a name="desktop-changes-on-main-since-souffle-test-041"></a>
 
 ## Desktop highlights
+
+**0.5.5 source:** Choose [Reading](docs/first-chat.md#choose-a-layout-and-arrange-your-shortcuts) in **Settings → Appearance** for a narrower conversation and serif replies. New chats can rotate through 600 greetings in English, Simplified Chinese or Traditional Chinese. Prefer a familiar “Hello”? Choose **Fixed** under **Reading greeting**.
 
 The Windows 0.5.0 build includes these changes since `souffle-test-0.4.1`:
 

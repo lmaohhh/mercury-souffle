@@ -49,7 +49,7 @@ The [Native catalog focused checks](../.github/workflows/native-catalog.yml) wor
 
 The [CUA Windows installer](../.github/workflows/cua-installer.yml) workflow is the focused product path for the pinned computer-use payload. A push to `feat/mercury-cua-driver` or a manual run builds the existing per-user Mercury installer with the exact x64 `cua-driver` `0.76.3` archive, verifies its archive digest and signed runtime files, writes the owned receipt, runs the Windows package smoke (including the driver's version probe), and uploads the installer plus portable archives. It is deliberately separate from the broad workspace Build suite.
 
-The [CachyOS x86-64-v3 standalone](../.github/workflows/cachyos-v3.yml) workflow builds one desktop ELF in the official digest-pinned CachyOS v3 image, applies Rust's x86-64-v3 target, and smoke-tests the visible window, version and embedded license notice. Pull requests upload a short-lived Actions artifact. A manual run can publish the binary with the Windows installer into the fork-only `souffle-test-0.4.1` prerelease; it checks the Windows run and refuses a mismatch in product or packaging inputs.
+The [CachyOS x86-64-v3 standalone](../.github/workflows/cachyos-v3.yml) workflow builds one desktop ELF in the official digest-pinned CachyOS v3 image, applies Rust's x86-64-v3 target, and smoke-tests the visible window, version and embedded license notice. Pull requests upload a short-lived Actions artifact. A manual run can publish the binary with the Windows installer into the fork-only `souffle-test-0.5.5` prerelease; it checks the Windows run and refuses a mismatch in product or packaging inputs.
 
 The [Terminal unknown-admission recovery](../.github/workflows/terminal-resolve.yml) workflow runs focused interactive CLI chat regressions on Ubuntu 24.04 and Windows 2022 for matching pull requests and pushes, and on manual dispatch. It checks `:resolve ADMISSION` without running the full workspace suite.
 
@@ -132,6 +132,8 @@ git diff -- API_PARITY_REPORT.md FEATURE_PARITY.md
 The test checks a digest of the [pinned method names](../crates/gateway/src/gateway_inventory/pinned.rs) offline. To verify them against the [original OpenRPC file](https://github.com/NousResearch/hermes-agent/blob/a428f5344f777ccafe389c79d5b09384abef1437/apps/shared/src/gateway-contract.openrpc.json), set `MERCURY_OPENRPC` to the file's absolute path before running the check.
 
 ## Cut a named release
+
+**Soufflé 0.5.5 is a source-only update.** The [version notes](../releases/v0.5.5.md) describe the source tree. Before tagging or publishing, run the locked metadata check and the full workspace checks and tests in GitHub Actions on the merged revision. The 0.5.0 Windows download does not include Reading.
 
 Update the workspace version in `Cargo.toml`, the workspace packages in `Cargo.lock` and `CFBundleShortVersionString` in `packaging/macos/Info.plist`. Verify the lockfile with `cargo metadata --locked --format-version 1`. Keep the Linux upgrade fixture on the previous version.
 
