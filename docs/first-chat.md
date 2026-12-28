@@ -30,6 +30,8 @@ Use **Customize interface** in Appearance to keep a shortcut visible, put it in 
 
 Choose **Projects** or find it in the command palette. Opening a local project's page does not switch your workspace, resume its last conversation, or send anything. Pick a recent chat to continue it or use the project's message box to start a new one. The current chat's draft stays with that chat. Wait for an active reply or attachment to finish before switching.
 
+The project message box has its own draft while you browse. **New chat** opens a blank session; **Send** starts one with your text. Drafts in this box are kept in memory, not saved across restarts or machine changes. The project page lists up to 24 recent conversations. Click a folder for a read-only preview of up to 64 entries. **View instructions** previews the first supported file in the primary folder, not all inherited instructions. It reads regular UTF-8 files up to 64 KiB and never creates or edits them.
+
 A remote gateway controls the project scopes you can choose. Mercury does not use local project folders as a substitute for an unavailable remote scope.
 
 ## Choose a chat backdrop
