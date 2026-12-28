@@ -191,8 +191,6 @@ pub const METHODS: &[&str] = &[
     "catalog.session.delete",
     "catalog.bot.delete",
     "catalog.archive_inactive",
-    "plugins.memory.sync",
-    "plugins.memory.archive_search",
     "commands.catalog",
     "slash.exec",
     "memory.providers",
@@ -248,7 +246,7 @@ fn static_methods() -> impl Iterator<Item = &'static str> {
         .copied()
 }
 
-#[cfg(all(test, feature = "reliquary"))]
+#[cfg(test)]
 mod gateway_inventory;
 
 /// Gateway settings. The provider key stays in memory and is never sent to clients.
@@ -277,8 +275,6 @@ pub struct GatewayConfig {
     telegram_transport: Option<Arc<dyn mercury_telegram::Transport>>,
     #[cfg(test)]
     oauth_fixture: Option<String>,
-    #[cfg(test)]
-    manual_memory_capture: bool,
 }
 
 impl GatewayConfig {
@@ -310,8 +306,6 @@ impl GatewayConfig {
             telegram_transport: None,
             #[cfg(test)]
             oauth_fixture: None,
-            #[cfg(test)]
-            manual_memory_capture: false,
         }
     }
 }
@@ -671,15 +665,6 @@ impl Gateway {
         shared.skill_curator.note_activity();
         shared.gateway_tasks.spawn(skill_curator::run(shared.clone()));
         plugin_updates::start(shared.clone());
-        let capture_memory = stock_plugins::has_memory_plugin();
-        #[cfg(test)]
-        let capture_memory = capture_memory && !config.manual_memory_capture;
-        if capture_memory {
-            let owner = shared.clone();
-            *lock(&shared.memory_task) = Some(tokio::spawn(owner.run_memory_capture()));
-            shared.selected_memory().await;
-            shared.memory.wake.notify_one();
-        }
         readiness::Readiness::start(&shared).await;
         let router = profile_router(shared.clone(), config.inbound_adapter)
             .merge(adapter.routes.with_state(peer_adapter::PeerOwner(shared.clone())));
@@ -2480,10 +2465,6 @@ impl Shared {
                     .await
             }
             "catalog.session.set" | "catalog.session.move" | "catalog.session.move_pin" | "catalog.session.delete" | "catalog.archive_inactive" | "catalog.bot.delete" => self.catalog_edit(method,params,peer).await,
-            "plugins.memory.sync" => self.sync_memory_plugin(peer).await,
-            "plugins.memory.archive_search" => self.user_archive_search(params, peer).await,
-            #[cfg(feature = "reliquary")]
-            "plugins.memory.source_read" => self.read_protected_source(params, peer).await,
             "commands.catalog" => self.commands_catalog(params, peer).await,
             "slash.exec" => self.slash_exec(params, peer).await,
             "memory.providers" => self.python_memory_providers(peer).await,
@@ -4174,7 +4155,6 @@ impl Shared {
         stream: &mut TurnStream,
         restricted: bool,
         hosted: bool,
-        #[cfg(feature = "reliquary")] governed_revision: Option<reliquary_governance::PolicyRevision>,
     ) -> Result<()> {
         let future = target.run_controlled_turn(
             config,
@@ -4192,16 +4172,6 @@ impl Shared {
                 result = &mut future => break result,
                 _ = recheck.tick(), if restricted || admission.group.is_some() => {
                     if !self.can_run_member(admission, summary) {
-                        cancel.cancel();
-                    }
-                    #[cfg(feature = "reliquary")]
-                    if admission.member_turn.is_none()
-                        && let (Some(route), Some(login), Some(revision)) = (
-                            admission.governed_memory.as_ref(), admission.verified_login.as_ref(), governed_revision
-                        )
-                        && self.check_protected(route, login, reliquary_governance::Permission::Recall).ok()
-                            != Some(revision)
-                    {
                         cancel.cancel();
                     }
                 },
@@ -4237,10 +4207,6 @@ impl Shared {
         } else {
             self.selected_memory_for(&summary).await
         };
-        #[cfg(feature = "reliquary")]
-        let governed_query = governed.then(|| governed_memory::turn_query(&self, &session, &admission)).flatten();
-        #[cfg(feature = "reliquary")]
-        let governed_revision = governed_query.as_ref().map(|(_, revision)| *revision);
         let hosted_lease_expires_at_ms = {
             let mut view = lock(&session.view);
             if peer_routes::active_claim(&view, &admission).is_none() {
@@ -4383,10 +4349,6 @@ impl Shared {
                 target.accept_committed_history(visible);
                 target.clear_native_query();
                 target.set_python_memory(None);
-                #[cfg(feature = "reliquary")]
-                if let Some((query, _)) = &governed_query {
-                    target.set_native_memory(true, Some(query.clone()));
-                }
             }
             if !restricted && !lock(&session.settings).is_telegram_session() {
                 selected_memory.configure_turn(target, &self.library, &session, &mut admission);
@@ -4419,8 +4381,6 @@ impl Shared {
                     &mut stream,
                     restricted,
                     hosted,
-                    #[cfg(feature = "reliquary")]
-                    governed_revision,
                 )
                 .await;
             target.clear_native_query();
@@ -4570,17 +4530,6 @@ impl Shared {
                     authority.persist(&session.writer, Some(&history))
                 }
             };
-            #[cfg(feature = "reliquary")]
-            let publication = if admission.member_turn.is_none()
-                && let (Some(route), Some(login), Some(revision)) = (
-                    admission.governed_memory.as_ref(), admission.verified_login.as_ref(), governed_revision
-                )
-            {
-                self.publish_protected_turn(route, login, revision, publish)
-            } else {
-                self.publish_member_turn(admission.member_turn.as_ref(), publish).map_err(anyhow::Error::from)
-            };
-            #[cfg(not(feature = "reliquary"))]
             let publication = self.publish_member_turn(admission.member_turn.as_ref(), publish).map_err(anyhow::Error::from);
             let commit = match publication {
                 Ok(result) => result,
@@ -5774,15 +5723,6 @@ where
             };
             shared.publish_member_frame(&actor, scope, frame, |value| send(sink, value))?
         } else {
-            #[cfg(feature = "reliquary")]
-            let delivered = if frame.revision.is_some() {
-                let actor = peer.verified_identity.as_ref().and_then(|login| shared.protected_reply_actor(login)).ok_or(())?;
-                shared.publish_member_frame(&actor, None, frame, |value| send(sink, value))?
-            } else {
-                send(sink, &frame.value)?;
-                true
-            };
-            #[cfg(not(feature = "reliquary"))]
             let delivered = {
                 send(sink, &frame.value)?;
                 true
@@ -5838,15 +5778,8 @@ async fn socket_reply(
                     return None;
                 }
                 let params = frame.get("params").cloned().unwrap_or_else(|| json!({}));
-                let protected_read = governed_memory::METHODS.contains(&method)
-                    || (method == "plugins.memory.archive_search"
-                        && shared.requires_governed_memory().unwrap_or(true));
+                let protected_read = governed_memory::METHODS.contains(&method);
                 let before = peer.member.and_then(|actor| shared.auth.teams.current(&actor).ok());
-                #[cfg(feature = "reliquary")]
-                let before = if protected_read && peer.member.is_none() {
-                    peer.verified_identity.as_ref().and_then(|login| shared.protected_reply_actor(login))
-                        .and_then(|actor| shared.auth.teams.current(&actor).ok())
-                } else { before };
                 let result = if (peer.member.is_some() || protected_read) && before.is_none() {
                     Err(teams::denied())
                 } else {

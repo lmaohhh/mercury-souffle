@@ -140,7 +140,9 @@ fn disabled_providers_do_not_reveal_create_or_reuse_note_revisions() -> Result<(
     let before = list(home, "memory")?;
     let change = change(&before, 0, None);
     let set = |change: Value| ProfileSettings::update(home, change.as_object().unwrap());
-    for provider in ["off", "external", "reliquary"] {
+    assert!(set(json!({"memory_provider":"reliquary"})).is_err());
+    assert_eq!(list(home, "memory")?, before);
+    for provider in ["off", "external", "plugin:journal"] {
         set(json!({"memory_provider":provider}))?;
         assert_eq!(
             list(home, "memory")?,

@@ -15,6 +15,52 @@ use ring::{
 };
 use std::net::IpAddr;
 
+/// Installation binding for local attachment descriptors. Web status and staged uploads
+/// must validate the same identity without authorization calling into transport.
+pub(super) fn install_id(home: &Path) -> Result<String> {
+    let root = if home
+        .parent()
+        .and_then(Path::file_name)
+        .is_some_and(|n| n == "profiles")
+    {
+        home.parent()
+            .and_then(Path::parent)
+            .context("Invalid profile home")?
+    } else {
+        home
+    };
+    let path = root.join("install_id");
+    fn read(path: &Path) -> Result<String> {
+        let raw = std::fs::read_to_string(path)?;
+        let id = raw
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .to_ascii_lowercase();
+        ensure!(
+            id.len() == 32 && id.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid installation identity"
+        );
+        Ok(id)
+    }
+    match std::fs::symlink_metadata(&path) {
+        Ok(meta) => {
+            ensure!(meta.is_file(), "Invalid installation identity");
+            return read(&path);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    let mut file = NamedTempFile::new_in(root)?;
+    writeln!(file, "{}", Uuid::new_v4().simple())?;
+    file.as_file().sync_all()?;
+    match file.persist_noclobber(&path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e.into()),
+    }
+    read(&path)
+}
+
 pub(super) mod mercury;
 use crate::{stock_plugins::TeamsPlugin, teams::TeamsPolicy};
 use reliquary_governance::PolicyActor;
@@ -777,17 +823,6 @@ impl Auth {
         })
     }
 
-    #[cfg(feature = "reliquary")]
-    pub(super) fn current_verified_login(
-        &self, saved: &mercury::VerifiedLogin,
-    ) -> Option<mercury::VerifiedLogin> {
-        if self.verified_login_is_live(saved) { return Some(saved.clone()); }
-        let sessions = lock(&self.sign_ins);
-        sessions.native.values().chain(sessions.browser.values()).filter_map(|session| {
-            let login = session.identity.verified.as_ref()?;
-            (session.live() && login.identity() == saved.identity() && self.admits(&session.identity)).then(|| login.clone())
-        }).next()
-    }
 
     pub(super) fn revoke_withdrawn_members(&self) {
         let mut sign_ins = lock(&self.sign_ins);
@@ -998,7 +1033,7 @@ pub(super) async fn status(
         .is_ok_and(|access| access.member().is_none())
     {
         let root = shared.library.root().to_owned();
-        if let Ok(Ok(id)) = tokio::task::spawn_blocking(move || upload::install_id(&root)).await {
+        if let Ok(Ok(id)) = tokio::task::spawn_blocking(move || install_id(&root)).await {
             status["install_id"] = json!(id);
         }
     }

@@ -1,7 +1,7 @@
 //! Nous free tier: the welcome trial on a guest Nous identity.
 //!
 //! Port of the Python agent's `hermes_cli/anon_auth.py`, `welcome_trial.py`, `anon_challenge.py`
-//! and `tui_gateway/methods_free_tier.py`. A first install claims the trial once per OS user: it
+//! and `tui_gateway/methods_free_tier.py`. An eligible user can request a trial once: it
 //! mints a guest (`POST /api/anonymous/create`), whose `anon_` credential is exchanged for
 //! short-lived inference tokens on the welcome host (`POST /api/anonymous/token`). Surfaces never
 //! say guest or anonymous: they say "Nous · free tier".
@@ -232,8 +232,8 @@ impl FreeTier {
         }
     }
 
-    /// Claim the trial when nothing blocks it: mint the guest stamped with the claim, then mark this
-    /// OS user. `force` is the user's own retry, the one attempt allowed inside a failure's cooldown.
+    /// Called after explicit consent. Mint the guest stamped with the claim, then mark this
+    /// OS user. `force` allows a user-initiated retry inside the failure cooldown.
     pub async fn claim(&self, install: Install, force: bool) -> Result<Status> {
         if self.blocker(install).is_some() { return Ok(self.status(install)); }
         let _guard = self.locked().await?;

@@ -1,5 +1,5 @@
 //! Check the two comparison reports against the same compiled tables as rpc.discover.
-//! The default desktop and gateway enable Reliquary. Adapter registrations are dynamic.
+//! The native memory plugin is not shipped. Adapter registrations are dynamic.
 mod pinned;
 
 use anyhow::{Result, ensure};

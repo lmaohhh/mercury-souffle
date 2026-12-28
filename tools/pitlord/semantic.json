@@ -42,15 +42,6 @@
       "id": "stock-adapters",
       "paths": [
         "crates/plugins"
-      ],
-      "exclude_paths": [
-        "crates/plugins/reliquary"
-      ]
-    },
-    {
-      "id": "memory-adapter",
-      "paths": [
-        "crates/plugins/reliquary"
       ]
     },
     {
@@ -130,7 +121,6 @@
         "gateway-core",
         "gateway-assembly",
         "stock-adapters",
-        "memory-adapter",
         "provider-plugins",
         "plugin-assembly",
         "telegram-transport",
@@ -191,7 +181,6 @@
         "gateway-core",
         "gateway-assembly",
         "stock-adapters",
-        "memory-adapter",
         "provider-plugins",
         "plugin-assembly",
         "telegram-transport",

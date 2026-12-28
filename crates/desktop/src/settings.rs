@@ -231,7 +231,7 @@ fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, 
         (View::Appearance, "Appearance", "palette", "display color light dark system theme typeface backdrop font size zoom reopen language"),
         (View::Workspace, "Workspace", "folder", "files projects working directory"),
         (View::Safety, "Safety", "shield", "approval timeout permissions"),
-        (View::Memory, "Memory & Context", "brain", "memory provider Reliquary Markdown notes external MCP user profile character limit"),
+        (View::Memory, "Memory & Context", "brain", "memory provider Markdown notes external MCP user profile character limit"),
         (View::Voice, "Voice", "mic", "dictation speech microphone read aloud"),
         (View::Advanced, "Advanced", "settings", "runtime output keep awake"),
         (View::Vault, "Credential Vault", "key", "password login credential domain"),
@@ -274,6 +274,17 @@ fn navigation<'a>(app: &'a Mercury, view: View, importing: bool) -> Element<'a, 
         .width(Fill)
         .height(Fill)
         .into()
+}
+
+fn guest_offer(app: &Mercury) -> Element<'_, Message> {
+    let label = if app.free_tier.claiming { tr("Creating guest account…") } else { tr("Create Nous guest account") };
+    column![
+        text(tr("Optional free trial. Creating a guest account contacts Nous Portal and saves a guest identity on this device."))
+            .size(12).color(ui::palette(app.dark).muted),
+        button(text(label).size(13)).padding([7, 12]).on_press_maybe(
+            (!app.free_tier.claiming && !app.running).then_some(Message::FreeTier(super::free_tier::Action::OptIn))
+        ),
+    ].spacing(6).into()
 }
 
 fn accounts(app: &Mercury) -> Element<'_, Message> {
@@ -371,6 +382,7 @@ fn accounts(app: &Mercury) -> Element<'_, Message> {
         ..Default::default()
     });
     content = content.push(featured);
+    if super::free_tier::offered(app) { content = content.push(guest_offer(app)); }
     if let Some(login) = &app.portal_login {
         content = content.push(Space::new().height(15));
         content = content.push(text(tr("Sign in with Nous Portal")).size(14).font(semibold()));
@@ -871,10 +883,6 @@ fn about(app:&Mercury)->Element<'_,Message>{
             row![heading(tr("Version details"),"info"),Space::new().width(Fill),
                 button(row![icon("copy",13.0,p.muted),text(tr("Copy")).size(12)].spacing(5).align_y(Alignment::Center)).padding([4,8]).style(ui::quiet_button).on_press(Message::Copy(copy))].align_y(Alignment::Center),
             card(details.into()),
-            heading(tr("Usage stats"),"graph-line"),
-            card(row![column![text(tr("Share usage stats")).size(13).font(ui::medium()),
-                text(tr("Once a day: a random ID, your OS, the app version and that Mercury was used. Never chats or files.")).size(12).color(p.muted)].spacing(3).width(Fill),
-                switch(app.usage_stats.sharing(),|on|Message::UsageStats(super::usage_stats::Action::Toggle(on)),app.dark)].spacing(12).align_y(Alignment::Center).into()),
         ].spacing(12).max_width(672),
     ].spacing(16).align_x(Alignment::Center).width(Fill);
     settings_content(body.into())

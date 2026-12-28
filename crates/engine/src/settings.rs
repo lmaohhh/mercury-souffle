@@ -19,9 +19,8 @@ pub enum MemoryProvider {
 }
 
 impl MemoryProvider {
-    pub fn resolve(&self, native_enrolled: bool) -> Self {
+    pub fn resolve(&self, _native_enrolled: bool) -> Self {
         match self {
-            Self::Auto if native_enrolled => Self::Reliquary,
             Self::Auto => Self::Notes,
             explicit => explicit.clone(),
         }
@@ -41,7 +40,6 @@ impl MemoryProvider {
     pub fn from_id(value: &str) -> Result<Self> {
         Ok(match value {
             "auto" => Self::Auto,
-            "reliquary" => Self::Reliquary,
             "notes" => Self::Notes,
             "external" => Self::External,
             "off" => Self::Off,
@@ -787,9 +785,14 @@ mod memory_provider_tests {
         assert_eq!(settings.memory_provider, MemoryProvider::Auto);
         assert!(settings.memory_config(false, false).memory_enabled);
         assert!(!settings.memory_config(false, false).user_profile_enabled);
-        assert!(!settings.memory_config(false, true).memory_enabled);
+        assert!(settings.memory_config(false, true).memory_enabled);
+        assert!(settings.plugin_auto_update);
+        let retired = json!({"memory_provider":"reliquary"});
+        assert!(ProfileSettings::update(profile.path(), retired.as_object().unwrap()).is_err());
+        assert!(ProfileSettings::update_dotted(profile.path(), "memory_provider", json!("reliquary")).is_err());
+        assert_eq!(ProfileSettings::load(profile.path()).unwrap().memory_provider, MemoryProvider::Auto);
 
-        for name in ["reliquary", "off", "external", "notes"] {
+        for name in ["off", "external", "notes"] {
             let changes = json!({"memory_provider": name});
             ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
             let saved = ProfileSettings::load(profile.path()).unwrap();

@@ -118,7 +118,7 @@
       "paths": [
         "crates/desktop/src/session_catalog.rs", "crates/desktop/src/session_catalog",
         "crates/desktop/src/session_order.rs", "crates/desktop/src/chat_scroll.rs",
-        "crates/desktop/src/reply_pause.rs", "crates/desktop/src/usage_frames.rs"
+        "crates/desktop/src/reply_pause.rs"
       ]
     },
     {

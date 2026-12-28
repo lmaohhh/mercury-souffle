@@ -1354,7 +1354,7 @@ impl Mercury {
                 self.chat.pending_queue.clear(); self.chat.submitting=false; self.chat.generation=0; self.chat.terminal_status=None; self.chat.pause=Default::default(); self.chat.quick_prompt=None;
                 self.chat.scope = None; self.chat.roster_audience = None; self.chat.scopes_available = false; self.chat.audience_available = false; self.chat.remote_projects.clear();
                 self.current = None; self.session = None; self.sessions.clear(); self.tabs = tabs::State::default(); self.fresh_draft = false;
-                self.history = History::default(); self.composer = text_editor::Content::new(); self.archive_results = None;
+                self.history = History::default(); self.composer = text_editor::Content::new();
                 self.draft_files = attachments::DraftFiles::default(); self.approvals.clear(); self.subagents.clear();
                 self.terminal.clear_context();
                 self.slash.invalidate();

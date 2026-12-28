@@ -394,7 +394,7 @@ Member inference uses restricted conversation execution. Scoped uploads can be u
 
 Use **Gateways** to add simultaneous connections and sign in to each gateway. Open **Settings → Teams** on the selected gateway to review enrollment, scopes, roles and assignments. Desktop only offers administration actions returned for the selected scope. Reload a conflicting policy revision before trying the change again.
 
-When sign-in requires approval, choose **Copy enrollment code** in Gateways and share it with a Teams administrator. Sign in again after they approve the request. When Reliquary is enabled, Teams also shows REL bindings and the member's registered PHY. The same role retains both sets of permissions when another memory provider is selected.
+When sign-in requires approval, choose **Copy enrollment code** in Gateways and share it with a Teams administrator. Sign in again after they approve the request.
 
 Desktop clears displayed views on a policy revision and reloads drafts once the gateway reauthorizes the chat. Sign-out and full membership withdrawal clear that gateway's cached views.
 
@@ -565,7 +565,7 @@ claim.
 | `bot_relay.roster.sync`, `bot_relay.outbox.drain`, `bot_relay.deliver`, `bot_relay.reply`, `bot_relay.cancel`, `bot_relay.settle`, `bot_delivery.list` | The bot mailbox coordinates writes across profiles. Delivery, cancellation and settlement require the relay lock. Only a matching queued receipt permits an inbox claim, so a leftover file cannot revive a cancelled delivery. No target authority is dialled, so a delivery never claims the target agent ran. `roster.sync` stores the supplied `agents` roster and returns `{count}`. `outbox.drain` returns queued sender outbox envelopes. `deliver` queues an inbox envelope plus a sender receipt and answers `queued`; retrying the same delivery ID returns the existing receipt instead of requeueing. `reply` files a reply envelope for the sender. `cancel` withdraws a still-queued delivery (a claimed one only notes `cancel_pending`), and `settle` finalizes a still-queued receipt as never sent. `bot_delivery.list` lists sender receipts, with failed ones staying listed for 24 hours. Canonical native peers may call these; Teams members may not (UnscopedProfile). |
 | `terminal.resize` | Record-only: records the client's column width (`cols`, clamped to 1–2000) on the named session's settings and answers the recorded width (80 when none was named). No host PTY is resized and no server renderer reads the record at this revision. Unchanged widths answer compare-first without rewriting stored settings or opening a stored session. A scoped member needs session view permission to read the width and session control permission to change it. |
 
-The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the optional Reliquary memory plugin and document plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
+The bundled executable registers Discord, Telegram, Slack, WhatsApp linked device, and WhatsApp Business Cloud API adapters. The registry contributes `messaging.profile.<platform>.list`, `.create` and `.update` to `rpc.discover`. Connections are configured and enabled per profile. The default gateway build also links the document plugin. [Adapter registry](src/bundled.rs) · [Bundle features](Cargo.toml)
 
 See the [messaging plan](../../BACKEND_PARITY_PLAN.md#messaging-implementation-order) for live acceptance and future adapters. [WhatsApp Business Cloud routing and delivery status](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/305) precede Signal. Microsoft Teams messaging is planned separately from [Teams access control](#teams-member-profiles).
 
@@ -926,13 +926,12 @@ Choose a provider in Desktop under **Settings → Memory & Context**, or set `me
 
 | Setting | Behavior |
 | --- | --- |
-| `auto` (default) | Use the Reliquary stock plugin when the profile is already enrolled. Otherwise, use the profile's existing Markdown notes. Automatic never enrolls a profile. |
-| `reliquary` | Enroll the profile and use its Reliquary owners for capture and agent-requested queries. Requires a build with the `reliquary` feature. |
+| `auto` (default) | Use the profile’s Markdown notes. This never starts a native enrollment. |
 | `notes` | Use Mercury's existing `MEMORY.md`, `USER.md`, and `memory` tool. The agent and user note controls apply independently. |
 | `external` | Expose the designated external provider's MCP tools to the agent. Configure the HTTP MCP endpoint under **Capabilities → Connectors**, select **Use as external memory provider**, and enable memory and MCP tools. The provider defines its tools and storage behavior. |
 | `off` | Disable native capture, memory tools, Markdown note injection, and the designated external memory connector. Other configured tools keep their own settings. |
 
-Gateway and Desktop include the Reliquary stock plugin by default. Desktop lists it under **Capabilities → Plugins**. To build without it, pass `--no-default-features` to `cargo build -p mercury-gateway` or `cargo build -p mercury-desktop`. An explicit `reliquary` selection reports that the provider is unavailable in those builds. Reliquary's MPL-2.0 license and corresponding source links are recorded in [`RELIQUARY-NOTICE`](../../RELIQUARY-NOTICE) and packaged with official releases.
+Installed independent providers use `plugin:<id>`. The native Reliquary provider is not available. No migration, compatibility reader or data purge runs. Teams authorization still uses the standalone governance library; see the [source and license notice](../../RELIQUARY-NOTICE).
 
 A chat keeps its current persona until you refresh its context. After editing `SOUL.md`, call `session.context.refresh` on the idle chat or start a new one. Turning memory off stops note injection and memory tools. It leaves the persona and the stored notes in place.
 
@@ -983,71 +982,9 @@ histories. `--limit` and `--history-limit` control page sizes. Check each
 source's next position before requesting another page. The view leaves out
 bot profiles, private review reasons, session identifiers and skill file text.
 
-### Reliquary enrollment and capture
-
-Selecting **Reliquary** enrolls a private PHY named for the profile and `general.rel` in `plugin-data/reliquary_store/<profile>/` in the Mercury data directory, so replacing the app during an update keeps them. Each project has a named REL under that profile's `projects/` folder. Project renames update the REL filename. Renaming a profile with its gateway stopped updates the folder and PHY filename. Both operations preserve owner IDs and existing chat bindings. Filenames use filesystem-safe display names and suffixes when names collide.
-
-Existing manual enrollments still use their registered owner files and the original service lease. A profile rename updates any registered paths that moved with the profile and preserves the original owner identities and external paths. A newly created ordinary chat binds to its assigned General or project REL and the authorized private PHY. Chats created before enrollment, imported or restored chats, and background jobs are excluded from automatic capture.
-
-Managed owners live outside profile exports. An imported profile gets independent owners on enrollment. Deleting a profile after its gateway stops removes the profile's registered managed store, including its Archive and Echo copies.
-
-Open **Capabilities → Plugins → Reliquary → Configure** to edit the profile’s Reliquary Switchboard routes in **Settings → Memory & Context**. Switchboard selects models for General, Memory Context, Insomnia, Insomnia Metadata, Entity Extraction, General Decision, Entity Resolution Decision, Memory Retrieval Decision, Entity Resolution, Dream, and Embedding. General and Entity Resolution initially follow the Mercury chat model. Memory Context, Insomnia and Dream fall back to General. Ownership metadata falls back to Insomnia. Perception uses the configured General Decision endpoint and model for its choice calls. Completed-turn processing also requires Entity Resolution and Embedding.
-
-Save provider endpoints in Mercury’s Models settings or sign in under Providers → Accounts. A Switchboard route can reference an existing Mercury endpoint or supported account and specify a model override. A grouped CLIProxyAPI endpoint can use `endpoint:<id>:<group>`. Embedding needs a saved OpenAI-compatible endpoint, the model’s output dimensions, and its normalization setting. Embedding identity follows the effective destination and group so saved vectors can be checked against the active embedding route. The profile’s `reliquary.cfg` stores Switchboard route selections in CVCFG and contains no provider credentials.
-
-At first use, any existing `memory_embedding` selection in `agent-settings.json` supplies the initial Embedding route. Saving Switchboard settings establishes the profile’s `reliquary.cfg` as its route configuration, including when a route has been cleared. Gateway-only hosts can configure the same slots with `mercury_reliquary_plugin::save_switchboard_config`. The running gateway picks up saved General Decision changes through its normal profile refresh. Perception waits when the slot is cleared. An incompatible stored embedding identity or an unavailable route pauses processing while chat remains available.
-
-The gateway commits the turn and its pending capture together. Archive records the user prompt, assistant commentary, and the final assistant response in order. Echo records bounded, redacted model-round activity, tool calls and results, and provider-supplied reasoning summaries. The background worker records Archive admission and semantic processing separately. Archiving or deleting a source fences future capture. If an open Reliquary import defers its Archive tombstone, the gateway retains the fence and retries the tombstone.
-
-### Reliquary Ego
-
-Set `memory_persistent_agent` to `true` in the trusted profile's `agent-settings.json` to enroll its registered General REL as a dedicated agent REL. The registration and owner ID survive profile rename, restart and model changes. A cloned profile receives a fresh registration and REL. New chats write their Archive and experience to that primary REL. Chats in a workspace also see its authorized project knowledge through a REL dependency. Use a new chat after enrolling an existing profile with historical project-routed chats.
-
-`memory_shared_phylactery` accepts the absolute path to an authorized shared PHY. Each profile independently registers the owner and uses ordinary grants under operation-scoped file leases. For persistent agents, `memory_shared_project_rels` maps the profile's workspace IDs to absolute paths of read-only shared project RELs. Context and ordinary recall keep each project's owner-qualified evidence. Without a workspace selection, recall uses the agent's primary REL and its active PHY.
-
-Enable **Reliquary Ego** in the persistent memory settings for a Reliquary profile. The profile gateway mounts that profile's active PHY with write authority and holds the Ego worker with the native memory mount. General and Embedding support automatic summary updates. Identity review and Pin controls also work when a summary route is unavailable.
-
-Mercury reserves model output room and uses a conservative UTF-8 byte bound for the authorized Ego package. The active approved Identity occupies the `SOUL.md` persona slot when the session creates its prompt snapshot. Replacing the approved Identity or revoking Ego access restores the saved host persona. Use a session context refresh to adopt a newly approved Identity. Mercury adds authorized Pins and verified summaries to the current user input as standing context. Native Reliquary selection excludes the built-in `MEMORY.md` and `USER.md` notes. Current-chat compaction, transcript storage, and explicit Memory, Archive and Echo tools continue through their existing paths.
-
-For an enrolled persistent agent, request assembly keeps `SOUL.md` and includes the authorized Pins and summaries. The Ego budget excludes the stored PHY Identity.
-
-Use `/identity` to view the active Identity or `/identity <exact text>` to review a draft. The local profile client approves the exact draft once through the existing approval surface. In normal native chats, `list_pins` finds Pins in an explicit `rel` or `phy` scope even when they did not fit the prompt. Edits and deletion require the listed ID and revision. A reaffirmation or softening can move priority one tier while preserving the instruction.
-
-The native outgoing-capture test mounts a disposable profile and sends ordinary requests to a loopback model. Set `MERCURY_EGO_CAPTURE_FIXTURE` to a disposable Core fixture folder with one verified REL and PHY pair to include both summary forms in the outgoing assertion. Set `MERCURY_EGO_CAPTURE_REQUEST` to write the captured fixture request.
-
-### Reliquary retrieval
-
-The model can call `memory_query` to search eligible Memories and current Observations in the chat's bound General or project REL and active private PHY. The result contains one Core ranking, exact owner-qualified Memory references and exact Observation citations. `refine_query` and `traverse_graph` use authorized results from the same turn. These tools leave Freshness unchanged.
-
-Private PHY Perception writes are opt-in. Enable **Private PHY Perception** in Persistent memory or set `memory_phy_perception_enabled` for a gateway-only profile with General Decision configured in Switchboard. Recall includes the active PHY on read-only mounts too.
-
-The native mixed-recall test uses disposable Core fixture files `mixed.rel`, `current.phy` and `pending.phy`. Set `MERCURY_PHY_PERCEPTION_FIXTURE` to their folder and run `cargo test -p mercury-reliquary-plugin --features native native_query_returns_one_owner_qualified_ranking_and_fences_a_phy_switch -- --ignored` to exercise ordinary recall, exact references and disclosure across a PHY switch using a loopback decision endpoint.
-
-`archive_search` accepts a natural-language time reference such as “last Tuesday.” It uses the profile's configured calendar timezone, with UTC as the fallback, and defaults to the date of the original message. Pass `basis: "mentioned"` to filter on dates discussed in the messages. A query without a resolvable time reference returns `temporal_query_required` and suggests `memory_query`. `archive_read` and `echo_read` accept only an exact reference returned to the model during the current turn. Successful retrieval content goes to the requesting model round. The stored tool entry records its result count.
-
-In Desktop, `/archive <query>` searches the current General or project Archive. `/archive-tree <query>` includes the related General or project RELs accessible from that scope. The commands accept hybrid search without a time reference and display results in Desktop. On a governed Mercury gateway they run from an authorized chat with the registered PHY's Archive permissions. A roster chat searches its own protected REL. Archived native sources remain searchable, and pending rewinds or deletions withhold affected excerpts.
-
-Archiving or restoring a chat keeps its accepted knowledge available. The private profile client's `session.mutate` rewind and `catalog.session.delete` report committed removals to Reliquary. A rewind retires the copied suffix and leaves the surviving prefix available for further capture. Delete retires the whole copy. The response's `memory_synced` indicates acknowledgment by Core. Pending work survives restart in the native chat authority or the catalog deletion journal. While a source is syncing, saved copy references for that source are fenced. A chat can be deleted at any time, including while memory is off or a copy was interrupted. Removing a chat or turns never sends their text to a model: an import that was not extracted yet is stopped, and the removal stays pending until Core can close that import. Core cannot cancel an import at the pinned revision, and until it can, that General or project REL takes no new copies. A rewind still waits for a copy that is being staged. During upgrade, the adapter clears a legacy archive fence after it verifies that the chat still exists and that Core's accepted copy remains live, or that no copy was ever accepted. Current delete notices have their own durable fence.
-
-
-
-### Governed Reliquary service
-
-Mercury and the Reliquary service share the Teams `governance.sqlite3` catalog and its policy profile UUID. For a governed native profile, place `reliquary-governed.json` under the Mercury profile's `plugin-data` directory. Set its `directory` to the service's local profile directory and `handoff_key_file` to the private file containing the service's 64 hexadecimal key characters. Use absolute paths. The signing file belongs to the service account. The gateway never returns the signing key, private path, OAuth login identifier, or service credential to clients.
-
-Teams returns the shared REL permission catalog and eligible owner IDs when Reliquary is the active provider. The same role record keeps both host and Reliquary grants. The Teams view uses the current registered PHY, scope binding and role revision when saving changes.
-
-The gateway resolves the destination from the saved conversation. General and project chats use their registered primary owners. A roster Bot Chat uses the same REL as its enrolled bot profile and starts binding future turns without moving its transcript. A Group uses its own uniquely registered REL. Enable the corresponding scope bindings and register the member's PHY in Teams before use. Declared governed profiles require the protected service for native operations. An unavailable service or missing destination leaves memory inaccessible while the chat still works. Other memory providers keep their existing entry points.
-
-To enroll a new Group owner, create the Group Chat and register its scope in Teams. Enter its existing REL owner ID or generate an ID for a new file, then use Register and Bind REL. Stop the local Reliquary service before running `reliquary governance <CONFIG> create <OWNER_ID>` for a new file or `convert <SOURCE>` for an existing REL staged in custody. Start the service again to make the protected owner available to Mercury.
-
-A member or OAuth owner must have an admitted, verified login and the operation's current policy grants. The gateway hands the verified identity to the local service, which resolves the registered PHY and authorizes each operation. Scoped recall, ranked hints, and first-party Context use the service. The native host keeps sealed Context receipts and confirms consumption only after the receiving model responds. Authenticated `plugins.memory.source_read` accepts `session_id` and `admission_id`; it derives the exact copied range and current source head from the committed transcript, and requires Archive and Echo read access in the destination. Governed `plugins.memory.archive_search` accepts `session_id`, `query`, and optional `include_related`. It checks the REL's Archive search grant before searching and checks current source bindings and authorization before returning excerpts.
-
-Mercury enqueues protected source capture after committing the verified transcript. Migrated captures keep the saved native profile and principal namespace. When a turn can attribute its user row, Mercury supplies that copy principal and Reliquary binds the admitted login's registered PHY. If another chat is using that PHY, the gateway keeps the accepted receipt pending and replays the capture until Reliquary confirms completion. Only then can the next turn extend that source head. Rewind and deletion retain their scoped source records until the service acknowledges the change. A revoked or unavailable publisher leaves its durable work waiting until an authorized login can resume it. Archive preserves accepted knowledge.
-
 ## Nous free tier
 
-A native client with profile-wide access can read `free_tier.status`. The private profile client can also receive an active browser challenge, provision the free tier, acknowledge its notice, and report the challenge result. [Free-tier dispatch](src/methods.rs)
+A native client with profile-wide access can read `free_tier.status` without contacting Nous. The private `free_tier.provision` request must include `{"opt_in":true}` after a user chooses to create a guest account. Omitted, false and non-Boolean values are rejected before any registration request. The private profile client can also receive an active browser challenge, provision the free tier, acknowledge its notice, and report the challenge result. [Free-tier dispatch](src/methods.rs)
 
 ## Search saved session history
 
@@ -1129,8 +1066,8 @@ The launcher integration test allows a discovery probe to time out while the loc
 cargo test -p mercury-gateway-core --lib messaging::
 cargo test -p mercury-discord-plugin
 cargo test -p mercury-gateway
-cargo test -p mercury-gateway --test websocket stock_reliquary_enrolls_renames_and_recalls_only_on_request
-cargo test -p mercury-reliquary-plugin --features native
+cargo test --locked -p mercury-gateway --test owner the_free_tier_answers_from_local_state_and_only_its_owner_changes_it -- --exact
+cargo test --locked -p mercury-gateway-core --lib gateway_inventory
 cargo clippy -p mercury-gateway --all-targets -- -D warnings
 ```
 

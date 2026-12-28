@@ -157,35 +157,6 @@ impl Shared {
                     return Err(teams::denied());
                 }
                 match (&prior_protected, &saved.governed_memory) {
-                    #[cfg(feature = "reliquary")]
-                    (Some(from), Some(to)) if from.profile == to.profile => {
-                        use reliquary_governance::Permission;
-                        let login = peer.verified_identity.as_ref().ok_or_else(teams::denied)?;
-                        if from.owner != to.owner {
-                            for permission in [
-                                Permission::ReadArchive,
-                                Permission::ReadEcho,
-                                Permission::ReadMemory,
-                                Permission::ExportOwner,
-                                Permission::WithdrawSource,
-                            ] {
-                                self.check_protected(from, login, permission)
-                                    .map_err(|_| teams::denied())?;
-                            }
-                            for permission in [
-                                Permission::CaptureTurn,
-                                Permission::ImportArchive,
-                                Permission::ImportEcho,
-                                Permission::CreateMemory,
-                            ] {
-                                self.check_protected(to, login, permission)
-                                    .map_err(|_| teams::denied())?;
-                            }
-                        } else {
-                            self.check_protected(from, login, Permission::ReadArchive)
-                                .map_err(|_| teams::denied())?;
-                        }
-                    }
                     (None, None) if peer.local_native => {
                         let store = selected.native.as_ref().ok_or_else(teams::denied)?;
                         if pending.is_none() {
@@ -245,35 +216,6 @@ impl Shared {
                     intent
                 };
                 let next = match (&prior_protected, &saved.governed_memory) {
-                    #[cfg(feature = "reliquary")]
-                    (Some(from), Some(to)) => {
-                        let login = peer.verified_identity.as_ref().ok_or_else(teams::denied)?;
-                        if from.profile != to.profile {
-                            return Err(teams::denied());
-                        }
-                        if from.owner == to.owner {
-                            MoveReceipt::unchanged(head)
-                        } else {
-                            let response = self
-                                .operate_protected(
-                                    from,
-                                    login,
-                                    mercury_reliquary_plugin::GovernedRelOperation::MoveSource {
-                                        source_identity: from.source_identity(),
-                                        destination: to.target(),
-                                        conversation: summary.id.clone(),
-                                        preceding_head: head,
-                                        move_id: intent.id.clone(),
-                                    },
-                                )
-                                .map_err(RpcError::internal)?;
-                            if response["move_id"] != intent.id {
-                                return Err(teams::denied());
-                            }
-                            serde_json::from_value::<MoveReceipt>(response)
-                                .map_err(RpcError::internal)?
-                        }
-                    }
                     (None, None) if peer.local_native => {
                         let store = selected.native.as_ref().ok_or_else(teams::denied)?;
                         store

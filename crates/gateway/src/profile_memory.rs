@@ -219,94 +219,6 @@ pub(super) struct Selected {
 }
 
 impl Shared {
-    pub(super) async fn user_archive_search(self: &Arc<Self>, params: &Value, peer: &Peer) -> RpcResult {
-        let governed = self.requires_governed_memory().map_err(RpcError::internal)?;
-        if !governed && !peer.local_native {
-            return Err(RpcError::new(
-                4403,
-                "permission_denied",
-                "Archive commands require the private profile client",
-            ));
-        }
-        if params.as_object().is_none_or(|fields| {
-            fields.keys().any(|key| {
-                !matches!(
-                    key.as_str(),
-                    "session_id" | "project_id" | "query" | "include_related"
-                )
-            }) || fields
-                .get("include_related")
-                .is_some_and(|value| !value.is_boolean())
-        }) {
-            return Err(RpcError::invalid("Invalid Archive search options"));
-        }
-        let query = required_string(params, "query")?.trim().to_owned();
-        if query.is_empty()
-            || query.len() > 4096
-            || mercury_engine::memory_capture::contains_inline_data(&query)
-        {
-            return Err(RpcError::invalid("Enter a bounded Archive search query"));
-        }
-        let requested_project = optional_string(params, "project_id")?;
-        let include_related = params["include_related"].as_bool().unwrap_or(false);
-        if governed {
-            #[cfg(feature = "reliquary")]
-            {
-                if requested_project.is_some() {
-                    return Err(RpcError::invalid("A session supplies its own Archive scope"));
-                }
-                let id = required_string(params, "session_id")?;
-                return self.search_governed_archive(id, peer, query, include_related).await;
-            }
-            #[cfg(not(feature = "reliquary"))]
-            return Err(RpcError::unsupported("Governed Archive is unavailable"));
-        }
-        let (project_id, route) = if optional_string(params, "session_id")?.is_some() {
-            if requested_project.is_some() {
-                return Err(RpcError::invalid(
-                    "A session supplies its own Archive scope",
-                ));
-            }
-            let session = self.resolve(params).await?;
-            let project_id = lock(&session.summary).project_id.clone();
-            let config = lock(&session.config).clone();
-            let group = lock(&session.settings).generation_options.provider_group.clone();
-            (project_id, mercury_engine::inference::ProviderRoute::new(config, group))
-        } else if params.get("project_id").is_some() {
-            (requested_project.map(str::to_owned), self.memory.profile_route())
-        } else {
-            (
-                self.library
-                    .selected_project()
-                    .map_err(RpcError::internal)?
-                    .map(|project| project.id),
-                self.memory.profile_route(),
-            )
-        };
-        let slot = self.memory.clone();
-        let sources = memory_capture::CaptureSources(self.library.clone());
-        tokio::task::spawn_blocking(move || {
-            slot.refresh_projects(false)?;
-            let projects = slot.library.projects()?;
-            let results = slot
-                .with_selected(|store| {
-                    store.search_user_archive_on_route(
-                        &sources,
-                        &projects,
-                        project_id.as_deref(),
-                        include_related,
-                        &query,
-                        &route,
-                    )
-                })
-                .context("The Reliquary stock plugin is unavailable for this profile")??;
-            Ok::<_, anyhow::Error>(json!({"hits":results}))
-        })
-        .await
-        .map_err(RpcError::internal)?
-        .map_err(RpcError::internal)
-    }
-
     pub(super) async fn manage_notes(&self, params: &Value) -> RpcResult {
         if self.requires_governed_memory().map_err(RpcError::internal)? {
             return Err(RpcError::unsupported("Use the governed memory manager for this profile"));
@@ -390,29 +302,6 @@ impl Shared {
             })
         })
         .await?
-    }
-
-    pub(super) async fn sync_memory_plugin(&self, peer: &Peer) -> RpcResult {
-        if !peer.local_native {
-            return Err(RpcError::new(
-                4403,
-                "permission_denied",
-                "Plugin settings require the private profile client",
-            ));
-        }
-        if self.requires_governed_memory().map_err(RpcError::internal)? {
-            return Ok(json!({"enrolled":true,"projects_ready":false,"governed":true}));
-        }
-        let slot = self.memory.clone();
-        tokio::task::spawn_blocking(move || {
-            let projects_ready = slot.refresh_projects(true)?;
-            Ok::<_, anyhow::Error>(
-                json!({"enrolled":slot.active(), "projects_ready":projects_ready}),
-            )
-        })
-        .await
-        .map_err(RpcError::internal)?
-        .map_err(RpcError::internal)
     }
 }
 

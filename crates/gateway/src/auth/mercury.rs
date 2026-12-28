@@ -38,7 +38,7 @@ impl VerifiedLogin {
         &self.identity
     }
 
-    #[cfg(any(feature = "reliquary", test))]
+    #[cfg(test)]
     pub(crate) fn id(&self) -> [u8; 16] {
         self.id
     }

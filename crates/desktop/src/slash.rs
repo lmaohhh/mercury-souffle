@@ -13,8 +13,6 @@ use std::sync::Arc;
 const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/agents", &["/tasks"], "Show active agents and running tasks", false),
     ("/approvals", &[], "Show or set the persistent dangerous-command approval mode", true),
-    ("/archive", &[], "Search the current REL's Archive", true),
-    ("/archive-tree", &[], "Search the Archive across authorized parent and child RELs", true),
     ("/battery", &[], "Toggle a color-coded battery indicator in the status bar", false),
     ("/bg", &["/background"], "Run a prompt in a separate background session", true),
     ("/blueprint", &["/bp"], "Set up an automation from a blueprint template", false),
@@ -780,18 +778,13 @@ fn native_commands_show_the_installed_version_and_save_a_mercury_transcript() {
     if !super::interaction_tests::in_profile_with(&[("HOME", home.path().to_str().unwrap())]) { return; }
     let (mut app, _) = Mercury::new();
     app.current = None;
-    let scope = app.archive_scope().unwrap();
-    for (command, related) in [("/archive", false), ("/archive-tree", true)] {
-        let query = archive_query(&scope, "notes", command);
-        assert_eq!(query["include_related"], related);
-        assert_eq!(query["query"], "notes");
+    for retired in ["/archive", "/archive-tree"] {
+        assert!(!COMMANDS.iter().any(|(name, _, _, _)| *name == retired));
     }
     for (command, prefix) in [
         ("/version", format!("Mercury {} · native Rust build", crate::updates::current())),
         ("/debug", "Debug report copied".into()),
         ("/pause", "No active gateway turn".into()),
-        ("/archive", "Enter an Archive search query".into()),
-        ("/archive-tree", "Enter an Archive search query".into()),
         ("/save", "Saved the transcript to".into()),
     ] {
         let _ = run_with_origin(&mut app, command, false).unwrap();
@@ -985,7 +978,6 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
     }
     let task = match canonical {
         Some("/branch" | "/rewind") => change_history(app, canonical == Some("/branch"), arg, clear),
-        Some(command @ ("/archive" | "/archive-tree")) => search_archive(app, arg, command, clear),
         Some("/compress") => { clear(app); dispatch_manual_compression(app, arg) }
         Some("/new") => { clear(app); app.update(Message::NewChat) }
         Some("/stop") => { clear(app); app.update(Message::Stop) }
@@ -1178,41 +1170,6 @@ fn wake_command(app: &mut Mercury, arg: &str) -> Task<Message> {
             Task::none()
         }
     }
-}
-
-fn archive_query(scope: &super::ArchiveScope, arg: &str, command: &str) -> serde_json::Value {
-    serde_json::json!({
-        "session_id":scope.session_id, "project_id":scope.project_id,
-        "query":arg, "include_related":command == "/archive-tree"
-    })
-}
-
-fn search_archive(app: &mut Mercury, arg: &str, command: &str, clear: impl FnOnce(&mut Mercury)) -> Task<Message> {
-    if arg.is_empty() {
-        app.note(tr("Enter an Archive search query after the command."));
-        return Task::none();
-    }
-    let Some(scope) = app.archive_scope() else {
-        app.note(tr("Open a chat before searching this gateway's Archive."));
-        return Task::none();
-    };
-    let params = archive_query(&scope, arg, command);
-    clear(app);
-    app.archive_results = None;
-    let remote = scope.gateway.as_ref().and_then(|_| app.chat.connection());
-    let root = scope.profile_root.clone();
-    let provider = app.config.clone();
-    Task::perform(
-        async move {
-            const SEARCH: &str = "plugins.memory.archive_search";
-            if let Some(connection) = remote {
-                connection.request(SEARCH, params).await
-            } else {
-                super::local_gateway::catalog_request(root, provider, SEARCH, params).await
-            }
-        },
-        move |result| Message::ArchiveResults(scope.clone(), result),
-    )
 }
 
 #[derive(Clone)]

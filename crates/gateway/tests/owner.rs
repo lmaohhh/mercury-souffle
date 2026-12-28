@@ -981,6 +981,17 @@ async fn the_free_tier_answers_from_local_state_and_only_its_owner_changes_it() 
     let client = GatewayClient::new(ClientOptions::default());
     owner.connect(&client).await.unwrap();
     let methods = client.request("rpc.discover", json!({})).await.unwrap()["methods"].clone();
+    for retired in ["plugins.memory.source_read", "plugins.memory.sync", "plugins.memory.archive_search"] {
+        assert!(!methods.as_array().unwrap().contains(&json!(retired)), "{retired}");
+        assert!(client.request(retired, json!({})).await.is_err(), "{retired}");
+    }
+    let providers = client.request("memory.providers", json!({})).await.unwrap();
+    let ids: Vec<_> = providers["providers"].as_array().unwrap().iter()
+        .filter_map(|item| item["id"].as_str()).collect();
+    for id in ["auto", "notes", "external", "off"] { assert!(ids.contains(&id), "{ids:?}"); }
+    assert!(!ids.contains(&"reliquary"));
+    assert_eq!(providers["effective"], "notes");
+    assert!(client.request("memory.provider.set", json!({"provider":"reliquary"})).await.is_err());
     for method in ["status", "provision", "ack_notice", "challenge_result"] {
         assert!(methods.as_array().unwrap().contains(&json!(format!("free_tier.{method}"))));
     }
@@ -988,7 +999,10 @@ async fn the_free_tier_answers_from_local_state_and_only_its_owner_changes_it() 
     // sends nothing anywhere.
     let status = client.request("free_tier.status", json!({})).await.unwrap();
     assert_eq!(status, json!({"has_guest":false,"enabled":false,"available":false,"notice_pending":false,"model":"nous/welcome","label":"Nous · free tier"}));
-    assert_eq!(client.request("free_tier.provision", json!({})).await.unwrap(), json!({"has_guest":false,"enabled":false}));
+    for params in [json!({}), json!({"opt_in":false}), json!({"opt_in":"true"})] {
+        assert!(client.request("free_tier.provision", params).await.is_err());
+    }
+    assert_eq!(client.request("free_tier.provision", json!({"opt_in":true})).await.unwrap(), json!({"has_guest":false,"enabled":false}));
     assert_eq!(client.request("free_tier.ack_notice", json!({})).await.unwrap(), json!({"acked":false}));
     assert_eq!(client.request("free_tier.challenge_result", json!({"url":"https://portal.nousresearch.com/c","outcome":"passed"})).await.unwrap(), json!({"accepted":false}));
     let written: Vec<_> = std::fs::read_dir(data.path()).unwrap().map(|entry| entry.unwrap().file_name()).collect();

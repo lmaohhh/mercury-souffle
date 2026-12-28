@@ -528,9 +528,6 @@ async fn capture_routines() {
     app.starter.held = Some("Plan a three-day trip to Kyoto in spring".into());
     shoot(&app, &mut renderer, "54-dark-held-message").await;
     app.starter.held = None;
-    let _ = app.update(Message::UsageStats(usage_stats::Action::Review));
-    shoot(&app, &mut renderer, "55-dark-usage-stats").await;
-    let _ = app.update(Message::UsageStats(usage_stats::Action::Close));
 }
 
 /// The HUD band takes clicks and typing like the main window's composer.

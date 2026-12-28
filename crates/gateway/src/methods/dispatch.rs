@@ -25,7 +25,7 @@ impl Peer {
             "provider.set" | "model.save_key" | "model.disconnect" => self.provider_admin,
             "cron.chat" | "cron.trigger" | "prompt.resume_queue" | "prompt.resume_parked"
             | "prompt.resolve_unknown" => self.canonical,
-            "shell.exec" | "memory.providers" | "memory.provider.set" | "plugins.memory.sync" => {
+            "shell.exec" | "memory.providers" | "memory.provider.set" => {
                 self.local_native
             }
             name if name.starts_with("messaging.") || name.starts_with("telegram.") => {
@@ -477,6 +477,26 @@ impl Shared {
             return Err(RpcError::new(4403, "permission_denied", "This needs the private profile client"));
         }
         Ok(())
+    }
+
+    async fn provision_guest(self: &Arc<Self>, params: &Value) -> RpcResult {
+        require_guest_opt_in(params)?;
+        let install = self.free_tier_install();
+        let tier = FreeTier::local().map_err(RpcError::internal)?;
+        let mut status = match tier.claim(install, true).await {
+            Ok(status) => status,
+            Err(error) => match error.downcast::<free_tier::Failure>() {
+                Ok(failure) => free_tier::Status { failure: Some(failure), ..tier.status(install) },
+                Err(error) => return Err(RpcError::internal(error)),
+            },
+        };
+        status.challenge = None;
+        let full = status.to_json();
+        let mut out = json!({"has_guest":status.has_guest,"enabled":status.enabled});
+        for key in ["error", "error_code", "retryable", "retry_after"] {
+            if let Some(value) = full.get(key) { out[key] = value.clone(); }
+        }
+        Ok(out)
     }
 
     pub(crate) async fn profile_method(self: &Arc<Self>, method: &str, params: &Value, peer: &Peer) -> RpcResult {
@@ -1197,24 +1217,7 @@ impl Shared {
                     Ok(status.to_json())
                 }).await
             }
-            "free_tier.provision" => {
-                let install = self.free_tier_install();
-                let tier = FreeTier::local().map_err(RpcError::internal)?;
-                let mut status = match tier.claim(install, true).await {
-                    Ok(status) => status,
-                    Err(error) => match error.downcast::<free_tier::Failure>() {
-                        Ok(failure) => free_tier::Status { failure: Some(failure), ..tier.status(install) },
-                        Err(error) => return Err(RpcError::internal(error)),
-                    },
-                };
-                status.challenge = None;
-                let full = status.to_json();
-                let mut out = json!({"has_guest":status.has_guest,"enabled":status.enabled});
-                for key in ["error", "error_code", "retryable", "retry_after"] {
-                    if let Some(value) = full.get(key) { out[key] = value.clone(); }
-                }
-                Ok(out)
-            }
+            "free_tier.provision" => self.provision_guest(params).await,
             "free_tier.ack_notice" => Ok(json!({"acked": blocking(|| FreeTier::local()?.ack_notice()).await?})),
             "free_tier.challenge_result" => {
                 let url = required_string(params, "url")?;
@@ -1953,4 +1956,12 @@ mod compression {
             .with_options(flag(params, "preview")?, flag(params, "partial")?, keep)
             .map_err(|e| RpcError::invalid(e.to_string()))
     }
+}
+
+/// An empty request from an older client is not consent to create an account.
+fn require_guest_opt_in(params: &Value) -> std::result::Result<(), RpcError> {
+    if params.get("opt_in").and_then(Value::as_bool) != Some(true) {
+        return Err(RpcError::invalid("Creating a Nous guest account requires opt_in: true"));
+    }
+    Ok(())
 }

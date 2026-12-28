@@ -392,7 +392,6 @@ impl Mercury {
         }
         if let Some(anchor)=self.reasoning.anchor && self.screen==Screen::Chat {layers=layers.push(reasoning::overlay(self,anchor,false));}
         if let Some(tray) = { let (left, bottom) = Self::tray_anchor(); super::tray::popover(self, left, bottom) } { layers = layers.push(tray); }
-        if let Some(dialog) = super::usage_stats::dialog(self) { layers = layers.push(dialog); }
         if let Some(pane) = super::bot_screen::pane(self) { layers = layers.push(pane); }
         // The Library's full-window image view covers the whole window, rails included.
         if portal && self.screen == Screen::Artifacts && let Some(lightbox) = self.artifacts.portal_lightbox() { layers = layers.push(lightbox.map(Message::Artifacts)); }
@@ -1066,20 +1065,6 @@ impl Mercury {
         }
         if !self.draft_files.files.is_empty() || self.draft_files.pending>0 {
             content=content.push(container(self.draft_files.view().map(Message::Attachment)).padding([2,16]));
-        }
-        if let Some((scope, hits)) = &self.archive_results
-            && self.archive_scope().as_ref() == Some(scope)
-        {
-            let p = palette(self.dark);
-            let mut results = column![].spacing(10);
-            for (rel, excerpt) in hits {
-                results = results.push(column![text(rel).size(12).font(medium()), text(excerpt).size(12)].spacing(3));
-            }
-            content = content.push(container(column![
-                row![text(tr("Archive results")).size(13).font(medium()), Space::new().width(Fill),
-                    icon_button("close", tr("Dismiss results"), Message::DismissArchiveResults, p)].align_y(Alignment::Center),
-                scrollable(results).height(iced::Length::Shrink).width(Fill),
-            ].spacing(8)).padding([8, 20]).max_height(230).width(Fill).style(move |_| panel(p.background, 0.0, Some(p.border))));
         }
         if portal {
             let width = if fresh { portal_shell::COMPOSER_WIDTH } else { portal_shell::CONVERSATION_WIDTH };

@@ -48,7 +48,6 @@ pub(super) fn starts_operation(method: &str, action: Option<&str>) -> bool {
         | "projects.set_active"
         | "skills.reload"
         | "slash.exec"
-        | "plugins.memory.sync"
         | "memory.provider.set"
         | "telegram.connect"
         | "telegram.send"

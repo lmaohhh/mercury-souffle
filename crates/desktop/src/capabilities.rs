@@ -1010,8 +1010,6 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
     let state = &app.capabilities; let p = ui::palette(app.dark);
     let mut counts = std::collections::BTreeMap::<&str, usize>::new();
     for plugin in &state.plugin_catalog { *counts.entry(&plugin.category).or_default() += 1; }
-    let stock = mercury_gateway::stock_plugins::has_memory_plugin();
-    if stock { *counts.entry("Memory").or_default() += 1; }
     let options: Vec<Facet> = std::iter::once(all("All categories")).chain(counts.iter().map(|(c, n)| facet(c, *n))).collect();
     let selected = options.iter().find(|f| f.value == state.plugin_category).cloned();
     let terms: Vec<String> = state.search.to_lowercase().split_whitespace().map(str::to_owned).collect();
@@ -1019,28 +1017,14 @@ fn plugins(app: &Mercury) -> Element<'_, Message> {
     let rows: Vec<&Plugin> = state.plugin_catalog.iter().filter(|plugin| state.plugin_category.as_deref().is_none_or(|c| plugin.category == c)
         && (!state.plugins_installed_only || installed(&plugin.name).is_some())
         && terms.iter().all(|t| plugin.name.to_lowercase().contains(t) || plugin.description.to_lowercase().contains(t))).collect();
-    let show_reliquary = stock
-        && state.plugin_category.as_deref().is_none_or(|category| category == "Memory")
-        && terms.iter().all(|term| "reliquary stock memory plugin".contains(term));
     let mut col = column![
         search_bar(tr("Search plugins…"), &state.search, p, pick_list(options, selected, |f| pressed(Action::PluginCategory(f))).text_size(12).padding([4, 8]).into()),
-        row![text(crate::tr_format!("{} plugins · {} installed · Agent Plugins packages run here; Python plugins run in the built-in Python.", "{} 个插件 · 已安装 {} 个 · Agent Plugins 软件包在此运行，Python 插件使用内置 Python。", "{} 個外掛程式 · 已安裝 {} 個 · Agent Plugins 套件在此執行，Python 外掛程式使用內建 Python。", fmt_count(rows.len() + usize::from(show_reliquary)), rows.iter().filter(|plugin| installed(&plugin.name).is_some()).count() + usize::from(show_reliquary))).size(12).color(p.muted).width(Fill),
+        row![text(crate::tr_format!("{} plugins · {} installed · Agent Plugins packages run here; Python plugins run in the built-in Python.", "{} 个插件 · 已安装 {} 个 · Agent Plugins 软件包在此运行，Python 插件使用内置 Python。", "{} 個外掛程式 · 已安裝 {} 個 · Agent Plugins 套件在此執行，Python 外掛程式使用內建 Python。", fmt_count(rows.len()), rows.iter().filter(|plugin| installed(&plugin.name).is_some()).count())).size(12).color(p.muted).width(Fill),
             toggler(state.plugins_installed_only).label(tr("Installed only")).text_size(12).size(16).on_toggle(|v| pressed(Action::PluginsInstalledOnly(v)))].align_y(Alignment::Center),
     ].spacing(14);
     col = col.push(update_line(app, p));
     if let Some(error) = &state.error { col = col.push(text(error.clone()).size(12).color(Color::from_rgb8(0xd1, 0x43, 0x43))); }
     else if let Some(notice) = &state.notice { col = col.push(text(notice.clone()).size(12).color(p.muted)); }
-    if show_reliquary {
-        let details = column![
-            text("Reliquary").size(14).font(ui::medium()),
-            text(tr("Stock memory plugin for this profile’s General and project memories.")).size(12).color(p.muted),
-        ].spacing(4).width(Fill);
-        col = col.push(container(row![
-            details,
-            button(text(tr("Configure")).size(12)).style(ui::quiet_button)
-                .on_press(Message::SettingsView(super::settings::View::Memory)),
-        ].spacing(12).align_y(Alignment::Center)).padding(14).style(move |_| ui::panel(p.card, 8.0, None)));
-    }
     if !state.gateway_plugins.is_empty() {
         let mut statuses=column![text(tr("Plugin runtime status")).size(13).font(ui::medium())].spacing(6);
         for plugin in &state.gateway_plugins {

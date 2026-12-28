@@ -313,8 +313,6 @@ pub fn classify(method: &str, params: &Value) -> Result<Operation, Classificatio
         "reload.mcp" => on(Profile, &["reload_mcp"]),
         "skills.reload" => on(Profile, &["reload_skills"]),
         "memory.provider.set" => on(Profile, &["set_memory_provider"]),
-        "plugins.memory.sync" => on(Profile, &["sync_memory"]),
-        "plugins.memory.archive_search" | "plugins.memory.source_read" => on(Session, &["view_session"]),
         "slash.exec" => on(Slash, &[]),
         "cron.manage" => match params.get("action") {
             None | Some(Value::Null) => on(Routine, &["view_routines"]),

@@ -2,7 +2,7 @@
 use super::*;
 pub(super) use reliquary_governance::PolicyActor;
 use reliquary_governance::{
-    AccessRequest, Assignment, DelegationLimit, HostAction, MemberId, Permission, PhyOwnerId,
+    AccessRequest, Assignment, DelegationLimit, HostAction, MemberId, Permission,
     PolicyCatalog, PolicyChange, PolicyError, PolicyMutation, PolicyRevision, ProfileId, RequestId,
     RoleDefinition, RoleId, ScopeDefinition, ScopeId, ScopeKind,
 };
@@ -93,24 +93,6 @@ enum Change {
     RevokeMember {
         member: MemberId,
     },
-    RegisterPhy {
-        member: MemberId,
-        owner: PhyOwnerId,
-    },
-    WithdrawPhy {
-        member: MemberId,
-    },
-    RegisterRel {
-        owner: reliquary_governance::RelOwnerId,
-    },
-    BindRel {
-        scope: ScopeId,
-        owner: reliquary_governance::RelOwnerId,
-    },
-    UnbindRel {
-        scope: ScopeId,
-        owner: reliquary_governance::RelOwnerId,
-    },
     RegisterScope {
         scope_kind: ScopeKind,
         registration: String,
@@ -140,9 +122,12 @@ enum Change {
     SetTeamsEnabled {
         enabled: bool,
     },
-    SetFineGrainedReads {
-        enabled: bool,
-    },
+}
+
+#[test]
+fn souffle_privacy_rejects_native_memory_administration() {
+    assert!(serde_json::from_value::<Change>(json!({"kind":"set_fine_grained_reads","enabled":true})).is_err());
+    assert!(serde_json::from_value::<Change>(json!({"kind":"set_teams_enabled","enabled":true})).is_ok());
 }
 
 impl Shared {
@@ -733,25 +718,6 @@ impl Shared {
         }
     }
 
-    fn teams_reliquary_enabled(&self) -> bool {
-        use mercury_engine::settings::{MemoryProvider, ProfileSettings};
-        let Some(plugin) = stock_plugins::memory_plugin() else {
-            return false;
-        };
-        let Ok(settings) = ProfileSettings::load(self.library.root()) else {
-            return false;
-        };
-        match settings.memory_provider {
-            MemoryProvider::Reliquary => true,
-            MemoryProvider::Auto => {
-                self.requires_governed_memory().unwrap_or(false)
-                    || plugin
-                        .registered_capture_owner(self.library.root(), None)
-                        .is_ok_and(|owner| owner.is_some())
-            }
-            _ => false,
-        }
-    }
 
     fn team_action_catalog(&self) -> Vec<Permission> {
         let mut actions = std::collections::BTreeSet::new();
@@ -806,8 +772,6 @@ impl Shared {
             Permission::Access,
             Permission::EnrollMembers,
             Permission::RemoveMembers,
-            Permission::BindPhy,
-            Permission::BindScope,
             Permission::ReadAudit,
             Permission::CreateRoles,
             Permission::EditRoles,
@@ -850,8 +814,6 @@ impl Shared {
             Permission::AssignRoles,
             Permission::EnrollMembers,
             Permission::RemoveMembers,
-            Permission::BindPhy,
-            Permission::BindScope,
             Permission::ReadAudit,
         ];
         scopes
@@ -917,7 +879,7 @@ impl Shared {
         }
         let Some(catalog) = self.auth.teams.catalog() else {
             return if method == "teams.status" {
-                Ok(json!({"initialized":false,"reliquary_enabled":false,"rel_permissions":[]}))
+                Ok(json!({"initialized":false}))
             } else {
                 Err(denied())
             };
@@ -929,7 +891,6 @@ impl Shared {
             .map(|scope| serde_json::from_value::<ScopeId>(scope.clone()))
             .transpose()
             .map_err(|_| RpcError::invalid("Invalid scope ID"))?;
-        let reliquary_enabled = self.teams_reliquary_enabled();
         match method {
             "teams.status" => {
                 let snapshot = catalog.snapshot(&actor).ok();
@@ -946,8 +907,6 @@ impl Shared {
                     "administration_scopes":scopes,
                     "administration_permissions":permissions,
                     "actions":self.team_action_catalog(),
-                    "reliquary_enabled":reliquary_enabled,
-                    "rel_permissions":Permission::rel_operations().filter(|_| reliquary_enabled).collect::<Vec<_>>(),
                 }))
             }
             "teams.policy" if scope.is_some() => {
@@ -956,17 +915,15 @@ impl Shared {
                     .map_err(policy_error)?;
                 Ok(
                     json!({"revision":policy.revision,"scope":policy.definition,"roles":policy.roles,
-                    "assignments":policy.assignments,"members":policy.members,"delegation":policy.delegation,
-                    "registered_rels":policy.definition.rels.iter().filter(|_| reliquary_enabled).collect::<Vec<_>>()}),
+                    "assignments":policy.assignments,"members":policy.members,"delegation":policy.delegation}),
                 )
             }
             "teams.policy" => {
                 let policy = catalog.snapshot(&actor).map_err(policy_error)?;
                 Ok(
                     json!({"revision":policy.revision,"owner":policy.owner,"teams_enabled":policy.teams_enabled,
-                    "fine_grained_reads":policy.fine_grained_reads,"members":policy.members,"scopes":policy.scopes,
-                    "roles":policy.roles,"assignments":policy.assignments,"delegations":policy.delegations,
-                    "registered_rels":policy.rels.iter().filter(|_| reliquary_enabled).collect::<Vec<_>>()}),
+                    "members":policy.members,"scopes":policy.scopes,
+                    "roles":policy.roles,"assignments":policy.assignments,"delegations":policy.delegations}),
                 )
             }
             "teams.pending" => {
@@ -1046,12 +1003,7 @@ impl Shared {
                     .ok_or_else(|| RpcError::invalid("The verified enrolment request has expired"))?
                     .policy_binding(),
             },
-            Change::RegisterRel { owner } => PolicyChange::RegisterRel { owner },
-            Change::BindRel { scope, owner } => PolicyChange::BindRelScope { scope, owner },
-            Change::UnbindRel { scope, owner } => PolicyChange::UnbindRelScope { scope, owner },
             Change::RevokeMember { member } => PolicyChange::RevokeMember { member },
-            Change::RegisterPhy { member, owner } => PolicyChange::RegisterPhy { member, owner },
-            Change::WithdrawPhy { member } => PolicyChange::WithdrawPhy { member },
             Change::RegisterScope {
                 scope_kind,
                 registration,
@@ -1081,7 +1033,6 @@ impl Shared {
                 limit,
             },
             Change::SetTeamsEnabled { enabled } => PolicyChange::SetTeamsEnabled(enabled),
-            Change::SetFineGrainedReads { enabled } => PolicyChange::SetFineGrainedReads(enabled),
         })
     }
 }
@@ -1152,8 +1103,6 @@ fn member_session_effect(method: &str, params: &Value) -> bool {
         | "session.detach"
         | "prompt.receipt"
         | "session.control.read"
-        | "plugins.memory.source_read"
-        | "plugins.memory.archive_search"
         | "prompt.submit"
         | "prompt.background"
         | "prompt.btw"

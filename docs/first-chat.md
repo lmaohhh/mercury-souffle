@@ -42,6 +42,8 @@ In **Settings → Appearance**, turn on **Chat Backdrop** and select **Choose im
 
 ## Connect a provider and send a message
 
+To request the optional trial on an eligible installation, choose **Settings → Providers → Accounts → Create Nous guest account**. Launching Soufflé does not sign you up. You can use your own provider instead. **Settings → Memory & Context** defaults to Markdown notes; choose **Off** for no persistent memory.
+
 1. Download the package for your platform from [Mercury downloads](../README.md#downloads), or follow [Build from source](../README.md#build-from-source). Open Mercury. On the welcome screen choose **Make it yours** to continue.
 2. Use the settings gear to open **Providers**. Choose **Accounts** to connect a supported account, **API keys** to save a key for a provider, or **Custom Endpoints** to supply an endpoint URL, model, and its key. Save changes before sending a chat.
 

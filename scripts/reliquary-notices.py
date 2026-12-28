@@ -23,7 +23,7 @@ def notices():
             raise SystemExit(f"expected one locked {name} package, found {len(matches)}")
         return matches[0]
 
-    core = package("reliquary-memory")
+    core = package("reliquary-governance")
     revision = core["source"].rsplit("#", 1)[1]
     notice = Path("RELIQUARY-NOTICE")
     source_url = f"https://github.com/Lokee86/Reliquary/archive/{revision}.tar.gz"
@@ -37,8 +37,7 @@ def notices():
         "Mercury-LICENSE": Path("LICENSE"),
         "Upstream-LICENSE": Path("LICENSE-UPSTREAM-AGENT"),
         "Reliquary-NOTICE": notice,
-        "Reliquary-MPL-2.0": root("reliquary-memory") / "LICENSE",
-        "Lodestone-MIT": root("lodestone-core").parents[1] / "LICENSE.md",
+        "Reliquary-MPL-2.0": root("reliquary-governance") / "LICENSE",
     }
     if "linux" in host.split("-"):
         glib = root("glib")

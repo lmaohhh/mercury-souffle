@@ -26,7 +26,6 @@ pub fn operator_error_json(error: &anyhow::Error) -> Option<serde_json::Value> {
 
 /// Handle shared command-line roles before starting the desktop or gateway.
 pub fn dispatch_role() -> Option<i32> {
-    #[cfg(feature = "reliquary")]
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--licenses") {
         println!("{}", include_str!("../../../../RELIQUARY-NOTICE"));
         return Some(mercury_engine::herdr::dispatch_role().unwrap_or(0));

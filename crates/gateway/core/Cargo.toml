@@ -10,14 +10,12 @@ path = "../src/lib.rs"
 [features]
 warlock = ["mercury-engine/warlock"]
 default = []
-test-support = ["mercury-reliquary-plugin?/test-support"]
+test-support = []
 voice-codec = ["dep:ogg", "dep:opus2"]
-reliquary = ["dep:mercury-reliquary-plugin", "mercury-reliquary-plugin/native", "dep:zeroize"]
 
 [dependencies]
 blake3 = "1"
 reliquary-governance.workspace = true
-mercury-reliquary-plugin = { path = "../../plugins/reliquary", optional = true }
 anyhow.workspace = true
 mercury-engine = { path = "../../engine" }
 mercury-library = { path = "../../library" }
@@ -45,7 +43,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 uuid = { version = "1", features = ["v4"] }
-zeroize = { version = "1", optional = true }
 
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "multipart", "rustls-tls", "stream"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

@@ -9,6 +9,18 @@ on:
       - Cargo.lock
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
+      - crates/desktop/src/free_tier.rs
+      - crates/engine/src/free_tier.rs
+      - crates/desktop/src/profile_settings.rs
+      - crates/desktop/src/interaction_tests.rs
+      - crates/desktop/src/updates.rs
+      - crates/gateway/src/methods/dispatch.rs
+      - crates/gateway/tests/owner.rs
+      - crates/gateway/src/profile_memory.rs
+      - crates/gateway/src/python_memory.rs
+      - crates/gateway/src/gateway_inventory.rs
+      - crates/gateway/Cargo.toml
+      - crates/gateway/core/Cargo.toml
       - crates/desktop/src/ui.rs
       - crates/desktop/src/screens.rs
       - crates/desktop/src/ui/**
@@ -50,6 +62,18 @@ on:
       - Cargo.lock
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
+      - crates/desktop/src/free_tier.rs
+      - crates/engine/src/free_tier.rs
+      - crates/desktop/src/profile_settings.rs
+      - crates/desktop/src/interaction_tests.rs
+      - crates/desktop/src/updates.rs
+      - crates/gateway/src/methods/dispatch.rs
+      - crates/gateway/tests/owner.rs
+      - crates/gateway/src/profile_memory.rs
+      - crates/gateway/src/python_memory.rs
+      - crates/gateway/src/gateway_inventory.rs
+      - crates/gateway/Cargo.toml
+      - crates/gateway/core/Cargo.toml
       - crates/desktop/src/ui.rs
       - crates/desktop/src/screens.rs
       - crates/desktop/src/ui/**
@@ -131,6 +155,25 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - name: Check privacy, explicit guest registration and Soufflé updates
+        run: >-
+          cargo test --locked -p mercury-desktop --lib -- --nocapture
+          souffle_privacy_ memory_picker_tests:: updates::tests:: teams::tests::
+          a_first_launch_reserves_the_free_tier_and_its_sign_in_leads_to_the_nous_account onboarding::keyboard_tests::welcome_keys_follow_the_visible_page_and_preserve_the_draft
+      - name: Check Markdown memory, external routing, guest rules and local usage accounting
+        run: >-
+          cargo test --locked -p mercury-engine --lib -- --nocapture
+          memory::tests:: memory::review::tests:: free_tier::tests:: usage::tests::
+          existing_profile_keeps_its_notes_preferences_when_switching_providers
+          only_a_designated_memory_connector_follows_the_provider_choice
+      - name: Verify default gateway method inventory and private trial consent
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked -p mercury-gateway-core --lib gateway_inventory::
+          cargo test --locked -p mercury-gateway-core --lib -- --nocapture souffle_privacy_ private_notes_check_profile_revision_and_provider_without_a_timeline deleting_a_profile_never_follows_a_retired_storage_registration python_memory::tests:: client_hello::
+          cargo test --locked -p mercury-gateway-core --lib owner::migration::
+          cargo test --locked -p mercury-gateway --test owner the_free_tier_answers_from_local_state_and_only_its_owner_changes_it -- --exact
       - name: Check window placement and the settings surface
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture window_bounds::tests:: settings_surface_tests::

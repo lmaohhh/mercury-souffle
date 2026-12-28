@@ -62,7 +62,7 @@ def check(metadata: dict) -> tuple[int, int, list[str]]:
     foundation = {name for name, parts in roles.items() if len(parts) >= 2 and parts[0] == "crates" and parts[1] in FOUNDATIONS}
     integration = {name for name, parts in roles.items() if len(parts) >= 2 and parts[0] == "crates" and parts[1] in INTEGRATIONS}
     stock = {name: parts[2] for name, parts in roles.items()
-             if len(parts) >= 3 and parts[:2] == ("crates", "plugins") and parts[2] != "reliquary"}
+             if len(parts) >= 3 and parts[:2] == ("crates", "plugins")}
     gateway_core = {name for name, parts in roles.items() if parts[:3] == ("crates", "gateway", "core")}
     assembly = {name for name, parts in roles.items() if parts == ("crates", "gateway") or parts[:2] == ("crates", "desktop")
                 or parts[:3] == ("crates", "providers", "cliproxyapi-launcher")}

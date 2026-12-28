@@ -20,7 +20,6 @@ pub(super) enum Action {
     Scope(Choice), Lookup(String), FindPending, Initialize, Applied(String, u64, Reply),
     Enable(bool), Enroll(String), Role(Choice), RoleName(String), RoleTier(String), TogglePermissions, Permission(String, bool), RoleScope(String, bool),
     NewRole, CreateRole, EditRole, AskRetire(bool), RetireRole, Member(Choice), AssignRole, Unassign(Value), RevokeMember, Resource(Resource), RegisterScope,
-    PhyOwner(String), RegisterPhy, WithdrawPhy, Rel(Choice), RelOwner(String), NewRelOwner, RegisterAndBindRel, BindEnteredRel, BindRel, UnbindRel, FineGrained(bool),
 }
 #[derive(Default)]
 pub(super) struct State {
@@ -29,7 +28,7 @@ pub(super) struct State {
     role: Option<Choice>, member: Option<Choice>, name: String, tier: String, grants: BTreeSet<String>, role_scopes: BTreeSet<String>, lookup: String,
     show_permissions: bool,
     resources: Vec<Resource>, resource: Option<Resource>,
-    phy_owner: String, rel: Option<Choice>, rel_owner: String, confirm_retire: bool,
+    confirm_retire: bool,
     notice: Option<String>, error: Option<String>,
 }
 
@@ -47,20 +46,6 @@ fn choices(map: &Value, label: impl Fn(&str, &Value) -> String) -> Vec<Choice> {
 }
 fn roles(policy: &Value) -> Vec<Choice> { choices(&policy["roles"], |id,v| format!("{} · {}",v["name"].as_str().unwrap_or(tr("Role")), short(id))) }
 fn members(policy: &Value) -> Vec<Choice> { choices(&policy["members"], |id,v| format!("{}{}", short(id), if v["revoked"] == true { tr(" · revoked") } else { "" })) }
-fn registered_rels(policy: &Value) -> Vec<Choice> {
-    policy["registered_rels"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|id|Choice{id:id.into(),label:id.into()}).collect()
-}
-fn scope_rels<'a>(state: &'a State) -> &'a [Value] {
-    let scope=state.scope.as_ref().map(|scope|scope.id.as_str()).unwrap_or_default();
-    let definition=if state.status["owner"]==true {&state.policy["scopes"][scope]} else {&state.policy["scope"]};
-    definition["rels"].as_array().map(Vec::as_slice).unwrap_or(&[])
-}
-fn phy_change(member:&str,owner:Option<&str>)->Value {
-    match owner {Some(owner)=>json!({"kind":"register_phy","member":member,"owner":owner}),None=>json!({"kind":"withdraw_phy","member":member})}
-}
-fn rel_change(scope:&str,owner:&str,bind:bool)->Value {
-    json!({"kind":if bind {"bind_rel"}else{"unbind_rel"},"scope":scope,"owner":owner})
-}
 fn short(s: &str) -> String { s.chars().take(8).collect() }
 fn allowed(state: &State, action: &str) -> bool {
     if state.status["owner"] == true { return true; }
@@ -82,7 +67,7 @@ fn refresh(app: &mut Mercury) -> Task<Message> {
     let state=&mut app.teams;
     state.generation=state.generation.wrapping_add(1); state.key=key.clone(); state.loading=true;
     state.needs_reload=false; state.status=Value::Null; state.policy=Value::Null; state.pending.clear(); state.audit.clear(); state.error=None;
-    state.notice=None; state.role=None; state.member=None; state.name.clear(); state.tier.clear(); state.grants.clear(); state.role_scopes.clear(); state.show_permissions=false; state.resources.clear(); state.resource=None; state.phy_owner.clear(); state.rel=None; state.rel_owner.clear(); state.confirm_retire=false;
+    state.notice=None; state.role=None; state.member=None; state.name.clear(); state.tier.clear(); state.grants.clear(); state.role_scopes.clear(); state.show_permissions=false; state.resources.clear(); state.resource=None; state.confirm_retire=false;
     call(conn,"teams.status",json!({}),key,state.generation,Action::Status)
 }
 fn projections(app: &mut Mercury) -> Task<Message> {
@@ -90,7 +75,7 @@ fn projections(app: &mut Mercury) -> Task<Message> {
     let state=&app.teams; if state.key != key { return Task::none(); }
     let generation=state.generation; let owner=state.status["owner"]==true;
     let scope=state.scope.as_ref().map(|s|s.id.clone());
-    let can_policy = ["create_roles","edit_roles","assign_roles","enroll_members","remove_members","bind_phy","bind_scope"].iter().any(|permission| allowed(state, permission));
+    let can_policy = ["create_roles","edit_roles","assign_roles","enroll_members","remove_members"].iter().any(|permission| allowed(state, permission));
     let policy=if owner { Some(json!({})) } else if can_policy { scope.as_ref().map(|id|json!({"scope":id})) } else { None };
     let mut tasks=Vec::new();
     if let Some(params)=policy { tasks.push(call(conn.clone(),"teams.policy",params,key.clone(),generation,Action::Policy)); }
@@ -148,7 +133,7 @@ pub(super) fn invalidate(app:&mut Mercury, route:&remote::Route) {
     app.teams.generation=app.teams.generation.wrapping_add(1); app.teams.loading=false; app.teams.needs_reload=true;
     app.teams.status=Value::Null; app.teams.policy=Value::Null; app.teams.pending.clear(); app.teams.audit.clear(); app.teams.scope=None;
     app.teams.resources.clear(); app.teams.resource=None;
-    app.teams.role=None; app.teams.member=None; app.teams.name.clear(); app.teams.tier.clear(); app.teams.grants.clear(); app.teams.role_scopes.clear(); app.teams.phy_owner.clear(); app.teams.rel=None; app.teams.rel_owner.clear(); app.teams.confirm_retire=false;
+    app.teams.role=None; app.teams.member=None; app.teams.name.clear(); app.teams.tier.clear(); app.teams.grants.clear(); app.teams.role_scopes.clear(); app.teams.confirm_retire=false;
     app.teams.notice=Some(tr("Policy changed. Reload and review it before making changes.").into());
 }
 pub(super) fn clear(app: &mut Mercury) {
@@ -194,7 +179,7 @@ pub(super) fn update(app:&mut Mercury, action:Action)->Task<Message> {
                 }
             }
         }
-        Action::Scope(scope)=>{app.teams.scope=Some(scope); app.teams.policy=Value::Null; app.teams.pending.clear(); app.teams.audit.clear(); app.teams.resources.clear(); app.teams.resource=None; app.teams.generation=app.teams.generation.wrapping_add(1); app.teams.role=None; app.teams.member=None; app.teams.name.clear(); app.teams.tier.clear(); app.teams.grants.clear(); app.teams.role_scopes.clear(); app.teams.phy_owner.clear(); app.teams.rel=None; app.teams.rel_owner.clear(); app.teams.confirm_retire=false; return projections(app);}
+        Action::Scope(scope)=>{app.teams.scope=Some(scope); app.teams.policy=Value::Null; app.teams.pending.clear(); app.teams.audit.clear(); app.teams.resources.clear(); app.teams.resource=None; app.teams.generation=app.teams.generation.wrapping_add(1); app.teams.role=None; app.teams.member=None; app.teams.name.clear(); app.teams.tier.clear(); app.teams.grants.clear(); app.teams.role_scopes.clear(); app.teams.confirm_retire=false; return projections(app);}
         Action::Lookup(value)=>app.teams.lookup=value,
         Action::FindPending=>{
             if !active(&app.teams,"enroll_members") {return Task::none()}
@@ -239,7 +224,7 @@ pub(super) fn update(app:&mut Mercury, action:Action)->Task<Message> {
             let role=app.teams.role.as_ref().map(|role|role.id.clone()); app.teams.confirm_retire=false;
             if let Some(role)=role {return apply(app,json!({"kind":"retire_role","role":role}),"edit_roles");}
         }
-        Action::Member(member)=>{app.teams.member=Some(member);app.teams.phy_owner.clear();},
+        Action::Member(member)=>{app.teams.member=Some(member);},
         Action::AssignRole=>{
             if let (Some(member),Some(role),Some(scope))=(&app.teams.member,&app.teams.role,&app.teams.scope) {
                 return apply(app,json!({"kind":"assign_role","assignment":{"member":member.id,"role":role.id,"scope":scope.id}}),"assign_roles");
@@ -252,54 +237,6 @@ pub(super) fn update(app:&mut Mercury, action:Action)->Task<Message> {
         Action::Resource(resource)=>app.teams.resource=Some(resource),
         Action::RegisterScope=>{
             if let Some(resource)=&app.teams.resource { return apply(app,json!({"kind":"register_scope","scope_kind":resource.kind,"registration":resource.id}),"owner"); }
-        }
-        Action::PhyOwner(value)=>app.teams.phy_owner=value,
-        Action::RegisterPhy=>{
-            if app.teams.status["reliquary_enabled"]==true && let Some(member)=&app.teams.member {
-                let owner=app.teams.phy_owner.trim(); if !owner.is_empty() {let change=phy_change(&member.id,Some(owner));return apply(app,change,"bind_phy");}
-            }
-        }
-        Action::WithdrawPhy=>{
-            if app.teams.status["reliquary_enabled"]==true && let Some(member)=&app.teams.member {let change=phy_change(&member.id,None);return apply(app,change,"bind_phy");}
-        }
-        Action::Rel(rel)=>app.teams.rel=Some(rel),
-        Action::RelOwner(value)=>app.teams.rel_owner=value,
-        Action::NewRelOwner => {
-            if app.teams.status["owner"] == true {
-                app.teams.rel_owner = uuid::Uuid::new_v4().to_string();
-            }
-        }
-        Action::RegisterAndBindRel => {
-            if app.teams.status["owner"] != true {
-                return Task::none();
-            }
-            let Some(scope) = app.teams.scope.as_ref().map(|scope| scope.id.clone()) else {
-                return Task::none();
-            };
-            let Ok(owner) = uuid::Uuid::parse_str(app.teams.rel_owner.trim()) else {
-                return Task::none();
-            };
-            return apply_changes(
-                app,
-                vec![
-                    json!({"kind":"register_rel","owner":owner}),
-                    json!({"kind":"bind_rel","scope":scope,"owner":owner}),
-                ],
-                "bind_scope",
-            );
-        }
-        Action::BindEnteredRel=>{
-            if app.teams.status["reliquary_enabled"]==true && let Some(scope)=&app.teams.scope && let Ok(owner)=uuid::Uuid::parse_str(app.teams.rel_owner.trim()) {
-                let change=rel_change(&scope.id,&owner.to_string(),true); return apply(app,change,"bind_scope");
-            }
-        }
-        Action::BindRel | Action::UnbindRel=>{
-            if app.teams.status["reliquary_enabled"]==true && let (Some(scope),Some(rel))=(&app.teams.scope,&app.teams.rel) {
-                let change=rel_change(&scope.id,&rel.id,matches!(action,Action::BindRel)); return apply(app,change,"bind_scope");
-            }
-        }
-        Action::FineGrained(enabled)=>{
-            if app.teams.status["reliquary_enabled"]==true {return apply(app,json!({"kind":"set_fine_grained_reads","enabled":enabled}),"owner");}
         }
         _=>{}
     }
@@ -330,20 +267,14 @@ mod tests {
         assert!(definition["permissions"].as_array().unwrap().contains(&json!({"host":"mercury.rename_session"})));
     }
     #[test]
-    fn provider_off_preserves_hidden_rel_grants_and_scope_rel_ids_are_projected() {
+    fn editing_ordinary_roles_preserves_grants_not_in_the_action_catalog() {
         let role=Choice{id:"role-a".into(),label:"Role".into()};
-        let mut state=State { status:json!({"owner":true,"reliquary_enabled":false}), scope:Some(Choice{id:"scope-a".into(),label:"A".into()}),
-            policy:json!({"registered_rels":["rel-a"],"scopes":{"scope-a":{"rels":["rel-a"]}},"roles":{"role-a":{"name":"Reader","tier":1,"permissions":["access","recall","read_memory"],"scopes":["scope-a"]}}}), ..Default::default() };
+        let mut state=State { status:json!({"owner":true}), scope:Some(Choice{id:"scope-a".into(),label:"A".into()}),
+            policy:json!({"roles":{"role-a":{"name":"Reader","tier":1,"permissions":["access","recall","read_memory"],"scopes":["scope-a"]}}}), ..Default::default() };
         load_role(&mut state,&role); state.grants.insert(json!("create_session").to_string());
         let definition=role_definition(&state).unwrap(); let permissions=definition["permissions"].as_array().unwrap();
         assert!(permissions.contains(&json!("recall")) && permissions.contains(&json!("read_memory")));
-        assert_eq!(registered_rels(&state.policy)[0].id,"rel-a"); assert_eq!(scope_rels(&state),&[json!("rel-a")]);
-        state.status=json!({"owner":false,"reliquary_enabled":true}); state.policy["scope"]=json!({"rels":["rel-b"]});
-        assert_eq!(scope_rels(&state),&[json!("rel-b")]);
-        assert_eq!(phy_change("member-a",Some("phy-a")),json!({"kind":"register_phy","member":"member-a","owner":"phy-a"}));
-        assert_eq!(phy_change("member-a",None),json!({"kind":"withdraw_phy","member":"member-a"}));
-        assert_eq!(rel_change("scope-a","rel-a",true),json!({"kind":"bind_rel","scope":"scope-a","owner":"rel-a"}));
-        assert_eq!(rel_change("scope-a","rel-a",false),json!({"kind":"unbind_rel","scope":"scope-a","owner":"rel-a"}));
+        assert!(permissions.contains(&json!("access")) && permissions.contains(&json!("create_session")));
     }
     #[tokio::test]
     async fn policy_save_conflict_is_reported_without_retry() {
@@ -424,16 +355,8 @@ pub(super) fn view(app:&Mercury)->Element<'_,Message> {
                     let key=grant.to_string(); let label=grant.as_str().map(str::to_owned).or_else(||grant["host"].as_str().map(str::to_owned)).unwrap_or_else(||key.clone());
                     let checked=s.grants.contains(&key); body=body.push(checkbox(checked).label(label).on_toggle(move |v|Message::Teams(Action::Permission(key.clone(),v))).text_size(12));
                 }
-                if s.status["reliquary_enabled"]==true {
-                    body=body.push(text(tr("Reliquary permissions")).size(12).font(ui::medium()));
-                    for grant in s.status["rel_permissions"].as_array().into_iter().flatten().filter(|grant|grant.is_string()) {
-                        if s.status["actions"].as_array().is_some_and(|actions|actions.contains(grant)) {continue;}
-                        let key=grant.to_string(); let label=grant.as_str().unwrap_or_default().to_owned(); let checked=s.grants.contains(&key);
-                        body=body.push(checkbox(checked).label(label).on_toggle(move |v|Message::Teams(Action::Permission(key.clone(),v))).text_size(12));
-                    }
-                } else {
                     body=body.push(text(tr("Permissions not shown by this provider remain in existing roles.")).size(11).color(p.muted));
-                }}
+                }
                 body=body.push(row![action(tr("Create role"),active(s,"create_roles")&&s.role.is_none(),Action::CreateRole),action(tr("Save role changes"),active(s,"edit_roles")&&s.role.is_some(),Action::EditRole),action(tr("Retire role…"),active(s,"edit_roles")&&s.role.is_some()&&!s.confirm_retire,Action::AskRetire(true))].spacing(8));
                 if s.confirm_retire {
                     body=body.push(text(tr("Retiring this role removes its assignments. Continue?")).size(12).color(p.muted))
@@ -452,42 +375,6 @@ pub(super) fn view(app:&Mercury)->Element<'_,Message> {
         }
         if allowed(s,"remove_members") {
             body=body.push(row![pick_list(members(&s.policy),s.member.clone(),|m|Message::Teams(Action::Member(m))).placeholder(tr("Select member")).text_size(12).padding([6,10]).width(250),action(tr("Remove member"),active(s,"remove_members")&&s.member.is_some(),Action::RevokeMember)].spacing(8));
-        }
-        if s.status["reliquary_enabled"]==true {
-            body=body.push(text("Reliquary").size(14).font(ui::medium()));
-            if allowed(s,"bind_phy") {
-                let current=s.member.as_ref().and_then(|member|s.policy["members"][&member.id]["phy"].as_str());
-                body=body.push(row![pick_list(members(&s.policy),s.member.clone(),|m|Message::Teams(Action::Member(m))).placeholder(tr("Select member")).text_size(12).padding([6,10]).width(250),
-                    text(current.map(|id|crate::tr_format!("Linked PHY: {id}", "已关联 PHY：{id}", "已關聯 PHY：{id}")).unwrap_or_else(||tr("No PHY linked").into())).size(12).color(p.muted)].spacing(8).align_y(Alignment::Center))
-                    .push(row![text_input(tr("Existing PHY owner UUID"),&s.phy_owner).on_input(|v|Message::Teams(Action::PhyOwner(v))).size(12).padding([6,10]),
-                        action(tr("Link PHY"),active(s,"bind_phy")&&s.member.is_some()&&!s.phy_owner.trim().is_empty(),Action::RegisterPhy),
-                        action(tr("Withdraw PHY"),active(s,"bind_phy")&&s.member.is_some()&&current.is_some(),Action::WithdrawPhy)].spacing(8));
-            }
-            if allowed(s,"bind_scope") {
-                let selected=s.rel.as_ref().map(|rel|rel.id.as_str());
-                let bound=selected.is_some_and(|id|scope_rels(s).iter().any(|rel|rel.as_str()==Some(id)));
-                let current=scope_rels(s).iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-                body=body.push(text(if current.is_empty(){String::from(tr("No RELs bound to this scope."))}else{crate::tr_format!("Bound RELs: {current}", "已绑定的 REL：{current}", "已綁定的 REL：{current}")}).size(12).color(p.muted))
-                    .push(row![pick_list(registered_rels(&s.policy),s.rel.clone(),|rel|Message::Teams(Action::Rel(rel))).placeholder(tr("Select registered REL")).text_size(12).padding([6,10]).width(300),
-                        action(tr("Bind REL"),active(s,"bind_scope")&&s.scope.is_some()&&s.rel.is_some()&&!bound,Action::BindRel),
-                        action(tr("Unbind REL"),active(s,"bind_scope")&&s.scope.is_some()&&s.rel.is_some()&&bound,Action::UnbindRel)].spacing(8))
-                    .push(row![text_input(tr("REL owner UUID"),&s.rel_owner).on_input(|v|Message::Teams(Action::RelOwner(v))).size(12).padding([6,10]),
-                        action(tr("Bind entered REL"),active(s,"bind_scope")&&s.scope.is_some()&&uuid::Uuid::parse_str(s.rel_owner.trim()).is_ok(),Action::BindEnteredRel)].spacing(8));
-            }
-            if s.status["owner"] == true {
-                let scope_ready = active(s, "bind_scope") && s.scope.is_some();
-                body = body.push(row![
-                    action(tr("New REL owner ID"), scope_ready, Action::NewRelOwner),
-                    action(
-                        tr("Register and bind REL"),
-                        scope_ready && uuid::Uuid::parse_str(s.rel_owner.trim()).is_ok(),
-                        Action::RegisterAndBindRel,
-                    ),
-                ].spacing(8));
-            }
-            if s.status["owner"]==true && let Some(enabled)=s.policy["fine_grained_reads"].as_bool() {
-                body=body.push(action(if enabled {tr("Disable fine-grained REL reads")}else{tr("Enable fine-grained REL reads")},active(s,"owner"),Action::FineGrained(!enabled)));
-            }
         }
         if allowed(s,"read_audit") {
             body=body.push(text(tr("Recent policy audit")).size(14).font(ui::medium()));

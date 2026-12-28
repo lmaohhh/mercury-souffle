@@ -1,7 +1,7 @@
 Reliquary
 ==========
 
-Mercury embeds portions of Reliquary, Copyright (c) the Reliquary
+Mercury Soufflé uses the Reliquary governance library for Teams access control, Copyright (c) the Reliquary
 contributors, under the Mozilla Public License, version 2.0 (MPL-2.0).
 
 The exact corresponding Source Code Form used by official Mercury builds is
@@ -12,13 +12,6 @@ https://github.com/Lokee86/Reliquary/tree/1a18e743c86e4b3ce139af8cf2adf2d04bc747
 A downloadable archive of that source is available at:
 
 https://github.com/Lokee86/Reliquary/archive/1a18e743c86e4b3ce139af8cf2adf2d04bc7479e.tar.gz
-
-One of its crates, reliquary-project-environment, is modified to leave out
-Lore. The Source Code Form of the modified crate is in
-vendor/reliquary-project-environment of the Mercury source, under the MPL-2.0:
-
-https://github.com/itsflownium/mercury-hermes-rust-rewrite/tree/main/vendor/reliquary-project-environment
-
 The MPL-2.0 license text is available at:
 
 https://github.com/Lokee86/Reliquary/blob/1a18e743c86e4b3ce139af8cf2adf2d04bc7479e/LICENSE

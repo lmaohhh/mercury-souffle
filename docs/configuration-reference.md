@@ -16,28 +16,17 @@ Mercury’s updater is in **Settings › About**. When enabled, automatic checks
 
 Every build comes from [the CI workflow](../.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. Windows and macOS signing depend on the release credentials available to CI. macOS notarization also requires a notary key. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
-Packages built from this revision embed [Reliquary](https://github.com/Lokee86/Reliquary) for native profile memory. Reliquary is MPL-2.0 software. Each package includes its exact source revision, source-archive link and license links in `Reliquary-NOTICE` (under `Notices`, the macOS app's `Contents/Resources/Notices`, or Linux's `share/licenses/mercury`). The corresponding source for the pinned revision is also available directly from [GitHub](https://github.com/Lokee86/Reliquary/tree/1a18e743c86e4b3ce139af8cf2adf2d04bc7479e).
+Soufflé does not collect or upload activity counters or frame timings. Token and cost totals stay in the local usage ledger. The Teams access-control library remains covered by the [governance notice](../RELIQUARY-NOTICE); the native memory engine and its stores are not part of Soufflé.
 
-The pinned Core reads fixed-pool Dream journals in a profile's REL and PHY, including unfinished work saved before Mercury reopened the profile. Once the profile contains fixed-pool Dream records, it needs this Core revision or a compatible newer reader. To return to an older Mercury build, use a separate copy of a profile backup made before those records were written.
-
-To enable Perception for a Reliquary profile, configure General, Embedding and General Decision in Switchboard. Observation Contribution and Verify use the endpoint and model selected in **General Decision**. Perception waits when that route is unset. If you previously used the separate Perception picker, select a structured completion endpoint under General Decision. Mercury runs Perception on the profile’s writable General and project RELs. Enable **Private PHY Perception** to publish Observations in the active private PHY. Ordinary memory queries search Memories and current Observations across the chat’s assigned REL and active PHY using one ranked selection with exact owner-qualified references. Archive and Echo reads remain explicit REL operations.
-
-Enable **Reliquary Ego** under **Persistent memory** on a Reliquary profile to use its approved Identity, Pins and verified summaries in native chats. The Identity occupies the profile's existing persona slot, which uses `SOUL.md` when there is no approved Identity. Enter `/identity` to view the current Identity or `/identity <exact text>` to open a draft for approval. The active PHY contains the approved Identity and the summary history. [Ego controls and profile admission](../crates/gateway/README.md#reliquary-ego)
+**Settings → Providers → Accounts → Create Nous guest account** requests an optional trial on eligible installations. Launching the app checks eligibility locally; it does not register a guest. Existing sign-ins remain separate. Plugin catalog updates are still **on** by default at launch and daily. Change **Settings → Advanced → Update plugins automatically** to opt out. **Settings → About** checks [Soufflé releases](https://github.com/lmaohhh/mercury-souffle/releases), not the upstream application.
 
 ### Moving a chat between projects
 
-Close the chat before using the gateway’s [`catalog.session.move`](../crates/gateway/README.md#supported-operations). Choose a destination project or pass `project_id: null` to move out of all projects. Mercury checks both scopes and preserves the transcript, files and branch history. Unbound chats change workspace directly. With native Reliquary, moving a chat transfers its surviving captured turns, Echoes, ordinary Memories and unfinished capture work to the destination REL. Explicit saves keep their request IDs. A Memory backed by more than one chat stays hidden while each REL processes its own remaining evidence. Moving back keeps intervening rewinds. Observations and Relationships stay with the REL that formed them. Changes between projects using the same REL keep the current capture chain.
+Close the chat before using the gateway’s [`catalog.session.move`](../crates/gateway/README.md#supported-operations). Choose a destination project or pass `project_id: null` to move out of all projects. Mercury checks both scopes and preserves the transcript, files and branch history.
 
-Use a Core build with REL 2.2 support on every reader. The first move between RELs upgrades any participating 2.1 files, keeps an offline original beside each one and leaves the PHY at 2.1. Allow disk space for each upgrade copy. Mercury reconciles pending rewinds and stages committed turns before transfer. Processing can resume after restart or once inference is available. If interrupted after a move starts, retry the same destination to finish the recorded handoff before resuming the chat.
+### Profile memory
 
-### Reliquary memory context retrieval
-
-Choose **Memory Context** in Switchboard to set the Context Agent's completion endpoint. General serves those calls when the slot is unset.
-
-When native Reliquary is active, general memory questions use Context retrieval by default. The read-only availability probe checks the profile's connected RELs and their granted parents, along with the active PHY. The notice names RELs where it found relevant evidence. `memory_context_retrieval` answers general memory questions in the turn's selected scope. Exact Archive, Echo, Memory, and Graph tools appear on the request carrying the checked package, with dispatch authorized after that request succeeds. Reliquary records admitted REL Memory use once per receiving turn. Earlier package IDs can be passed to another Context call in the same conversation. Set `memory_context_enabled` to `false` in the profile to use direct recall.
-
-
-In an eligible native Reliquary chat, ask the assistant to remember something and it can call `create_memory`. It reports pending while Gateway commits the chat. Clients can read `memory_retention` on `prompt.receipt` with `include_result` enabled. Only `saved` confirms the Memory. Personal requests require an active writable private PHY.
+Choose **Settings → Memory & Context → Memory provider**. **Automatic** and **Markdown notes** use `memories/MEMORY.md` for agent notes and `memories/USER.md` for preferences. **External (MCP)** uses the designated connector. Installed memory providers remain available. **Off** disables persistent memory, not conversation history or the persona. Selecting a different provider does not erase existing notes. See the [gateway provider guide](../crates/gateway/README.md#profile-memory-provider).
 
 ## What's in it
 
@@ -79,7 +68,7 @@ Review the image and selected model before sending. [Desktop](../crates/desktop/
 
 ## Team gateways
 
-Desktop can connect to multiple gateways. Each gateway accepts its enrolled owner's OAuth login. The stock Teams plugin adds member enrollment and role-based access over General, project, Bot and Group chats. An owner must enable member admission. Grants apply to specific scopes. Host shell access and unrestricted tool execution stay outside ordinary member access. Teams works with memory disabled and can also use governed Reliquary RELs. [Gateway setup](../crates/gateway/README.md#teams-member-profiles) · [Teams and governance spec](../docs/teams-governance-spec-2026-12-02.md)
+Desktop can connect to multiple gateways. Each gateway accepts its enrolled owner's OAuth login. The stock Teams plugin adds member enrollment and role-based access over General, project, Bot and Group chats. An owner must enable member admission. Grants apply to specific scopes. Host shell access and unrestricted tool execution stay outside ordinary member access. Teams works independently of persistent memory. [Gateway setup](../crates/gateway/README.md#teams-member-profiles) · [Teams and governance spec](../docs/teams-governance-spec-2026-12-02.md)
 
 ## CLIProxyAPI
 

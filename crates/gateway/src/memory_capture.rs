@@ -426,14 +426,6 @@ impl Shared {
             return Ok(None);
         };
         let login = peer.verified_identity.clone().ok_or_else(teams::denied)?;
-        #[cfg(feature = "reliquary")]
-        {
-            use reliquary_governance::Permission;
-            let permission = if delete { Permission::WithdrawSource } else { Permission::RewindSource };
-            self.check_protected(&route, &login, permission).map_err(|_| teams::denied())?;
-            Ok(Some(ProtectedSourceActor { route, login }))
-        }
-        #[cfg(not(feature = "reliquary"))]
         { let _ = (route, login, delete); Err(teams::denied()) }
     }
 
@@ -448,29 +440,6 @@ impl Shared {
         let Some(protected) = protected else {
             return self.member_session_publication(member, summary, &[action], commit);
         };
-        #[cfg(feature = "reliquary")]
-        {
-            use reliquary_governance::{AccessRequest, Permission};
-            let route = &protected.route;
-            let (catalog, actor) = self.governed_actor(route, &protected.login)
-                .map_err(|_| teams::denied())?;
-            let scope = route.scope;
-            if member.is_some() && self.member_session_scope(actor.profile(), summary)? != scope {
-                return Err(teams::denied());
-            }
-            let change = if action == "delete_session" {
-                Permission::WithdrawSource
-            } else {
-                Permission::RewindSource
-            };
-            let requests = [
-                AccessRequest::Scope { scope, permission: teams::permission(action)? },
-                AccessRequest::Rel { scope, owner: route.owner, permission: change },
-            ];
-            catalog.with_authorized_publication(&actor, &requests, |_| commit())
-                .map_err(|_| teams::denied())?
-        }
-        #[cfg(not(feature = "reliquary"))]
         { let _ = protected; Err(teams::denied()) }
     }
 
@@ -528,17 +497,6 @@ impl Shared {
         let settings = lock(&session.settings);
         let binding = match &admission.governed_memory {
             Some(route) => {
-                #[cfg(feature = "reliquary")]
-                {
-                    let login = admission.verified_login.as_ref()?;
-                    self.check_protected(route, login, reliquary_governance::Permission::CaptureTurn).ok()?;
-                    if settings.governed_memory.as_ref() != Some(route) { return None; }
-                    settings.memory_binding.clone().unwrap_or_else(|| CaptureBinding {
-                        profile_id: route.profile.to_string(), principal_id:"governed".into(),
-                        rel_id:route.owner.to_string(), phy_id:"governed".into(), project_id:summary.project_id.clone(),
-                    })
-                }
-                #[cfg(not(feature = "reliquary"))]
                 { let _ = route; return None; }
             }
             None => settings.memory_binding.clone()?,
@@ -657,10 +615,6 @@ impl Shared {
                     let Some(authority) = record.authority.as_ref() else {
                         return Ok(None);
                     };
-                    #[cfg(feature = "reliquary")]
-                    if owner.governed_memory_selected()? {
-                        return owner.stage_protected_next(&summary, &record.history, authority);
-                    }
                     let Some(slot) = owner.native_slot_for(&summary)? else { return Ok(None) };
                     Ok(slot.with_selected(|memory| {
                             stage_next(
@@ -747,366 +701,9 @@ impl CommittedRecord {
     }
 }
 
-#[cfg(feature = "reliquary")]
-impl Shared {
-    pub(super) async fn read_protected_source(
-        self: &Arc<Self>, params: &Value, peer: &Peer,
-    ) -> RpcResult {
-        use mercury_reliquary_plugin::GovernedRelOperation;
-        use reliquary_governance::{AccessRequest, Permission};
-        let id = required_string(params, "session_id")?.to_owned();
-        let admission = required_string(params, "admission_id")?.to_owned();
-        let login = peer.verified_identity.clone().ok_or_else(teams::denied)?;
-        let owner = self.clone();
-        let member = peer.member;
-        let _order = self.catalog_edits.lock().await;
-        tokio::task::spawn_blocking(move || {
-            let summary = owner.library.session(&id).map_err(|_| teams::denied())?;
-            if let Some(actor) = member {
-                owner.authorize_member_session(&actor, &summary, &["view_session"])?;
-            }
-            let settings = Settings::read(&summary.directory).map_err(RpcError::internal)?;
-            let current = owner.protected_route(&summary, settings.memory_binding.as_ref())
-                .map_err(|_| teams::denied())?.ok_or_else(teams::denied)?;
-            let record = read_record(&summary.directory).map_err(RpcError::internal)?;
-            let authority = record.authority.ok_or_else(teams::denied)?;
-            if authority.source_rewinds.iter().any(|change| !change.acknowledged) {
-                return Err(RpcError::new(4001, "memory_capture_pending", "The source change is awaiting protected publication"));
-            }
-            let receipt = authority.receipts.iter().find(|receipt| receipt.id == admission && receipt.status == "terminal")
-                .ok_or_else(teams::denied)?;
-            let marker = receipt.capture.as_ref().filter(|mark| mark.receipt.is_some() && Some(mark.turn_index) == receipt.turn_index)
-                .ok_or_else(teams::denied)?;
-            if !authority.moved_capture(receipt.generation) {
-                let relay = marker
-                    .binding
-                    .rel_id
-                    .parse::<reliquary_governance::RelOwnerId>()
-                    .map_err(|_| teams::denied())?;
-                if relay != current.owner {
-                    return Err(teams::denied());
-                }
-            } else if authority
-                .source_moves
-                .last()
-                .and_then(|m| m.protected.as_ref())
-                != Some(&current)
-            {
-                return Err(teams::denied());
-            }
-            let head = authority.current_source_head().ok_or_else(teams::denied)?;
-            let turn = record.history.turns.get(marker.turn_index).ok_or_else(teams::denied)?;
-            let rows = marker.verified_rows(turn).map_err(RpcError::internal)?;
-            let start = rows.first().ok_or_else(teams::denied)?.message_uid.clone();
-            let end = rows.last().ok_or_else(teams::denied)?.message_uid.clone();
-            let (catalog, actor) = owner.governed_actor(&current, &login).map_err(|_| teams::denied())?;
-            let mut requests = vec![current.request(Permission::ReadArchive), current.request(Permission::ReadEcho)];
-            if member.is_some() {
-                requests.push(AccessRequest::Scope { scope: current.scope, permission: Permission::ViewSession });
-            }
-            let revision = catalog.authorize(&actor, &requests).map_err(|_| teams::denied())?;
-            let result = owner.operate_protected(&current, &login, GovernedRelOperation::ReadCopiedSource {
-                conversation:id, source_identity:current.source_identity(), source_head:head,
-                start_message:start, end_message:end,
-            }).map_err(|_| teams::denied())?;
-            let sources = CaptureSources(owner.library.clone());
-            if sources.copied_source_change_pending(&summary.id).map_err(|_| teams::denied())?
-                || owner.library.session(&summary.id).is_err()
-                || !owner.auth.verified_login_is_live(&login)
-            {
-                return Err(teams::denied());
-            }
-            catalog.with_authorized_publication(&actor, &requests, |current| {
-                if current == revision { Ok(result) } else { Err(teams::denied()) }
-            }).map_err(|_| teams::denied())?
-        }).await.map_err(RpcError::internal)?
-    }
-
-    fn stage_protected_next(
-        &self,
-        summary: &SessionSummary,
-        history: &History,
-        authority: &Authority,
-    ) -> Result<Option<SourceUpdate>> {
-        use mercury_reliquary_plugin::{ProductError, ProductErrorKind};
-        let settings = Settings::read(&summary.directory)?;
-        let Some(route) = settings.governed_memory.as_ref() else { return Ok(None) };
-        ensure!(self.protected_route(summary, settings.memory_binding.as_ref())?.as_ref() == Some(route),
-            "Committed source owner is unavailable");
-        let latest_rewind = authority.source_rewinds.iter().rev().find(|row| row.acknowledged);
-        if let Some(rewind) = authority.source_rewinds.iter().find(|row| !row.acknowledged) {
-            let protected = rewind.protected.as_ref().filter(|source| &source.route == route)
-                .context("Protected source rewind is waiting for a verified actor")?;
-            let head = rewind.preceding_head.or(latest_rewind.and_then(|row| row.resulting_head));
-            let resulting_head = match (head, rewind.removed_message_uids.is_empty()) {
-                (Some(head), false) => self.change_protected_source(protected, &summary.id, head,
-                    &rewind.event_id, rewind.last_surviving_message_uid.as_deref(), false)?,
-                _ => head,
-            };
-            return Ok(Some(SourceUpdate::Rewind { event_id:rewind.event_id.clone(), resulting_head }));
-        }
-        if let Some(m) = authority
-            .source_moves
-            .iter()
-            .find(|m| m.work.is_some() && m.protected.is_some())
-        {
-            let source = m.work.as_ref().unwrap().source_work;
-            let target = if source {
-                m.from_protected.as_ref()
-            } else {
-                m.protected.as_ref()
-            }
-            .context("Missing protected move owner")?;
-            let login = m
-                .actor
-                .as_ref()
-                .and_then(|login| self.auth.current_verified_login(login))
-                .context("Move is waiting for the verified account")?;
-            let result = self.operate_protected(
-                target,
-                &login,
-                mercury_reliquary_plugin::GovernedRelOperation::ResumeMove {
-                    conversation: summary.id.clone(),
-                    move_id: m.id.clone(),
-                    source_identity: target.source_identity(),
-                },
-            )?;
-            ensure!(result["move_id"] == m.id, "Protected move owner changed");
-            return Ok((result["ready"] == true).then(|| SourceUpdate::Moved(m.id.clone(), source)));
-        }
-        for admission in &authority.receipts {
-            let Some(marker) = &admission.capture else {
-                continue;
-            };
-            if let Some(m) = authority.source_moves.last()
-                && admission.generation <= m.generation
-                && marker.receipt.is_some()
-                && !marker.settled
-                && marker
-                    .receipt
-                    .as_ref()
-                    .is_some_and(|r| r.source_sha256 != m.head)
-            {
-                return Ok(Some(SourceUpdate::Capture(
-                    marker.clone(),
-                    CaptureUpdate::Settled,
-                )));
-            }
-            if marker.receipt.is_some()
-                && (marker.settled
-                    || (admission.governed_memory.as_ref() != Some(route)
-                        && !authority.source_moves.last().is_some_and(|m| {
-                            admission.generation > m.generation
-                                && admission.generation <= m.admitted_through
-                        })))
-            {
-                continue;
-            }
-            let previous = protected_capture_predecessor(authority, admission.generation);
-            let mut redirected;
-            let admission = if authority.source_moves.last().is_some_and(|m| {
-                admission.generation > m.generation
-                    && admission.generation <= m.admitted_through
-                    && m.protected.as_ref() == Some(route)
-            }) {
-                redirected = admission.clone();
-                redirected.governed_memory = Some(route.clone());
-                &redirected
-            } else {
-                admission
-            };
-            let mut redirect_marker;
-            let input = if authority.source_moves.last().is_some_and(|m| {
-                admission.generation > m.generation && admission.generation <= m.admitted_through
-            }) {
-                redirect_marker = marker.clone();
-                let mut binding = marker.binding.clone();
-                binding.project_id = summary.project_id.clone();
-                binding.rel_id = route.owner.to_string();
-                redirect_marker.receipt = None;
-                redirect_marker = redirect_marker.staging_after_move(
-                    history
-                        .turns
-                        .get(marker.turn_index)
-                        .context("Missing admitted turn")?,
-                    &binding,
-                    marker.memory_retention,
-                )?;
-                redirect_marker.receipt = marker.receipt.clone();
-                &redirect_marker
-            } else {
-                marker
-            };
-            let result = self
-                .advance_protected_capture(summary, route, history, admission, input, previous)
-                .map(|update| match update {
-                    Some(SourceUpdate::Capture(_, change)) => {
-                        Some(SourceUpdate::Capture(marker.clone(), change))
-                    }
-                    other => other,
-                });
-            // Older gateways could mark an open import settled. Reconcile the
-            // saved predecessor if the service refuses to extend that head.
-            if marker.receipt.is_none()
-                && let Err(error) = &result
-                && error.downcast_ref::<ProductError>().is_some_and(|e| e.kind() == ProductErrorKind::Conflict)
-                && let Some(head) = previous
-                && let Some((prior, saved)) = authority.receipts.iter().rev().find_map(|prior| {
-                    let saved = prior.capture.as_ref()?;
-                    (prior.governed_memory.as_ref() == Some(route)
-                        && saved.receipt.as_ref()?.source_sha256 == head).then_some((prior, saved))
-                })
-            {
-                let anchor = protected_capture_predecessor(authority, prior.generation);
-                if self.advance_protected_capture(summary, route, history, prior, saved, anchor)?.is_none() {
-                    return Ok(None);
-                }
-            }
-            return result;
-        }
-        Ok(None)
-    }
-
-    fn advance_protected_capture(
-        &self,
-        summary: &SessionSummary,
-        route: &governed_memory::ProtectedRoute,
-        history: &History,
-        admission: &Receipt,
-        marker: &PendingMemoryCapture,
-        previous: Option<[u8; 32]>,
-    ) -> Result<Option<SourceUpdate>> {
-        use mercury_reliquary_plugin::{GovernedRelOperation, copied_turn_payload};
-        use reliquary_governance::{AccessRequest, Permission};
-
-        ensure!(
-            admission.governed_memory.as_ref() == Some(route)
-                && admission.status == "terminal"
-                && marker.session_id == summary.id
-                && marker.admission_id == admission.id
-                && marker.generation == admission.generation
-                && Some(marker.turn_index) == admission.turn_index
-                && marker
-                    .binding
-                    .rel_id
-                    .parse::<reliquary_governance::RelOwnerId>()
-                    .ok()
-                    == Some(route.owner),
-            "Committed protected source marker changed"
-        );
-        let login = admission
-            .verified_login
-            .as_ref()
-            .and_then(|login| self.auth.current_verified_login(login))
-            .context("Protected source is waiting for its verified account")?;
-        if marker.receipt.is_none() && !marker.staging {
-            if summary.archived || source_ended(&summary.directory) {
-                return Ok(None);
-            }
-            return Ok(Some(SourceUpdate::Capture(
-                marker.clone(),
-                CaptureUpdate::Staging,
-            )));
-        }
-        let turn = history
-            .turns
-            .get(marker.turn_index)
-            .context("Captured turn no longer exists")?;
-        let (catalog, actor) = self.governed_actor(route, &login)?;
-        let can_attribute = actor.phy().is_some_and(|owner| {
-            catalog
-                .authorize(
-                    &actor,
-                    &[AccessRequest::Phy {
-                        owner,
-                        permission: Permission::OperatePhy,
-                    }],
-                )
-                .is_ok()
-        });
-        let verified_user_message =
-            if can_attribute && admission.group.as_ref().is_none_or(|speaker| speaker.first) {
-                marker
-                    .verified_rows(turn)?
-                    .into_iter()
-                    .find(|row| row.role == "user")
-                    .map(|row| row.message_uid)
-            } else {
-                None
-            };
-        // Archive attribution uses the copy namespace's principal, including legacy Bot copies.
-        let source_principal = route.source_identity.as_ref().map_or_else(
-            || format!("governed:{}", route.profile),
-            |source| source.principal.clone(),
-        );
-        let (messages, echo) = copied_turn_payload(
-            marker,
-            turn,
-            verified_user_message
-                .as_deref()
-                .map(|uid| (uid, source_principal.as_str())),
-        )?;
-        let result = self.operate_protected(
-            route,
-            &login,
-            GovernedRelOperation::Capture {
-                conversation: marker.session_id.clone(),
-                source_identity: route.source_identity(),
-                source_revision: Some(format!("generation-{}", marker.generation)),
-                previous,
-                messages,
-                echo,
-                verified_user_message,
-            },
-        )?;
-        let completed = result["already_completed"]
-            .as_bool()
-            .context("Missing protected import status")?;
-        let receipt =
-            serde_json::from_value(result).context("Invalid protected capture receipt")?;
-        if let Some(saved) = &marker.receipt {
-            ensure!(saved == &receipt, "Protected capture receipt changed");
-            // Replaying Capture can start the accepted import after a competing PHY
-            // lease is released. Its source head is usable only after completion.
-            return Ok(
-                completed.then(|| SourceUpdate::Capture(marker.clone(), CaptureUpdate::Settled))
-            );
-        }
-        Ok(Some(SourceUpdate::Capture(
-            marker.clone(),
-            CaptureUpdate::Staged(receipt),
-        )))
-    }
-
-    fn change_protected_source(
-        &self, actor: &ProtectedSourceActor, session: &str, head: [u8; 32],
-        event: &str, surviving: Option<&str>, delete: bool,
-    ) -> Result<Option<[u8; 32]>> {
-        use mercury_reliquary_plugin::GovernedRelOperation;
-        let login = self.auth.current_verified_login(&actor.login).context("Protected source is waiting for its verified account")?;
-        let result = self.operate_protected(&actor.route, &login, GovernedRelOperation::ChangeSource {
-            conversation:session.to_owned(), source_identity:actor.route.source_identity(),
-            preceding_head:head, event_id:event.to_owned(),
-            last_surviving_message:surviving.map(str::to_owned), delete,
-        })?;
-        ensure!(result["event_id"] == event, "Invalid protected source change receipt");
-        serde_json::from_value(result["resulting_head_sha256"].clone()).context("Invalid protected source head")
-    }
-}
 
 /// A surviving import must replay against its original parent, even when a
 /// later rewind now identifies the import itself as the surviving head.
-#[cfg(feature = "reliquary")]
-fn protected_capture_predecessor(authority: &Authority, generation: u64) -> Option<[u8; 32]> {
-    let rewind = authority.source_rewinds.iter().rev()
-        .find(|cut| cut.acknowledged && cut.generation < generation && cut.generation > authority.move_generation());
-    authority.receipts.iter().rev()
-        .filter(|row| row.generation < generation && row.generation > authority.move_generation()
-            && rewind.is_none_or(|cut| row.generation > cut.surviving_capture_generation))
-        .find_map(|row| Some(row.capture.as_ref()?.receipt.as_ref()?.source_sha256))
-        .or_else(|| rewind.and_then(|cut| cut.resulting_head))
-        .or_else(|| authority.source_moves.last().map(|m|m.head))
-}
 
 impl Shared {
     /// Establish the current head locally. Multiple unstarted turns remain in
@@ -1135,11 +732,6 @@ impl Shared {
                 }
             }
             let update = if protected {
-                #[cfg(feature = "reliquary")]
-                {
-                    self.stage_protected_next(summary, history, authority)?
-                }
-                #[cfg(not(feature = "reliquary"))]
                 {
                     anyhow::bail!("Protected owner unavailable")
                 }
@@ -1484,15 +1076,6 @@ pub(super) fn source_ended(directory: &Path) -> bool {
 impl Shared {
     fn terminal_memory_source(&self, id: &str) -> Result<bool> {
         let deletion = self.library.memory_deletion_source(id)?;
-        #[cfg(feature = "reliquary")]
-        if let Some(protected) = deletion.protected {
-            if !self.governed_memory_selected()? { return Ok(false); }
-            let deletion: ProtectedDeletion = serde_json::from_value(protected)?;
-            if let Some(head) = deletion.preceding_head {
-                self.change_protected_source(&deletion.actor, id, head, &format!("delete-{id}"), None, true)?;
-            }
-            return Ok(true);
-        }
         if self.requires_governed_memory()? {
             return Ok(false);
         }

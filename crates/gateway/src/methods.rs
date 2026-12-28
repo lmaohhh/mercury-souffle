@@ -1515,10 +1515,7 @@ fn tool_setting_key(name: &str) -> Option<&'static str> {
         | "read_channel_attachment" => "file_tools",
         "terminal" | "process_manage" => "terminal_tools",
         "skills" | "skills_list" | "skill_view" | "skill_manage" => "skill_tools",
-        "memory" | "memory_query" | "refine_query" | "traverse_graph" | "archive_search"
-        | "archive_read" | "echo_read" | "create_memory" | "memory_context_retrieval"
-        | "memory_read" | "memory_traverse" | "list_pins" | "pin_anchor" | "modify_anchor"
-        | "delete_anchor" => "memory_tool",
+        "memory" => "memory_tool",
         "web" | "web_search" | "web_extract" => "web_tools",
         "get_current_time" => "clock_tools",
         _ => return None,

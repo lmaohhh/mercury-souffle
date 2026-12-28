@@ -209,16 +209,12 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     let directory = app.current.as_ref().unwrap().directory.clone();
     std::fs::create_dir_all(&directory).unwrap();
     app.chat.ready = true;
-    let scope = app.archive_scope().unwrap();
-    let results = json!({"hits":[{"rel":"General","text":"Previous search result"}]});
-    let _ = app.update(Message::ArchiveResults(scope.clone(), Ok(results.clone())));
-    assert!(app.archive_results.is_some());
+    assert!(app.current.is_some() && app.chat.ready);
     app.composer = text_editor::Content::with_text("Unsent draft owned by this login");
     let _ = app.gateway_policy(route.clone(), false);
     assert!(app.current.is_none());
     assert!(app.composer.text().is_empty());
-    let _ = app.update(Message::ArchiveResults(scope, Ok(results)));
-    assert!(app.archive_results.is_none());
+    assert!(!texts(&app).iter().any(|label| label == "Archive results"));
     assert_eq!(std::fs::read_to_string(directory.join("draft.txt")).unwrap(), "Unsent draft owned by this login");
     let _ = app.gateway_policy(route, true);
     assert!(!directory.exists());
@@ -582,6 +578,7 @@ fn a_first_launch_reserves_the_free_tier_and_its_sign_in_leads_to_the_nous_accou
         let status = app.free_tier.status.clone().unwrap();
         assert!(status.enabled && !status.available && !status.has_guest, "a new install may claim the trial");
         assert!(!app.free_tier.sign_in_open(), "nothing to sign out of before a claim");
+        free_tier::assert_explicit_guest_request(&mut app);
         // A later launch of the same install still knows it was new.
         let (again, _boot) = Mercury::new();
         assert!(again.free_tier.status.unwrap().enabled);
@@ -1133,23 +1130,28 @@ fn a_message_typed_before_portal_sign_in_is_held_not_lost_and_sign_up_starts_the
 }
 
 #[test]
-fn usage_stats_are_asked_from_the_tray_shared_only_on_a_yes_and_switched_off_in_settings() {
+fn souffle_privacy_no_analytics_prompt_or_journal_on_first_launch_or_reopen() {
     isolated_ui_test(|| {
-        let (mut app, _boot) = Mercury::new();
-        app.artwork = Some(shell_art::Artwork::Ascend);
-        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        assert!(!app.usage_stats.sharing() && app.usage_stats.unanswered(), "nothing is shared until asked");
-        let _ = app.update(Message::Tray(tray::Action::Toggle));
-        assert!(texts(&app).iter().any(|t| t == "Share usage stats?"));
-        let _ = app.update(Message::Tray(tray::Action::Run(tray::Item::UsageStats)));
-        assert!(app.usage_stats.dialog && texts(&app).iter().any(|t| t == "Help improve Mercury"));
-        let _ = app.update(Message::UsageStats(usage_stats::Action::Close));
-        assert!(!app.usage_stats.dialog && app.usage_stats.unanswered(), "Not now leaves it unanswered");
-        let _ = app.update(Message::UsageStats(usage_stats::Action::Answer(usage_stats::Answer::Shared)));
-        app.usage_stats = usage_stats::State::load();
-        assert!(app.usage_stats.sharing() && !app.usage_stats.unanswered(), "the yes is kept");
-        let _ = app.update(Message::UsageStats(usage_stats::Action::Toggle(false)));
-        assert!(!app.usage_stats.sharing(), "Settings turns it off");
+        let root = Session::default_dir().unwrap();
+        let untouched = || {
+            for file in ["usage-stats.json", "usage-frames.json"] {
+                assert!(!root.join(file).exists(), "unexpected usage journal: {file}");
+            }
+        };
+        for _ in 0..2 {
+            let (mut app, _boot) = Mercury::new();
+            app.artwork = Some(shell_art::Artwork::Ascend);
+            let _ = app.update(Message::Onboarding(onboarding::Action::Close));
+            let _ = app.update(Message::Tray(tray::Action::Toggle));
+            assert!(app.tray.open);
+            assert!(!texts(&app).iter().any(|s| s.contains("Share usage stats")));
+            let _ = app.update(Message::Tray(tray::Action::Toggle));
+            let _ = app.update(Message::SettingsView(settings::View::About));
+            let about = texts(&app);
+            assert!(about.iter().any(|s| s == "Check for updates"));
+            assert!(!about.iter().any(|s| s == "Usage stats" || s == "Share usage stats"));
+            untouched();
+        }
     });
 }
 

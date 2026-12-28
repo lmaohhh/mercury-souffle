@@ -62,8 +62,6 @@ mod onboarding;
 mod tray;
 mod agent_prefs;
 mod starter;
-mod usage_stats;
-mod usage_frames;
 mod slash;
 mod platforms;
 mod webview;
@@ -376,6 +374,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     mercury_engine::environment::validate_provider()?;
     let root = tokio::runtime::Builder::new_current_thread().enable_all().build()?
         .block_on(mercury_gateway::owner::default_dir())?;
+    // Local eligibility must be checked before handoff creates its lock file.
+    free_tier::reserve_on_first_launch();
     let handoff_guard = handoff_ipc::acquire(&root);
     if handoff_guard.is_none() {
         if let Some(uri) = handoff_ipc::argument_link(std::env::args()) {
@@ -567,7 +567,7 @@ impl fmt::Debug for ReadingAction {
 #[derive(Clone)]
 enum Message {
     Reading(ReadingAction),
-    Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
+    Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), BotScreen(bot_screen::Action),
     Edit(text_editor::Action), Send, Stop,
     GatewayListing(chat_view::listing::Event),
     LocalSearchFinished(session_catalog::LocalSearchRequest, Result<session_catalog::LocalSearchResult, String>),
@@ -581,8 +581,8 @@ enum Message {
     Voice(voice::Action),
     PortalStart, PortalBegun(u64, Result<portal::DeviceLogin, String>), PortalFinished(u64, Result<(), String>), PortalCancel,
     WorkspacePath(String), AddWorkspace, SelectWorkspace(Option<String>), BrowseWorkspace, ProjectDiscovery(project_discovery::Action),
-    RenameWorkspace(String), MoveWorkspace(String, bool), WorkspaceName(String), SaveWorkspaceName, CancelWorkspaceRename, WorkspaceMemorySynced(Result<serde_json::Value,String>),
-    ArchiveResults(ArchiveScope, Result<serde_json::Value, String>), DismissArchiveResults, OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action), MachineVersions(machine_versions::Action),
+    RenameWorkspace(String), MoveWorkspace(String, bool), WorkspaceName(String), SaveWorkspaceName, CancelWorkspaceRename,
+    OpenPluginPage(plugin_pages::Page), OpenPluginLink(String), Updates(updates::Action), MachineVersions(machine_versions::Action),
     FolderChosen(u64, Result<Option<PathBuf>, String>), Dismiss, DismissRecovery,
     RenameStart, RenameChanged(String), RenameSave, Copy(String), Link(String),
     Scrolled(bool, bool, widget::scrollable::AbsoluteOffset), HistoryPage(u64, chat_scroll::Direction), ChatAnchorMeasured(bool, Option<chat_scroll::Anchor>), RestoreChatScroll(u64), ApplyChatScroll(u64, bool, Option<widget::scrollable::AbsoluteOffset>), FinishChatScrollRestore(u64),
@@ -654,8 +654,8 @@ impl fmt::Debug for Message {
             Self::PortalBegun(..) => "PortalBegun", Self::PortalFinished(..) => "PortalFinished", Self::PortalCancel => "PortalCancel",
             Self::WorkspacePath(_) => "WorkspacePath", Self::AddWorkspace => "AddWorkspace", Self::SelectWorkspace(_) => "SelectWorkspace",
             Self::RenameWorkspace(_) => "RenameWorkspace", Self::MoveWorkspace(..) => "MoveWorkspace", Self::WorkspaceName(_) => "WorkspaceName", Self::SaveWorkspaceName => "SaveWorkspaceName",
-            Self::CancelWorkspaceRename => "CancelWorkspaceRename", Self::WorkspaceMemorySynced(_) => "WorkspaceMemorySynced",
-            Self::Updates(_) => "Updates", Self::MachineVersions(_) => "MachineVersions", Self::OpenPluginPage(_) => "OpenPluginPage", Self::OpenPluginLink(_) => "OpenPluginLink", Self::ArchiveResults(..) => "ArchiveResults", Self::DismissArchiveResults => "DismissArchiveResults",
+            Self::CancelWorkspaceRename => "CancelWorkspaceRename",
+            Self::Updates(_) => "Updates", Self::MachineVersions(_) => "MachineVersions", Self::OpenPluginPage(_) => "OpenPluginPage", Self::OpenPluginLink(_) => "OpenPluginLink",
             Self::BrowseWorkspace => "BrowseWorkspace", Self::FolderChosen(..) => "FolderChosen", Self::ProjectDiscovery(_) => "ProjectDiscovery",
             Self::Dismiss | Self::DismissRecovery => "Dismiss", Self::RenameStart => "RenameStart", Self::RenameChanged(_) => "RenameChanged",
             Self::RenameSave => "RenameSave", Self::Copy(_) | Self::CopyEntry(..) | Self::CopyToolResult(..) => "Copy", Self::Link(_) => "Link",
@@ -663,7 +663,7 @@ impl fmt::Debug for Message {
             Self::Files(_) => "Files", Self::Git(_) => "Git", Self::Import(_) => "Import", Self::Close => "Close",
             Self::SystemTheme(_) => "SystemTheme", Self::SystemThemePoll => "SystemThemePoll", Self::ToggleSidebar => "ToggleSidebar", Self::ToggleChatSearch => "ToggleChatSearch", Self::FlipPanes => "FlipPanes",
             Self::ToggleSettingsNavigation => "ToggleSettingsNavigation",
-            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::PortalLayout { .. }=>"PortalLayout", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::UsageStats(_)=>"UsageStats", Self::UsageFrames(_)=>"UsageFrames", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Motion(_) => "Motion", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
+            Self::Hud(_)=>"Hud", Self::WindowClose(_)=>"WindowClose", Self::WindowFrame(_)=>"WindowFrame", Self::Account(_)=>"Account", Self::OpenInWindow(_)=>"OpenInWindow", Self::SubagentOpen(_)=>"SubagentOpen", Self::QuickEntry(_)=>"QuickEntry", Self::Overlay(_)=>"Overlay", Self::Pet(_)=>"Pet", Self::OpenRoutineChat(_)=>"OpenRoutineChat", Self::Cron(_)=>"Cron", Self::Webhook(_)=>"Webhook", Self::Profile(_)=>"Profile", Self::Starmap(_)=>"Starmap", Self::WindowId(_)=>"WindowId", Self::WebviewBounds(_)=>"WebviewBounds", Self::WebviewTick=>"WebviewTick", Self::Slash(_)=>"Slash", Self::Onboarding(_)=>"Onboarding", Self::PortalAccent(_)=>"PortalAccent", Self::PortalBackground(_)=>"PortalBackground", Self::ColorPicker(_)=>"ColorPicker", Self::PortalArtwork(_)=>"PortalArtwork", Self::PortalLayout { .. }=>"PortalLayout", Self::Connection(_)=>"Connection", Self::Tls(_)=>"Tls", Self::Bot(_)=>"Bot", Self::Reasoning(_)=>"Reasoning", Self::Notification(_)=> "Notification", Self::Billing(_)=>"Billing", Self::Capability(_)=>"Capability", Self::Tray(_)=>"Tray", Self::Starter(_)=>"Starter", Self::BotScreen(_)=>"BotScreen", Self::ToggleLayout => "ToggleLayout", Self::ToggleAttach => "ToggleAttach", Self::DragWindow => "DragWindow", Self::SettingsView(_) => "SettingsView", Self::HandoffTick => "HandoffTick", Self::Motion(_) => "Motion", Self::WindowMinimized(..) => "WindowMinimized", Self::SettingsSearch(_) => "SettingsSearch", Self::ProfileSetting(_) => "ProfileSetting",
             Self::Terminal(_) => "Terminal", Self::OpenAgentTerminal(_) => "OpenAgentTerminal", Self::Artifacts(_) => "Artifacts",
             Self::ToggleBackdrop => "ToggleBackdrop", Self::BackdropLoaded(_) => "BackdropLoaded", Self::DraftIdle(_) => "DraftIdle", Self::IntroSize(_) => "IntroSize",
             Self::Attachment(_) => "Attachment", Self::Scheduled(_) => "Scheduled", Self::Messaging(_) => "Messaging", Self::LocalGateway(_) => "LocalGateway", Self::Backup(_) => "Backup",
@@ -703,14 +703,6 @@ struct ProjectStart {
     session: Option<String>,
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct ArchiveScope {
-    profile_root: PathBuf,
-    session_id: Option<String>,
-    project_id: Option<String>,
-    gateway: Option<(String, u64)>,
-}
-
 struct Mercury {
     intro_width:f32, backdrop: bool, backdrop_image: Option<iced::widget::image::Handle>, backdrop_opacity: f32, backdrop_custom: bool, backdrop_busy: bool, portal_connected: bool, draft_revision:u64, draft_save_pending:bool,
     /// Identifies the composer draft. It advances whenever the draft is replaced or ended, so a
@@ -729,7 +721,6 @@ struct Mercury {
     thinking_folds: chat_scroll::Folds,
     config: Config, screen: Screen, search: String, workspace_path: String,
     workspace_rename: Option<(String, String)>,
-    archive_results: Option<(ArchiveScope, Vec<(String, String)>)>,
     banner: Option<Banner>, archive_restore: Option<archive_undo::Archived>, approvals: Vec<Approval>, chat: chat_view::View, tls_prompt: Option<tls_prompt::Prompt>,
     run_id: u64, running: bool, stopping: bool, follow_stream: bool, chat_scroll: Option<widget::scrollable::AbsoluteOffset>, chat_anchor: Option<chat_scroll::Anchor>, pending_scroll_restore: bool, scroll_restore_epoch: u64, rename: Option<String>, project_folder: project_folder::Picker<ProjectOwner>,
     portal_login: Option<portal::DeviceLogin>, portal_cancel: Option<CancellationToken>, portal_starting: bool, portal_id: u64,
@@ -768,7 +759,7 @@ struct Mercury {
     overlays: overlays::State, window_frame: window_frame::State,
     pets: pets::State,
     cron_ui: CronSidebar,
-    statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, machine_versions: machine_versions::State, tray: tray::State, starter: starter::State, usage_stats: usage_stats::State, usage_frames: usage_frames::State, bot_screen: bot_screen::State,
+    statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, machine_versions: machine_versions::State, tray: tray::State, starter: starter::State, bot_screen: bot_screen::State,
     reading: bool, more_open: bool, developer_open: bool, recents_collapsed: bool, composer_tools: bool,
     project_browser: project_discovery::Browser, browser_owner: Option<ProjectOwner>, project_start: Option<ProjectStart>,
     appearance: appearance::State, system_dark: bool, color_picker: color_picker::State,
@@ -792,6 +783,8 @@ struct Mercury {
 
 impl Mercury {
     fn new() -> (Self, Task<Message>) {
+        // The desktop test harness constructs the application without the process entry point.
+        #[cfg(test)]
         free_tier::reserve_on_first_launch();
         let profile_dir = Session::default_dir().ok();
         let mut app = Self {
@@ -804,7 +797,6 @@ impl Mercury {
             tool_summaries: tool_summary::Memo::default(), thinking_folds: chat_scroll::Folds::default(),
             config: Preferences::load(), screen: Screen::Chat, search: String::new(), workspace_path: String::new(),
             workspace_rename: None,
-            archive_results: None,
             banner: None, archive_restore: None, approvals: vec![], chat: chat_view::View::default(), tls_prompt: None, run_id: 0, running: false, stopping: false,
             follow_stream: true, chat_scroll: None, chat_anchor: None, pending_scroll_restore: false, scroll_restore_epoch: 0, rename: None, project_folder: Default::default(), portal_login: None, portal_cancel: None, portal_starting: false, portal_id: 0,
             files: files::Files::new(), git: git::GitPanel::new(PathBuf::new()), imports: imports::ImportPanel::default(), terminal: terminal::TerminalPane::new(), artifacts: artifacts::Artifacts::default(),
@@ -817,7 +809,7 @@ impl Mercury {
             draft_outbox: attachments::DraftOutbox::default(),
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
-            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), catalog: session_catalog::CatalogCache::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
+            reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), catalog: session_catalog::CatalogCache::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), bot_screen: bot_screen::State::default(),
             reading: false, more_open: false, developer_open: false, recents_collapsed: false, composer_tools: false,
             project_browser: Default::default(), browser_owner: None, project_start: None,
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
@@ -913,8 +905,6 @@ impl Mercury {
             initial.push(Task::perform(async { tokio::time::sleep(std::time::Duration::from_millis(1800)).await; }, |_| Message::Capture));
         }
         if app.backdrop { initial.push(app.reload_backdrop()); }
-        initial.push(Task::done(Message::UsageStats(usage_stats::Action::Due)));
-        initial.push(Task::done(Message::UsageFrames(usage_frames::Action::Deliver)));
         if !app.connections.handoff_uri.is_empty() {
             app.screen = Screen::Provider; app.settings_view = settings::View::Gateways;
         }
@@ -927,9 +917,7 @@ impl Mercury {
         // list already read; every later reload stays off the update thread.
         profiles::initial_scan(&mut app);
         initial.append(&mut app.chat.tasks);
-        let (free_tier, claim) = free_tier::boot(&app.config);
-        app.free_tier = free_tier;
-        initial.push(claim);
+        app.free_tier = free_tier::boot(&app.config).0;
         starter::prepare_greeting(&mut app);
         (app, Task::batch(initial))
     }
@@ -950,7 +938,7 @@ impl Mercury {
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
         let window = if window_frame::INTEGRATED { Subscription::batch([window, window_frame::subscription()]) } else { window };
-        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,goal,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.reveal.subscription().map(Message::Motion), self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.usage_stats.sharing() { iced::time::every(std::time::Duration::from_secs(3600)).map(|_| Message::UsageStats(usage_stats::Action::Due)) } else { Subscription::none() }, usage_frames::subscription(self), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,goal,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.reveal.subscription().map(Message::Motion), self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
     }
     /// Read the clipboard's image and attach it. `fallback_to_text` pastes the clipboard's text
     /// when it holds no image (the menu); the Ctrl+V listener passes false.
@@ -1051,10 +1039,9 @@ impl Mercury {
         let Some(library) = &self.library else { return Task::none() };
         match library.add_project(&expand_path(self.workspace_path.trim())) {
             Ok(project) => {
-                let root = library.root().to_owned();
                 self.projects = library.projects().unwrap_or_default();
                 self.workspace_path.clear();
-                Task::batch([self.update(Message::SelectWorkspace(Some(project.id))), self.sync_workspace_memory(root)])
+                self.update(Message::SelectWorkspace(Some(project.id)))
             }
             Err(error) => { self.error(crate::tr_format!("Could not add workspace: {error:#}", "无法添加工作区：{error:#}", "無法新增工作區：{error:#}")); Task::none() }
         }
@@ -1080,24 +1067,6 @@ impl Mercury {
     fn chat_project(&self) -> Option<&Project> {
         if self.chat.is_remote() { return None; }
         self.current.as_ref().and_then(|current| current.project_id.as_ref()).and_then(|id| self.projects.iter().find(|project| &project.id == id))
-    }
-    fn archive_scope(&self) -> Option<ArchiveScope> {
-        let (session_id, project_id) = match &self.current {
-            Some(session) => (Some(session.id.clone()), None),
-            None => (None, self.project.as_ref().map(|project| project.id.clone())),
-        };
-        let gateway = if self.chat.is_remote() {
-            if !self.chat.ready || session_id.is_none() { return None; }
-            Some((self.chat.route_key()?, self.run_id))
-        } else {
-            None
-        };
-        Some(ArchiveScope {
-            profile_root: self.library.as_ref()?.root().to_owned(),
-            session_id,
-            project_id,
-            gateway,
-        })
     }
     fn load_backdrop() -> Task<Message> {
         Task::perform(async {
@@ -1471,15 +1440,6 @@ impl Mercury {
         }
         self.create_gateway_chat();
     }
-    fn sync_workspace_memory(&self, root: PathBuf) -> Task<Message> {
-        if !mercury_gateway::stock_plugins::has_memory_plugin() {
-            return Task::none();
-        }
-        Task::perform(
-            local_gateway::catalog_request(root, self.config.clone(), "plugins.memory.sync", serde_json::json!({})),
-            Message::WorkspaceMemorySynced,
-        )
-    }
     fn send(&mut self) -> Task<Message> {
         // Enter can repeat before the native attachment picker takes focus.
         if self.picking_file() {
@@ -1745,7 +1705,6 @@ impl Mercury {
             };
         }
         if self.tray.open && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::Tray(tray::Action::Close)); }
-        if self.usage_stats.dialog && matches!(&event, keyboard::Event::KeyPressed { key: keyboard::Key::Named(keyboard::key::Named::Escape), .. }) { return self.update(Message::UsageStats(usage_stats::Action::Close)); }
         // The portal Library's open image: Escape steps back, the arrows walk the images.
         if status == iced::event::Status::Ignored && self.artwork.is_some() && self.screen == Screen::Artifacts
             && let Some(message) = self.artifacts.portal_key(&event) { return self.update(Message::Artifacts(message)); }
@@ -2555,43 +2514,16 @@ impl Mercury {
                 if let (Some(library), Some((id, name))) = (&self.library, &self.workspace_rename) {
                     match library.rename_project(id, name) {
                         Ok(_) => {
-                            let root = library.root().to_owned();
                             self.projects = library.projects().unwrap_or_default();
                             self.project = library.selected_project().unwrap_or_default();
                             self.workspace_rename = None;
                             self.banner = None;
-                            return self.sync_workspace_memory(root);
+                            return Task::none();
                         }
                         Err(error) => self.error(crate::tr_format!("Could not rename project: {error:#}", "无法重命名项目：{error:#}", "無法重新命名專案：{error:#}")),
                     }
                 }
             }
-            Message::WorkspaceMemorySynced(Ok(value)) if value["projects_ready"] == false => {
-                self.note(tr("Project saved. Its memory file will update after the current memory query."));
-            }
-            Message::WorkspaceMemorySynced(Err(error)) => {
-                self.error(crate::tr_format!("Project saved. Could not update project memory: {error}", "项目已保存。无法更新项目记忆：{error}", "專案已儲存。無法更新專案記憶：{error}"));
-            }
-            Message::WorkspaceMemorySynced(Ok(_)) => {}
-            Message::ArchiveResults(scope, result) => {
-                if self.archive_scope().as_ref() == Some(&scope) {
-                    match result {
-                        Ok(data) => {
-                            let hits: Vec<_> = data["hits"].as_array().into_iter().flatten()
-                                .filter_map(|hit| Some((hit["rel"].as_str()?.to_owned(), hit["text"].as_str()?.to_owned())))
-                                .collect();
-                            if hits.is_empty() {
-                                self.archive_results = None;
-                                self.note(tr("No Archive results."));
-                            } else {
-                                self.archive_results = Some((scope, hits));
-                            }
-                        }
-                        Err(error) => self.error(crate::tr_format!("Archive search failed: {error}", "归档搜索失败：{error}", "搜尋封存失敗：{error}")),
-                    }
-                }
-            }
-            Message::DismissArchiveResults => self.archive_results = None,
             Message::OpenPluginPage(page) => {
                 let p = ui::palette(self.dark);
                 let colors = [p.background, p.foreground, p.muted, p.border];
@@ -2809,7 +2741,6 @@ impl Mercury {
                 return Task::batch(tasks);
             }
             Message::Close => {
-                self.usage_frames.tick(chrono::Utc::now(), !self.minimized);
                 self.voice.stop_all();
                 #[cfg(target_os="macos")]
                 if let Some(library)=&self.library {if let Err(error)=window_bounds::save(library.root()){self.note(crate::tr_format!("Could not save window position: {error}", "无法保存窗口位置：{error}", "無法儲存視窗位置：{error}"));}}
@@ -2862,7 +2793,6 @@ impl Mercury {
             Message::ToggleAttach => self.attach_menu = !self.attach_menu,
             Message::Reasoning(action)=>return reasoning::update(self,action),
             Message::Notification(action) => {
-                if matches!(action, notifications::Action::Focus(true)) { self.usage_stats.refresh_consent(); self.usage_frames.reload(); }
                 let visibility = if matches!(action, notifications::Action::Focus(_)) && let Some(main) = self.webview.window {
                     self.visibility_revision += 1;
                     let revision = self.visibility_revision;
@@ -2922,8 +2852,6 @@ impl Mercury {
             Message::Onboarding(action)=>return onboarding::update(self,action),
             Message::Tray(action) => return tray::update(self, action),
             Message::Starter(action) => return starter::update(self, action),
-            Message::UsageStats(action) => return usage_stats::update(self, action),
-            Message::UsageFrames(action) => return usage_frames::update(self, action),
             Message::BotScreen(action) => return bot_screen::update(self, action),
             Message::Slash(action)=>return slash::update(self,action),
             Message::Account(action) => return accounts::update(self, action),

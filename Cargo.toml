@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/native-speech", "crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/a2a", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/plugins/reliquary", "crates/support/warlock", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams", "crates/plugins/optimization", "crates/plugins/document", "crates/plugins/kanban", "crates/plugins/moa", "crates/plugins/pdf", "crates/plugins/openai"]
+members = ["crates/native-speech", "crates/engine", "crates/desktop", "crates/library", "crates/gateway", "crates/gateway/core", "crates/plugins/a2a", "crates/plugins/discord", "crates/plugins/telegram", "crates/plugins/slack", "crates/plugins/whatsapp", "crates/telegram", "crates/python-host", "crates/support/warlock", "crates/providers/cliproxyapi", "crates/providers/cliproxyapi-launcher", "crates/plugins/teams", "crates/plugins/optimization", "crates/plugins/document", "crates/plugins/kanban", "crates/plugins/moa", "crates/plugins/pdf", "crates/plugins/openai"]
 default-members = ["crates/desktop"]
 exclude = ["vendor"]
 resolver = "2"
@@ -9,7 +9,6 @@ edition = "2024"
 version = "0.5.5"
 
 [workspace.dependencies]
-reliquary-memory = { git = "https://github.com/Lokee86/Reliquary.git", rev = "1a18e743c86e4b3ce139af8cf2adf2d04bc7479e" }
 reliquary-governance = { git = "https://github.com/Lokee86/Reliquary.git", rev = "1a18e743c86e4b3ce139af8cf2adf2d04bc7479e" }
 anyhow = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "process", "io-util"] }
@@ -45,11 +44,6 @@ lto = "fat"
 codegen-units = 1
 strip = "symbols"
 panic = "unwind"
-
-# Reliquary without its optional Lore project history, which Mercury does not use and which would
-# bring in a QUIC and telemetry stack.
-[patch."https://github.com/Lokee86/Reliquary.git"]
-reliquary-project-environment = { path = "vendor/reliquary-project-environment" }
 
 [patch.crates-io]
 # GTK3 requires glib 0.18. This copy carries the upstream VariantStrIter fix.

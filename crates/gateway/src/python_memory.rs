@@ -190,28 +190,15 @@ impl Shared {
             ));
         }
         let settings = ProfileSettings::load(self.library.root()).map_err(RpcError::internal)?;
-        let native_available = self.selected_memory().await.native();
         let selected = settings.memory_provider.as_id().into_owned();
         let mut providers = [
             MemoryProvider::Auto,
             MemoryProvider::Notes,
-            MemoryProvider::Reliquary,
             MemoryProvider::External,
             MemoryProvider::Off,
         ]
         .into_iter()
-        .map(|choice| {
-            // Choosing Reliquary enrolls the profile, so it need not be mounted to be offered.
-            let offered = native_available
-                || (stock_plugins::has_memory_plugin()
-                    && settings.memory_provider != MemoryProvider::Reliquary);
-            if choice == MemoryProvider::Reliquary && !offered {
-                json!({"id":choice.as_id(),"label":choice.to_string(),"status":"unavailable",
-                    "reason":"Native Reliquary is unavailable for this profile"})
-            } else {
-                json!({"id":choice.as_id(),"label":choice.to_string(),"status":"available"})
-            }
-        })
+        .map(|choice| json!({"id":choice.as_id(),"label":choice.to_string(),"status":"available"}))
         .collect::<Vec<_>>();
 
         let failure = lock(&self.python_memory.provider_failure).clone();
@@ -264,9 +251,9 @@ impl Shared {
             providers.push(json!({"id":selected,"label":id,"status":"unavailable",
                 "reason":"Plugin is not installed or enabled"}));
         }
-        let effective = match settings.memory_provider.resolve(native_available) {
+        let effective = match settings.memory_provider.resolve(false) {
             MemoryProvider::Plugin(_) if !selected_ready => None,
-            MemoryProvider::Reliquary if !native_available => None,
+            MemoryProvider::Reliquary => None,
             MemoryProvider::External if !settings.external_memory_connector => None,
             MemoryProvider::Off => None,
             provider => Some(provider.as_id().into_owned()),
@@ -289,6 +276,9 @@ impl Shared {
         let id = required_string(params, "provider")?;
         let choice =
             MemoryProvider::from_id(id).map_err(|error| RpcError::invalid(error.to_string()))?;
+        if choice == MemoryProvider::Reliquary {
+            return Err(RpcError::invalid("Unknown memory provider"));
+        }
         if let MemoryProvider::Plugin(id) = &choice
             && !self
                 .plugins
@@ -312,10 +302,6 @@ impl Shared {
         .await
         .map_err(RpcError::internal)?
         .map_err(RpcError::internal)?;
-        if choice == MemoryProvider::Reliquary {
-            // The choice remains saved if enrollment cannot presently be mounted.
-            let _ = self.refresh_memory().await;
-        }
         self.python_memory.wake.notify_one();
         self.python_memory_providers(peer).await
     }

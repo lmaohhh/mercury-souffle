@@ -4,10 +4,7 @@
 //! the tray sees it, and the rows that were new say so until it closes or Mark all read clears them.
 //! A row's × clears it until it has news again. Seen and cleared news are kept in the data folder.
 //!
-//! Of upstream's items the native app has three: an update the About page found, the first-time
-//! introduction once it has been seen, a check-in that was dismissed unanswered, and the usage-stats
-//! question until it has an answer. The hosted Portal's sign up and the browser reload have no
-//! counterpart here.
+//! The native tray shows updates, the introduction and an unanswered check-in.
 use crate::i18n::tr;
 use super::{Mercury, Message, Session, onboarding, settings, updates};
 use crate::appearance::{DISPLAY_FONT, text};
@@ -21,11 +18,11 @@ use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, HashSet}, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Item { AppUpdate, Introduction, CheckIn, UsageStats }
+pub(super) enum Item { AppUpdate, Introduction, CheckIn }
 
 impl Item {
-    const ALL: [Self; 4] = [Self::AppUpdate, Self::Introduction, Self::CheckIn, Self::UsageStats];
-    fn id(self) -> &'static str { match self { Self::AppUpdate => "app-update", Self::Introduction => "first-time-splash", Self::CheckIn => "check-in", Self::UsageStats => "usage-stats" } }
+    const ALL: [Self; 3] = [Self::AppUpdate, Self::Introduction, Self::CheckIn];
+    fn id(self) -> &'static str { match self { Self::AppUpdate => "app-update", Self::Introduction => "first-time-splash", Self::CheckIn => "check-in" } }
 }
 
 #[derive(Clone, Debug)]
@@ -72,8 +69,6 @@ fn news(app: &Mercury, item: Item) -> Option<String> {
         Item::Introduction => (!app.onboarding.open && onboarding::completed(app)).then(|| "v1".to_owned()),
         // The check-in Dismiss put away, until it is answered.
         Item::CheckIn => super::starter::check_in_reopenable(app).then(|| "v1".to_owned()),
-        // The usage-stats question, until it has an answer.
-        Item::UsageStats => (app.usage_stats.unanswered() && onboarding::completed(app)).then(|| "v1".to_owned()),
     }
 }
 
@@ -122,7 +117,6 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
                 }
                 Item::Introduction => { app.onboarding.open = true; Task::none() }
                 Item::CheckIn => app.update(Message::Starter(super::starter::Action::CheckInReopen)),
-                Item::UsageStats => app.update(Message::UsageStats(super::usage_stats::Action::Review)),
             };
         }
     }
@@ -146,7 +140,6 @@ fn card<'a>(item: Item, unseen: bool, renamed: bool, dark: bool) -> Element<'a, 
         Item::AppUpdate => ("zap", tr("Update available"), tr("Install when you’re ready"), tr("Update")),
         Item::Introduction if renamed => ("sparkle", tr("Mercury got a new look"), tr("New names, familiar concepts."), tr("Open")),
         Item::Introduction => ("sparkle", tr("Meet Mercury"), tr("See what your agent can do."), tr("Open")),
-        Item::UsageStats => ("graph-line", tr("Share usage stats?"), tr("Help improve Mercury. Your chats and files are never shared."), tr("Review")),
         Item::CheckIn => ("comment-discussion", tr("How’s Mercury going so far?"), tr("Keep going with what works, or try something new."), tr("Open")),
     };
     let mut heading = row![text(title).size(14).color(roles::ink(dark, 0.95))].spacing(8).align_y(Alignment::Center);

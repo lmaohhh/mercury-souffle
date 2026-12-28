@@ -93,9 +93,6 @@ pub fn has_memory_plugin() -> bool {
 }
 
 pub(super) fn memory_plugin() -> Option<&'static dyn MemoryPlugin> {
-    #[cfg(feature = "reliquary")]
-    return Some(&mercury_reliquary_plugin::Reliquary);
-    #[cfg(not(feature = "reliquary"))]
     None
 }
 
@@ -130,13 +127,7 @@ pub(crate) fn purge_profile_data(home: &std::path::Path, name: &str) -> Result<(
     if let Some(plugin) = memory_plugin() {
         return plugin.purge_profile_data(home, name);
     }
-    match std::fs::symlink_metadata(home.join("plugin-data").join("reliquary-storage.json")) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-        Ok(_) => {
-            anyhow::bail!("Delete this profile using a build that includes its Reliquary plugin")
-        }
-    }
+    Ok(())
 }
 
 pub fn rename_profile(library: &Library, from: &str, to: &str) -> Result<Option<String>> {
@@ -154,12 +145,12 @@ pub fn rename_profile(library: &Library, from: &str, to: &str) -> Result<Option<
     plugin.rename_profile(library, from, to)
 }
 
-#[cfg(all(test, not(feature = "reliquary")))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn profile_with_reliquary_registration_can_be_retried_in_a_build_with_the_plugin() {
+    fn deleting_a_profile_never_follows_a_retired_storage_registration() {
         let temp = tempfile::tempdir().unwrap();
         let library = Library::open(temp.path()).unwrap();
         let profile = library.create_profile("work").unwrap();
@@ -168,8 +159,11 @@ mod tests {
         std::fs::create_dir(&plugin_data).unwrap();
         std::fs::write(plugin_data.join("reliquary-storage.json"), b"{}").unwrap();
 
-        assert!(delete_profile(&library, &profile.name).is_err());
-        assert!(plugin_data.join("reliquary-storage.json").is_file());
+        let outside = temp.path().join("untouched");
+        std::fs::write(&outside, b"keep").unwrap();
+        delete_profile(&library, &profile.name).unwrap();
+        assert!(!profile.path.exists());
+        assert_eq!(std::fs::read(outside).unwrap(), b"keep");
         delete_profile(&library, &ordinary.name).unwrap();
         assert!(!ordinary.path.exists());
     }

@@ -1,8 +1,5 @@
 use super::*;
 
-#[cfg(all(feature = "reliquary", feature = "test-support"))]
-#[path = "governed_tests.rs"]
-mod governed;
 use axum::{Form, Router};
 use mercury_engine::Config as EngineConfig;
 use reqwest::{Client, Response as HttpResponse};

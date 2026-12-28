@@ -194,7 +194,6 @@ async fn discovery_matches_the_connection_and_preserves_dispatch_errors() {
             "memory.notes",
             "memory.providers",
             "memory.provider.set",
-            "plugins.memory.sync",
         ] {
             assert_eq!(
                 names.contains(&json!(method)),

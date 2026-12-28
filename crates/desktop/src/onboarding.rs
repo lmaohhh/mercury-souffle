@@ -263,7 +263,7 @@ fn keyboard_overlay(app: &Mercury) -> bool {
 }
 
 fn dialog_open(app: &Mercury) -> bool {
-    app.tray.open || app.usage_stats.dialog || app.bot_screen.live_open() || app.tls_prompt.is_some()
+    app.tray.open || app.bot_screen.live_open() || app.tls_prompt.is_some()
 }
 
 pub(super) fn unobstructed(app: &Mercury) -> bool {
@@ -513,7 +513,7 @@ mod keyboard_tests {
                 release.clone(), press(Key::Named(Named::Enter)), repeat,
             ];
             for covered in [false, true] {
-                app.usage_stats.dialog = covered;
+                app.tray.open = covered;
                 let mut messages = Vec::new();
                 let mut ui = iced_runtime::UserInterface::build(
                     iced::widget::stack![app.composer_view(), onboarding::view(&app)],
@@ -701,10 +701,10 @@ mod keyboard_tests {
             app.appearance.preferences.language = InterfaceLanguage(None);
             app.appearance.preferences.mode = Mode::System;
             app.composer = iced::widget::text_editor::Content::with_text("Unsent");
-            app.usage_stats.dialog = true;
+            app.tray.open = true;
             let Event::Keyboard(mut esc) = press(Key::Named(Named::Escape)) else { unreachable!() };
             let _ = app.dispatch_keyboard(esc.clone(), iced::event::Status::Captured);
-            assert!(!app.usage_stats.dialog && app.onboarding.open);
+            assert!(!app.tray.open && app.onboarding.open);
             assert!(shortcut(&app, Key::Named(Named::Backspace)).is_none());
             assert!(shortcut(&app, Key::Character("4")).is_none());
             let key = |app: &mut Mercury, name| {

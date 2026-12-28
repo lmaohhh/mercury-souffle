@@ -26,6 +26,8 @@ Run the validator tests with `rustc --edition=2021 --test scripts/port-publisher
 
 ## What CI runs
 
+The [desktop regressions](../.github/workflows/desktop-slash.yml) exercise no-reporting startup, affirmative guest signup, fork-only release URLs and checksums, the provider picker, local costs and the gateway inventory on Windows and Linux. Plugin updates stay on by default. Test registration paths use isolated profiles, not a live signup. A passing check is not a release build.
+
 ### Owner-agent Rust validation rule
 
 For agent work on the owner's machine, Rust compilation and executable tests run in GitHub Actions, not locally. This includes `cargo check`, `cargo test`, `cargo build`, `cargo clippy`, `cargo run`, `cargo bench`, and release builds. Keep the Actions jobs and test selectors focused in workflow YAML; do not locally compile the broad ~3,000-test suite. If a hosted run would require a push or PR that has not been authorized, report validation as blocked instead of substituting a local Cargo run. Local formatting and other non-compiling static/documentation checks are allowed. Run `cargo clean` only when the owner explicitly asks to reclaim storage; do not rebuild the cleaned target directory locally.
@@ -114,18 +116,18 @@ The Build workflow passes the repository variable `MERCURY_GOOGLE_DESKTOP_CLIENT
 
 ## Refresh the gateway inventory
 
-The [Rust inventory test](../crates/gateway/src/gateway_inventory.rs) compares the [method table](../FEATURE_PARITY.md#gateway-contract-inventory) and [counts](../API_PARITY_REPORT.md#advertised-methods) with the compiled registrations used by `rpc.discover`. The default gateway enables Reliquary. The inventory excludes runtime adapter registrations and caller-specific filters. A matching name still needs a client test for its request, response and effects.
+The [Rust inventory test](../crates/gateway/src/gateway_inventory.rs) compares the [method table](../FEATURE_PARITY.md#gateway-contract-inventory) and [counts](../API_PARITY_REPORT.md#advertised-methods) with the compiled registrations used by `rpc.discover`. The default gateway does not contain the native memory adapter. The inventory excludes runtime adapter registrations and caller-specific filters. A matching name still needs a client test for its request, response and effects.
 
 The workspace test suite runs this check. To check just the inventory, run the following command from the repository root.
 
 ```sh
-cargo test --locked -p mercury-gateway-core --features reliquary --lib gateway_inventory
+cargo test --locked -p mercury-gateway-core --lib gateway_inventory
 ```
 
 After changing a registration, refresh both report sections and review the diff.
 
 ```sh
-MERCURY_UPDATE_GATEWAY_REPORTS=1 cargo test --locked -p mercury-gateway-core --features reliquary --lib gateway_inventory::reports_are_current
+MERCURY_UPDATE_GATEWAY_REPORTS=1 cargo test --locked -p mercury-gateway-core --lib gateway_inventory::reports_are_current
 git diff -- API_PARITY_REPORT.md FEATURE_PARITY.md
 ```
 

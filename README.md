@@ -104,12 +104,12 @@ The Windows 0.5.0 build includes these changes since `souffle-test-0.4.1`:
 <a name="whats-in-it"></a>
 <a name="team-gateways"></a>
 <a name="moving-a-chat-between-projects"></a>
-<a name="reliquary-memory-context-retrieval"></a>
+<a name="profile-memory"></a>
 <a name="layout"></a>
 <a name="credentials"></a>
 <a name="not-done-yet"></a>
 
-[Package requirements](docs/configuration-reference.md#about-the-downloads) · [Moving a chat](docs/configuration-reference.md#moving-a-chat-between-projects) · [Reliquary](docs/configuration-reference.md#reliquary-memory-context-retrieval) · [Team gateways](docs/configuration-reference.md#team-gateways)
+[Package requirements](docs/configuration-reference.md#about-the-downloads) · [Moving a chat](docs/configuration-reference.md#moving-a-chat-between-projects) · [Profile memory](docs/configuration-reference.md#profile-memory) · [Team gateways](docs/configuration-reference.md#team-gateways)
 
 <a name="cliproxyapi"></a>
 <a name="command-code"></a>
@@ -133,4 +133,4 @@ Start from this repository’s `main` branch and follow the [platform build inst
 
 Mercury Soufflé is an independent community fork, not an official Nous Research release.
 
-MIT; see [LICENSE](LICENSE). The app is derived from Hermes Agent by Nous Research, also MIT. Its notice is in [LICENSE-UPSTREAM-AGENT](LICENSE-UPSTREAM-AGENT). Official binaries embed MPL-2.0 Reliquary; see [RELIQUARY-NOTICE](RELIQUARY-NOTICE) for the pinned source and license. The Hermes name, wordmark and icon belong to Nous Research.
+MIT; see [LICENSE](LICENSE). The app is derived from Hermes Agent by Nous Research, also MIT. Its notice is in [LICENSE-UPSTREAM-AGENT](LICENSE-UPSTREAM-AGENT). Teams uses the MPL-2.0 Reliquary governance library (not its memory engine); see [RELIQUARY-NOTICE](RELIQUARY-NOTICE) for the pinned source and license. The Hermes name, wordmark and icon belong to Nous Research.

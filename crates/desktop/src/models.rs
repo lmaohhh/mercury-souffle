@@ -1006,14 +1006,6 @@ impl Mercury {
     }
 
     fn refresh_perception_runtime(&self) -> Task<Message> {
-        #[cfg(feature = "reliquary")]
-        if let Some(library) = self.library.as_ref()
-            && mercury_reliquary_plugin::switchboard_config(library.root()).is_ok_and(|config| {
-                config.model(mercury_reliquary_plugin::ModelSlot::GeneralDecision).is_some()
-            })
-        {
-            return self.sync_workspace_memory(library.root().to_owned());
-        }
         Task::none()
     }
 

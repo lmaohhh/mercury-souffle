@@ -7,11 +7,9 @@ use iced::Task;
 use serde::{Deserialize, Serialize};
 use std::{io::Write, path::PathBuf, time::Duration};
 
-/// The Mercury repository, by ID, which a rename does not change. Download addresses carry the
-/// current name. The list includes the daily `v<version>-main.<run>` prereleases offered as updates.
-const LIST: &str = "https://api.github.com/repositories/1468454330/releases?per_page=30";
-const OWNER: &str = "https://github.com/itsflownium/";
-pub(super) const RELEASES: &str = "https://github.com/itsflownium/mercury-hermes-rust-rewrite/releases";
+/// Pin the release feed by repository ID and independently verify every page and asset.
+const LIST: &str = "https://api.github.com/repositories/1503297397/releases?per_page=30";
+pub(super) const RELEASES: &str = "https://github.com/lmaohhh/mercury-souffle/releases";
 const MAX_DOWNLOAD: u64 = 1024 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -87,6 +85,10 @@ pub(super) fn current() -> String {
     match build_number(option_env!("MERCURY_BUILD")) { 0 => env!("CARGO_PKG_VERSION").to_owned(), build => format!("{}-main.{build}", env!("CARGO_PKG_VERSION")) }
 }
 
+fn release_version(tag: &str) -> &str {
+    tag.strip_prefix("souffle-test-").or_else(|| tag.strip_prefix('v')).unwrap_or(tag)
+}
+
 /// `(1, 2, 3, 0)` from `v1.2.3`, `(1, 2, 3, 57)` from `v1.2.3-main.57`: a build of main orders by
 /// its run number after the release of the same version. Any other suffix (an rc) is not offered.
 fn version(text: &str) -> Option<(u64, u64, u64, u64)> {
@@ -95,7 +97,7 @@ fn version(text: &str) -> Option<(u64, u64, u64, u64)> {
     if !text.bytes().all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+')) {
         return None;
     }
-    let text = text.trim_start_matches('v').split('+').next()?;
+    let text = release_version(text).split('+').next()?;
     let (core, suffix) = text.split_once('-').map_or((text, None), |(core, suffix)| (core, Some(suffix)));
     let build = match suffix { None => 0, Some(suffix) => suffix.strip_prefix("main.")?.parse().ok()? };
     let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
@@ -105,6 +107,12 @@ fn version(text: &str) -> Option<(u64, u64, u64, u64)> {
 
 /// The file to offer on this system.
 fn asset_name() -> Option<&'static str> {
+    // Only builds already targeting v3 select a standalone v3 binary.
+    if cfg!(all(target_os = "linux", target_arch = "x86_64", target_feature = "avx2",
+        target_feature = "bmi1", target_feature = "bmi2", target_feature = "fma",
+        target_feature = "f16c", target_feature = "lzcnt", target_feature = "movbe")) {
+        return Some("Mercury-linux-x86_64-v3");
+    }
     platform_asset(std::env::consts::OS, std::env::consts::ARCH)
 }
 
@@ -134,34 +142,26 @@ struct Asset {
     digest: Option<String>,
 }
 
-/// The release list is fetched by repository ID. Take the current name from
-/// its GitHub page so repository renames continue to work.
-fn release_root(page: &str, tag: &str) -> Option<String> {
-    let path = page.strip_prefix(OWNER)?;
-    let (repo, rest) = path.split_once('/')?;
-    if matches!(repo, "" | "." | "..")
-        || !repo.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        || rest != format!("releases/tag/{tag}")
-    {
-        return None;
-    }
-    Some(format!("{OWNER}{repo}/releases"))
+fn release_root(page: &str, tag: &str) -> Option<&'static str> {
+    (page == format!("{RELEASES}/tag/{tag}")).then_some(RELEASES)
 }
 
 fn newer(release: Release, current: &str, wanted: &str) -> Option<Update> {
+    if release.draft { return None; }
     let root = release_root(&release.html_url, &release.tag_name)?;
     if version(&release.tag_name)? <= version(current)? {
         return None;
     }
     let legacy = wanted.strip_prefix("Mercury-").map(|suffix| format!("Hermes-{suffix}"));
-    let (name, url, sha256) = [Some(wanted), legacy.as_deref()].into_iter().flatten().find_map(|name| {
+    let portable = (wanted == "Mercury-linux-x86_64-v3").then_some("Mercury-linux-x86_64.tar.gz");
+    let (name, url, sha256) = [Some(wanted), portable, legacy.as_deref()].into_iter().flatten().find_map(|name| {
         let asset = release.assets.iter().find(|asset| asset.name == name)?;
         let sha256 = asset.digest.as_deref()?.strip_prefix("sha256:")?.to_ascii_lowercase();
         let valid = sha256.len() == 64 && sha256.bytes().all(|b| b.is_ascii_hexdigit())
             && asset.browser_download_url == format!("{root}/download/{}/{name}", release.tag_name);
         valid.then(|| (asset.name.clone(), asset.browser_download_url.clone(), sha256))
     }).unwrap_or_default();
-    Some(Update { version: release.tag_name.trim_start_matches('v').to_owned(), page: release.html_url, name, url, sha256 })
+    Some(Update { version: release_version(&release.tag_name).to_owned(), page: release.html_url, name, url, sha256 })
 }
 
 fn client() -> reqwest::Result<reqwest::Client> {
@@ -169,11 +169,10 @@ fn client() -> reqwest::Result<reqwest::Client> {
 }
 
 async fn check() -> Result<Option<Update>, String> {
-    let response = client().map_err(|e| e.to_string())?.get(LIST).header("accept", "application/vnd.github+json").send().await
+    let response = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .user_agent(concat!("Mercury/", env!("CARGO_PKG_VERSION")))
+        .timeout(Duration::from_secs(60)).build().map_err(|e| e.to_string())?.get(LIST).header("accept", "application/vnd.github+json").send().await
         .map_err(|_| tr("Could not reach GitHub to look for updates.").to_owned())?;
-    if response.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(None);
-    }
     if !response.status().is_success() {
         return Err(crate::tr_format!("GitHub answered {} when asked for updates.", "检查更新时 GitHub 返回了 {}。", "檢查更新時 GitHub 傳回了 {}。", response.status()));
     }
@@ -183,7 +182,10 @@ async fn check() -> Result<Option<Update>, String> {
 
 /// The newest published release, by version and then build.
 fn newest(releases: Vec<Release>) -> Option<Release> {
-    releases.into_iter().filter(|release| !release.draft).filter_map(|release| Some((version(&release.tag_name)?, release))).max_by_key(|(key, _)| *key).map(|(_, release)| release)
+    releases.into_iter()
+        .filter(|release| !release.draft && release_root(&release.html_url, &release.tag_name).is_some())
+        .filter_map(|release| Some((version(&release.tag_name)?, release)))
+        .max_by_key(|(key, _)| *key).map(|(_, release)| release)
 }
 
 /// Where downloaded updates are saved: the person's Downloads folder, else their home folder.
@@ -344,7 +346,7 @@ fn open_installer(path: &std::path::Path) -> std::io::Result<bool> {
         Command::new("/usr/bin/open").arg(path).spawn()?;
         return Ok(true);
     }
-    // An archive has to be unpacked over the old folder; show where it is.
+    // Linux releases include a standalone v3 binary or an archive. Show the download, never run it.
     Command::new("xdg-open").arg(path.parent().unwrap_or(path)).spawn()?;
     Ok(false)
 }
@@ -725,10 +727,30 @@ mod tests {
     }
 
     #[test]
+    fn souffle_privacy_native_linux_asset_requires_v3_and_a_matching_digest() {
+        let tag = "souffle-test-0.4.1";
+        let url = format!("{RELEASES}/download/{tag}/Mercury-linux-x86_64-v3");
+        let fixture = || {
+            let mut linux = release(tag, &format!("sha256:{}", "a".repeat(64)), &url);
+            linux.assets[0].name = "Mercury-linux-x86_64-v3".into();
+            linux
+        };
+        assert_eq!(newer(fixture(), "0.1.0", "Mercury-linux-x86_64-v3").unwrap().url, url);
+        assert!(newer(fixture(), "0.1.0", "Mercury-linux-x86_64.tar.gz").unwrap().url.is_empty());
+        let mut portable = fixture();
+        portable.assets[0].name = "Mercury-linux-x86_64.tar.gz".into();
+        portable.assets[0].browser_download_url = format!("{RELEASES}/download/{tag}/Mercury-linux-x86_64.tar.gz");
+        assert_eq!(newer(portable, "0.1.0", "Mercury-linux-x86_64-v3").unwrap().name, "Mercury-linux-x86_64.tar.gz");
+        let mut bad = fixture();
+        bad.assets[0].digest = None;
+        assert!(newer(bad, "0.1.0", "Mercury-linux-x86_64-v3").unwrap().url.is_empty());
+    }
+
+    #[test]
     fn a_release_only_offers_the_installer_for_this_machine() {
         let digest = "b".repeat(64);
         let mut build = release("v0.2.0", &format!("sha256:{digest}"), &format!("{RELEASES}/download/v0.2.0/Mercury-macOS.dmg"));
-        for name in ["Mercury-windows-AMD64-setup.exe", "Mercury-linux-x86_64.tar.gz"] {
+        for name in ["Mercury-windows-AMD64-setup.exe", "Mercury-linux-x86_64.tar.gz", "Mercury-linux-x86_64-v3"] {
             build.assets.push(Asset {
                 name: name.into(), digest: Some(format!("sha256:{digest}")),
                 browser_download_url: format!("{RELEASES}/download/v0.2.0/{name}"),
@@ -736,7 +758,7 @@ mod tests {
         }
         let wanted = asset_name().unwrap_or_default();
         let found = newer(build, "0.1.0", wanted).unwrap();
-        if let Some(expected) = platform_asset(std::env::consts::OS, std::env::consts::ARCH) {
+        if let Some(expected) = asset_name() {
             assert_eq!(found.name, expected);
             assert_eq!(found.url, format!("{RELEASES}/download/v0.2.0/{wanted}"));
             assert_eq!(found.sha256, digest);
@@ -784,6 +806,27 @@ mod tests {
     }
 
     #[test]
+    fn souffle_privacy_update_trusts_only_this_fork_and_decodes_test_tags() {
+        assert_eq!(LIST, "https://api.github.com/repositories/1503297397/releases?per_page=30");
+        assert_eq!(RELEASES, "https://github.com/lmaohhh/mercury-souffle/releases");
+        let tag = "souffle-test-0.4.1";
+        let digest = format!("sha256:{}", "f".repeat(64));
+        let url = format!("{RELEASES}/download/{tag}/Mercury-windows-AMD64-setup.exe");
+        let mut candidate = release(tag, &digest, &url);
+        candidate.assets[0].name = "Mercury-windows-AMD64-setup.exe".into();
+        let mut unrelated = release("v99.0.0", &digest, &url);
+        unrelated.html_url = "https://github.com/lmaohhh/other/releases/tag/v99.0.0".into();
+        let latest = newest(vec![unrelated, candidate]).unwrap();
+        let update = newer(latest, "0.4.0", "Mercury-windows-AMD64-setup.exe").unwrap();
+        assert_eq!(update.version, "0.4.1");
+        assert_eq!(update.url, url);
+        assert!(newer(release(tag, &digest, &url), "0.4.1", "Mercury-windows-AMD64-setup.exe").is_none());
+        assert!(version("souffle-test-v1.0.0").is_none());
+        assert!(version("souffle-test-1.0.0/other").is_none());
+        assert!(release_root("https://github.com/lmaohhh/other/releases/tag/v1.0.0", "v1.0.0").is_none());
+    }
+
+    #[test]
     fn only_newer_verifiable_releases_are_offered() {
         let digest = format!("sha256:{}", "a".repeat(64));
         let url = format!("{RELEASES}/download/v0.2.0/Mercury-macOS.dmg");
@@ -802,7 +845,7 @@ mod tests {
         let renamed = "https://github.com/itsflownium/renamed-again/releases";
         let mut moved = release("v0.2.0", &digest, &format!("{renamed}/download/v0.2.0/Mercury-macOS.dmg"));
         moved.html_url = format!("{renamed}/tag/v0.2.0");
-        assert_eq!(newer(moved, "0.1.0", "Mercury-macOS.dmg").unwrap().name, "Mercury-macOS.dmg");
+        assert!(newer(moved, "0.1.0", "Mercury-macOS.dmg").is_none());
         for url in [
             format!("{renamed}/download/v0.2.0/Mercury-macOS.dmg"),
             format!("{RELEASES}/download/v0.1.0/Mercury-macOS.dmg"),

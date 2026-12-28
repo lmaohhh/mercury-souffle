@@ -202,9 +202,7 @@ async fn migrate(old: &Path, new: &Path) -> Result<()> {
     let mut locks = vec![lock(&source.join("profiles.lock"))?];
     ensure!(profiles(&source)? == homes, "Profiles changed during gateway drain");
     if source.join("profiles").is_dir() {
-        for name in [".gateway-profile-renames.lock", ".reliquary-legacy-renames.lock"] {
-            locks.push(lock(&source.join("profiles").join(name))?);
-        }
+        locks.push(lock(&source.join("profiles").join(".gateway-profile-renames.lock"))?);
     }
     for relative in &homes {
         let home = home_at(&source, relative);
@@ -250,13 +248,6 @@ async fn migrate(old: &Path, new: &Path) -> Result<()> {
         let _owner = try_local_owner_lock(&home)?.context("Staged profile in use")?;
         validate_copy(&home_at(&source, relative), &home)?;
         mercury_library::profiles::relocate_projection(&home, &from, &to)?;
-        #[cfg(feature = "reliquary")]
-        mercury_reliquary_plugin::relocate_native_profile(&home, &from, &to)?;
-        #[cfg(not(feature = "reliquary"))]
-        ensure!(
-            !home.join("plugin-data/reliquary-storage.json").try_exists()? && !home.join("reliquary").try_exists()?,
-            "Use a build with Reliquary to upgrade this installation"
-        );
     }
     if new.try_exists()? {
         fs::remove_dir(new)?;
@@ -288,7 +279,6 @@ fn plan_copy(
     let is_home = |dir: &Path| homes.iter().any(|home| home == dir);
     let profile = is_home(relative);
     let under_home = |dir: &Path, name: &str| dir.ends_with(name) && dir.parent().is_some_and(is_home);
-    let store = Path::new("plugin-data/reliquary_store");
     for entry in fs::read_dir(source)? {
         let entry = entry?;
         let path = entry.path();
@@ -310,15 +300,13 @@ fn plan_copy(
         if profile && matches!(name, "gateway-owner.lock" | "library.lock" | "mercury-handoff.lock")
             || relative.as_os_str().is_empty() && name == "profiles.lock"
             || relative == Path::new("profiles")
-                && matches!(name, ".gateway-profile-renames.lock" | ".reliquary-legacy-renames.lock")
+                && name == ".gateway-profile-renames.lock"
         {
             ensure!(entry.metadata()?.len() == 0, "Unexpected state in {}", path.display());
             continue;
         }
         if name == "session.lock" && relative.parent().is_some_and(|p| under_home(p, "sessions"))
             || matches!(name, ".runner.lock" | ".jobs.lock") && under_home(relative, "cron")
-            || name == "service.lock" && (under_home(relative, "reliquary") || relative.parent() == Some(store))
-            || name == ".profiles.lock" && relative == store
             || relative == Path::new("status-report-leases")
         {
             locks.push(lock(&path)?);
@@ -486,9 +474,6 @@ mod tests {
             "profiles/work/sessions/chat/session.lock",
             "cron/.runner.lock",
             "profiles/work/cron/.jobs.lock",
-            "profiles/work/reliquary/service.lock",
-            "plugin-data/reliquary_store/.profiles.lock",
-            "plugin-data/reliquary_store/work/service.lock",
         ];
         let workspace = Path::new("profiles/work/sessions/chat/workspace");
         for name in locks {
@@ -504,7 +489,10 @@ mod tests {
             fs::create_dir_all(user_file.parent().unwrap())?;
             fs::write(user_file, "user content")?;
         }
-        fs::remove_dir(old.join("profiles/work/reliquary"))?;
+        // A legacy registration is not a live lock or a prerequisite for migration.
+        let stale = Path::new("profiles/work/plugin-data/reliquary-storage.json");
+        fs::create_dir_all(old.join(stale).parent().unwrap())?;
+        fs::write(old.join(stale), "not a valid locator")?;
         migrate(&old, &new).await?;
         for name in locks {
             assert_eq!(fs::read_to_string(new.join(workspace).join(name))?, "user content");
