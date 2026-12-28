@@ -237,7 +237,10 @@ fn portal_chat_rows_show_elapsed_time_since_the_latest_activity() {
     }
 }
 
-use crate::appearance::text;
+use crate::appearance::{Control, Placement, text};
+
+#[cfg(test)]
+mod controls_tests;
 use iced::{Alignment, Border, Color, Fill, Font, Length, Padding, Shadow, Vector,
     widget::{button, column, container, mouse_area, row, scrollable, text_input, tooltip, Space}};
 use ui::{icon, medium, panel, quiet_button};
@@ -577,15 +580,141 @@ fn sign_in_square<'a>() -> Element<'a, Message> {
     tooltip(face, text(tr("Sign in")).size(11), tooltip::Position::Right).gap(RAIL_LABEL_GAP).into()
 }
 
+const PANE_CONTROLS: [Control; 3] = [Control::Files, Control::Terminal, Control::Review];
+
 impl Mercury {
-    /// The whole portal window: rails, the workspace frame around `stage`, the status band. A page
-    /// (Settings, Capabilities, Library…) fills the frame itself; only chat shows the chat sidebar.
-    /// `panel` is a page's own list at the frame's leading edge (Routines), in place of the chat
-    /// sidebar.
-    /// Where the tray opens: right of the rail, its foot level with the bell's (rail foot inset, then
-    /// Settings and Usage under the bell, each a button and a gap).
+    pub(crate) fn control_placement(&self, control: appearance::Control) -> appearance::Placement {
+        self.appearance.preferences.controls.placement(control, self.reading)
+    }
+
+    /// Hiding a shortcut never disables the corresponding recovery command.
+    pub(crate) fn control_message(&self, control: appearance::Control) -> Message {
+        match control {
+            Control::Projects => Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)),
+            Control::Artifacts => Message::Navigate(Screen::Artifacts),
+            Control::Routines => Message::Navigate(Screen::Cron),
+            Control::Inbox => Message::Tray(tray::Action::Toggle),
+            Control::Capabilities | Control::Plugins => Message::Navigate(Screen::Tools),
+            Control::Messaging => Message::Navigate(Screen::Messaging),
+            Control::Webhooks => Message::Navigate(Screen::Webhooks),
+            Control::Profiles => Message::Navigate(Screen::Profiles),
+            Control::StarMap => Message::Navigate(Screen::Starmap),
+            Control::Agents => Message::Navigate(Screen::Agents),
+            Control::Usage => Message::SettingsView(settings::View::Billing),
+            Control::Files => Message::Navigate(Screen::Files),
+            Control::Terminal => Message::Navigate(Screen::Terminal),
+            Control::Review => Message::Navigate(Screen::Git),
+            Control::Hud => Message::Hud(hud::Action::Toggle),
+            Control::CommandCenter => Message::Navigate(Screen::CommandCenter),
+            Control::Pets => Message::Navigate(Screen::Pets),
+        }
+    }
+
+    /// Use the live cached page list; never persist page IDs or discover plugins while drawing.
+    fn control_links<'a>(&'a self, control: Control) -> impl Iterator<Item = (&'a str, Message)> + 'a {
+        let native: Option<(&'a str, Message)> = (control != Control::Plugins)
+            .then(|| (control.label(), self.control_message(control)));
+        let pages = if control == Control::Plugins { self.capabilities.plugin_pages() } else { &[] };
+        native.into_iter().chain(pages.iter().map(|page| {
+            (page.id.as_str(), Message::OpenPluginPage(page.clone()))
+        }))
+    }
+
+    fn shortcut_selected(&self, message: &Message) -> bool {
+        match message {
+            Message::Reading(ReadingAction::Projects(_)) => self.screen == Screen::Projects,
+            Message::Reading(ReadingAction::More) => self.more_open,
+            Message::Navigate(Screen::Files) => self.right_pane == Some(RightPane::Files),
+            Message::Navigate(Screen::Terminal) => self.right_pane == Some(RightPane::Terminal),
+            Message::Navigate(Screen::Git) => self.right_pane == Some(RightPane::Review),
+            Message::Navigate(screen) => *screen == self.screen,
+            Message::OpenPluginPage(page) => self.screen == Screen::PluginPage
+                && self.plugin_page.as_ref().is_some_and(|(id, _)| *id == page.id),
+            Message::Tray(_) => self.tray.open,
+            Message::SettingsView(view) => self.screen == Screen::Provider && *view == self.settings_view,
+            Message::Hud(_) => self.hud.on,
+            _ => false,
+        }
+    }
+
+    fn shortcut_row<'a>(&self, glyph: &str, label: &'a str, message: Message) -> Element<'a, Message> {
+        let selected = self.shortcut_selected(&message);
+        let inbox = matches!(&message, Message::Tray(_));
+        let p = ui::palette(self.dark);
+        let line = row![
+            icon(glyph, 15, if selected { p.foreground } else { p.muted }),
+            text(label).size(13).width(Fill),
+        ].spacing(9).align_y(Alignment::Center);
+        let face = button(line).width(Fill).padding([6, 8]).on_press(message)
+            .style(move |theme, status| {
+                let mut style = quiet_button(theme, status);
+                if selected {
+                    style.background = Some(appearance::srgb_mix(p.sidebar, p.foreground, 0.10).into());
+                }
+                style.border.radius = 6.0.into();
+                style
+            }).into();
+        if inbox { tray::bell(self, face) } else { face }
+    }
+
+    fn shortcut_rows(&self, placement: Placement) -> widget::Column<'_, Message> {
+        let mut rows = column![].width(Fill).spacing(1);
+        for &control in Control::ALL {
+            if self.control_placement(control) != placement { continue; }
+            for (label, message) in self.control_links(control) {
+                rows = rows.push(self.shortcut_row(control.glyph(), label, message));
+            }
+        }
+        rows
+    }
+
+    fn more_rows(&self) -> Element<'_, Message> {
+        self.shortcut_rows(Placement::More).push(self.shortcut_row(
+            "settings", tr("Customize interface"), Message::Reading(ReadingAction::Customize),
+        )).into()
+    }
+
+    /// The owning sidebar scrolls the whole list, including the expanded section.
+    pub(crate) fn interface_nav(&self) -> Element<'_, Message> {
+        let toggle = self.shortcut_row(if self.more_open { "chevron-down" } else { "ellipsis" },
+            tr("More"), Message::Reading(ReadingAction::More));
+        let mut rows = self.shortcut_rows(Placement::Visible).push(toggle);
+        if self.more_open {
+            rows = rows.push(container(self.more_rows()).padding(Padding { left: 12.0, ..Padding::ZERO }));
+        }
+        rows.into()
+    }
+
+    fn pane_shortcut(&self, control: Control) -> Element<'_, Message> {
+        let message = self.control_message(control);
+        let selected = self.shortcut_selected(&message);
+        rail_button(control.glyph(), control.label(), Some(message), selected,
+            self.dark, 30.0, tooltip::Position::Left)
+    }
+
+    /// An explicitly expanded tool strip is a secondary path for More items,
+    /// not a way around Hidden. Collapsing the strip leaves the active pane alone.
+    pub(crate) fn reading_tools(&self) -> Element<'_, Message> {
+        if !self.developer_open || self.artwork.is_some() { return Space::new().into(); }
+        let collapse = rail_button("chevron-right", tr("Hide developer tools"),
+            Some(Message::Reading(ReadingAction::Developer)), false, self.dark, 30.0, tooltip::Position::Left);
+        let mut tools = column![collapse].spacing(6).align_x(Alignment::Center);
+        for control in PANE_CONTROLS {
+            if self.control_placement(control) != Placement::Hidden {
+                tools = tools.push(self.pane_shortcut(control));
+            }
+        }
+        container(tools).center_x(42).height(Fill)
+            .padding(Padding { top: 40.0, ..Padding::ZERO }).into()
+    }
+}
+
+impl Mercury {
+    /// The bell sits two fixed slots above the foot (Settings and Usage or More).
     pub(super) fn tray_anchor() -> (f32, f32) { (RAIL, 22.0 + 2.0 * (RAIL_BUTTON + RAIL_GAP)) }
 
+    /// The portal window: rails, workspace frame and status band. Only chat has the chat
+    /// sidebar. Other pages supply their own leading panel or fill the frame themselves.
     pub(super) fn portal_frame<'a>(&'a self, stage: Element<'a, Message>, chats: bool, panel: Option<Element<'a, Message>>) -> Element<'a, Message> {
         let dark = self.dark;
         let mut card = row![].height(Fill);
@@ -607,7 +736,11 @@ impl Mercury {
             ..Default::default()
         });
         let middle = column![container(frame).padding(Padding { top: FRAME_TOP, ..Default::default() }).height(Fill), self.portal_status_band()];
-        row![self.global_rail(), middle.width(Fill), self.developer_rail()].height(Fill).into()
+        let body = row![self.global_rail(), middle.width(Fill), self.developer_rail()].height(Fill);
+        // Keep the stage at the same tree path when the flyout opens or closes.
+        let mut layers = widget::stack![body];
+        if self.more_open { layers = layers.push(self.portal_more()); }
+        layers.into()
     }
 
     /// A page's panel (page-sidebar.tsx): the chat sidebar's ground and head, its title on the
@@ -650,62 +783,87 @@ impl Mercury {
         container(body).padding(iced::Padding { top: 12.0, ..iced::Padding::ZERO }).into()
     }
 
-    /// simplified-global-nav.tsx: Chats, Agents, Capabilities, Library, Routines, then plugin
-    /// pages; notifications, usage and Settings sit at the foot. Nothing in it moves.
+    /// Keep Chats first and the profile manager distinct from the Agents overview.
+    /// Panes and the overview live on the other rail; each destination has one slot.
     fn global_rail(&self) -> Element<'_, Message> {
         let dark = self.dark;
         let chats = matches!(self.screen, Screen::Chat | Screen::Files | Screen::Git | Screen::Terminal);
-        let mut top = column![].spacing(RAIL_GAP).align_x(Alignment::Center);
-        for (glyph, label, screen, selected) in [
-            ("comment-discussion", tr("Chats"), Screen::Chat, chats),
-            ("robot", tr("Agents"), Screen::Profiles, matches!(self.screen, Screen::Profiles | Screen::Agents)),
-            ("organization", tr("Connections"), Screen::Messaging, matches!(self.screen, Screen::Messaging | Screen::Webhooks)),
-            ("symbol-misc", tr("Capabilities"), Screen::Tools, self.screen == Screen::Tools),
-            ("files", tr("Library"), Screen::Artifacts, self.screen == Screen::Artifacts),
-            ("clock", tr("Routines"), Screen::Cron, self.screen == Screen::Cron),
-            ("ruby", tr("Star map"), Screen::Starmap, self.screen == Screen::Starmap),
+        let action = if chats { Message::ToggleSidebar } else { Message::Navigate(Screen::Chat) };
+        let mut top = column![chrome_button(
+            "comment-discussion", tr("Chats"), Some(action), chats, dark, RAIL_BUTTON,
+        )].spacing(RAIL_GAP).align_x(Alignment::Center);
+        for control in [
+            Control::Profiles, Control::Messaging, Control::Capabilities, Control::Artifacts,
+            Control::Routines, Control::StarMap, Control::Projects, Control::Webhooks,
+            Control::Hud, Control::Pets, Control::Plugins,
         ] {
-            let message = if screen == Screen::Chat && chats { Message::ToggleSidebar } else { Message::Navigate(screen) };
-            top = top.push(chrome_button(glyph, label, Some(message), selected, dark, RAIL_BUTTON));
+            if self.control_placement(control) != Placement::Visible { continue; }
+            for (label, message) in self.control_links(control) {
+                let selected = self.shortcut_selected(&message);
+                top = top.push(chrome_button(control.glyph(), label, Some(message), selected, dark, RAIL_BUTTON));
+            }
         }
-        // A plugin page adds its own destination after the core ones.
-        for page in self.capabilities.plugin_pages() {
-            let selected = self.screen == Screen::PluginPage && self.plugin_page.as_ref().is_some_and(|(id, _)| id == &page.id);
-            top = top.push(chrome_button("extensions", tr("Plugin page"), Some(Message::OpenPluginPage(page.clone())), selected, dark, RAIL_BUTTON));
-        }
-        // The bell opens the notifications tray (tray.rs); its dot is unseen news.
-        let bell = super::tray::bell(self, chrome_button("bell", tr("Notifications"), Some(Message::Tray(super::tray::Action::Toggle)), self.tray.open, dark, RAIL_BUTTON));
-        let mut foot = column![].spacing(RAIL_GAP).align_x(Alignment::Center);
-        // The free tier's standing Sign in: the rail's brand-filled account square.
-        if self.free_tier.sign_in_open() { foot = foot.push(sign_in_square()); }
-        let foot = foot.push(column![
-            bell,
-            chrome_button("graph-line", tr("Usage"), Some(Message::SettingsView(settings::View::Billing)), false, dark, RAIL_BUTTON),
-            chrome_button("settings-gear", tr("Settings"), Some(Message::Navigate(Screen::Provider)), matches!(self.screen, Screen::Provider | Screen::Import), dark, RAIL_BUTTON),
-        ].spacing(RAIL_GAP).align_x(Alignment::Center));
         let column = column![
             window_frame::drag_area(container(Space::new().width(Fill).height(RAIL_TOP))),
             scrollable(top).height(Fill),
-            foot,
+            self.rail_foot(),
         ].align_x(Alignment::Center).padding(Padding { bottom: 22.0, ..Default::default() });
         container(column).width(RAIL).height(Fill).center_x(RAIL).into()
     }
 
-    /// The developer rail: the tool panes that open beside the stage, and the browser pane.
-    fn developer_rail(&self) -> Element<'_, Message> {
+    fn rail_foot(&self) -> Element<'_, Message> {
         let dark = self.dark;
-        let pane = |glyph: &'static str, label: &'static str, screen: Screen, which: RightPane| {
-            rail_button(glyph, label, Some(Message::Navigate(screen)), self.right_pane == Some(which), dark, 30.0, tooltip::Position::Left)
-        };
-        let rail = column![
-            Space::new().height(DEV_RAIL_TOP),
-            pane("folder", tr("Files"), Screen::Files, RightPane::Files),
-            pane("terminal", tr("Terminal"), Screen::Terminal, RightPane::Terminal),
-            pane("arrow-both", tr("Review changes"), Screen::Git, RightPane::Review),
-            rail_button("globe", tr("Library"), Some(Message::Navigate(Screen::Artifacts)), false, dark, 30.0, tooltip::Position::Left),
-            rail_button("library", tr("Agents"), Some(Message::Navigate(Screen::Agents)), self.screen == Screen::Agents, dark, 30.0, tooltip::Position::Left),
-        ].spacing(10).align_x(Alignment::Center);
+        let more = || chrome_button("ellipsis", tr("More"), Some(Message::Reading(ReadingAction::More)),
+            self.more_open, dark, RAIL_BUTTON);
+        let usage = self.control_placement(Control::Usage) == Placement::Visible;
+        let mut foot = column![].spacing(RAIL_GAP).align_x(Alignment::Center);
+        if self.free_tier.sign_in_open() { foot = foot.push(sign_in_square()); }
+        if usage { foot = foot.push(more()); }
+        if self.control_placement(Control::Inbox) == Placement::Visible {
+            let bell = chrome_button(Control::Inbox.glyph(), tr("Notifications"),
+                Some(self.control_message(Control::Inbox)), self.tray.open, dark, RAIL_BUTTON);
+            foot = foot.push(tray::bell(self, bell));
+        }
+        // Always keep two buttons below the bell. If Usage moves, More fills
+        // that slot, so the news dot and tray_anchor stay exactly aligned.
+        foot = foot.push(if usage {
+            let message = self.control_message(Control::Usage);
+            let selected = self.shortcut_selected(&message);
+            chrome_button(Control::Usage.glyph(), Control::Usage.label(), Some(message), selected, dark, RAIL_BUTTON)
+        } else { more() });
+        foot.push(chrome_button("settings-gear", tr("Settings"), Some(Message::Navigate(Screen::Provider)),
+            matches!(self.screen, Screen::Provider | Screen::Import), dark, RAIL_BUTTON)).into()
+    }
+
+    /// A flyout rather than a wider rail: opening More must not resize a terminal,
+    /// shift the tray or squeeze the conversation out of a narrow window.
+    fn portal_more(&self) -> Element<'_, Message> {
+        let p = ui::palette(self.dark);
+        let close = self.shortcut_row("chevron-left", tr("More"), Message::Reading(ReadingAction::More));
+        let list = column![close, self.more_rows()].spacing(3).width(Fill);
+        let drawer = container(scrollable(list)).padding(6).width(228)
+            .style(move |_| panel(p.sidebar, 9.0, Some(p.border)));
+        container(widget::opaque(drawer)).align_bottom(Fill)
+            .padding(Padding { left: RAIL, top: RAIL_TOP, bottom: STATUS_BAND, ..Padding::ZERO }).into()
+    }
+
+    /// Keep the pane buttons at their original positions. Library already has
+    /// a global button; reserve the non-pane slots for Command Center and Agents.
+    fn developer_rail(&self) -> Element<'_, Message> {
+        let mut rail = column![Space::new().height(DEV_RAIL_TOP)].spacing(10).align_x(Alignment::Center);
+        for control in PANE_CONTROLS.into_iter().chain([Control::CommandCenter, Control::Agents]) {
+            if self.control_placement(control) == Placement::Visible {
+                rail = rail.push(self.pane_shortcut(control));
+            }
+        }
         window_frame::drag_area(container(rail).width(DEV_RAIL).height(Fill).center_x(DEV_RAIL))
+    }
+
+    /// The stock picker switches the current host's agent, not the local profile
+    /// manager. Its availability still depends exclusively on the served roster.
+    fn sidebar_agents_control(&self, stock: bool) -> Option<Message> {
+        if !stock && self.control_placement(Control::Profiles) != Placement::Visible { return None; }
+        agents_control(stock, self.connections.stock_profiles.len())
     }
 
     /// The status bar on the canvas under the frame: quiet at rest (--portal-status-bar-rest-opacity).
@@ -733,7 +891,7 @@ impl Mercury {
         let stock = self.connections.config.mode == connections::Mode::Cloud
             || self.chat.connection().is_some_and(|conn| conn.is_stock());
         let agent = if stock { self.connections.stock_profile().to_owned() } else { profiles::current_name() };
-        let manage_agents = agents_control(stock, self.connections.stock_profiles.len());
+        let manage_agents = self.sidebar_agents_control(stock);
         // --portal-sidebar-action-key: a step above the action's own fill, so the caps read as keys.
         let keycap = |label: &'static str| container(text(label).size(11).color(muted)).width(20).height(20).center_x(20).center_y(20)
             .style(move |_| panel(roles::ink(dark, 0.10), 3.0, None));
