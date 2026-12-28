@@ -22,6 +22,11 @@ use std::{
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+mod controls;
+mod greetings;
+pub(crate) use greetings::GreetingMode;
+pub(crate) use controls::{Control, Controls, Placement};
+
 pub(super) const MONO_FONT_BYTES: &[u8] =
     include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
 const TEXT_SCALES: [u16; 6] = [90, 100, 110, 125, 150, 175];
@@ -37,6 +42,17 @@ const FONT_SUGGESTIONS: [&str; 9] = [
     "Segoe UI",
     "SF Pro Text",
 ];
+// A resolved view choice, never written back as a user preference. Keep the
+// overrides on the UI thread; other consumers retain the normal shell styles.
+#[derive(Clone, Copy, Default)]
+struct ReadingStyle {
+    reading: bool,
+    neutral: bool,
+    serif: bool,
+}
+thread_local! {
+    static READING_STYLE: std::cell::Cell<ReadingStyle> = std::cell::Cell::default();
+}
 static ACTIVE_THEME: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_SCALE: AtomicUsize = AtomicUsize::new(110);
 static APP_FONT: OnceLock<Mutex<Font>> = OnceLock::new();
@@ -174,6 +190,15 @@ pub(super) struct Preferences {
     pub chat_scale: u16,
     pub ui_scale: u16,
     pub reopen_last_chat: bool,
+    // None follows the layout. Explicit choices apply in all three layouts.
+    pub neutral: Option<bool>,
+    pub serif: Option<bool>,
+    pub show_greeting: bool,
+    pub greeting_name: String,
+    greeting_mode: GreetingMode,
+    greeting_pool: String,
+    #[serde(default)]
+    pub controls: Controls,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -186,10 +211,38 @@ impl Default for Preferences {
             chat_scale: 110,
             ui_scale: 100,
             reopen_last_chat: true,
+            neutral: None,
+            serif: None,
+            show_greeting: true,
+            greeting_name: String::new(),
+            greeting_mode: GreetingMode::default(),
+            greeting_pool: String::new(),
+            controls: Controls::default(),
         }
     }
 }
 impl Preferences {
+    /// Display copy for an empty Reading chat, never composer or model input.
+    pub fn greeting(&self) -> Option<String> {
+        if !self.show_greeting {
+            return None;
+        }
+        let name = self.greeting_name.trim();
+        Some(if name.is_empty() {
+            tr("Hello").to_owned()
+        } else {
+            tr("Hello, {name}").replace("{name}", name)
+        })
+    }
+
+    fn style(&self, reading: bool) -> ReadingStyle {
+        ReadingStyle {
+            reading,
+            neutral: self.neutral.unwrap_or(reading),
+            serif: self.serif.unwrap_or(reading),
+        }
+    }
+
     pub fn dark(&self, system: bool) -> bool {
         let background = palette_for(self.skin, self.mode.dark(system)).background;
         background.r * 0.2126 + background.g * 0.7152 + background.b * 0.0722 < 0.4
@@ -305,6 +358,15 @@ pub(super) enum Action {
     Language(InterfaceLanguage),
     Mode(Mode),
     Skin(Skin),
+    Neutral(Option<bool>),
+    Serif(Option<bool>),
+    ShowGreeting(bool),
+    GreetingName(String),
+    GreetingMode(GreetingMode),
+    GreetingPool(String),
+    ToggleCustomize,
+    Place(Control, Placement),
+    RestoreControls,
     Search(String),
     FontFamily(String),
     TerminalFont(String),
@@ -331,6 +393,9 @@ impl fmt::Debug for Action {
 pub(super) struct State {
     pub preferences: Preferences,
     saved: Preferences,
+    rotation: greetings::Rotation,
+    reading: bool,
+    pub customize: bool,
     pub query: String,
     font_options: combo_box::State<String>,
     terminal_options: combo_box::State<String>,
@@ -341,7 +406,10 @@ impl Default for State {
         let preferences = Preferences::default();
         Self {
             saved: preferences.clone(),
+            rotation: greetings::Rotation::default(),
             preferences,
+            reading: false,
+            customize: false,
             query: String::new(),
             font_options: combo_box::State::new(
                 FONT_SUGGESTIONS.into_iter().map(str::to_owned).collect(),
@@ -365,6 +433,32 @@ impl Default for State {
     }
 }
 impl State {
+    pub fn reset_greeting(&mut self) {
+        self.rotation.title = None;
+    }
+
+    pub fn needs_greeting(&self) -> bool {
+        self.reading && self.preferences.show_greeting
+            && self.preferences.greeting_mode != GreetingMode::Fixed
+            && self.rotation.title.is_none()
+    }
+
+    pub fn prepare_greeting(&mut self, root: &Path, returning: bool) {
+        if !self.needs_greeting() { return; }
+        let prefs = &self.preferences;
+        let pool = (prefs.greeting_mode == GreetingMode::Custom).then_some(prefs.greeting_pool.as_str());
+        self.rotation.select(root, i18n::language(), prefs.greeting_name.trim(), pool, returning);
+        // Cache the fallback too: an empty custom list must not retry on each edit.
+        if self.rotation.title.is_none() {
+            self.rotation.title = prefs.greeting();
+        }
+    }
+
+    pub fn reading_greeting(&self) -> Option<String> {
+        if !self.preferences.show_greeting { return None; }
+        self.rotation.title.clone().or_else(|| self.preferences.greeting())
+    }
+
     pub fn load(root: &Path) -> Self {
         let mut state = Self::default();
         if let Ok(bytes) = std::fs::read(root.join("appearance-preferences.json"))
@@ -378,6 +472,8 @@ impl State {
             }
             limit_family(&mut prefs.font_family);
             limit_family(&mut prefs.terminal_font_family);
+            prefs.greeting_name = greeting_name(&prefs.greeting_name);
+            prefs.greeting_pool = greetings::bounded_pool(&prefs.greeting_pool);
             state.saved = prefs.clone();
             state.preferences = prefs;
         }
@@ -403,8 +499,15 @@ impl State {
             Ok(())
         }
     }
+    /// The shell owns the saved layout; switching it must not save or reset a style.
+    pub fn set_reading(&mut self, reading: bool) {
+        self.reading = reading;
+        self.activate();
+    }
+
     pub fn activate(&self) {
         i18n::activate(self.preferences.language.0);
+        READING_STYLE.set(self.preferences.style(self.reading));
         ACTIVE_THEME.store(
             Skin::ALL
                 .iter()
@@ -426,94 +529,128 @@ impl State {
             );
         }
     }
+    fn select_skin(&mut self, skin: Skin) {
+        // A deliberate gallery or slash-command selection leaves neutral, but
+        // merely changing layouts never replaces the user's skin or overrides.
+        if self.preferences.style(self.reading).neutral {
+            self.preferences.neutral = Some(false);
+        }
+        self.preferences.skin = skin;
+    }
+
     pub fn update(&mut self, action: Action, root: &Path) -> Result<Task<Action>, String> {
-        let delayed = match action {
+        if matches!(&action, Action::Language(_) | Action::GreetingMode(_) | Action::GreetingName(_) | Action::GreetingPool(_)) {
+            self.reset_greeting();
+        }
+        match action {
             Action::Search(query) => {
                 self.query = query;
                 return Ok(Task::none());
             }
-            Action::Language(language) => {
-                self.preferences.language = language;
-                false
+            Action::ToggleCustomize => {
+                self.customize = !self.customize;
+                return Ok(Task::none());
             }
-            Action::Mode(mode) => {
-                self.preferences.mode = mode;
-                false
+            Action::Place(control, placement) => {
+                self.preferences.controls.set(control, placement);
             }
-            Action::Skin(skin) => {
-                self.preferences.skin = skin;
-                false
+            Action::RestoreControls => self.preferences.controls = Controls::default(),
+            Action::Language(language) => self.preferences.language = language,
+            Action::Mode(mode) => self.preferences.mode = mode,
+            Action::Skin(skin) => self.select_skin(skin),
+            Action::Neutral(choice) => self.preferences.neutral = choice,
+            Action::Serif(choice) => self.preferences.serif = choice,
+            Action::ShowGreeting(show) => self.preferences.show_greeting = show,
+            Action::GreetingMode(mode) => self.preferences.greeting_mode = mode,
+            Action::GreetingPool(value) => {
+                self.preferences.greeting_pool = greetings::bounded_pool(&value);
+                return Ok(self.save_later());
             }
-            Action::FontFamily(value) => {
-                if value.len() > 256 {
-                    return Ok(Task::none());
-                }
-                self.preferences.font_family = value;
-                true
+            Action::GreetingName(value) => {
+                self.preferences.greeting_name = greeting_name(&value);
+                return Ok(self.save_later());
             }
-            Action::TerminalFont(value) => {
-                if value.len() > 256 {
-                    return Ok(Task::none());
-                }
-                self.preferences.terminal_font_family = value;
-                true
-            }
-            Action::ResetFont => {
-                self.preferences.font_family.clear();
-                false
-            }
-            Action::ResetTerminalFont => {
-                self.preferences.terminal_font_family.clear();
-                false
-            }
-            Action::ChatScale(value) => {
-                if TEXT_SCALES.contains(&value) {
-                    self.preferences.chat_scale = value;
-                }
-                false
-            }
-            Action::UiScale(value) => {
-                if UI_SCALES.contains(&value) {
-                    self.preferences.ui_scale = value;
-                }
-                false
-            }
-            Action::ReopenLastChat(value) => {
-                self.preferences.reopen_last_chat = value;
-                false
-            }
-            Action::Persist(revision) => {
-                if revision != self.revision {
-                    return Ok(Task::none());
-                }
-                false
-            }
+            Action::FontFamily(value) => return Ok(self.edit_font(value, false)),
+            Action::TerminalFont(value) => return Ok(self.edit_font(value, true)),
+            Action::ResetFont => self.preferences.font_family.clear(),
+            Action::ResetTerminalFont => self.preferences.terminal_font_family.clear(),
+            Action::ChatScale(value) => set_scale(&mut self.preferences.chat_scale, value, &TEXT_SCALES),
+            Action::UiScale(value) => set_scale(&mut self.preferences.ui_scale, value, &UI_SCALES),
+            Action::ReopenLastChat(value) => self.preferences.reopen_last_chat = value,
+            Action::Persist(revision) => return self.save_revision(root, revision),
             // The backdrop controls are intercepted by Mercury::appearance_message.
             Action::PickBackdrop
             | Action::BackdropPicked(_)
             | Action::RemoveBackdrop
             | Action::BackdropOpacity(_)
-            | Action::BackdropOpacityCommitted => false,
-        };
+            | Action::BackdropOpacityCommitted => {}
+        }
+        self.save_revision(root, self.revision)
+    }
+
+    fn edit_font(&mut self, value: String, terminal: bool) -> Task<Action> {
+        if value.len() > 256 {
+            return Task::none();
+        }
+        if terminal {
+            self.preferences.terminal_font_family = value;
+        } else {
+            self.preferences.font_family = value;
+        }
+        self.save_later()
+    }
+
+    fn activate_revision(&mut self) {
         self.activate();
         self.revision = self.revision.wrapping_add(1);
-        if delayed {
-            let revision = self.revision;
-            return Ok(Task::perform(
-                async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(550)).await;
-                    revision
-                },
-                Action::Persist,
-            ));
+    }
+
+    fn save_later(&mut self) -> Task<Action> {
+        self.activate_revision();
+        let revision = self.revision;
+        Task::perform(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(550)).await;
+                revision
+            },
+            Action::Persist,
+        )
+    }
+
+    fn save_revision(&mut self, root: &Path, revision: u64) -> Result<Task<Action>, String> {
+        if revision != self.revision {
+            return Ok(Task::none());
         }
+        self.activate_revision();
         if let Err(error) = self.save(root) {
             self.preferences = self.saved.clone();
+            self.reset_greeting();
             self.activate();
             return Err(error);
         }
         Ok(Task::none())
     }
+}
+
+fn set_scale(scale: &mut u16, value: u16, allowed: &[u16]) {
+    if allowed.contains(&value) {
+        *scale = value;
+    }
+}
+
+// Keep pasted and previously saved names to one short line. Leave surrounding
+// spaces intact while editing so a second word can still be typed.
+fn greeting_name(value: &str) -> String {
+    let mut name = String::new();
+    for cluster in value.graphemes(true).take(48) {
+        if name.len() + cluster.len() > 256 {
+            break;
+        }
+        if !cluster.contains(char::is_control) && !cluster.contains(['\u{2028}', '\u{2029}']) {
+            name.push_str(cluster);
+        }
+    }
+    name
 }
 
 pub(super) fn font() -> Font {
@@ -529,11 +666,34 @@ pub(super) fn font() -> Font {
     }
 }
 
+/// Only prose and titles opt in; UI, code and terminal fonts stay independent.
+pub(crate) fn reply_font() -> Font {
+    if !READING_STYLE.get().serif {
+        return font();
+    }
+    static LATIN: OnceLock<Option<Font>> = OnceLock::new();
+    static SC: OnceLock<Option<Font>> = OnceLock::new();
+    static TC: OnceLock<Option<Font>> = OnceLock::new();
+    let language = i18n::language();
+    let regional = match language {
+        Language::English => None,
+        Language::Simplified => *SC.get_or_init(|| {
+            installed_font(["Songti SC", "Noto Serif CJK SC", "Noto Serif SC", "SimSun"])
+        }),
+        Language::Traditional => *TC.get_or_init(|| {
+            installed_font(["Songti TC", "Noto Serif CJK TC", "Noto Serif TC", "PMingLiU"])
+        }),
+    };
+    regional.or_else(|| chinese_font(language)).unwrap_or_else(|| {
+        LATIN.get_or_init(|| {
+            installed_font(["Georgia", "Charter", "Noto Serif", "Liberation Serif", "DejaVu Serif"])
+        }).unwrap_or(Font { family: iced::font::Family::Serif, ..Font::DEFAULT })
+    })
+}
+
 // Cosmic Text picks Han glyphs by OS locale. A manual language choice may differ.
 // Prefer a matching installed family, keeping Iced fallback for other systems.
-fn chinese_font(language: crate::i18n::Language) -> Option<Font> {
-    use crate::i18n::Language;
-    use iced::advanced::graphics::text::{cosmic_text::fontdb, font_system};
+fn chinese_font(language: Language) -> Option<Font> {
     static SC: OnceLock<Option<Font>> = OnceLock::new();
     static TC: OnceLock<Option<Font>> = OnceLock::new();
     let (cached, names) = match language {
@@ -541,17 +701,21 @@ fn chinese_font(language: crate::i18n::Language) -> Option<Font> {
         Language::Simplified => (&SC, ["Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC"]),
         Language::Traditional => (&TC, ["Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "Noto Sans TC"]),
     };
-    *cached.get_or_init(|| {
-        let mut fonts = font_system().write().ok()?;
-        let db = fonts.raw().db();
-        names.into_iter().find_map(|name| {
-            db.query(&fontdb::Query {
-                families: &[fontdb::Family::Name(name)],
-                ..Default::default()
-            }).map(|_| Font::with_name(name))
-        })
+    *cached.get_or_init(|| installed_font(names))
+}
+
+fn installed_font<const N: usize>(names: [&'static str; N]) -> Option<Font> {
+    use iced::advanced::graphics::text::{cosmic_text::fontdb, font_system};
+    let mut fonts = font_system().write().ok()?;
+    let db = fonts.raw().db();
+    names.into_iter().find_map(|name| {
+        db.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(name)],
+            ..Default::default()
+        }).map(|_| Font::with_name(name))
     })
 }
+
 pub(super) fn terminal_font() -> Font {
     TERMINAL_FONT
         .get_or_init(|| Mutex::new(Font::with_name("JetBrains Mono")))
@@ -900,14 +1064,40 @@ fn limit_family(value: &mut String) {
 }
 
 pub(super) fn palette(dark: bool) -> ui::Palette {
+    let style = READING_STYLE.get();
+    if style.neutral {
+        return neutral_palette(dark);
+    }
     let skin = palette_for(
         Skin::ALL[ACTIVE_THEME
             .load(Ordering::Relaxed)
             .min(Skin::ALL.len() - 1)],
         dark,
     );
+    // Reading has no artwork to blend: use the full theme, as previewed.
+    if style.reading {
+        return skin;
+    }
     if dark { portal_dark(skin) } else { portal_light(skin) }
 }
+
+fn neutral_palette(dark: bool) -> ui::Palette {
+    let gray = |day, night| {
+        let value = if dark { night } else { day };
+        Color::from_rgb8(value, value, value)
+    };
+    ui::Palette {
+        background: gray(0xfd, 0x19),
+        sidebar: gray(0xf4, 0x20),
+        foreground: gray(0x24, 0xeb),
+        secondary: gray(0xe7, 0x35),
+        muted: gray(0x64, 0xae),
+        accent: gray(0x36, 0xde),
+        border: gray(0xe0, 0x39),
+        card: gray(0xff, 0x25),
+    }
+}
+
 /// `ink` at `alpha` over `ground`, mixed in sRGB as CSS's color-mix does, and opaque.
 pub(super) fn srgb_mix(ground: Color, ink: Color, alpha: f32) -> Color {
     Color::from_rgb(ground.r + (ink.r - ground.r) * alpha, ground.g + (ink.g - ground.g) * alpha, ground.b + (ink.b - ground.b) * alpha)
@@ -1080,13 +1270,15 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         .into_iter()
         .filter(|skin| query.is_empty() || skin.label().to_lowercase().contains(&query))
         .collect();
+    let neutral = prefs.style(app.reading).neutral;
     let gallery = responsive(move |size| {
         let per_row = if size.width > 900.0 { 3 } else { 2 };
         let mut grid = column![].spacing(12);
         for group in themes.chunks(per_row) {
             let mut items = row![].spacing(12);
             for skin in group {
-                items = items.push(theme_card(*skin, prefs.skin, app.dark));
+                let selected = !neutral && *skin == prefs.skin;
+                items = items.push(theme_card(*skin, selected, app.dark));
             }
             if group.len() < per_row {
                 items = items.push(Space::new().width(Fill));
@@ -1119,18 +1311,27 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     } else {
         Space::new().height(0).into()
     };
-    // Settings only: onboarding shows the same panel above without this row.
-    let layout = row![column![text(tr("Layout")).size(13),text(tr("Classic is the earlier Mercury desktop layout, without artwork. Choosing an artwork returns to the current one.")).size(11).color(p.muted)].spacing(3).width(Fill),
-        row![layout_button(tr("Current"), false, app.artwork.is_none()), layout_button(tr("Classic"), true, app.artwork.is_none())].spacing(2)].spacing(16).align_y(Alignment::Center);
     let mut content=column![
         row![text(tr("Interface language")).size(13), Space::new().width(Fill), language_picker(app)]
             .spacing(12).align_y(Alignment::Center),
+        layout_row(app),
+        customize_interface(app),
+        reading_options(app),
         make_it_yours,
-        layout,
         rule::horizontal(1),
         text(tr("Appearance")).size(14).font(Font{weight:iced::font::Weight::Semibold,..font()}),
         text(tr("Desktop-only. Mode is brightness; theme is palette and chat chrome.")).size(12).color(p.muted),
-        row![column![text(tr("Theme")).size(13),text(tr("Desktop palettes only. The selected mode is applied on top.")).size(11).color(p.muted)].spacing(3),Space::new().width(Fill),modes].spacing(16).align_y(Alignment::Center),
+        row![
+            column![
+                text(tr("Theme")).size(13),
+                text(if neutral {
+                    tr("Neutral palette is on. Choose a theme to use it instead.")
+                } else {
+                    tr("Desktop palettes only. The selected mode is applied on top.")
+                }).size(11).color(p.muted),
+            ].spacing(3).width(Fill),
+            modes,
+        ].spacing(16).align_y(Alignment::Center),
         text_input(tr("Search your themes…"),&app.appearance.query).on_input(|value|Message::Appearance(Action::Search(value))).padding(8).size(12),gallery,
         rule::horizontal(1),scale_row(tr("UI Scale"),&crate::tr_format!("Scales text and controls across the whole app. Current: {}%.", "缩放整个应用的文字和控件。目前为 {}%。", "縮放整個應用程式的文字和控制項。目前為 {}%。",prefs.ui_scale),&UI_SCALES,prefs.ui_scale,false,app.dark),
         scale_row(tr("Chat Text Size"),tr("Scales conversation text and the message editor relative to UI Scale. Sidebars and controls stay the same size."),&TEXT_SCALES,prefs.chat_scale,true,app.dark),
@@ -1165,13 +1366,156 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     .height(Fill)
     .into()
 }
-/// One side of the layout switch; `classic_now` says which layout is showing.
-fn layout_button(label: &'static str, classic: bool, classic_now: bool) -> Element<'static, Message> {
+// Settings only: the first-run artwork panel doesn't change the layout directly.
+fn layout_row(app: &Mercury) -> Element<'static, Message> {
+    let original = |label, classic| {
+        choice_button(
+            label,
+            !app.reading && layout_showing(classic, app.artwork.is_none()),
+            Message::PortalLayout { classic },
+        )
+    };
+    let choices = row![
+        original(tr("Current"), false),
+        original(tr("Classic"), true),
+        choice_button(tr("Reading"), app.reading, Message::Reading(super::ReadingAction::Layout)),
+    ]
+    .spacing(2);
+    super::settings::card_row(
+        tr("Layout"),
+        tr("Classic removes artwork. Reading centers the conversation. Choosing artwork returns to Current."),
+        choices.into(),
+        app.dark,
+    )
+}
+
+fn choice_button(label: &'static str, selected: bool, press: Message) -> Element<'static, Message> {
     button(text(label).size(12))
-        .on_press(Message::PortalLayout { classic })
+        .on_press(press)
         .padding([6, 10])
-        .style(layout_style(layout_showing(classic, classic_now)))
+        .style(layout_style(selected))
         .into()
+}
+
+fn style_picker(choice: Option<bool>, change: fn(Option<bool>) -> Action) -> Element<'static, Message> {
+    let mut options = row![].spacing(2);
+    for (label, value) in [(tr("Layout default"), None), (tr("On"), Some(true)), (tr("Off"), Some(false))] {
+        options = options.push(choice_button(label, value == choice, Message::Appearance(change(value))));
+    }
+    options.into()
+}
+
+fn customize_interface(app: &Mercury) -> Element<'static, Message> {
+    let open = app.appearance.customize;
+    let muted = ui::palette(app.dark).muted;
+    let heading = button(
+        row![
+            ui::icon(if open { "chevron-down" } else { "chevron-right" }, 12, muted),
+            text(tr("Customize interface")).size(14),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 12])
+    .width(Fill)
+    .style(ui::quiet_button)
+    .on_press(Message::Appearance(Action::ToggleCustomize));
+    if !open {
+        return heading.into();
+    }
+
+    let restore = button(text(tr("Restore defaults")).size(12))
+        .padding([6, 10])
+        .style(button::text)
+        .on_press(Message::Appearance(Action::RestoreControls));
+    let help = row![
+        text(tr("Show shortcuts directly, move them to More, or hide them. Hidden shortcuts can be restored here."))
+            .size(12)
+            .color(muted)
+            .width(Fill),
+        restore,
+    ]
+    .spacing(12)
+    .align_y(Alignment::Center);
+    let prefs = &app.appearance.preferences;
+    let mut rows = Vec::new();
+    for control in Control::ALL.iter().copied() {
+        let selected = prefs.controls.placement(control, app.reading);
+        let choices = placement_picker(control, selected);
+        rows.push(super::settings::card_row(control.label(), "", choices, app.dark));
+    }
+    column![heading, help, super::settings::card(rows, app.dark)].spacing(10).into()
+}
+
+fn placement_picker(control: Control, selected: Placement) -> Element<'static, Message> {
+    let mut choices = row![].spacing(2);
+    for (label, placement) in [
+        (tr("Visible"), Placement::Visible),
+        (tr("More"), Placement::More),
+        (tr("Hidden"), Placement::Hidden),
+    ] {
+        choices = choices.push(choice_button(
+            label,
+            placement == selected,
+            Message::Appearance(Action::Place(control, placement)),
+        ));
+    }
+    choices.into()
+}
+
+fn reading_options(app: &Mercury) -> Element<'_, Message> {
+    let prefs = &app.appearance.preferences;
+    let dark = app.dark;
+    let mut rows = vec![
+        super::settings::card_row(
+            tr("Neutral palette"),
+            tr("On by default in Reading. Choosing a theme below turns this off."),
+            style_picker(prefs.neutral, Action::Neutral),
+            dark,
+        ),
+        super::settings::card_row(
+            tr("Serif replies and titles"),
+            tr("On by default in Reading. Your interface and terminal fonts stay the same."),
+            style_picker(prefs.serif, Action::Serif),
+            dark,
+        ),
+        super::settings::card_row(
+            tr("Reading greeting"),
+            tr("Show a greeting in new Reading chats. It is never sent as a message."),
+            super::settings::switch(prefs.show_greeting, |v| Message::Appearance(Action::ShowGreeting(v)), dark),
+            dark,
+        ),
+    ];
+    if prefs.show_greeting {
+        let choice = |label, mode| choice_button(label, prefs.greeting_mode == mode,
+            Message::Appearance(Action::GreetingMode(mode)));
+        let modes = row![
+            choice(tr("Rotating"), GreetingMode::Rotating),
+            choice(tr("Fixed"), GreetingMode::Fixed),
+            choice(tr("Custom"), GreetingMode::Custom),
+        ].spacing(2);
+        rows.push(super::settings::card_row(
+            tr("Greeting style"), tr("A different greeting for each new chat, or a simple hello."), modes.into(), dark,
+        ));
+        if prefs.greeting_mode == GreetingMode::Custom {
+            let pool = text_input(tr("Custom greetings"), &prefs.greeting_pool)
+                .on_input(|value| Message::Appearance(Action::GreetingPool(value)))
+                .font(font()).padding(8).size(13).width(210)
+                .style(super::settings::field_style(dark));
+            rows.push(super::settings::card_row(
+                tr("Custom greetings"), tr("Separate greetings with |. Use {name} for your name."), pool.into(), dark,
+            ));
+        }
+        let name = text_input(tr("Name (optional)"), &prefs.greeting_name)
+            .on_input(|value| Message::Appearance(Action::GreetingName(value)))
+            .font(font())
+            .padding(8)
+            .size(13)
+            .width(180)
+            .style(super::settings::field_style(dark));
+        rows.push(super::settings::card_row(tr("Greeting name"), tr("Saved on this device."), name.into(), dark));
+    }
+    super::settings::card(rows, dark)
 }
 
 /// Whether the button for `classic` stands for the layout showing.
@@ -1209,7 +1553,7 @@ fn mode_button(mode: Mode, selected: Mode) -> Element<'static, Message> {
         })
         .into()
 }
-fn theme_card(skin: Skin, selected: Skin, dark: bool) -> Element<'static, Message> {
+fn theme_card(skin: Skin, selected: bool, dark: bool) -> Element<'static, Message> {
     let p = palette_for(skin, dark);
     button(
         column![
@@ -1259,8 +1603,8 @@ fn theme_card(skin: Skin, selected: Skin, dark: bool) -> Element<'static, Messag
         background: Some(p.background.into()),
         text_color: p.foreground,
         border: Border {
-            color: if skin == selected { p.accent } else { p.border },
-            width: if skin == selected { 2.0 } else { 1.0 },
+            color: if selected { p.accent } else { p.border },
+            width: if selected { 2.0 } else { 1.0 },
             radius: 7.0.into(),
         },
         ..Default::default()
@@ -1454,11 +1798,22 @@ pub(super) fn make_it_yours(app: &Mercury) -> Element<'_, Message> {
         for _ in group.len()..5 { line = line.push(Space::new().width(Fill)); }
         tiles = tiles.push(line);
     }
+    let (accent_hint, ground_hint) = if app.reading || prefs.style(app.reading).neutral {
+        (
+            tr("Button and switch color. Other accents follow the palette."),
+            tr("Used in Current and Classic when the neutral palette is off."),
+        )
+    } else {
+        (
+            tr("The accent for buttons, switches, links and selection."),
+            tr("The base colour behind the shell and artwork."),
+        )
+    };
     let mut content = column![
         super::settings::section_title(tr("Make it yours"), app.dark),
         super::settings::card(vec![
-            super::settings::card_row(tr("Color"), tr("The accent for buttons, switches, links and selection."), swatches.into(), app.dark),
-            super::settings::card_row(tr("Background"), tr("The base colour behind the shell and artwork."), grounds.into(), app.dark),
+            super::settings::card_row(tr("Color"), accent_hint, swatches.into(), app.dark),
+            super::settings::card_row(tr("Background"), ground_hint, grounds.into(), app.dark),
             super::settings::card_row(tr("Light or dark"), "", row![mode_button(Mode::Light, prefs.mode), mode_button(Mode::Dark, prefs.mode), mode_button(Mode::System, prefs.mode)].spacing(2).into(), app.dark),
         ], app.dark),
     ].spacing(10);

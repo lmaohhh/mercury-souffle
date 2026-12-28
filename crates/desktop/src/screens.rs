@@ -31,17 +31,88 @@ async fn shoot_at_width(
     image::save_buffer(out.join(format!("{name}.png")), &pixels, width, 800, image::ColorType::Rgba8).unwrap();
 }
 
+pub(super) fn register_desktop_fonts() {
+    let mut fonts = iced::advanced::graphics::text::font_system().write().unwrap();
+    for bytes in [include_bytes!("../assets/fonts/codicon.ttf").as_slice(), welcome::FONT_BYTES, appearance::MONO_FONT_BYTES, appearance::UI_FONT_FILES[0], appearance::UI_FONT_FILES[1], appearance::UI_FONT_FILES[2], appearance::UI_FONT_FILES[3]] {
+        fonts.load_font(std::borrow::Cow::Borrowed(bytes));
+    }
+}
+
+async fn desktop_renderer() -> iced::Renderer {
+    register_desktop_fonts();
+    <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap()
+}
+
+pub(super) fn populate_sample_history(app: &mut Mercury, count: usize) {
+    app.history.turns = (0..count).map(|_| mercury_engine::Turn {
+        message_times: vec![], context: String::new(), attachments: vec![],
+        prompt: "What can I grow next to the tomatoes?".into(), model: "m".into(),
+        entries: vec![mercury_engine::Entry::Assistant {
+            continuation: None, calls: vec![],
+            text: "Try **basil** along the sunny edge and chives near the path.\n\n### Saturday\n\n- Leave space for air to circulate.\n- Mark each row before planting.\n\n| Plant | Spacing |\n|---|---|\n| Basil | 25 cm |\n| Chives | 15 cm |\n\nKeep a note of `soil moisture` after watering.".into(),
+        }],
+        status: mercury_engine::Status::Complete,
+    }).collect();
+    app.rebuild_markdown();
+}
+
+#[tokio::test]
+#[ignore = "requires an empty profile and an explicit screenshot directory"]
+async fn capture_reading() {
+    let profile = PathBuf::from(std::env::var_os("MERCURY_DATA_DIR").unwrap());
+    assert!(std::fs::read_dir(&profile).unwrap().next().is_none());
+    let mut renderer = desktop_renderer().await;
+    let (mut app, _boot) = Mercury::new();
+    // Render an idle empty page, not the pending startup create (no live gateway).
+    app.chat = Default::default();
+    app.onboarding.open = false;
+    app.sidebar_open = true;
+    app.backdrop = false;
+    let _ = app.update(Message::Reading(ReadingAction::Layout));
+    assert!(app.reading && app.artwork.is_none());
+    let folder = tempfile::tempdir().unwrap();
+    let library = app.library.clone().unwrap();
+    let project = library.create_project(folder.path(), Some("Garden"), false).unwrap();
+    let chat = project_discovery::sample_project_chat(&library, &project, "Companion planting");
+    app.projects = library.projects().unwrap();
+    app.sessions = library.sessions(Some(&project.id)).unwrap();
+    app.screen = Screen::Chat;
+    app.current = None;
+    app.dark = true;
+    starter::prepare_greeting(&mut app);
+    assert_ne!(app.appearance.reading_greeting().as_deref(), Some("Hello"));
+    shoot(&app, &mut renderer, "reading-start").await;
+    let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)));
+    assert_eq!(app.screen, Screen::Projects);
+    use iced::futures::StreamExt;
+    let task = project_discovery::browse(&mut app, project_discovery::Browse::Detail(project.id));
+    let mut rows = iced_runtime::task::into_stream(task).expect("project catalog");
+    let Some(iced_runtime::Action::Output(reply)) = rows.next().await else { panic!("missing project rows") };
+    assert!(matches!(&reply, Message::Reading(ReadingAction::Projects(
+        project_discovery::Browse::Loaded(_, Some(rows))
+    )) if !rows.is_empty()));
+    let _ = app.update(reply);
+    assert!(app.current.is_none());
+    app.dark = true;
+    shoot(&app, &mut renderer, "reading-project").await;
+    app.tabs.activate(&chat, false);
+    app.current = Some(chat);
+    app.screen = Screen::Chat;
+    app.fresh_draft = false;
+    app.chat.ready = true;
+    app.dark = false;
+    populate_sample_history(&mut app, 1);
+    shoot(&app, &mut renderer, "reading-chat").await;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-narrow", 780).await;
+    let _ = app.update(Message::Reading(ReadingAction::Customize));
+    shoot(&app, &mut renderer, "reading-controls").await;
+}
+
 #[tokio::test]
 #[ignore = "writes PNG captures of the main screens"]
 async fn capture_screens() {
-    {
-        let mut fonts = iced::advanced::graphics::text::font_system().write().unwrap();
-        for bytes in [include_bytes!("../assets/fonts/codicon.ttf").as_slice(), welcome::FONT_BYTES, appearance::MONO_FONT_BYTES, appearance::UI_FONT_FILES[0], appearance::UI_FONT_FILES[1], appearance::UI_FONT_FILES[2], appearance::UI_FONT_FILES[3]] {
-            fonts.load_font(std::borrow::Cow::Borrowed(bytes));
-        }
-    }
+    let mut renderer = desktop_renderer().await;
     let (mut app, _) = Mercury::new();
-    let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     assert!(app.onboarding.open, "a new library opens the welcome splash");
     shoot(&app, &mut renderer, "00-welcome").await;
     let _ = app.update(Message::Onboarding(onboarding::Action::Next));

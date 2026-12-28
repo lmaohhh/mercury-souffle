@@ -427,7 +427,7 @@ fn window_settings(ui_scale: f32) -> iced::window::Settings {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Screen { Chat, Provider, Workspaces, Tools, Files, Git, Terminal, Import, Messaging, Artifacts, Cron, Bots, About, CommandCenter, Agents, Webhooks, Profiles, Starmap, Pets, PluginPage }
+enum Screen { Chat, Provider, Workspaces, Projects, Tools, Files, Git, Terminal, Import, Messaging, Artifacts, Cron, Bots, About, CommandCenter, Agents, Webhooks, Profiles, Starmap, Pets, PluginPage }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RightPane { Files, Review, Terminal }
@@ -546,7 +546,27 @@ struct PinReorder {
 enum PinSlot { Before(String), End }
 
 #[derive(Clone)]
+enum ReadingAction {
+    Layout,
+    Projects(project_discovery::Browse),
+    Created(uuid::Uuid, Result<String, String>),
+    More,
+    Developer,
+    Customize,
+    Recents,
+    ComposerTools,
+}
+
+// The project browser and the composer may carry private drafts.
+impl fmt::Debug for ReadingAction {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Reading")
+    }
+}
+
+#[derive(Clone)]
 enum Message {
+    Reading(ReadingAction),
     Hud(hud::Action), SyncTick, #[cfg(feature = "ui-test")] HudTestInput, WindowClose(iced::window::Id), WindowFrame(window_frame::Action), Account(accounts::Action), OpenInWindow(String), SubagentOpen(Option<String>), QuickEntry(quick_entry::Action), Overlay(overlays::Action), Pet(pets::Action), OpenRoutineChat(String), Cron(CronUi), Webhook(webhooks::Action), Profile(profiles::Action), Starmap(starmap::Action), WindowId(Option<iced::window::Id>), WebviewBounds(Option<iced::Rectangle>), WebviewTick, Slash(slash::Action), Onboarding(onboarding::Action), PortalAccent(shell_art::Accent), PortalBackground(shell_art::Ground), PortalArtwork(shell_art::Artwork), PortalLayout { classic: bool }, ColorPicker(color_picker::Action), Connection(connections::Action), Tls(tls_prompt::Action), Bot(bots::Action), Reasoning(reasoning::Action), Notification(notifications::Action), Billing(billing::Action), Capability(capabilities::Action), Tray(tray::Action), Starter(starter::Action), UsageStats(usage_stats::Action), UsageFrames(usage_frames::Action), BotScreen(bot_screen::Action),
     Edit(text_editor::Action), Send, Stop,
     GatewayListing(chat_view::listing::Event),
@@ -654,7 +674,7 @@ impl fmt::Debug for Message {
             Self::CatalogPinned(..) => "CatalogPinned", Self::PinDrag(_) => "PinDrag", Self::FreeTier(action) => return write!(f, "{action:?}"), Self::PinMoved(..) => "PinMoved", Self::CatalogSessionChanged(..) => "CatalogSessionChanged", Self::RenameFor(_) => "RenameFor", Self::ToggleSessionFilter => "ToggleSessionFilter", Self::ToggleAgentsMenu => "ToggleAgentsMenu", Self::PickAgent(_) => "PickAgent", Self::ToggleThinking(..) => "ToggleThinking", Self::PasteImageCheck(..) => "PasteImageCheck", Self::PastedImage(..) => "PastedImage", Self::ArchiveFilter(_) => "ArchiveFilter", Self::SessionOrder(_) => "SessionOrder",
             Self::CommandSearch(_) => "CommandSearch", Self::CommandSource(_) => "CommandSource", Self::CommandRefresh => "CommandRefresh", Self::CommandOpenSession(_) => "CommandOpenSession",
             Self::Statusbar(_) => "Statusbar",
-            Self::Appearance(_) => "Appearance",
+            Self::Appearance(_) | Self::Reading(_) => "Appearance",
             Self::Tab(_) => "SessionTab",
             Self::OpenCommands => "OpenCommands", Self::Commands(_) => "Commands", Self::FocusCommands => "FocusCommands",
             Self::Shortcuts(_) => "Shortcuts", Self::GlobalKey(..) => "GlobalKey",
@@ -670,6 +690,18 @@ struct Banner { text: String, error: bool, undo: Option<archive_undo::Archived> 
 
 /// Connection mode, gateway route and profile folder.
 type ProjectOwner = (connections::Mode, String, Option<PathBuf>);
+
+/// A project draft is handed over only to the newly acknowledged local session.
+/// Never borrow the live composer's text or attachments during session.create.
+struct ProjectStart {
+    request: uuid::Uuid,
+    connection: Arc<remote::Connection>,
+    epoch: u64,
+    revision: u64,
+    project: Project,
+    prompt: String,
+    session: Option<String>,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 struct ArchiveScope {
@@ -737,6 +769,8 @@ struct Mercury {
     pets: pets::State,
     cron_ui: CronSidebar,
     statusbar: statusbar::State, bots: bots::State, artwork: Option<shell_art::Artwork>, chat_search: bool, connections: connections::State, onboarding: onboarding::State, slash: slash::State, webview: webview::Host, plugin_page: Option<(String, PathBuf)>, updates: updates::State, machine_versions: machine_versions::State, tray: tray::State, starter: starter::State, usage_stats: usage_stats::State, usage_frames: usage_frames::State, bot_screen: bot_screen::State,
+    reading: bool, more_open: bool, developer_open: bool, recents_collapsed: bool, composer_tools: bool,
+    project_browser: project_discovery::Browser, browser_owner: Option<ProjectOwner>, project_start: Option<ProjectStart>,
     appearance: appearance::State, system_dark: bool, color_picker: color_picker::State,
     /// The last mode the portal reported, kept as the fallback for when KDE's
     /// scheme file becomes unavailable.
@@ -784,6 +818,8 @@ impl Mercury {
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), catalog: session_catalog::CatalogCache::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), usage_stats: usage_stats::State::load(), usage_frames: usage_frames::State::load(), bot_screen: bot_screen::State::default(),
+            reading: false, more_open: false, developer_open: false, recents_collapsed: false, composer_tools: false,
+            project_browser: Default::default(), browser_owner: None, project_start: None,
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
             commands: commands::Commands::default(),
@@ -812,6 +848,8 @@ impl Mercury {
                 // A launch request in the same arguments outranks a sign-in link (handoff_ipc).
                 app.connections.handoff_uri = handoff_ipc::sign_in_argument(std::env::args());
                 app.appearance = appearance::State::load(library.root());
+                app.reading = choices.reading;
+                app.appearance.set_reading(app.reading);
                 app.dark = app.appearance.preferences.dark(app.system_dark);
                 app.shortcuts = shortcuts::State::load(library.root());
                 app.profile_settings=profile_settings::State::load(library.root());
@@ -892,6 +930,7 @@ impl Mercury {
         let (free_tier, claim) = free_tier::boot(&app.config);
         app.free_tier = free_tier;
         initial.push(claim);
+        starter::prepare_greeting(&mut app);
         (app, Task::batch(initial))
     }
     fn subscription(&self) -> Subscription<Message> {
@@ -1072,6 +1111,85 @@ impl Mercury {
         self.backdrop_busy = true;
         Self::load_backdrop()
     }
+    fn select_layout(&mut self, classic: bool, reading: bool, artwork: Option<shell_art::Artwork>) {
+        let Some(library) = &self.library else {
+            self.error(tr("Appearance settings need an open local library."));
+            return;
+        };
+        let root = library.root();
+        let selection = shell_art::Choice {
+            classic: Some(classic), reading: Some(reading), artwork, ..Default::default()
+        };
+        if let Err(e) = shell_art::choose(root, selection) {
+            self.error(crate::tr_format!("Could not save the layout: {e}", "无法保存布局：{e}", "無法儲存版面配置：{e}"));
+            return;
+        }
+        let choices = shell_art::load_choices(root);
+        self.artwork = shell_art::shell_artwork(root, &choices);
+        self.reading = choices.reading;
+        self.appearance.set_reading(self.reading);
+        self.dark = self.appearance.preferences.dark(self.system_dark);
+        self.more_open = false;
+        self.developer_open = false;
+        self.composer_tools = false;
+        self.layout_menu = false;
+    }
+
+    fn reading_action(&mut self, action: ReadingAction) -> Task<Message> {
+        match action {
+            ReadingAction::Layout => self.select_layout(false, true, None),
+            ReadingAction::More => self.more_open = !self.more_open,
+            ReadingAction::Recents => self.recents_collapsed = !self.recents_collapsed,
+            ReadingAction::Developer => self.developer_open = !self.developer_open,
+            ReadingAction::ComposerTools => self.composer_tools = !self.composer_tools,
+            ReadingAction::Created(request, result) => return self.project_created(request, result),
+            ReadingAction::Customize => {
+                self.more_open = false;
+                self.layout_menu = false;
+                self.settings_query.clear();
+                self.appearance.customize = true;
+                return self.update(Message::SettingsView(settings::View::Appearance));
+            }
+            ReadingAction::Projects(action) => return self.project_navigation(action),
+        }
+        Task::none()
+    }
+
+    fn project_navigation(&mut self, action: project_discovery::Browse) -> Task<Message> {
+        use project_discovery::Browse;
+        // Worker results and editor events are not requests to navigate. In particular,
+        // a late folder read must not take the user out of HUD or close a menu.
+        if !matches!(action, Browse::Index | Browse::Detail(_)) {
+            return project_discovery::browse(self, action);
+        }
+        if let Browse::Detail(id) = &action && self.screen != Screen::Projects
+            && (self.screen != Screen::Chat || self.chat_project().is_none_or(|p| p.id != *id || p.archived)) {
+            return Task::none();
+        }
+        self.more_open = false;
+        self.layout_menu = false;
+        self.attach_menu = false;
+        if self.hud.on {
+            let leave = self.hud.update(self.webview.window, false, hud::Action::Toggle, Message::Hud);
+            return Task::batch([leave, Task::done(Message::Reading(ReadingAction::Projects(action)))]);
+        }
+        self.shortcuts.cancel_capture();
+        self.browser_owner = Some(self.project_owner());
+        if self.screen != Screen::Projects && matches!(action, Browse::Detail(_)) {
+            let _ = project_discovery::browse(self, Browse::Index);
+        }
+        project_discovery::browse(self, action)
+    }
+
+    fn retire_project_browser(&mut self) {
+        if self.browser_owner.as_ref().is_some_and(|owner| *owner != self.project_owner()) {
+            self.browser_owner = None;
+            self.project_browser = Default::default();
+            self.project_start = None;
+            if self.screen == Screen::Projects { self.screen = Screen::Chat; }
+        }
+    }
+
     /// Run one appearance-panel action. The backdrop controls act on the whole
     /// app, so they are handled here before the panel's own preferences see them.
     fn appearance_message(&mut self, action: appearance::Action) -> Task<Message> {
@@ -1220,11 +1338,117 @@ impl Mercury {
         !hides_as_draft(self.fresh_draft, self.chat.is_remote(),
             self.current.as_ref().is_some_and(|current| current.id == summary.id))
     }
+    fn idle_for_project(&self) -> bool {
+        self.connections.config.mode == connections::Mode::Local && !self.chat.is_remote()
+            && !self.running && self.approvals.is_empty() && !self.chat.project_busy()
+            && !self.picking_file() && self.draft_files.pending == 0
+            && self.browser_owner.as_ref() == Some(&self.project_owner())
+    }
+
+    fn start_project_chat(&mut self, id: String, prompt: String) -> Task<Message> {
+        if self.screen != Screen::Projects || !self.idle_for_project() || self.project_start.is_some() {
+            self.note(tr("Wait for the current action to finish before starting a project chat."));
+            return Task::none();
+        }
+        if !self.project_browser.owns(self, &id) || self.project_browser.draft(&id) != prompt {
+            return Task::none();
+        }
+        let Some(project) = self.library.as_ref().and_then(|library| library.projects().ok())
+            .and_then(|rows| rows.into_iter().find(|p| p.id == id && !p.archived)) else {
+            self.error(tr("This project is no longer available."));
+            return Task::none();
+        };
+        if let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
+        let connection = match self.chat_connection() {
+            Ok(connection) if connection.route == remote::Route::Local => connection,
+            Ok(_) => return Task::none(),
+            Err(error) => { self.error(error); return Task::none(); }
+        };
+        let request = uuid::Uuid::new_v4();
+        let mut params = self.local_chat_params(Some(&project));
+        params["request_id"] = serde_json::json!(request.to_string());
+        self.project_start = Some(ProjectStart {
+            revision: self.project_browser.revision(),
+            request, connection: connection.clone(), epoch: self.run_id, project, prompt, session: None,
+        });
+        Task::perform(Self::request_new_chat(connection, params), move |result| {
+            Message::Reading(ReadingAction::Created(request, result))
+        })
+    }
+
+    fn project_start_current(&self, start: &ProjectStart) -> bool {
+        self.project_page_matches(start) && self.idle_for_project()
+            && self.chat.connection.as_ref().is_some_and(|c| Arc::ptr_eq(c, &start.connection))
+            && self.project_browser.draft(&start.project.id) == start.prompt
+    }
+
+    fn project_created(&mut self, request: uuid::Uuid, result: Result<String, String>) -> Task<Message> {
+        let Some(mut start) = self.project_start.take_if(|s| s.request == request && s.session.is_none()) else {
+            return Task::none();
+        };
+        if self.screen != Screen::Projects || !self.project_start_current(&start) { return Task::none(); }
+        let id = match result {
+            Ok(id) => id,
+            Err(error) => { self.error(error); return Task::none(); }
+        };
+        let Some(library) = &self.library else { return Task::none() };
+        let Some(chat) = library.session(&id).ok().filter(|s| {
+            s.project_id.as_ref() == Some(&start.project.id) && s.is_empty_draft()
+        }) else {
+            self.error(tr("The new session is missing from the selected profile."));
+            return Task::none();
+        };
+        if !library.projects().is_ok_and(|rows| rows.iter().any(|p| !p.archived && p.id == start.project.id && p.path == start.project.path)) {
+            self.error(tr("This project is no longer available."));
+            return Task::none();
+        }
+        self.open_chat(chat);
+        if self.run_id == start.epoch || self.chat.session_id() != Some(id.as_str()) { return Task::none(); }
+        self.refresh_sessions();
+        if !start.prompt.trim().is_empty() {
+            start.epoch = self.run_id;
+            start.session = Some(id);
+            start.revision = self.draft_revision;
+            self.project_start = Some(start);
+        }
+        widget::operation::focus(COMPOSER_ID)
+    }
+
+    fn gateway_message(&mut self, update: remote::Update) -> Task<Message> {
+        // Startup may finish opening a blank tab after the user has begun browsing.
+        // Bind the new session, but don't let that reply navigate or drop the page.
+        let browsing = self.screen == Screen::Projects && matches!(update, remote::Update::Created(_));
+        let snapshot = matches!(update, remote::Update::Snapshot { .. });
+        let task = self.gateway_update(update);
+        if browsing && self.screen == Screen::Chat { self.screen = Screen::Projects; }
+        if snapshot && self.chat.ready && let Some(start) = self.project_start.take_if(|s| s.session.is_some()) {
+            return Task::batch([task, self.submit_project_draft(start)]);
+        }
+        task
+    }
+
+    fn submit_project_draft(&mut self, start: ProjectStart) -> Task<Message> {
+        if !self.project_start_current(&start) || self.screen != Screen::Chat
+            || start.session.as_deref() != self.chat.session_id() || !self.history.turns.is_empty()
+            || !self.draft_files.files.is_empty() || !self.composer.text().trim().is_empty()
+            || !self.current.as_ref().is_some_and(|s| Some(&s.id) == start.session.as_ref()
+                && s.project_id.as_ref() == Some(&start.project.id)) {
+            return Task::none();
+        }
+        self.composer = text_editor::Content::with_text(&start.prompt);
+        self.advance_draft_epoch();
+        if let Err(error) = self.save_draft() { self.error(error); return Task::none(); }
+        self.project_browser.clear_draft(&start.project.id);
+        self.send()
+    }
+
     fn open_chat(&mut self, summary: SessionSummary) {
         self.open_gateway_chat(summary);
     }
     fn create_chat(&mut self) {
         if self.running { return; }
+        // An explicit New chat, unlike a late create reply, does leave the browser.
+        if self.screen == Screen::Projects { self.screen = Screen::Chat; }
         if self.connections.config.mode != connections::Mode::Local { self.create_gateway_chat(); return; }
         if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before opening another tab.")); return; }
         self.voice.stop_all();
@@ -1233,6 +1457,7 @@ impl Mercury {
             && self.draft_files.pending == 0
             && self.current.as_ref().is_some_and(|current| current.project_id.as_deref() == self.project.as_ref().map(|project| project.id.as_str())) {
             self.fresh_draft = true; self.screen = Screen::Chat;
+            self.appearance.reset_greeting();
             if let Some(current) = &self.current { self.tabs.activate(current, true); } self.save_tabs(); return;
         }
         let Some(library) = self.library.clone() else { return; };
@@ -1306,19 +1531,9 @@ impl Mercury {
         self.commands.set_context(context);
         self.commands.set_bindings(self.shortcuts.palette_bindings());
     }
-    fn palette_command(&mut self, command: commands::Command) -> Task<Message> {
+    fn palette_view(&mut self, command: commands::Command) -> Task<Message> {
         use commands::Command;
         match command {
-            Command::NewSession => self.update(Message::NewChat),
-            Command::Settings => self.update(Message::Navigate(Screen::Provider)),
-            Command::Capabilities => self.update(Message::Navigate(Screen::Tools)),
-            Command::Artifacts => self.update(Message::Navigate(Screen::Artifacts)),
-            Command::Navigate(screen) => self.update(Message::Navigate(screen)),
-            Command::OpenFolder => self.open_folder_as_project(),
-            Command::AttachFile => widget::operation::focus(COMPOSER_ID).chain(self.attachment_action(attachments::Action::Choose)),
-            Command::Models => self.update(Message::SettingsView(settings::View::Models)),
-            Command::Accounts => self.update(Message::SettingsView(settings::View::Accounts)),
-            Command::About => self.update(Message::Navigate(Screen::About)),
             Command::ToggleSidebar => self.update(Message::ToggleSidebar),
             Command::ToggleStatusbar=>self.update(Message::Statusbar(statusbar::Action::ToggleVisible)),
             Command::ToggleHud=>self.update(Message::Hud(hud::Action::Toggle)),
@@ -1328,6 +1543,30 @@ impl Mercury {
             Command::Review => self.update(Message::Navigate(Screen::Git)),
             Command::Terminal => self.update(Message::Navigate(Screen::Terminal)),
             Command::NewTerminal => { self.screen = Screen::Chat; self.right_pane = Some(RightPane::Terminal); self.sync_terminal_context(); self.terminal.update(terminal::Action::New).map(Message::Terminal) }
+            _ => unreachable!("only view commands are routed here"),
+        }
+    }
+
+    fn palette_command(&mut self, command: commands::Command) -> Task<Message> {
+        use commands::Command;
+        match command {
+            Command::NewSession => self.update(Message::NewChat),
+            Command::Settings => self.update(Message::Navigate(Screen::Provider)),
+            Command::Capabilities => self.update(Message::Navigate(Screen::Tools)),
+            Command::Artifacts => self.update(Message::Navigate(Screen::Artifacts)),
+            Command::Navigate(Screen::Projects) => self.reading_action(ReadingAction::Projects(project_discovery::Browse::Index)),
+            Command::Customize => self.reading_action(ReadingAction::Customize),
+            Command::Inbox => self.update(Message::Tray(tray::Action::Toggle)),
+            Command::Usage => self.update(Message::SettingsView(settings::View::Billing)),
+            Command::Navigate(screen) => self.update(Message::Navigate(screen)),
+            Command::OpenFolder => self.open_folder_as_project(),
+            Command::AttachFile => widget::operation::focus(COMPOSER_ID).chain(self.attachment_action(attachments::Action::Choose)),
+            Command::Models => self.update(Message::SettingsView(settings::View::Models)),
+            Command::Accounts => self.update(Message::SettingsView(settings::View::Accounts)),
+            Command::About => self.update(Message::Navigate(Screen::About)),
+            view @ (Command::ToggleSidebar | Command::ToggleStatusbar | Command::ToggleHud
+                | Command::TogglePet | Command::FlipPanes | Command::Files | Command::Review
+                | Command::Terminal | Command::NewTerminal) => self.palette_view(view),
             Command::Stop => self.update(Message::Stop),
             Command::QueueCurrent => self.update(Message::Submit(chat_view::Delivery::Queue)),
             Command::ResumeQueue => self.update(Message::QueueResume),
@@ -1718,7 +1957,7 @@ impl Mercury {
             Screen::Chat | Screen::Workspaces | Screen::About | Screen::CommandCenter | Screen::Agents | Screen::Cron
         )
     }
-    fn chat_layout_key(&self) -> (Screen, bool, bool, Option<RightPane>, bool, bool, bool, Option<iced::window::Id>) {
+    fn chat_layout_key(&self) -> (Screen, bool, bool, Option<RightPane>, bool, bool, bool, Option<iced::window::Id>, bool, bool, bool) {
         (
             self.screen,
             self.sidebar_open,
@@ -1728,6 +1967,9 @@ impl Mercury {
             self.layout_menu,
             self.hud.on,
             self.hud.window,
+            self.reading,
+            self.developer_open,
+            self.composer_tools,
         )
     }
     fn hud_transcript_active(&self) -> bool {
@@ -1764,9 +2006,43 @@ impl Mercury {
             Task::none()
         }
     }
+    fn dismiss_shortcuts(&mut self, message: &Message) {
+        if matches!(message, Message::Navigate(_) | Message::SettingsView(_) | Message::OpenPluginPage(_)
+            | Message::Tray(tray::Action::Toggle) | Message::Hud(hud::Action::Toggle) | Message::OpenCommands
+            | Message::SelectChat(_) | Message::NewChat | Message::ToggleSidebar | Message::ToggleLayout) {
+            self.more_open = false;
+        }
+    }
+
+    fn finish_project_navigation(&mut self, previous: Screen) {
+        if previous != self.screen {
+            self.more_open = false;
+            if previous == Screen::Projects { self.project_browser.leave(); }
+        }
+        if self.project_start.as_ref().is_some_and(|start| !self.project_page_matches(start)) {
+            self.project_start = None;
+        }
+        self.retire_project_browser();
+    }
+
+    fn project_page_matches(&self, start: &ProjectStart) -> bool {
+        if self.run_id != start.epoch { return false; }
+        match &start.session {
+            Some(id) => self.screen == Screen::Chat && self.chat.session_id() == Some(id.as_str())
+                && self.draft_revision == start.revision,
+            None => self.project_browser.owns(self, &start.project.id)
+                && self.project_browser.revision() == start.revision,
+        }
+    }
+
     fn update_inner(&mut self, message: Message) -> Task<Message> {
         let before_layout = self.chat_layout_key();
+        self.retire_project_browser();
+        let previous_screen = self.screen;
+        self.dismiss_shortcuts(&message);
         let task = self.update_message(message);
+        self.finish_project_navigation(previous_screen);
+        starter::prepare_greeting(self);
         if self.screen != Screen::Provider || self.settings_view != settings::View::Vault { self.vault.dismiss(); }
         if self.commands.is_open() { self.refresh_palette_context(); }
         if self.chat_mounted() && self.chat_layout_key() != before_layout {
@@ -1893,7 +2169,7 @@ impl Mercury {
                 return self.attachment_action(action);
             }
             Message::Send => return self.send(),
-            Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_update(update); } }
+            Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_message(update); } }
             Message::GatewayListing(event) => return self.update_listing(event),
             Message::MachineChats(event) => return self.machine_event(event),
             Message::ApprovalResult(reply) => return self.finish_approval(reply),
@@ -2716,16 +2992,9 @@ impl Mercury {
             Message::PortalAccent(accent) => if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { accent: Some(accent), ..Default::default() }) { self.error(format!("Could not save the color: {e}")); },
             Message::PortalBackground(background) => if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { background: Some(background), ..Default::default() }) { self.error(crate::tr_format!("Could not save the background: {e}", "无法保存背景：{e}", "無法儲存背景：{e}")); },
             Message::ColorPicker(action) => return color_picker::update(self, action),
-            Message::PortalArtwork(artwork) => {
-                // Choosing an artwork also leaves the classic layout, which has none.
-                if let Some(library) = &self.library && let Err(e) = shell_art::choose(library.root(), shell_art::Choice { artwork: Some(artwork), classic: Some(false), ..Default::default() }) { self.error(crate::tr_format!("Could not save the artwork: {e}", "无法保存插画：{e}", "無法儲存插畫：{e}")); }
-                self.artwork = Some(artwork);
-            }
-            Message::PortalLayout { classic } => {
-                let Some(root) = self.library.as_ref().map(|library| library.root().to_path_buf()) else { return Task::none() };
-                if let Err(e) = shell_art::choose(&root, shell_art::Choice { classic: Some(classic), ..Default::default() }) { self.error(crate::tr_format!("Could not save the layout: {e}", "无法保存布局：{e}", "無法儲存版面配置：{e}")); }
-                self.artwork = shell_art::shell_artwork(&root, &shell_art::load_choices(&root));
-            }
+            Message::PortalArtwork(artwork) => self.select_layout(false, false, Some(artwork)),
+            Message::PortalLayout { classic } => self.select_layout(classic, false, None),
+            Message::Reading(action) => return self.reading_action(action),
             Message::ProfileSetting(action)=>return profiles::settings_action(self, action),
             Message::Checkpoint(action)=>return checkpoint_ui::update(self,action),
             Message::SettingsView(view) if self.hud.on => {

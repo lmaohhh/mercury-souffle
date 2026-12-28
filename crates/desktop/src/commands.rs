@@ -27,6 +27,9 @@ pub enum Command {
     Capabilities,
     Artifacts,
     Navigate(Screen),
+    Customize,
+    Inbox,
+    Usage,
     OpenFolder,
     AttachFile,
     Models,
@@ -182,6 +185,16 @@ const ITEMS: &[Item] = &[
         "symbol-misc"
     ),
     item!(Artifacts, GoTo, "Artifacts", &[], None, "files"),
+    item!(Navigate(Screen::Projects), GoTo, "Projects", &["browse", "projects"], None, "folder"),
+    item!(Navigate(Screen::Chat), GoTo, "Chats", &["conversation"], None, "comment"),
+    item!(Navigate(Screen::Messaging), GoTo, "Messaging", &["connections"], None, "comment-discussion"),
+    item!(Navigate(Screen::Webhooks), GoTo, "Webhooks", &["connections"], None, "plug"),
+    item!(Navigate(Screen::Profiles), GoTo, "Profiles", &["agents"], None, "account"),
+    item!(Navigate(Screen::Agents), GoTo, "Agents", &["active"], None, "robot"),
+    item!(Navigate(Screen::CommandCenter), GoTo, "Command Center", &["overview"], None, "layout"),
+    item!(Inbox, GoTo, "Notifications", &["inbox"], None, "bell"),
+    item!(Usage, GoTo, "Usage", &["billing"], None, "pulse"),
+    item!(Customize, Settings, "Customize interface", &["appearance", "buttons", "sidebar", "reading"], None, "settings-gear"),
     item!(
         Navigate(Screen::Cron),
         GoTo,
@@ -921,6 +934,22 @@ mod tests {
             assert_eq!(font.family, crate::appearance::font().family);
             assert_eq!(font.weight, iced::font::Weight::Semibold);
         });
+    }
+
+    #[test]
+    fn reading_destinations_are_searchable_even_without_the_sidebar() {
+        let mut palette = Commands::default();
+        let _ = palette.open();
+        for (query, expected) in [
+            ("Projects", Command::Navigate(Screen::Projects)),
+            ("Customize interface", Command::Customize),
+            ("Notifications", Command::Inbox),
+            ("Webhooks", Command::Navigate(Screen::Webhooks)),
+            ("Command Center", Command::Navigate(Screen::CommandCenter)),
+        ] {
+            let _ = palette.update(Message::Query(query.to_owned()));
+            assert_eq!(palette.selected_command(), Some(expected), "{query}");
+        }
     }
 
     #[test]
