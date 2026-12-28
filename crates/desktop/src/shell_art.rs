@@ -316,6 +316,8 @@ pub(super) struct Choices {
     pub accent: String, pub accent_custom: Option<String>, pub background: String, pub background_custom: Option<String>, pub artwork: Option<String>,
     /// The classic layout: the earlier Mercury desktop shell, without artwork.
     pub classic: bool,
+    /// Old profiles have no such key. Keep their artwork and classic choice intact.
+    pub reading: bool,
 }
 fn choices_path(root: &Path) -> std::path::PathBuf { root.join("portal-preferences.json") }
 /// Parse `#rgb`/`#rrggbb` into an opaque colour.
@@ -350,13 +352,13 @@ pub(super) fn load_choices(root: &Path) -> Choices {
     choices
 }
 pub(super) fn chosen_artwork(choices: &Choices) -> Option<Artwork> { choices.artwork.as_deref().and_then(|id| ARTWORKS.iter().copied().find(|a| a.id() == id)) }
-/// The artwork the shell draws with, or `None` for the classic layout.
+/// Only the Current layout draws artwork.
 pub(super) fn shell_artwork(root: &Path, choices: &Choices) -> Option<Artwork> {
-    (!choices.classic).then(|| chosen_artwork(choices).unwrap_or_else(|| for_launch(root)))
+    (!choices.classic && !choices.reading).then(|| chosen_artwork(choices).unwrap_or_else(|| for_launch(root)))
 }
 /// What a choice change sets: any fields left `None` keep their saved value.
 #[derive(Default)]
-pub(super) struct Choice { pub accent: Option<Accent>, pub background: Option<Ground>, pub artwork: Option<Artwork>, pub classic: Option<bool> }
+pub(super) struct Choice { pub accent: Option<Accent>, pub background: Option<Ground>, pub artwork: Option<Artwork>, pub classic: Option<bool>, pub reading: Option<bool> }
 pub(super) fn choose(root: &Path, choice: Choice) -> Result<(), String> {
     let mut choices = load_choices(root);
     if let Some(a) = choice.accent {
@@ -370,7 +372,14 @@ pub(super) fn choose(root: &Path, choice: Choice) -> Result<(), String> {
         set_ground(g);
     }
     if let Some(a) = choice.artwork { choices.artwork = Some(a.id().into()); }
-    if let Some(classic) = choice.classic { choices.classic = classic; }
+    if let Some(classic) = choice.classic {
+        choices.classic = classic;
+        choices.reading = false;
+    }
+    if let Some(reading) = choice.reading {
+        choices.reading = reading;
+        if reading { choices.classic = false; }
+    }
     std::fs::write(choices_path(root), serde_json::to_vec(&choices).map_err(|e| e.to_string())?).map_err(|e| e.to_string())
 }
 /// artworksFor(mode): light offers only Vanilla and Ascend.
@@ -495,7 +504,7 @@ mod ground_tests {
         let dir = tempfile::tempdir().unwrap();
         let picked_accent = Accent::Custom(Color::from_rgb8(0x12, 0x34, 0x56));
         let background = Ground::Custom(Color::from_rgb8(0x0a, 0x0b, 0x0c));
-        choose(dir.path(), Choice { accent: Some(picked_accent), background: Some(background), artwork: None, classic: None }).unwrap();
+        choose(dir.path(), Choice { accent: Some(picked_accent), background: Some(background), artwork: None, classic: None, reading: None }).unwrap();
         let saved = load_choices(dir.path());
         assert_eq!(saved.accent, "custom");
         assert_eq!(saved.background, "custom");

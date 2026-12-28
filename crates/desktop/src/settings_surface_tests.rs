@@ -25,3 +25,131 @@ fn settings_is_a_page_in_the_portal_and_a_card_over_the_chat_in_the_classic_shel
         }
     });
 }
+
+#[test]
+fn reading_layout_round_trips_without_replacing_the_project_or_draft() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        assert!(!app.reading);
+        let _ = app.update(Message::PortalArtwork(shell_art::Artwork::Ascend));
+        let id = app.current.as_ref().map(|chat| chat.id.clone());
+        let project = app.project.as_ref().map(|p| p.id.clone());
+        app.composer = text_editor::Content::with_text("not sent");
+        let _ = app.update(Message::Reading(ReadingAction::Layout));
+        assert!(app.reading && app.artwork.is_none());
+        assert_eq!(app.current.as_ref().map(|chat| chat.id.clone()), id);
+        assert_eq!(app.project.as_ref().map(|p| p.id.clone()), project);
+        assert_eq!(app.composer.text().trim_end(), "not sent");
+        let (mut reopened, _) = Mercury::new();
+        assert!(reopened.reading && reopened.artwork.is_none());
+        let _ = reopened.update(Message::PortalLayout { classic: true });
+        assert!(!reopened.reading && reopened.artwork.is_none());
+        let _ = reopened.update(Message::PortalLayout { classic: false });
+        assert!(!reopened.reading);
+        assert_eq!(reopened.artwork, Some(shell_art::Artwork::Ascend));
+        let _ = reopened.update(Message::Reading(ReadingAction::Layout));
+        let _ = reopened.update(Message::PortalArtwork(shell_art::Artwork::Forest));
+        let (again, _) = Mercury::new();
+        assert!(!again.reading);
+        assert_eq!(again.artwork, Some(shell_art::Artwork::Forest));
+    });
+}
+
+#[test]
+fn reading_projects_and_customize_work_without_opening_another_chat_in_any_layout() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        for layout in [
+            Message::PortalLayout { classic: false },
+            Message::PortalLayout { classic: true },
+            Message::Reading(ReadingAction::Layout),
+        ] {
+            let _ = app.update(layout);
+            let current = app.current.as_ref().map(|chat| chat.id.clone());
+            app.composer = text_editor::Content::with_text("return to this");
+            let _ = app.palette_command(commands::Command::Navigate(Screen::Projects));
+            assert_eq!(app.screen, Screen::Projects);
+            assert_eq!(app.floating_surface(), None);
+            assert_eq!(app.current.as_ref().map(|chat| chat.id.clone()), current);
+            let _ = app.palette_command(commands::Command::Customize);
+            assert_eq!(app.screen, Screen::Provider);
+            assert!(app.settings_view == settings::View::Appearance && app.appearance.customize);
+            assert_eq!(app.composer.text().trim_end(), "return to this");
+        }
+    });
+}
+
+#[test]
+fn reading_protected_controls_cannot_be_hidden_by_navigation_preferences() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let _ = app.update(Message::Reading(ReadingAction::Layout));
+        for control in appearance::Control::ALL.iter().copied() {
+            app.appearance.preferences.controls.set(control, appearance::Placement::Hidden);
+        }
+        app.screen = Screen::Chat;
+        app.sidebar_open = true;
+        app.running = true;
+        app.onboarding.open = false;
+        app.error("Provider warning");
+        let texts = element_texts(app.view());
+        assert!(texts.iter().any(|line| line.contains("Provider warning")));
+        assert!(!texts.iter().any(|line| line == "Projects"));
+        let _ = app.update(Message::Reading(ReadingAction::Customize));
+        assert!(app.appearance.customize);
+        let _ = app.update(Message::Appearance(appearance::Action::RestoreControls));
+        assert_eq!(app.control_placement(appearance::Control::Projects), appearance::Placement::Visible);
+    });
+}
+
+#[test]
+fn reading_an_abandoned_project_cannot_create_or_submit_in_the_active_chat() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let folder = tempfile::tempdir().unwrap();
+        let library = app.library.clone().unwrap();
+        let project = library.create_project(folder.path(), Some("Garden"), false).unwrap();
+        app.projects = library.projects().unwrap();
+        app.screen = Screen::Projects;
+        app.browser_owner = Some(app.project_owner());
+        app.composer = text_editor::Content::with_text("ordinary draft");
+        let current = app.current.as_ref().map(|chat| chat.id.clone());
+        let before = library.sessions(Some(&project.id)).unwrap().len();
+        app.running = true;
+        let _ = app.start_project_chat(project.id.clone(), String::new());
+        assert!(app.project_start.is_none());
+        app.running = false;
+        let _ = app.start_project_chat(project.id.clone(), "stale contents".into());
+        assert!(app.project_start.is_none());
+        app.screen = Screen::Chat;
+        let _ = app.start_project_chat(project.id.clone(), String::new());
+        assert!(app.project_start.is_none());
+        assert_eq!(app.current.as_ref().map(|chat| chat.id.clone()), current);
+        assert_eq!(app.composer.text().trim_end(), "ordinary draft");
+        assert_eq!(before, library.sessions(Some(&project.id)).unwrap().len());
+    });
+}
+
+#[test]
+fn reading_a_project_reply_is_consumed_once_by_its_request_only() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let folder = tempfile::tempdir().unwrap();
+        let library = app.library.clone().unwrap();
+        let project = library.create_project(folder.path(), Some("Garden"), false).unwrap();
+        app.projects = library.projects().unwrap();
+        app.screen = Screen::Projects;
+        app.browser_owner = Some(app.project_owner());
+        // This is an admission test. The returned network task is never executed.
+        let _ = app.start_project_chat(project.id.clone(), String::new());
+        let request = app.project_start.as_ref().expect("admitted local project").request;
+        let _ = app.project_created(uuid::Uuid::new_v4(), Err("stale".into()));
+        assert_eq!(app.project_start.as_ref().unwrap().request, request);
+        let _ = app.project_created(request, Err("refused".into()));
+        assert!(app.project_start.is_none());
+        assert!(!app.chat.submitting);
+        let _ = app.project_created(request, Ok("unrelated".into()));
+        assert!(!app.chat.submitting);
+        assert_eq!(app.screen, Screen::Projects);
+    });
+}

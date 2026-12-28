@@ -177,6 +177,10 @@ impl View {
     /// no gateway to hear from; the local profile's key names its own list.
     pub fn route_event_key(&self) -> String { self.connection.as_ref().map(|connection| connection.route.event_key()).unwrap_or_else(|| "local".into()) }
     pub(super) fn connection(&self) -> Option<Arc<remote::Connection>> { self.connection.clone() }
+    pub(super) fn project_busy(&self) -> bool {
+        self.creating || self.submitting || self.held.applying || self.pending_plugin.is_some()
+            || self.quick_prompt.is_some() || self.roster_audience.is_some()
+    }
     /// The session this window has attached; a surface outside this module addresses it by id.
     pub(super) fn session_id(&self) -> Option<&str> { self.sid.as_deref() }
     #[cfg(test)]
@@ -810,6 +814,23 @@ impl Mercury {
         if let Some(directory)=directory && let Err(error)=remote::remove_cache(&directory) {self.error(crate::tr_format!("Could not remove the deleted chat cache: {error}", "无法清除已删除聊天的缓存：{error}", "無法清除已刪除聊天的快取：{error}"));}
         self.list_gateway_chats();
     }
+    pub(super) fn local_chat_params(&self, project: Option<&Project>) -> Value {
+        let mut params = json!({"source":"gui", "title":"New chat"});
+        if let Some(project) = project {
+            params["project_id"] = json!(project.id);
+            params["cwd"] = json!(project.path);
+        }
+        if !self.config.model.trim().is_empty() { params["model"] = json!(self.config.model); }
+        params["generation_options"] = json!(self.models.options);
+        params
+    }
+
+    pub(super) async fn request_new_chat(conn: Arc<remote::Connection>, params: Value) -> Result<String, String> {
+        let created = conn.request("session.create", params).await?;
+        let key = if conn.is_stock() { "stored_session_id" } else { "session_id" };
+        created[key].as_str().map(str::to_owned).ok_or_else(|| tr("The gateway returned no session ID").into())
+    }
+
     pub fn create_gateway_chat(&mut self) {
         if self.chat.roster_audience.is_some() { self.note(tr("Return to General or a project to create a new chat.")); return; }
         if self.chat.creating {
@@ -822,20 +843,15 @@ impl Mercury {
                 return;
             }
         };
-        let mut params = json!({"source":"gui","title":"New chat"});
-        if conn.route != remote::Route::Local && self.chat.scopes_available {
-            if let Some(project_id) = &self.chat.scope { params["project_id"] = json!(project_id); }
-        }
-        if conn.route == remote::Route::Local {
-            if let Some(project) = &self.project {
-                params["project_id"] = json!(project.id);
-                params["cwd"] = json!(project.path);
+        let mut params = if conn.route == remote::Route::Local {
+            self.local_chat_params(self.project.as_ref())
+        } else {
+            let mut params = json!({"source":"gui","title":"New chat"});
+            if self.chat.scopes_available && let Some(project_id) = &self.chat.scope {
+                params["project_id"] = json!(project_id);
             }
-            if !self.config.model.trim().is_empty() {
-                params["model"] = json!(self.config.model);
-            }
-            params["generation_options"] = json!(self.models.options);
-        }
+            params
+        };
         let retry = self.chat.create_params.as_ref().filter(|old| {
             let mut old = (*old).clone();
             old.as_object_mut().unwrap().remove("request_id");
@@ -850,14 +866,7 @@ impl Mercury {
         self.chat.creating = true;
         let epoch = self.run_id;
         self.chat.tasks.push(Task::perform(
-            async move {
-                let created = conn.request("session.create", params).await?;
-                let key = if conn.is_stock() { "stored_session_id" } else { "session_id" };
-                created[key]
-                    .as_str()
-                    .map(str::to_owned)
-                    .ok_or_else(|| tr("The gateway returned no session ID").into())
-            },
+            Self::request_new_chat(conn, params),
             move |result| Message::Gateway(epoch, remote::Update::Created(result)),
         ));
     }
