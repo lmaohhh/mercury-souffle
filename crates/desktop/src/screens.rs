@@ -48,6 +48,8 @@ async fn capture_reading() {
     assert!(std::fs::read_dir(&profile).unwrap().next().is_none());
     let mut renderer = desktop_renderer().await;
     let (mut app, _boot) = Mercury::new();
+    // Render an idle empty page, not the pending startup create (no live gateway).
+    app.chat = Default::default();
     app.onboarding.open = false;
     app.sidebar_open = true;
     app.backdrop = false;
@@ -56,7 +58,7 @@ async fn capture_reading() {
     let folder = tempfile::tempdir().unwrap();
     let library = app.library.clone().unwrap();
     let project = library.create_project(folder.path(), Some("Garden"), false).unwrap();
-    let chat = library.create_session(Some(&project.id), Some("Companion planting")).unwrap();
+    let chat = project_discovery::sample_project_chat(&library, &project, "Companion planting");
     app.projects = library.projects().unwrap();
     app.sessions = library.sessions(Some(&project.id)).unwrap();
     app.screen = Screen::Chat;
@@ -65,7 +67,14 @@ async fn capture_reading() {
     shoot(&app, &mut renderer, "reading-start").await;
     let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)));
     assert_eq!(app.screen, Screen::Projects);
-    let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Detail(project.id))));
+    use iced::futures::StreamExt;
+    let task = project_discovery::browse(&mut app, project_discovery::Browse::Detail(project.id));
+    let mut rows = iced_runtime::task::into_stream(task).expect("project catalog");
+    let Some(iced_runtime::Action::Output(reply)) = rows.next().await else { panic!("missing project rows") };
+    assert!(matches!(&reply, Message::Reading(ReadingAction::Projects(
+        project_discovery::Browse::Loaded(_, Some(rows))
+    )) if !rows.is_empty()));
+    let _ = app.update(reply);
     assert!(app.current.is_none());
     app.dark = true;
     shoot(&app, &mut renderer, "reading-project").await;

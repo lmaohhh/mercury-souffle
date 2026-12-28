@@ -1414,8 +1414,12 @@ impl Mercury {
     }
 
     fn gateway_message(&mut self, update: remote::Update) -> Task<Message> {
+        // Startup may finish opening a blank tab after the user has begun browsing.
+        // Bind the new session, but don't let that reply navigate or drop the page.
+        let browsing = self.screen == Screen::Projects && matches!(update, remote::Update::Created(_));
         let snapshot = matches!(update, remote::Update::Snapshot { .. });
         let task = self.gateway_update(update);
+        if browsing && self.screen == Screen::Chat { self.screen = Screen::Projects; }
         if snapshot && self.chat.ready && let Some(start) = self.project_start.take_if(|s| s.session.is_some()) {
             return Task::batch([task, self.submit_project_draft(start)]);
         }
@@ -1442,6 +1446,8 @@ impl Mercury {
     }
     fn create_chat(&mut self) {
         if self.running { return; }
+        // An explicit New chat, unlike a late create reply, does leave the browser.
+        if self.screen == Screen::Projects { self.screen = Screen::Chat; }
         if self.connections.config.mode != connections::Mode::Local { self.create_gateway_chat(); return; }
         if self.draft_files.pending > 0 { self.note(tr("Wait for the attachment to finish before opening another tab.")); return; }
         self.voice.stop_all();

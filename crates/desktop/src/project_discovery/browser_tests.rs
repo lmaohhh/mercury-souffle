@@ -9,7 +9,7 @@ fn registered(app: &mut Mercury, folder: &Path, name: &str) -> Project {
     project
 }
 
-fn saved(library: &Library, project: &Project, title: &str) -> SessionSummary {
+pub(crate) fn saved(library: &Library, project: &Project, title: &str) -> SessionSummary {
     let chat = library.create_session(Some(&project.id), Some(title)).unwrap();
     mercury_engine::Session::open(&chat.directory)
         .unwrap()
@@ -124,6 +124,7 @@ fn reading_project_drafts_survive_navigation_and_clear_individually() {
 fn reading_stale_or_busy_actions_never_start_a_chat_or_open_a_session() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        crate::settings_surface_tests::settle_local_startup(&mut app);
         let folder = tempfile::tempdir().unwrap();
         let project = registered(&mut app, folder.path(), "Work");
         let library = app.library.clone().unwrap();
@@ -262,6 +263,7 @@ fn reading_instruction_preview_refuses_links_and_replaced_roots() {
 fn reading_explicit_open_rechecks_visibility_and_drops_old_completions() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        crate::settings_surface_tests::settle_local_startup(&mut app);
         let folder = tempfile::tempdir().unwrap();
         let project = registered(&mut app, folder.path(), "Work");
         let library = app.library.clone().unwrap();
@@ -291,6 +293,7 @@ fn reading_explicit_open_rechecks_visibility_and_drops_old_completions() {
 fn reading_scopes_are_bound_to_the_live_advertising_connection() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        crate::settings_surface_tests::settle_local_startup(&mut app);
         let root = app.library.as_ref().unwrap().root().to_owned();
         let origin = "https://projects.invalid";
         app.connections.config.mode = crate::connections::Mode::Remote;
@@ -337,6 +340,7 @@ fn reading_scopes_are_bound_to_the_live_advertising_connection() {
 fn reading_draft_edits_cancel_a_checked_send_without_losing_the_new_text() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        crate::settings_surface_tests::settle_local_startup(&mut app);
         let folder = tempfile::tempdir().unwrap();
         let project = registered(&mut app, folder.path(), "Work");
         let _ = browse(&mut app, Browse::Index);
@@ -387,6 +391,7 @@ fn reading_breadcrumb_opens_its_own_detail_and_retires_late_results() {
 fn reading_restoring_identical_text_cannot_revive_an_old_creation() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        crate::settings_surface_tests::settle_local_startup(&mut app);
         let folder = tempfile::tempdir().unwrap();
         let project = registered(&mut app, folder.path(), "Garden");
         let _ = app.update(project_message(Browse::Index));

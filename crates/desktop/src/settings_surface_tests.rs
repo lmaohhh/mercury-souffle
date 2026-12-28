@@ -114,8 +114,10 @@ fn reading_an_abandoned_project_cannot_create_or_submit_in_the_active_chat() {
         let library = app.library.clone().unwrap();
         let project = library.create_project(folder.path(), Some("Garden"), false).unwrap();
         app.projects = library.projects().unwrap();
-        app.screen = Screen::Projects;
-        app.browser_owner = Some(app.project_owner());
+        settle_local_startup(&mut app);
+        let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)));
+        let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Detail(project.id.clone()))));
+        assert!(app.project_browser.owns(&app, &project.id));
         app.composer = text_editor::Content::with_text("ordinary draft");
         let current = app.current.as_ref().map(|chat| chat.id.clone());
         let before = library.sessions(Some(&project.id)).unwrap().len();
@@ -134,6 +136,16 @@ fn reading_an_abandoned_project_cannot_create_or_submit_in_the_active_chat() {
     });
 }
 
+/// An empty profile launches session.create. Unpolled boot tasks leave the action
+/// pending. Deliver its real update with a catalog-backed ID, never a live request.
+pub(crate) fn settle_local_startup(app: &mut Mercury) {
+    assert!(app.chat.project_busy(), "the initial creation is still pending");
+    let summary = app.library.as_ref().unwrap().create_session(None, None).unwrap();
+    let _ = app.update(Message::Gateway(app.run_id, remote::Update::Created(Ok(summary.id.clone()))));
+    assert_eq!(app.chat.session_id(), Some(summary.id.as_str()));
+    assert!(!app.chat.project_busy());
+}
+
 #[test]
 fn reading_a_project_reply_is_consumed_once_by_its_request_only() {
     isolated_ui_test(|| {
@@ -145,6 +157,13 @@ fn reading_a_project_reply_is_consumed_once_by_its_request_only() {
         let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)));
         let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Detail(project.id.clone()))));
         assert!(app.project_browser.owns(&app, &project.id));
+        // A pending launch receipt blocks a second create even for an empty draft.
+        let _ = app.start_project_chat(project.id.clone(), String::new());
+        assert!(app.project_start.is_none());
+        settle_local_startup(&mut app);
+        assert_eq!(app.screen, Screen::Projects);
+        assert!(app.project_browser.owns(&app, &project.id));
+        assert!(app.idle_for_project());
         // This is an admission test. The returned network task is never executed.
         let _ = app.start_project_chat(project.id.clone(), String::new());
         let request = app.project_start.as_ref().expect("admitted local project").request;
@@ -156,6 +175,8 @@ fn reading_a_project_reply_is_consumed_once_by_its_request_only() {
         let _ = app.project_created(request, Ok("unrelated".into()));
         assert!(!app.chat.submitting);
         assert_eq!(app.screen, Screen::Projects);
+        let _ = app.update(Message::NewChat);
+        assert_eq!(app.screen, Screen::Chat, "an explicit new chat still navigates");
     });
 }
 

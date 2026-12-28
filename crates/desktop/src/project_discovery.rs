@@ -853,6 +853,8 @@ fn scan(policy: Policy, projects: Vec<Project>, cancel: Arc<AtomicBool>) -> Resu
 // Neither browsing nor editing the scratch composer selects a workspace or a chat.
 #[cfg(test)]
 mod browser_tests;
+#[cfg(test)]
+pub(crate) use browser_tests::saved as sample_project_chat;
 
 #[derive(Clone)]
 pub(crate) enum Browse {
