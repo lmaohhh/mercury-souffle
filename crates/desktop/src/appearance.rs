@@ -37,6 +37,17 @@ const FONT_SUGGESTIONS: [&str; 9] = [
     "Segoe UI",
     "SF Pro Text",
 ];
+// A resolved view choice, never written back as a user preference. Keep the
+// overrides on the UI thread; other consumers retain the normal shell styles.
+#[derive(Clone, Copy, Default)]
+struct ReadingStyle {
+    reading: bool,
+    neutral: bool,
+    serif: bool,
+}
+thread_local! {
+    static READING_STYLE: std::cell::Cell<ReadingStyle> = std::cell::Cell::default();
+}
 static ACTIVE_THEME: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_SCALE: AtomicUsize = AtomicUsize::new(110);
 static APP_FONT: OnceLock<Mutex<Font>> = OnceLock::new();
@@ -174,6 +185,11 @@ pub(super) struct Preferences {
     pub chat_scale: u16,
     pub ui_scale: u16,
     pub reopen_last_chat: bool,
+    // None follows the layout. Explicit choices apply in all three layouts.
+    pub neutral: Option<bool>,
+    pub serif: Option<bool>,
+    pub show_greeting: bool,
+    pub greeting_name: String,
 }
 impl Default for Preferences {
     fn default() -> Self {
@@ -186,10 +202,35 @@ impl Default for Preferences {
             chat_scale: 110,
             ui_scale: 100,
             reopen_last_chat: true,
+            neutral: None,
+            serif: None,
+            show_greeting: true,
+            greeting_name: String::new(),
         }
     }
 }
 impl Preferences {
+    /// Display copy for an empty Reading chat, never composer or model input.
+    pub fn greeting(&self) -> Option<String> {
+        if !self.show_greeting {
+            return None;
+        }
+        let name = self.greeting_name.trim();
+        Some(if name.is_empty() {
+            tr("Hello").to_owned()
+        } else {
+            tr("Hello, {name}").replace("{name}", name)
+        })
+    }
+
+    fn style(&self, reading: bool) -> ReadingStyle {
+        ReadingStyle {
+            reading,
+            neutral: self.neutral.unwrap_or(reading),
+            serif: self.serif.unwrap_or(reading),
+        }
+    }
+
     pub fn dark(&self, system: bool) -> bool {
         let background = palette_for(self.skin, self.mode.dark(system)).background;
         background.r * 0.2126 + background.g * 0.7152 + background.b * 0.0722 < 0.4
@@ -305,6 +346,10 @@ pub(super) enum Action {
     Language(InterfaceLanguage),
     Mode(Mode),
     Skin(Skin),
+    Neutral(Option<bool>),
+    Serif(Option<bool>),
+    ShowGreeting(bool),
+    GreetingName(String),
     Search(String),
     FontFamily(String),
     TerminalFont(String),
@@ -331,6 +376,7 @@ impl fmt::Debug for Action {
 pub(super) struct State {
     pub preferences: Preferences,
     saved: Preferences,
+    reading: bool,
     pub query: String,
     font_options: combo_box::State<String>,
     terminal_options: combo_box::State<String>,
@@ -342,6 +388,7 @@ impl Default for State {
         Self {
             saved: preferences.clone(),
             preferences,
+            reading: false,
             query: String::new(),
             font_options: combo_box::State::new(
                 FONT_SUGGESTIONS.into_iter().map(str::to_owned).collect(),
@@ -378,6 +425,7 @@ impl State {
             }
             limit_family(&mut prefs.font_family);
             limit_family(&mut prefs.terminal_font_family);
+            prefs.greeting_name = greeting_name(&prefs.greeting_name);
             state.saved = prefs.clone();
             state.preferences = prefs;
         }
@@ -403,8 +451,15 @@ impl State {
             Ok(())
         }
     }
+    /// The shell owns the saved layout; switching it must not save or reset a style.
+    pub fn set_reading(&mut self, reading: bool) {
+        self.reading = reading;
+        self.activate();
+    }
+
     pub fn activate(&self) {
         i18n::activate(self.preferences.language.0);
+        READING_STYLE.set(self.preferences.style(self.reading));
         ACTIVE_THEME.store(
             Skin::ALL
                 .iter()
@@ -426,75 +481,67 @@ impl State {
             );
         }
     }
+    fn select_skin(&mut self, skin: Skin) {
+        // A deliberate gallery or slash-command selection leaves neutral, but
+        // merely changing layouts never replaces the user's skin or overrides.
+        if self.preferences.style(self.reading).neutral {
+            self.preferences.neutral = Some(false);
+        }
+        self.preferences.skin = skin;
+    }
+
     pub fn update(&mut self, action: Action, root: &Path) -> Result<Task<Action>, String> {
-        let delayed = match action {
+        let mut delayed = false;
+        match action {
             Action::Search(query) => {
                 self.query = query;
                 return Ok(Task::none());
             }
-            Action::Language(language) => {
-                self.preferences.language = language;
-                false
-            }
-            Action::Mode(mode) => {
-                self.preferences.mode = mode;
-                false
-            }
-            Action::Skin(skin) => {
-                self.preferences.skin = skin;
-                false
+            Action::Language(language) => self.preferences.language = language,
+            Action::Mode(mode) => self.preferences.mode = mode,
+            Action::Skin(skin) => self.select_skin(skin),
+            Action::Neutral(choice) => self.preferences.neutral = choice,
+            Action::Serif(choice) => self.preferences.serif = choice,
+            Action::ShowGreeting(show) => self.preferences.show_greeting = show,
+            Action::GreetingName(value) => {
+                self.preferences.greeting_name = greeting_name(&value);
+                delayed = true;
             }
             Action::FontFamily(value) => {
                 if value.len() > 256 {
                     return Ok(Task::none());
                 }
                 self.preferences.font_family = value;
-                true
+                delayed = true;
             }
             Action::TerminalFont(value) => {
                 if value.len() > 256 {
                     return Ok(Task::none());
                 }
                 self.preferences.terminal_font_family = value;
-                true
+                delayed = true;
             }
-            Action::ResetFont => {
-                self.preferences.font_family.clear();
-                false
-            }
-            Action::ResetTerminalFont => {
-                self.preferences.terminal_font_family.clear();
-                false
-            }
-            Action::ChatScale(value) => {
-                if TEXT_SCALES.contains(&value) {
-                    self.preferences.chat_scale = value;
-                }
-                false
-            }
-            Action::UiScale(value) => {
-                if UI_SCALES.contains(&value) {
-                    self.preferences.ui_scale = value;
-                }
-                false
-            }
-            Action::ReopenLastChat(value) => {
-                self.preferences.reopen_last_chat = value;
-                false
-            }
+            Action::ResetFont => self.preferences.font_family.clear(),
+            Action::ResetTerminalFont => self.preferences.terminal_font_family.clear(),
+            Action::ChatScale(value) => set_scale(&mut self.preferences.chat_scale, value, &TEXT_SCALES),
+            Action::UiScale(value) => set_scale(&mut self.preferences.ui_scale, value, &UI_SCALES),
+            Action::ReopenLastChat(value) => self.preferences.reopen_last_chat = value,
             Action::Persist(revision) => {
                 if revision != self.revision {
                     return Ok(Task::none());
                 }
-                false
             }
             // The backdrop controls are intercepted by Mercury::appearance_message.
             Action::PickBackdrop
             | Action::BackdropPicked(_)
             | Action::RemoveBackdrop
             | Action::BackdropOpacity(_)
-            | Action::BackdropOpacityCommitted => false,
-        };
+            | Action::BackdropOpacityCommitted => {}
+        }
+        self.persist_change(root, delayed)
+    }
+
+    fn persist_change(&mut self, root: &Path, delayed: bool) -> Result<Task<Action>, String> {
         self.activate();
         self.revision = self.revision.wrapping_add(1);
         if delayed {
@@ -516,6 +563,22 @@ impl State {
     }
 }
 
+fn set_scale(scale: &mut u16, value: u16, allowed: &[u16]) {
+    if allowed.contains(&value) {
+        *scale = value;
+    }
+}
+
+// Keep pasted and previously saved names to one short line. Leave surrounding
+// spaces intact while editing so a second word can still be typed.
+fn greeting_name(value: &str) -> String {
+    value
+        .graphemes(true)
+        .take(48)
+        .filter(|g| !g.contains(char::is_control) && !g.contains(['\u{2028}', '\u{2029}']))
+        .collect()
+}
+
 pub(super) fn font() -> Font {
     let selected = APP_FONT
         .get_or_init(|| Mutex::new(UI_FONT))
@@ -529,11 +592,34 @@ pub(super) fn font() -> Font {
     }
 }
 
+/// Only prose and titles opt in; UI, code and terminal fonts stay independent.
+pub(crate) fn reply_font() -> Font {
+    if !READING_STYLE.get().serif {
+        return font();
+    }
+    static LATIN: OnceLock<Option<Font>> = OnceLock::new();
+    static SC: OnceLock<Option<Font>> = OnceLock::new();
+    static TC: OnceLock<Option<Font>> = OnceLock::new();
+    let language = i18n::language();
+    let regional = match language {
+        Language::English => None,
+        Language::Simplified => *SC.get_or_init(|| {
+            installed_font(["Songti SC", "Noto Serif CJK SC", "Noto Serif SC", "SimSun"])
+        }),
+        Language::Traditional => *TC.get_or_init(|| {
+            installed_font(["Songti TC", "Noto Serif CJK TC", "Noto Serif TC", "PMingLiU"])
+        }),
+    };
+    regional.or_else(|| chinese_font(language)).unwrap_or_else(|| {
+        LATIN.get_or_init(|| {
+            installed_font(["Georgia", "Charter", "Noto Serif", "Liberation Serif", "DejaVu Serif"])
+        }).unwrap_or(Font { family: iced::font::Family::Serif, ..Font::DEFAULT })
+    })
+}
+
 // Cosmic Text picks Han glyphs by OS locale. A manual language choice may differ.
 // Prefer a matching installed family, keeping Iced fallback for other systems.
-fn chinese_font(language: crate::i18n::Language) -> Option<Font> {
-    use crate::i18n::Language;
-    use iced::advanced::graphics::text::{cosmic_text::fontdb, font_system};
+fn chinese_font(language: Language) -> Option<Font> {
     static SC: OnceLock<Option<Font>> = OnceLock::new();
     static TC: OnceLock<Option<Font>> = OnceLock::new();
     let (cached, names) = match language {
@@ -541,17 +627,21 @@ fn chinese_font(language: crate::i18n::Language) -> Option<Font> {
         Language::Simplified => (&SC, ["Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", "Noto Sans SC"]),
         Language::Traditional => (&TC, ["Microsoft JhengHei UI", "PingFang TC", "Noto Sans CJK TC", "Noto Sans TC"]),
     };
-    *cached.get_or_init(|| {
-        let mut fonts = font_system().write().ok()?;
-        let db = fonts.raw().db();
-        names.into_iter().find_map(|name| {
-            db.query(&fontdb::Query {
-                families: &[fontdb::Family::Name(name)],
-                ..Default::default()
-            }).map(|_| Font::with_name(name))
-        })
+    *cached.get_or_init(|| installed_font(names))
+}
+
+fn installed_font<const N: usize>(names: [&'static str; N]) -> Option<Font> {
+    use iced::advanced::graphics::text::{cosmic_text::fontdb, font_system};
+    let mut fonts = font_system().write().ok()?;
+    let db = fonts.raw().db();
+    names.into_iter().find_map(|name| {
+        db.query(&fontdb::Query {
+            families: &[fontdb::Family::Name(name)],
+            ..Default::default()
+        }).map(|_| Font::with_name(name))
     })
 }
+
 pub(super) fn terminal_font() -> Font {
     TERMINAL_FONT
         .get_or_init(|| Mutex::new(Font::with_name("JetBrains Mono")))
@@ -900,14 +990,40 @@ fn limit_family(value: &mut String) {
 }
 
 pub(super) fn palette(dark: bool) -> ui::Palette {
+    let style = READING_STYLE.get();
+    if style.neutral {
+        return neutral_palette(dark);
+    }
     let skin = palette_for(
         Skin::ALL[ACTIVE_THEME
             .load(Ordering::Relaxed)
             .min(Skin::ALL.len() - 1)],
         dark,
     );
+    // Reading has no artwork to blend: use the full theme, as previewed.
+    if style.reading {
+        return skin;
+    }
     if dark { portal_dark(skin) } else { portal_light(skin) }
 }
+
+fn neutral_palette(dark: bool) -> ui::Palette {
+    let gray = |day, night| {
+        let value = if dark { night } else { day };
+        Color::from_rgb8(value, value, value)
+    };
+    ui::Palette {
+        background: gray(0xfd, 0x19),
+        sidebar: gray(0xf4, 0x20),
+        foreground: gray(0x24, 0xeb),
+        secondary: gray(0xe7, 0x35),
+        muted: gray(0x64, 0xae),
+        accent: gray(0x36, 0xde),
+        border: gray(0xe0, 0x39),
+        card: gray(0xff, 0x25),
+    }
+}
+
 /// `ink` at `alpha` over `ground`, mixed in sRGB as CSS's color-mix does, and opaque.
 pub(super) fn srgb_mix(ground: Color, ink: Color, alpha: f32) -> Color {
     Color::from_rgb(ground.r + (ink.r - ground.r) * alpha, ground.g + (ink.g - ground.g) * alpha, ground.b + (ink.b - ground.b) * alpha)

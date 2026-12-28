@@ -311,3 +311,93 @@ fn installed_chinese_ui_fonts_shape_both_scripts_without_missing_glyphs() {
         assert!(!glyphs.is_empty() && glyphs.iter().all(|glyph| glyph.glyph_id != 0), "{name}: {sample}");
     }
 }
+
+#[test]
+fn reading_defaults_are_runtime_only_and_restore_the_previous_appearance() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("appearance-preferences.json");
+        let old = r#"{"skin":"catppuccin","font_family":"Lexend","terminal_font_family":"Menlo","chat_scale":125,"ui_scale":150}"#;
+        std::fs::write(&path, old).unwrap();
+        let mut state = State::load(dir.path());
+        assert_eq!(state.preferences.neutral, None);
+        assert_eq!(state.preferences.serif, None);
+        assert_eq!(reply_font(), Font::with_name("Lexend"));
+        let original = palette(true);
+        state.set_reading(true);
+        assert_eq!(palette(false).background, rgb(0xfdfdfd));
+        assert_eq!(palette(false).sidebar, rgb(0xf4f4f4));
+        assert_eq!(palette(true).background, rgb(0x191919));
+        assert_eq!(palette(true).sidebar, rgb(0x202020));
+        assert_ne!(reply_font(), font());
+        assert_eq!(font(), Font::with_name("Lexend"));
+        assert_eq!(terminal_font(), Font::with_name("Menlo"));
+        assert_eq!(chat_size(16.0), 20.0);
+        assert_eq!(state.preferences.ui_scale, 150);
+        state.set_reading(false);
+        assert_eq!(reply_font(), font());
+        assert_eq!(palette(true).background, original.background);
+        assert_eq!(palette(true).foreground, rgb(0xcdd6f4));
+        assert_eq!(palette(true).accent, original.accent);
+        state.flush(dir.path()).unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), old);
+    });
+}
+
+#[test]
+fn reading_palette_and_serif_overrides_are_independent_and_persist() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::load(root);
+        let _ = state.update(Action::Neutral(Some(true)), root).unwrap();
+        let _ = state.update(Action::Serif(Some(false)), root).unwrap();
+        state = State::load(root);
+        for reading in [false, true] {
+            state.set_reading(reading);
+            assert_eq!(palette(true).background, rgb(0x191919));
+            assert_eq!(reply_font(), font());
+        }
+        // Choosing a theme must have an immediate effect, even in Reading.
+        let _ = state.update(Action::Skin(Skin::Catppuccin), root).unwrap();
+        let _ = state.update(Action::Serif(Some(true)), root).unwrap();
+        state = State::load(root);
+        assert_ne!(reply_font(), font());
+        assert_eq!(palette(true).background, crate::shell_art::roles::NAVY_STAGE);
+        state.set_reading(true);
+        assert_eq!(palette(true).background, rgb(0x1e1e2e));
+        assert_eq!(palette(false).background, rgb(0xeff1f5));
+        assert_ne!(reply_font(), font());
+        assert!(state.update(Action::Neutral(None), &root.join("absent")).is_err());
+        assert_eq!(palette(true).background, rgb(0x1e1e2e), "failed change rolled back");
+        let _ = state.update(Action::Neutral(None), root).unwrap();
+        let _ = state.update(Action::Serif(None), root).unwrap();
+        assert_eq!(palette(true).background, rgb(0x191919));
+        state.set_reading(false);
+        assert_eq!(reply_font(), font());
+        assert_eq!(state.preferences.skin, Skin::Catppuccin);
+    });
+}
+
+#[test]
+fn reading_greeting_is_optional_local_and_preserves_the_name_while_disabled() {
+    isolated(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mut state = State::load(root);
+        assert_eq!(state.preferences.greeting().as_deref(), Some("Hello"));
+        let action = Action::GreetingName("  Lin 林  ".into());
+        assert!(!format!("{action:?}").contains("Lin"));
+        let _ = state.update(action, root).unwrap();
+        assert_eq!(state.preferences.greeting().as_deref(), Some("Hello, Lin 林"));
+        state.flush(root).unwrap();
+        state = State::load(root);
+        let _ = state.update(Action::ShowGreeting(false), root).unwrap();
+        state = State::load(root);
+        assert_eq!(state.preferences.greeting(), None);
+        let _ = state.update(Action::ShowGreeting(true), root).unwrap();
+        assert_eq!(state.preferences.greeting().as_deref(), Some("Hello, Lin 林"));
+        let _ = state.update(Action::GreetingName("   ".into()), root).unwrap();
+        assert_eq!(state.preferences.greeting().as_deref(), Some("Hello"));
+    });
+}
