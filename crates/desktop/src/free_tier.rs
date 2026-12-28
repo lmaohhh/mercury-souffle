@@ -158,4 +158,6 @@ pub(super) fn assert_explicit_guest_request(app: &mut Mercury) {
     assert!(app.free_tier.claiming && iced_runtime::task::into_stream(request).is_some());
     let duplicate = app.update(Message::FreeTier(Action::OptIn));
     assert!(iced_runtime::task::into_stream(duplicate).is_none());
+    assert!(app.free_tier.claiming);
+    assert!(iced_runtime::task::into_stream(update(app, Action::OptIn)).is_none());
 }

@@ -1771,6 +1771,10 @@ impl Mercury {
         self.webview.sync(file, revision, background, scale, Message::WebviewBounds)
     }
     fn update(&mut self, message: Message) -> Task<Message> {
+        // Ignore a repeated trial click before batching unrelated window work.
+        if self.free_tier.claiming && matches!(&message, Message::FreeTier(free_tier::Action::OptIn)) {
+            return Task::none();
+        }
         self.retire_stale_project_folder();
         let edits_settings = matches!(&message,
             Message::ChoosePortal(_) | Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
