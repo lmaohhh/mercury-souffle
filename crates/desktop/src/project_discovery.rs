@@ -848,3 +848,224 @@ fn scan(policy: Policy, projects: Vec<Project>, cancel: Arc<AtomicBool>) -> Resu
     });
     Ok(report)
 }
+
+// The project browser is separate from the folder picker and repository scanner.
+// Neither browsing nor editing the scratch composer selects a workspace or a chat.
+#[cfg(test)]
+mod browser_tests;
+
+#[derive(Clone)]
+pub(crate) enum Browse {
+    Index,
+    Detail(String),
+    Filter(u64, String),
+    Edit(u64, text_editor::Action),
+    Loaded(u64, Option<Vec<Recent>>),
+}
+
+impl fmt::Debug for Browse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Index => "ProjectsIndex",
+            Self::Detail(_) => "ProjectDetail",
+            Self::Filter(..) => "FilterProjects",
+            Self::Edit(..) => "EditProjectDraft",
+            Self::Loaded(..) => "ProjectRecentsLoaded",
+        })
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct Recent {
+    id: String,
+    title: String,
+    date: String,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Owner {
+    machine: crate::ProjectOwner,
+    identity: Option<String>,
+}
+
+impl Owner {
+    fn current(app: &Mercury) -> Option<Self> {
+        let library = app.library.as_ref()?;
+        Some(Self {
+            machine: app.project_owner(),
+            identity: library.identity().map(str::to_owned),
+        })
+    }
+}
+
+struct Draft {
+    owner: Owner,
+    id: String,
+    path: PathBuf,
+    editor: text_editor::Content,
+}
+
+impl Draft {
+    fn belongs_to(&self, owner: &Owner, project: &Project) -> bool {
+        self.owner == *owner && self.id == project.id && self.path == project.path
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Browser {
+    owner: Option<Owner>,
+    ticket: u64,
+    query: String,
+    detail: Option<Project>,
+    drafts: Vec<Draft>,
+    loading: bool,
+    recents: Option<Vec<Recent>>,
+}
+
+// A fresh Browser after leaving the page must not reuse a worker's ticket.
+fn next_ticket() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+impl Browser {
+    /// Retire the page and all callbacks, not the user's unsent local text.
+    pub(crate) fn leave(&mut self) {
+        *self = Self {
+            drafts: std::mem::take(&mut self.drafts),
+            ..Self::default()
+        };
+    }
+
+    /// Called by the chat owner on a successful handoff, before leaving Projects.
+    pub(crate) fn clear_draft(&mut self, id: &str) {
+        self.drafts.retain(|draft| {
+            draft.id != id || Some(&draft.owner) != self.owner.as_ref()
+        });
+    }
+
+    fn draft(&self) -> Option<&text_editor::Content> {
+        let owner = self.owner.as_ref()?;
+        let project = self.detail.as_ref()?;
+        self.drafts
+            .iter()
+            .find(|draft| draft.belongs_to(owner, project))
+            .map(|draft| &draft.editor)
+    }
+
+    fn edit(&mut self, action: text_editor::Action) {
+        let (Some(owner), Some(project)) = (&self.owner, &self.detail) else { return };
+        if let Some(draft) = self.drafts.iter_mut().find(|d| d.belongs_to(owner, project)) {
+            draft.editor.perform(action);
+        } else if action.is_edit() {
+            let mut editor = text_editor::Content::new();
+            editor.perform(action);
+            self.drafts.push(Draft {
+                owner: owner.clone(),
+                id: project.id.clone(),
+                path: project.path.clone(),
+                editor,
+            });
+        }
+    }
+
+    fn current(&self, app: &Mercury) -> bool {
+        app.screen == crate::Screen::Projects
+            && self.owner.is_some()
+            && self.owner == Owner::current(app)
+            && self.detail.as_ref().is_none_or(|project| {
+                !app.remote_routines() && active_project(app, &project.id) == Some(project)
+            })
+    }
+}
+
+fn active_project<'a>(app: &'a Mercury, id: &str) -> Option<&'a Project> {
+    app.projects.iter().find(|p| !p.archived && p.id == id && !id.is_empty())
+}
+
+fn project_message(action: Browse) -> Message {
+    Message::Reading(crate::ReadingAction::Projects(action))
+}
+
+pub(crate) fn browse(app: &mut Mercury, action: Browse) -> Task<Message> {
+    if matches!(action, Browse::Index) {
+        let owner = Owner::current(app);
+        let browser = &mut app.project_browser;
+        if browser.owner != owner || app.screen != crate::Screen::Projects {
+            browser.leave();
+        }
+        browser.owner = owner;
+        browser.ticket = next_ticket();
+        browser.detail = None;
+        browser.recents = None;
+        browser.loading = false;
+        app.screen = crate::Screen::Projects;
+        return Task::none();
+    }
+    if !app.project_browser.current(app) {
+        return Task::none();
+    }
+    let browser = &mut app.project_browser;
+    match action {
+        Browse::Detail(id) => return show_detail(app, &id),
+        Browse::Filter(ticket, value) if ticket == browser.ticket && browser.detail.is_none() => {
+            browser.query = value;
+        }
+        Browse::Edit(ticket, edit) if ticket == browser.ticket => browser.edit(edit),
+        Browse::Loaded(ticket, rows) if ticket == browser.ticket && browser.loading => {
+            browser.recents = rows;
+            browser.loading = false;
+        }
+        _ => {}
+    }
+    Task::none()
+}
+
+fn show_detail(app: &mut Mercury, id: &str) -> Task<Message> {
+    if app.remote_routines() {
+        return Task::none();
+    }
+    let Some(project) = active_project(app, id).cloned() else { return Task::none() };
+    let Some(library) = app.library.clone() else { return Task::none() };
+    let ticket = next_ticket();
+    let browser = &mut app.project_browser;
+    browser.ticket = ticket;
+    browser.detail = Some(project.clone());
+    browser.recents = None;
+    browser.loading = true;
+    Task::perform(
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let catalog = checked_catalog(&library, &project)?;
+                recent_chats(&catalog, &project.id)
+            })
+            .await
+            .ok()
+            .flatten()
+        },
+        move |rows| project_message(Browse::Loaded(ticket, rows)),
+    )
+}
+
+fn checked_catalog(
+    library: &mercury_library::Library,
+    project: &Project,
+) -> Option<mercury_library::CatalogSnapshot> {
+    let catalog = library.catalog_snapshot().ok()?;
+    (!project.archived && catalog.projects().contains(project)).then_some(catalog)
+}
+
+fn recent_chats(catalog: &mercury_library::CatalogSnapshot, id: &str) -> Option<Vec<Recent>> {
+    let mut chats = catalog.list_sessions(&mercury_library::SessionQuery {
+        project_id: Some(id.to_owned()),
+        hide_empty: true,
+        ..Default::default()
+    }).ok()?;
+    chats.retain(|chat| chat.roster_audience.is_none() && chat.member_readable != Some(false));
+    chats.sort_by(|a, b| b.recency().cmp(a.recency()));
+    Some(chats.into_iter().take(24).map(|chat| Recent {
+        date: chat.recency().chars().take(10).collect(),
+        id: chat.id,
+        title: chat.title,
+    }).collect())
+}
