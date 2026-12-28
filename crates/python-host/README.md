@@ -117,3 +117,9 @@ A pre-tool hook sees the registered name of its own tool and can return `{"actio
 ## Notes
 
 Plugin code runs with the invoking user's account. Use the profile's normal plugin trust decisions when enabling a package.
+
+## Memory write notifications
+
+A selected provider can implement `on_memory_write(action, target, content, metadata=None)`. Mercury calls it after a successful built-in tool commit on an eligible turn, in operation order. The callback receives `add`, `replace` (a patch’s entire new entry) or `remove` (empty content), plus `memory` or `user`. Metadata includes `scope_version` for the final file and, for edits and removals, `old_text` and the full `previous_content`. Sensitive values are redacted. Three-argument callbacks still work.
+
+The callback is best effort, not a second store transaction. A failure does not undo the Markdown commit or cause a retry. Duplicate adds, unchanged batches, failed or staged proposals, manual file edits and private operator actions send nothing. Disabling or switching providers prevents delivery to the old selection. Static `system_prompt_block()` text joins the session prompt; `prefetch()` still runs per eligible message.

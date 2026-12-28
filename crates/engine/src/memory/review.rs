@@ -9,6 +9,9 @@ use std::{fs, time::UNIX_EPOCH};
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
+    Pending { target: String },
+    Approve { target: String, id: String },
+    Reject { target: String, id: String },
     List {
         target: String,
         #[serde(default)]
@@ -36,7 +39,8 @@ enum Request {
 impl Request {
     fn target(&self) -> Result<Target> {
         let name = match self {
-            Self::List { target, .. }
+            Self::Pending { target } | Self::Approve { target, .. } | Self::Reject { target, .. }
+            | Self::List { target, .. }
             | Self::Add { target, .. }
             | Self::Edit { target, .. }
             | Self::Delete { target, .. } => target,
@@ -53,7 +57,7 @@ pub fn manage(
     params: &Value,
 ) -> Result<Value> {
     let request: Request = serde_json::from_value(params.clone()).map_err(|_| {
-        anyhow::anyhow!("Use list, add, edit or delete with the required note fields")
+        anyhow::anyhow!("Use list, add, edit, delete, pending, approve or reject with the required note fields")
     })?;
     let target = request.target()?;
     let mut response = None;
@@ -83,7 +87,11 @@ pub fn manage(
     response.context("The note request did not finish")
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(super) fn revision(store: &MemoryStore, target: Target, raw: &str, generation: u64) -> Result<String> {
+    Ok(Page::read(&store.dir, target, raw, generation)?.revision)
+}
+
+pub(super) fn digest(bytes: &[u8]) -> String {
     let hash = ring::digest::digest(&ring::digest::SHA256, bytes);
     hash.as_ref()
         .iter()
@@ -232,7 +240,8 @@ impl Page {
                 expected_revision,
                 json!({"action":"remove","old_text":self.entry(&id)?}),
             ),
-            Request::List { .. } => bail!("List cannot change notes"),
+            Request::List { .. } | Request::Pending { .. } | Request::Approve { .. }
+            | Request::Reject { .. } => bail!("Expected an explicit note edit"),
         };
         ensure!(
             self.revision == revision,
@@ -262,11 +271,14 @@ fn locked(
     let _guard = persistence::lock(&store.dir, target.filename())?;
     let raw = store.read(target)?;
     let page = Page::read(&store.dir, target, &raw, generation)?;
-    if let Request::List { offset, limit, .. } = request {
-        return page.list(target, offset, limit.unwrap_or(25));
-    }
-    let mut operations = page.operation(request, target)?;
-    let applied = store.apply_locked(target, raw, &mut operations, true)?;
+    let mut operations = match request {
+        Request::Pending { .. } => return pending::list(store, target, &page.revision),
+        Request::Approve { id, .. } => return pending::resolve(store, target, raw, &page.revision, &id, true),
+        Request::Reject { id, .. } => return pending::resolve(store, target, raw, &page.revision, &id, false),
+        Request::List { offset, limit, .. } => return page.list(target, offset, limit.unwrap_or(25)),
+        edit => page.operation(edit, target)?,
+    };
+    let applied = store.apply_locked(target, raw, &mut operations, true, &mut Vec::new())?;
     ensure!(
         applied["success"] == true,
         "The note failed validation. Check the content and size limit, then list the notes again"

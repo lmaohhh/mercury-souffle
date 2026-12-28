@@ -109,7 +109,9 @@ impl Session {
         let key = crate::prompt_snapshot::scope(&self.directory, &self.profile_root, "native");
         let mut tools = Vec::new();
         if let Some(pinned) = self.store.prompt_snapshot(&key) {
-            let mut system = pinned.with_plugin_prompt(&pinned.system);
+            // No live provider binding during a seal: never replay a revoked provider block.
+            let notes = settings.memory_config(false, self.native_enrolled);
+            let mut system = pinned.memory_system(&pinned.system, &notes, None);
             crate::redact_system(&mut system, settings.redact_secrets, provider.config());
             messages[0]["content"] = serde_json::Value::String(system);
             tools = pinned.tools;

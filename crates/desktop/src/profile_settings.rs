@@ -24,6 +24,7 @@ const FIELDS:&[Field]=&[
     field(View::Memory,"memory_char_limit","Memory character limit","Maximum combined length of agent memory entries.",Kind::Count),
     field(View::Memory,"user_profile_enabled","User notes","Keep preference notes in USER.md.",Kind::Check),
     field(View::Memory,"user_char_limit","User profile character limit","Maximum combined length of user profile entries.",Kind::Count),
+    field(View::Memory,"memory_write_approval","Ask before saving notes","Review agent edits to Markdown notes before saving. Manual mode always asks.",Kind::Check),
     field(View::Safety,"redact_secrets","Redact secrets","Mask detected credentials in text sent to the model.",Kind::Check),
     field(View::Safety,"approval_timeout","Approval timeout","Seconds to wait for a response before declining a tool request.",Kind::Count),
     field(View::Safety,"mcp_reload_confirm","Confirm MCP reloads","Ask before an MCP reload, which makes a conversation re-send its full prompt.",Kind::Check),
@@ -32,7 +33,7 @@ const FIELDS:&[Field]=&[
     field(View::Advanced,"clock_tools","System clock","Allow Mercury to request the local time tool.",Kind::Check),
     field(View::Advanced,"file_tools","File tools","Allow Mercury to request directory listing, search, read and write tools.",Kind::Check),
     field(View::Advanced,"skill_tools","Skills","Allow Mercury to discover and read workspace skills.",Kind::Check),
-    field(View::Advanced,"memory_tool","Memory tools","Allow Mercury to call the selected provider’s memory tools.",Kind::Check),
+    field(View::Advanced,"memory_tool","Memory tools","Allow built-in note writes and tools from the selected memory provider.",Kind::Check),
     field(View::Advanced,"web_tools","Exa web tools","Allow Mercury to search and extract public web content using this profile's Exa key pool.",Kind::Check),
     field(View::Advanced,"mcp_tools","MCP tools","Connect to the configured MCP server and offer its tools to Mercury.",Kind::Check),
     field(View::Advanced,"plugin_auto_update","Update plugins automatically","Each time Mercury starts and once a day, refresh the plugin catalog, show newly published plugins and move installed plugins to the newest versions in the catalog. Plugins you switched off stay off.",Kind::Check),
@@ -414,10 +415,10 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
                 tr("In Capabilities > Connectors, configure your MCP server and select \"Use as external memory provider\"."),
             External if !saved.mcp_tools || !saved.memory_tool =>
                 tr("Enable both MCP tools and Memory tools in Advanced to use the external provider."),
-            External => tr("Use tools from the MCP server designated for memory in Capabilities > Connectors."),
+            External => tr("Use the designated MCP tools alongside enabled notes. Notes are not sent to MCP automatically."),
             Off => tr("Turn off persistent memory for this profile."),
             MemoryProvider::Plugin(_) if unavailable => tr("The selected memory provider is unavailable."),
-            MemoryProvider::Plugin(_) => tr("Use the selected installed Python memory provider."),
+            MemoryProvider::Plugin(_) => tr("Use the selected Python provider alongside enabled notes. It can receive committed note changes."),
         };
         rows.push(super::settings::card_row(tr("Memory provider"), description, state.memory_selector(options, selected), dark));
         if let Some(reason)=entry.and_then(|row| row["reason"].as_str()) {
@@ -425,7 +426,7 @@ pub(super) fn view(app:&Mercury,page:View)->Element<'_,Message>{
         }
     }
     for f in FIELDS.iter().filter(|f|f.page==page){
-        if page == View::Memory && !matches!(state.saved.memory_provider, MemoryProvider::Auto | MemoryProvider::Notes) {
+        if page == View::Memory && matches!(state.saved.memory_provider, MemoryProvider::Off | MemoryProvider::Reliquary) {
             continue;
         }
         let key=f.key;let value=state.value(f);
@@ -666,7 +667,7 @@ mod memory_picker_tests {
                 let labels = element_texts(view(&app, View::Memory));
                 assert_eq!(labels.iter().any(|s| s == "Journal is disabled"), missing);
                 assert_eq!(labels.iter().any(|s| s == "The selected memory provider is unavailable."), missing);
-                assert_eq!(labels.iter().any(|s| s == "Use the selected installed Python memory provider."), !missing);
+                assert_eq!(labels.iter().any(|s| s == "Use the selected Python provider alongside enabled notes. It can receive committed note changes."), !missing);
             }
         });
     }

@@ -229,7 +229,7 @@ mod tests {
             PromptSnapshot {
                 system: String::new(),
                 host_system: None,
-                plugin_prompt: String::new(),
+                memory_prompt: None, plugin_prompt: String::new(),
                 plugin_references: Vec::new(),
                 tools,
                 owners,

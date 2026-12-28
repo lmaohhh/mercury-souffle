@@ -132,6 +132,8 @@ pub struct ProfileSettings {
     pub default_directory: Option<PathBuf>,
     pub memory_enabled: bool,
     pub user_profile_enabled: bool,
+    /// Require confirmation for built-in Markdown writes, independently of ordinary tools.
+    pub memory_write_approval: bool,
     pub memory_char_limit: usize,
     pub user_char_limit: usize,
     pub approval_timeout: u64,
@@ -269,7 +271,7 @@ impl Default for ProfileSettings {
         subscription_compaction: false,
         compression: CompressionSettings::default(),
         warlock: None,
-        memory_enabled:true,user_profile_enabled:true,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
+        memory_enabled:true,user_profile_enabled:true,memory_write_approval:false,memory_char_limit:crate::memory::DEFAULT_MEMORY_CHAR_LIMIT,
         user_char_limit:crate::memory::DEFAULT_USER_CHAR_LIMIT, approval_timeout:300, approval_mode:"smart".into(), mcp_reload_confirm:true, max_turns:DEFAULT_MAX_TURNS, settings_version:SETTINGS_VERSION,
         file_read_max_chars:100_000,tool_output_bytes:50000,tool_output_lines:2000,tool_output_line_length:2000,
         delegation: crate::subagents::DelegationSettings::default(),
@@ -535,7 +537,10 @@ impl ProfileSettings {
     }
 
     pub(crate) fn memory_config(&self, scheduled: bool, native_enrolled: bool) -> crate::memory::MemoryConfig {
-        let notes = !scheduled && self.memory_provider.resolve(native_enrolled) == MemoryProvider::Notes;
+        // External providers supplement the two independent Markdown targets.
+        // Off, a reserved native slot in Auto, and non-native input remain hard boundaries.
+        let notes = !scheduled && matches!(self.memory_provider.resolve(native_enrolled),
+            MemoryProvider::Notes | MemoryProvider::External | MemoryProvider::Plugin(_));
         crate::memory::MemoryConfig {
             memory_enabled: notes && self.memory_enabled,
             user_profile_enabled: notes && self.user_profile_enabled,
@@ -792,6 +797,7 @@ mod memory_provider_tests {
         assert_eq!(settings.memory_provider.resolve(true), MemoryProvider::Off);
         assert_eq!(settings.memory_provider.resolve(false), MemoryProvider::Notes);
         assert!(settings.plugin_auto_update);
+        assert!(!settings.memory_write_approval);
         let retired = json!({"memory_provider":"reliquary"});
         assert!(ProfileSettings::update(profile.path(), retired.as_object().unwrap()).is_err());
         assert!(ProfileSettings::update_dotted(profile.path(), "memory_provider", json!("reliquary")).is_err());

@@ -922,18 +922,20 @@ Choose `--resolution delivered` after confirming the reply in Telegram, or `--re
 
 ## Profile memory provider
 
-Choose a provider in Desktop under **Settings → Memory & Context**, or set `memory_provider` in the profile's `agent-settings.json`. The setting applies to subsequent chat turns.
+Choose a provider in Desktop under **Settings → Memory & Context**, or set `memory_provider` in the profile's `agent-settings.json`. The setting applies to subsequent chat turns. The agent and user note switches remain independent of the selected add-on provider. Turn both off to use that provider alone.
 
 | Setting | Behavior |
 | --- | --- |
 | `auto` (default) | Use the profile’s Markdown notes. This never starts a native enrollment. |
 | `notes` | Use Mercury's existing `MEMORY.md`, `USER.md`, and `memory` tool. The agent and user note controls apply independently. |
-| `external` | Expose the designated external provider's MCP tools to the agent. Configure the HTTP MCP endpoint under **Capabilities → Connectors**, select **Use as external memory provider**, and enable memory and MCP tools. The provider defines its tools and storage behavior. |
+| `external` | Keep enabled notes and expose the designated MCP tools. Mercury does not automatically call an MCP tool to copy a note. Configure the HTTP MCP endpoint under **Capabilities → Connectors**, select **Use as external memory provider**, and enable memory and MCP tools. The provider defines its tools and storage behavior. |
 | `off` | Disable native capture, memory tools, Markdown note injection, and the designated external memory connector. Other configured tools keep their own settings. |
 
-Installed independent providers use `plugin:<id>`. The native Reliquary provider is not available. No migration, compatibility reader or data purge runs. Teams authorization still uses the standalone governance library; see the [source and license notice](../../RELIQUARY-NOTICE).
+Installed independent providers use `plugin:<id>` alongside enabled Markdown targets. A selected Python provider can receive changes through [the write callback](../python-host/README.md#memory-write-notifications). The native Reliquary provider is not available. No migration, compatibility reader or data purge runs. Teams authorization still uses the standalone governance library; see the [source and license notice](../../RELIQUARY-NOTICE).
 
-A chat keeps its current persona until you refresh its context. After editing `SOUL.md`, call `session.context.refresh` on the idle chat or start a new one. Turning memory off stops note injection and memory tools. It leaves the persona and the stored notes in place.
+A chat pins the persona, enabled Markdown blocks and the selected provider’s static context. Writes affect the files immediately but not the current prompt, including after restart. To reload them, call `session.context.refresh` on the idle chat, start a new chat or compact the conversation. Disabling notes stops injection without erasing the files or earlier snapshots. Provider recall is per-turn and is never pinned.
+
+`memory_write_approval` defaults to `false`. Enable it to require confirmation before each agent write even if ordinary tool approvals are off. Manual mode also requires confirmation. An unattended turn stages a patch or removal (including a mixed batch) and any write that otherwise needs approval. Scheduled and restricted turns have no built-in notes tool.
 
 Native backups keep `SOUL.md`, `memories/MEMORY.md` and `memories/USER.md` as manual recovery copies. Restoring a backup leaves the destination's active notes and provider choice alone. Check `memory_recovery_files` and `memory_scope` in the recovery manifest. Reliquary records, project grants, approved identities and external or plugin records stay with their providers. Forward imports report provider-owned data as pending when it cannot be transferred.
 
@@ -957,6 +959,10 @@ targets. The gateway restricts this method to its private profile client.
 | `add` | `expected_revision` from the current list and one note in `content` |
 | `edit` | `expected_revision`, the entry's `id` and its replacement `content` |
 | `delete` | `expected_revision` and the entry's `id` |
+| `pending` | None. Lists the target’s staged proposals, their `id` and whether they are stale. |
+| `approve`, `reject` | The proposal `id` from `pending`. Approval rechecks the target revision and the full matched entries. |
+
+For example, pipe `{"action":"pending","target":"user"}` to the same command. Review the proposed operations, then send `{"action":"approve","target":"user","id":"…"}` with the returned ID. Reject stale proposals. Pending changes live only in the profile’s private `memories/pending-memory.json` or `pending-user.json`, outside the prompt and transcript. Resolving one is an operator action; it does not open a provider.
 
 Send private input through a protected file or pipe. Refresh the list after a
 change. Each revision belongs to one profile, provider selection and note file.

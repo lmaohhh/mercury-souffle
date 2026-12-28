@@ -1,11 +1,13 @@
 //! Native port of upstream v0.23.3 tools/memory_tool{,_store}.py.
 //!
-//! A profile owns MEMORY.md and USER.md. Its notes projection opens with the
-//! session and is included as current-turn data while that provider is authorized.
-//! Approved writes update disk without altering the conversation's pinned prompt.
+//! A profile owns MEMORY.md and USER.md. The scanned, frozen blocks live in
+//! the conversation's system snapshot and are authorized on every request.
+//! Saving notes changes disk, not the active prompt.
 //! Source: NousResearch/hermes-agent caafe5389ae585ef77387a962aee05b1bcf17029.
 
 mod persistence;
+mod pending;
+pub(crate) mod changes;
 pub mod review;
 mod scan;
 
@@ -149,19 +151,29 @@ impl MemoryStore {
     }
 
     pub fn with_config(memories_dir: &Path, config: MemoryConfig) -> Result<Self> {
-        let dir = persistence::private_dir(memories_dir)?;
-        let mut store = Self {
-            dir,
+        let mut store = Self::for_session(memories_dir, config)?;
+        store.reload_snapshot();
+        Ok(store)
+    }
+
+    pub(crate) fn for_session(memories_dir: &Path, config: MemoryConfig) -> Result<Self> {
+        Ok(Self {
+            dir: persistence::private_dir(memories_dir)?,
             config,
             snapshot: Default::default(),
             warnings: Vec::new(),
             consolidation_failures: 0,
-        };
+        })
+    }
+
+    pub(crate) fn reload_snapshot(&mut self) -> &[String; 2] {
+        self.snapshot = Default::default();
+        self.warnings.clear();
         for target in [Target::Memory, Target::User] {
-            if !store.enabled(target) {
+            if !self.enabled(target) {
                 continue;
             }
-            match store.read(target) {
+            match self.read(target) {
                 Ok(raw) => {
                     let entries = parse_entries(&raw);
                     let sanitized = entries.iter().map(|entry| {
@@ -171,21 +183,21 @@ impl MemoryStore {
                             format!("[BLOCKED: {} entry contained threat pattern(s): {}. Removed from system prompt; use memory(action=remove, target='{}') to delete the original.]", target.filename(), findings.join(", "), target.name())
                         }
                     }).collect::<Vec<_>>();
-                    store.snapshot[target.index()] = store.render_block(target, &sanitized);
-                    if char_count(&entries) > store.limit(target) {
-                        store.warnings.push(format!(
+                    self.snapshot[target.index()] = self.render_block(target, &sanitized);
+                    if char_count(&entries) > self.limit(target) {
+                        self.warnings.push(format!(
                             "{} exceeds its char limit; existing values were preserved",
                             target.filename()
                         ));
                     }
                 }
-                Err(error) => store.warnings.push(format!(
+                Err(error) => self.warnings.push(format!(
                     "Could not load {}: {error}; writes will refuse unreadable content",
                     target.filename()
                 )),
             }
         }
-        Ok(store)
+        &self.snapshot
     }
 
     /// Static listing schema with both targets enabled, for callers that
@@ -308,9 +320,13 @@ impl MemoryStore {
         })
     }
 
-    /// Called only after the user approves this exact PreparedWrite.
+    /// Apply a prepared write once the caller has satisfied its review policy.
     /// The final file is atomically replaced after all operations validate.
-    pub fn apply_approved(&mut self, mut write: PreparedWrite) -> Result<Value> {
+    pub fn apply_approved(&mut self, write: PreparedWrite) -> Result<Value> {
+        self.apply_observed(write, &mut Vec::new())
+    }
+
+    fn apply_observed(&mut self, mut write: PreparedWrite, events: &mut Vec<changes::Mutation>) -> Result<Value> {
         ensure!(
             write.dir == self.dir,
             "Approved memory write belongs to a different profile"
@@ -319,7 +335,7 @@ impl MemoryStore {
         let target = write.target;
         let _lock = persistence::lock(&self.dir, target.filename())?;
         let raw = self.read(target)?;
-        self.apply_locked(target, raw, &mut write.operations, write.single)
+        self.apply_locked(target, raw, &mut write.operations, write.single, events)
     }
 
     // Both a reviewed agent operation and an explicit private operator edit
@@ -331,6 +347,7 @@ impl MemoryStore {
         raw: String,
         operations: &mut [Operation],
         single: bool,
+        events: &mut Vec<changes::Mutation>,
     ) -> Result<Value> {
         let before = parse_entries(&raw);
         let plan = match self.plan(target, &before, operations, false, single) {
@@ -361,11 +378,9 @@ impl MemoryStore {
         }
         // A duplicate add is a true no-op, including for a store over a lowered cap.
         if plan.entries != before {
-            persistence::write(
-                &self.dir,
-                target.filename(),
-                &plan.entries.join(ENTRY_DELIMITER),
-            )?;
+            let body = plan.entries.join(ENTRY_DELIMITER);
+            persistence::write(&self.dir, target.filename(), &body)?;
+            *events = changes::committed(plan.changes, &body);
         }
         self.consolidation_failures = 0;
         let message = if single {
@@ -397,6 +412,7 @@ impl MemoryStore {
         single: bool,
     ) -> std::result::Result<Plan, Failure> {
         let mut working = before.to_vec();
+        let mut changes = Vec::new();
         let mut removed = Map::new();
         let mut patched = Map::new();
         let mut after = Map::new();
@@ -407,6 +423,7 @@ impl MemoryStore {
                     return Err(Failure::new(format!("{pos}: {error}")));
                 }
                 if !working.contains(&operation.content) {
+                    changes.push(changes::Mutation::new(target, operation, &operation.content, None));
                     working.push(operation.content.clone());
                 }
                 continue;
@@ -428,6 +445,7 @@ impl MemoryStore {
                 operation.matched_entry = Some(previous.clone());
             }
             if operation.action == Action::Remove {
+                changes.push(changes::Mutation::new(target, operation, "", Some(&previous)));
                 removed.insert((index + 1).to_string(), json!(previous));
                 working.remove(location);
             } else {
@@ -451,6 +469,7 @@ impl MemoryStore {
                 if let Some(error) = scan::first_error(&updated) {
                     return Err(Failure::new(error));
                 }
+                changes.push(changes::Mutation::new(target, operation, &updated, Some(&previous)));
                 patched.insert((index + 1).to_string(), json!(previous));
                 after.insert((index + 1).to_string(), json!(updated));
                 working[location] = updated;
@@ -500,6 +519,7 @@ impl MemoryStore {
         }
         Ok(Plan {
             entries: working,
+            changes,
             extra,
         })
     }
@@ -596,6 +616,7 @@ impl MemoryStore {
 }
 
 struct Plan {
+    changes: Vec<changes::Mutation>,
     entries: Vec<String>,
     extra: Map<String, Value>,
 }

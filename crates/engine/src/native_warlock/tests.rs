@@ -204,7 +204,7 @@ fn refresh_replaces_live_warlock_and_keeps_unrelated_pins() {
     let snapshot = |system: &str| PromptSnapshot {
         system: system.into(),
         host_system: None,
-        plugin_prompt: String::new(),
+        memory_prompt: None, plugin_prompt: String::new(),
         plugin_references: Vec::new(),
         tools: Vec::new(),
         owners: Default::default(),

@@ -359,6 +359,10 @@ class MemoryProvider(ABC):
     def unavailable_reason(self):
         return ""
 
+    def on_memory_write(self, action, target, content, metadata=None):
+        """Observe a committed built-in add, replace or remove in this session."""
+        pass
+
     def system_prompt_block(self):
         return ""
 

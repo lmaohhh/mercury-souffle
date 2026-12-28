@@ -18,7 +18,7 @@ fn refresh_pinned_terminal_migrates_only_recognized_processes_definitions() {
         history::PromptSnapshot {
             system: String::new(),
             host_system: None,
-            plugin_prompt: String::new(),
+            memory_prompt: None, plugin_prompt: String::new(),
             plugin_references: Vec::new(),
             tools: vec![spec],
             owners,
@@ -59,7 +59,7 @@ fn a_tool_with_a_pinned_schema_requires_its_live_owner_and_supported_definition(
 fn refresh_pinned_code_execution_adds_removes_and_respects_foreign_owners(){
     let execute=crate::code_execution::spec();let paging=crate::code_execution::output_spec();
     let snapshot=|tools:Vec<Value>,owners:std::collections::BTreeMap<String,String>|history::PromptSnapshot{
-        system:String::new(),host_system:None,plugin_prompt:String::new(),plugin_references:Vec::new(),tools,owners
+        system:String::new(),host_system:None,memory_prompt: None, plugin_prompt:String::new(),plugin_references:Vec::new(),tools,owners
     };
     let empty=snapshot(Vec::new(),std::collections::BTreeMap::new());
     let mut live_owners=std::collections::BTreeMap::new();live_owners.insert("execute_code".into(),"stock".into());live_owners.insert("code_output_read".into(),"stock".into());
@@ -95,7 +95,7 @@ fn model_tool_availability_rechecks_a_pinned_stock_tool_setting() {
     let live = history::PromptSnapshot {
         system: String::new(),
         host_system: None,
-        plugin_prompt: String::new(),
+        memory_prompt: None, plugin_prompt: String::new(),
         plugin_references: Vec::new(),
         tools: vec![spec.clone()],
         owners: std::collections::BTreeMap::from([(call.name.clone(), "stock".into())]),

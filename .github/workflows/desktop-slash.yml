@@ -22,6 +22,7 @@ on:
       - crates/engine/src/memory.rs
       - crates/engine/src/memory/**
       - crates/engine/src/history.rs
+      - crates/engine/src/memory_prompt.rs
       - crates/engine/src/lib.rs
       - crates/engine/src/python_memory.rs
       - crates/engine/src/prompt_snapshot.rs
@@ -93,6 +94,7 @@ on:
       - crates/engine/src/memory.rs
       - crates/engine/src/memory/**
       - crates/engine/src/history.rs
+      - crates/engine/src/memory_prompt.rs
       - crates/engine/src/lib.rs
       - crates/engine/src/python_memory.rs
       - crates/engine/src/prompt_snapshot.rs
@@ -202,7 +204,7 @@ jobs:
           memory::tests:: memory::review::tests:: free_tier::tests:: usage::tests::
           existing_profile_keeps_its_notes_preferences_when_switching_providers
           only_a_designated_memory_connector_follows_the_provider_choice
-          python_memory::tests:: prompt_snapshot::tests:: prompt_snapshots_ memory_prompt::tests::
+          python_memory::tests:: prompt_snapshot::tests:: prompt_snapshots_ memory_prompt::tests:: memory::changes::tests::
       - name: Check memory placement, refresh, approvals and MCP coexistence
         run: >-
           cargo test --locked -p mercury-engine --test turn -- --nocapture

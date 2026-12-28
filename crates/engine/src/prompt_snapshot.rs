@@ -138,7 +138,7 @@ mod tests {
         PromptSnapshot {
             system: "pinned".into(),
             host_system: None,
-            plugin_prompt: "current extension".into(),
+            memory_prompt: None, plugin_prompt: "current extension".into(),
             plugin_references: Vec::new(),
             tools: Vec::new(),
             owners: Default::default(),

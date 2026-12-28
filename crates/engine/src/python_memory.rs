@@ -43,7 +43,7 @@ fn normalize_tools(value: Value, reserved: &[Value]) -> Vec<Value> {
     let mut names: HashSet<&str> = reserved
         .iter()
         .filter_map(|spec| spec["function"]["name"].as_str())
-        .chain(["delegate_task", "terminal", "process_manage"])
+        .chain(["delegate_task", "terminal", "process_manage", "memory"])
         .collect();
     value
         .as_array()
@@ -72,6 +72,17 @@ fn normalize_tools(value: Value, reserved: &[Value]) -> Vec<Value> {
             }}))
         })
         .collect()
+}
+
+pub(crate) async fn active_for_request<'a>(
+    memory: &'a Option<TurnMemory>, runtime: &Option<std::sync::Arc<PluginRuntime>>,
+    eligible: bool, profile: &Path,
+) -> Option<(&'a TurnMemory, ProfileSettings)> {
+    let memory = memory.as_ref()?;
+    if !eligible || !runtime.as_deref()?.is_current(memory.plugin()).await {
+        return None;
+    }
+    Some((memory, memory.active_selection(profile)?))
 }
 
 impl TurnMemory {
@@ -119,6 +130,7 @@ impl TurnMemory {
         settings: &ProfileSettings,
         reserved_tools: &[Value],
         recall_enabled: bool,
+        pinned: Option<&crate::memory_prompt::MemoryPrompt>,
     ) -> Self {
         let protected: Vec<_> = config.credential_values().collect();
         let protected = protected.as_slice();
@@ -147,10 +159,12 @@ impl TurnMemory {
                     .unwrap_or_default()
             }
         };
-        let prompt_block = if recall_enabled {
-            bounded_text(get("system_prompt_block", json!([]), json!({})).await, protected, MAX_CONTEXT_BYTES)
-        } else {
+        let prompt_block = if !recall_enabled {
             String::new()
+        } else if let Some(pin) = pinned {
+            pin.provider_block(&provider.plugin.memory_tool_owner(provider.selection_revision)).to_owned()
+        } else {
+            bounded_text(get("system_prompt_block", json!([]), json!({})).await, protected, MAX_CONTEXT_BYTES)
         };
         let recalled_context = if recall_enabled && !query.trim().is_empty() {
             bounded_text(
@@ -189,6 +203,28 @@ impl TurnMemory {
             recalled_context,
             tools,
             recall_status,
+        }
+    }
+
+    /// The local file is already committed. Never retry or turn a failed
+    /// notification into a failed tool call (which could repeat the edit).
+    pub(crate) async fn notify_writes(
+        &self, profile: &Path, runtime: &PluginRuntime, protected: &[String],
+        writes: Vec<crate::memory::changes::Mutation>,
+    ) {
+        let deadline = Instant::now() + PREPARE_TIMEOUT;
+        let protected: Vec<_> = protected.iter().map(String::as_str).collect();
+        for write in writes {
+            if Instant::now() >= deadline || !runtime.is_current(self.plugin()).await { break; }
+            let Some(settings) = self.tools_enabled(profile) else { break };
+            if !write.enabled(&settings) { break; }
+            let mut args = json!([write.action, write.target, write.content]);
+            let mut kwargs = json!({"metadata":write.metadata});
+            scrub(&mut args, &protected);
+            scrub(&mut kwargs, &protected);
+            if timeout_at(deadline, Self::request(&self.provider, "on_memory_write", args, kwargs)).await.is_err() {
+                break;
+            }
         }
     }
 

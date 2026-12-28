@@ -26,7 +26,11 @@ Close the chat before using the gateway’s [`catalog.session.move`](../crates/g
 
 ### Profile memory
 
-Choose **Settings → Memory & Context → Memory provider**. **Automatic** and **Markdown notes** use `memories/MEMORY.md` for agent notes and `memories/USER.md` for preferences. **External (MCP)** uses the designated connector. Installed memory providers remain available. **Off** disables persistent memory, not conversation history or the persona. Selecting a different provider does not erase existing notes. See the [gateway provider guide](../crates/gateway/README.md#profile-memory-provider).
+**Settings → Memory & Context** controls two independent Markdown files: `memories/MEMORY.md` for agent notes and `memories/USER.md` for preferences. **Automatic** and **Markdown notes** use only those files. Choosing an installed Python provider or **External (MCP)** keeps enabled notes available alongside that provider. Turn off either target to withhold it, or choose **Off** to disable persistent memory without deleting notes, history or the persona.
+
+A chat pins its notes on the first request. Saving a note does not rewrite that prompt, even after restart. Start a new chat or refresh the idle chat’s context to pick up edits. Compaction also refreshes the notes. Disabling a target takes effect without a refresh.
+
+**Ask before saving notes** (`memory_write_approval`) defaults to off. Manual tool mode still asks; **Memory tools** off makes the notes read-only to the model. Unattended edits and removals wait for private review. A selected Python provider can receive committed agent edits, including the previous entry for a replacement or removal. No existing file is copied wholesale and MCP tools are not invoked automatically. See the [gateway provider guide](../crates/gateway/README.md#profile-memory-provider).
 
 ## What's in it
 

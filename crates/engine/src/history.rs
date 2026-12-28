@@ -174,6 +174,8 @@ pub(crate) struct PromptSnapshot {
     pub(crate) host_system: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub(crate) plugin_prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) memory_prompt: Option<crate::memory_prompt::MemoryPrompt>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) plugin_references: Vec<crate::plugins::contributions::PinnedReference>,
     pub(crate) tools: Vec<Value>,
@@ -592,8 +594,18 @@ impl Store {
 
     pub(crate) fn pin_prompt_snapshot(&self, key: &str, snapshot: PromptSnapshot) -> Result<PromptSnapshot> {
         let mut saved = self.saved.lock().expect("conversation writer poisoned");
-        if let Some(existing) = saved.record.as_ref().and_then(|record| record.prompt_snapshots.get(key)) {
-            return Ok(existing.clone());
+        let mut snapshot = snapshot;
+        if let Some(record) = saved.record.as_ref()
+            && let Some(existing) = record.prompt_snapshots.get(key)
+        {
+            // Only fill a legacy missing section or advance memory after a saved
+            // summary. Never replace the original host, extensions or tool pins.
+            if existing.memory_prompt.as_ref().is_some_and(|p| p.current(&record.history))
+                || !snapshot.memory_prompt.as_ref().is_some_and(|p| p.current(&record.history))
+            {
+                return Ok(existing.clone());
+            }
+            snapshot = PromptSnapshot { memory_prompt: snapshot.memory_prompt, ..existing.clone() };
         }
         let Saved { db, record } = &mut *saved;
         let mut next = record.clone().unwrap_or_default();
@@ -1052,7 +1064,7 @@ mod storage_tests {
 
     #[test]
     fn a_pinned_plugin_prompt_follows_the_system_prompt_only_when_there_is_one() {
-        let mut snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
+        let mut snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), memory_prompt: None, plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
         assert_eq!(snapshot.with_plugin_prompt("base"), "base");
         snapshot.plugin_prompt = "plugins".into();
         assert_eq!(snapshot.with_plugin_prompt("base"), "base\n\nplugins");
@@ -1072,7 +1084,7 @@ mod storage_tests {
         let (store, _) = Store::open(&dir).unwrap();
         let snapshot = PromptSnapshot {
             system: "original instructions".into(), host_system: None,
-            plugin_prompt: String::new(), plugin_references: vec![],
+            plugin_prompt: String::new(), memory_prompt: None, plugin_references: vec![],
             tools: vec![json!({"name":"a"})], owners: BTreeMap::from([("a".into(), "owner".into())]),
         };
         store.pin_prompt_snapshot("native", snapshot.clone()).unwrap();
@@ -1100,7 +1112,7 @@ mod storage_tests {
         let authority = json!({"version":1,"receipts":[]});
         legacy(&dir, &history, Some(authority.clone()), 1);
         let (store, _) = Store::open(&dir).unwrap();
-        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![json!({"name":"a"})], owners: BTreeMap::from([("a".into(), "owner".into())]) };
+        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), memory_prompt: None, plugin_references: vec![], tools: vec![json!({"name":"a"})], owners: BTreeMap::from([("a".into(), "owner".into())]) };
         store.pin_prompt_snapshot("native", snapshot.clone()).unwrap();
         history.summary = Some(Summary { through: 1, text: "earlier".into(), compressions: 1 });
         assert!(store.commit_checked(Some(&history), &authority, || anyhow::bail!("fenced")).is_err());
@@ -1130,9 +1142,9 @@ mod storage_tests {
         assert!(!store.saved.lock().unwrap().db.query_row(
             "SELECT EXISTS (SELECT 1 FROM sqlite_schema WHERE name = 'conversation_prompt_snapshots')", [], |row| row.get::<_, bool>(0),
         ).unwrap());
-        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![json!({"name":"a"})], owners: BTreeMap::from([("a".into(), "owner".into())]) };
+        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), memory_prompt: None, plugin_references: vec![], tools: vec![json!({"name":"a"})], owners: BTreeMap::from([("a".into(), "owner".into())]) };
         assert_eq!(store.pin_prompt_snapshot("native", snapshot.clone()).unwrap(), snapshot);
-        let other = PromptSnapshot { system: "other".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
+        let other = PromptSnapshot { system: "other".into(), host_system: None, plugin_prompt: String::new(), memory_prompt: None, plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
         assert_eq!(store.pin_prompt_snapshot("native", other.clone()).unwrap(), snapshot);
         store.pin_prompt_snapshot("child", other.clone()).unwrap();
         {
@@ -1178,7 +1190,7 @@ mod storage_tests {
         history.turns.push(Turn { status: Status::Complete, ..running("answer") });
         let authority = json!({"version":1,"receipts":[{"id":"first"},{"id":"second"}]});
         store.commit(Some(&history), &authority).unwrap();
-        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
+        let snapshot = PromptSnapshot { system: "pinned".into(), host_system: None, plugin_prompt: String::new(), memory_prompt: None, plugin_references: vec![], tools: vec![], owners: BTreeMap::new() };
         store.pin_prompt_snapshot("native", snapshot.clone()).unwrap();
         store.pin_prompt_snapshot("child", snapshot).unwrap();
         history.summary = Some(Summary { through: 1, text: "compressed".into(), compressions: 1 });

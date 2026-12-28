@@ -433,7 +433,7 @@ fn a_seal_request_carries_the_pinned_prompt_and_tools_and_no_secret() {
         if let Some((system, plugins, tools)) = pinned {
             let key = crate::prompt_snapshot::scope(&session.directory, &session.profile_root, "native");
             session.store.pin_prompt_snapshot(&key, PromptSnapshot {
-                system: system.into(), host_system: None, plugin_prompt: plugins.into(),
+                system: system.into(), host_system: None, memory_prompt: None, plugin_prompt: plugins.into(),
                 plugin_references: vec![], tools: serde_json::from_value(tools).unwrap(), owners: Default::default(),
             }).unwrap();
         }

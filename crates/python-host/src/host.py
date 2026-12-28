@@ -88,6 +88,23 @@ def _plugin_loop():
         return _loop
 
 
+def _memory_write_args(callback, args, kwargs):
+    # Older providers accept three arguments; some name a fourth positional
+    # metadata argument differently. Bind once: retrying after a TypeError
+    # inside the callback could duplicate a write.
+    try:
+        params = inspect.signature(callback).parameters.values()
+    except (TypeError, ValueError):
+        return args, kwargs
+    if any(p.kind == p.VAR_KEYWORD or (p.name == "metadata" and p.kind != p.POSITIONAL_ONLY)
+           for p in params):
+        return args, kwargs
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    if len(positional) >= 4:
+        args = (*args, kwargs.get("metadata", {}))
+    return args, {}
+
+
 def call(fn, args, kwargs, running=None):
     result = fn(*args, **_accepted(fn, args, kwargs))
     if inspect.isawaitable(result):
@@ -134,7 +151,7 @@ _TOOL_HOOKS = {"pre_tool_call", "transform_tool_result", "post_tool_call"}
 _LIFECYCLE_HOOKS = {"on_session_end", "on_session_delete"}
 _MEMORY_METHODS = {
     "on_turn_start", "system_prompt_block", "prefetch", "recall_status", "get_tool_schemas",
-    "handle_tool_call", "sync_turn", "queue_prefetch", "on_session_end",
+    "handle_tool_call", "sync_turn", "queue_prefetch", "on_session_end", "on_memory_write",
 }
 _BUILTIN_REFERENCES = {"diff", "staged", "file", "folder", "git", "url", "skill", "prompt"}
 
@@ -614,7 +631,10 @@ class PluginHost(RegistrationBoundary):
         if callback is None:
             return None
         with self._scope(context):
-            result = call(callback, tuple(params.get("args", ())), params.get("kwargs", {}))
+            args, kwargs = tuple(params.get("args", ())), params.get("kwargs", {})
+            if method == "on_memory_write":
+                args, kwargs = _memory_write_args(callback, args, kwargs)
+            result = call(callback, args, kwargs)
         if method == "recall_status" and result is not None and not isinstance(result, dict):
             return {"provider_label": result.provider_label, "count": result.count, "glyph": result.glyph}
         return result
