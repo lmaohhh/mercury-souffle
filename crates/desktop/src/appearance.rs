@@ -1081,20 +1081,19 @@ pub(super) fn palette(dark: bool) -> ui::Palette {
     if dark { portal_dark(skin) } else { portal_light(skin) }
 }
 
+/// Claude-web-inspired warm neutrals, projected onto Mercury's eight native roles.
+/// Public token references and approximation details: docs/first-chat.md.
 fn neutral_palette(dark: bool) -> ui::Palette {
-    let gray = |day, night| {
-        let value = if dark { night } else { day };
-        Color::from_rgb8(value, value, value)
-    };
+    let tone = |day, night| ui::hex(if dark { night } else { day });
     ui::Palette {
-        background: gray(0xfd, 0x19),
-        sidebar: gray(0xf4, 0x20),
-        foreground: gray(0x24, 0xeb),
-        secondary: gray(0xe7, 0x35),
-        muted: gray(0x64, 0xae),
-        accent: gray(0x36, 0xde),
-        border: gray(0xe0, 0x39),
-        card: gray(0xff, 0x25),
+        background: tone(0xfaf9f5, 0x262624),
+        sidebar: tone(0xf5f4ed, 0x1f1e1d),
+        foreground: tone(0x141413, 0xfaf9f5),
+        secondary: tone(0xf0eee6, 0x3d3d3a),
+        muted: tone(0x73726c, 0xc2c0b6),
+        accent: tone(0xc6613f, 0xd97757),
+        border: tone(0xe5e1d8, 0x3d3d3a),
+        card: tone(0xffffff, 0x30302e),
     }
 }
 

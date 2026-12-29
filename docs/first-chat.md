@@ -22,11 +22,17 @@ The interface language does not select a model region or change where your messa
 
 ## Choose a layout and arrange your shortcuts
 
-Go to **Settings → Appearance**. **Current** keeps the artwork and rails. **Classic** uses the flat sidebar. **Reading** puts replies in a narrower column, with the model and reasoning controls below the editor. The arrow beside Send expands the composer tools. Switching layouts does not start a chat or replace your saved artwork or backdrop.
+Go to **Settings → Appearance**. **Reading** is the default when no layout or artwork has been saved; it puts replies in a narrower column, with the model and reasoning controls below the editor. **Current** keeps the artwork and rails. **Classic** uses the flat sidebar. Saved layout and artwork choices, including older Current and Classic choices, remain selected. The arrow beside Send expands the composer tools. Switching layouts does not start a chat or replace your saved artwork or backdrop.
 
 In **Reading**, the greeting changes on a new chat, not while you type. In **Appearance → Reading greeting**, choose **Rotating** for local, time-aware greetings, **Fixed** for “Hello” with your optional name, or **Custom** for your own list. Separate custom lines with `|`, for example `What’s next? | Hello, {name}`. Lines with `{name}` need a greeting name. An empty list falls back to “Hello”. Turn the greeting off to hide it. Greetings stay on this device and never enter the conversation.
 
 Use **Customize interface** in Appearance to keep a shortcut visible, put it in **More**, or hide it. Hiding a shortcut does not disable the feature. If you hide the wrong one, search for **Customize interface** in the command palette and restore the defaults. You can also use the neutral palette and serif replies without switching layouts.
+
+Reading's default neutral palette uses warm paper and charcoal surfaces with clay/salmon accents. **Make it yours → Color** controls the button and switch accent, independently of **Skin**, the neutral-palette option and serif replies. With no saved Color, Reading uses clay (`#d97757`); saved Color presets and custom hex values are never replaced. Current and Classic retain their Blue fallback. Light, Dark and System still choose the brightness. Choosing a Skin explicitly still turns off the neutral palette, without changing Color or the serif option.
+
+The palette is **Claude-web-inspired, not a pixel-exact copy**. Public third-party token references report light background `#faf9f5`, dark background `#262624` and clay `#d97757`; Mercury maps those references to its own eight roles and opaque borders.[1][2] Its card, selection and border mapping is an approximation; the references are version-sensitive, not a live authenticated Claude capture. No Claude account or private conversation is required.
+
+The composer **+** menu shares the composer's centered column in Reading and Current, and its padding in Classic. HUD keeps the same actions below its composer.
 
 ## Browse projects before starting a chat
 
