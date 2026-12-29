@@ -1,5 +1,18 @@
-//! Decode the on-disk layout contract, not just Rust constructor defaults.
+//! Decode the on-disk layout and Color contracts, not just Rust constructor defaults.
 use super::*;
+
+#[test]
+fn reading_color_defaults_to_clay_without_replacing_explicit_presets_or_custom_hex() {
+    assert_eq!(saved_accent("", None, true), Accent::Custom(rgb(0xd9, 0x77, 0x57)));
+    assert_eq!(saved_accent("", None, false), Accent::Blue);
+    for reading in [false, true] {
+        for choice in ACCENTS {
+            assert_eq!(saved_accent(choice.id(), None, reading), choice);
+        }
+        assert_eq!(saved_accent("custom", Some("#123456"), reading), Accent::Custom(rgb(0x12, 0x34, 0x56)));
+    }
+}
+
 
 #[test]
 fn reading_is_the_default_only_without_a_saved_layout_or_artwork() {
