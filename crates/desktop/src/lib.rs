@@ -810,7 +810,7 @@ impl Mercury {
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), catalog: session_catalog::CatalogCache::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), bot_screen: bot_screen::State::default(),
-            reading: false, more_open: false, developer_open: false, recents_collapsed: false, composer_tools: false,
+            reading: true, more_open: false, developer_open: false, recents_collapsed: false, composer_tools: false,
             project_browser: Default::default(), browser_owner: None, project_start: None,
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
@@ -857,6 +857,7 @@ impl Mercury {
             }
             Err(error) => app.error(crate::tr_format!("Could not open your chat library: {error:#}", "无法打开聊天库：{error:#}", "無法開啟聊天資料庫：{error:#}")),
         }
+        app.appearance.set_reading(app.reading);
         app.voice = voice::State::open();
         let mut initial = vec![];
         if app.profile_settings.saved.auto_archive { initial.push(Task::done(Message::ProfileSetting(profile_settings::Action::Maintain))); }

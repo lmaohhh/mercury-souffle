@@ -1392,6 +1392,16 @@ impl Mercury {
                 Some(if has_payload || self.running { p.accent } else if self.dark { Color { a: 0.4, ..p.accent } } else { p.border }))).into()
     }
 
+    fn attachment_menu(&self) -> Element<'_, Message> {
+        let p = palette(self.dark);
+        container(column![
+            menu_action("files", tr("Attach file…"), Message::Attachment(attachments::Action::Choose), p),
+            menu_action("folder", tr("Folders"), Message::Navigate(Screen::Workspaces), p),
+            menu_action("files", tr("Files"), Message::Navigate(Screen::Files), p),
+            menu_action("symbol-misc", tr("Skills & Tools"), Message::Navigate(Screen::Tools), p),
+        ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
+    }
+
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
@@ -1474,6 +1484,9 @@ impl Mercury {
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
         dock = dock.extend(self.goal_row());
+        // Share the composer's padding and centered width instead of the viewport's origin.
+        // The stable dock/surface slots below keep the editor's focus and selection intact.
+        if self.attach_menu && !self.hud.on { dock = dock.push(self.attachment_menu()); }
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
         if self.composer_menu {
             let has_text = !self.composer.is_empty();
