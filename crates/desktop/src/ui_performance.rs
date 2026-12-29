@@ -14,6 +14,7 @@ async fn composer_frame_timings() {
     assert!(dir.is_absolute() && dir.is_dir() && dir.read_dir().unwrap().next().is_none());
     assert!(std::env::var_os(ISOLATED_HOME).is_some(),"Set HERMES_HOME to an isolated empty path");
     let (mut app,_)=Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     let mut renderer=<iced::Renderer as Headless>::new(iced::Font::DEFAULT,16.into(),None).await.unwrap();
     let mut cache=iced_runtime::user_interface::Cache::new();
     let mut layouts=Vec::new(); let mut frames=Vec::new();

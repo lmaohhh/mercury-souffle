@@ -113,6 +113,7 @@ async fn capture_reading() {
 async fn capture_screens() {
     let mut renderer = desktop_renderer().await;
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     assert!(app.onboarding.open, "a new library opens the welcome splash");
     shoot(&app, &mut renderer, "00-welcome").await;
     let _ = app.update(Message::Onboarding(onboarding::Action::Next));
@@ -426,6 +427,7 @@ async fn capture_round_two() {
         }
     }
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     app.screen = Screen::Provider; app.settings_view = settings::View::Accounts;
@@ -466,6 +468,7 @@ async fn capture_round_three() {
         }
     }
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     let _ = app.update(Message::Navigate(Screen::Webhooks));
@@ -500,6 +503,7 @@ async fn capture_routines() {
         }
     }
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     app.screen = Screen::Cron;
@@ -654,6 +658,7 @@ async fn hud_band_takes_clicks_and_typing() {
     }
     use iced::{Point, keyboard, mouse, Event as E};
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     app.onboarding.open = false;
     app.hud.on = true;
     let id = iced::window::Id::unique();

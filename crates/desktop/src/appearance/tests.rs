@@ -154,6 +154,7 @@ fn existing_light_and_dark_palettes_are_preserved() {
 fn saved_theme_modes_and_system_changes_repaint_the_selected_brightness() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         let root = app.library.as_ref().unwrap().root().to_path_buf();
         for skin in Skin::ALL {
             let _ = app.update(Message::Appearance(Action::Skin(skin)));
@@ -202,7 +203,8 @@ fn saved_theme_modes_and_system_changes_repaint_the_selected_brightness() {
 fn appearance_switches_between_the_current_and_classic_layouts() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
-        assert!(app.artwork.is_some(), "the current layout is the default");
+        let _ = app.update(Message::PortalLayout { classic: false });
+        assert!(app.artwork.is_some(), "this fixture explicitly uses Current");
         let texts = |element| crate::interaction_tests::element_texts(element);
         assert!(texts(super::view(&app)).iter().any(|line| line == "Classic"), "Appearance offers the layouts");
         assert!(!texts(super::make_it_yours(&app)).iter().any(|line| line == "Classic"), "onboarding keeps its own panel");
@@ -462,6 +464,7 @@ fn reading_layout_button_enters_reading_and_preserves_both_original_routes() {
     use crate::interaction_tests::{click_label, element_texts};
     isolated(|| {
         let (mut app, _) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         assert!(!app.reading);
         assert!(!element_texts(make_it_yours(&app)).iter().any(|s| s == "Reading"));
         let mut messages = click_label(view(&app), "Reading");
