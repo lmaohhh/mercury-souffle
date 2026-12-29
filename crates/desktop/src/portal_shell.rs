@@ -511,6 +511,26 @@ pub(super) mod roles {
             super::shell_art::mix(ground, ink, alpha)
         }
     }
+    /// Discovery cards live in both shells. Reading resolves the active palette and font
+    /// overrides; Current/Classic keep the original portal paint and display typography.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Discovery { reading: bool, dark: bool }
+    impl Discovery {
+        pub fn new(reading: bool, dark: bool) -> Self { Self { reading, dark } }
+        pub fn ink(self, alpha: f32) -> Color {
+            if self.reading { super::ui::palette(self.dark).ink(alpha) } else { ink(self.dark, alpha) }
+        }
+        pub fn background(self) -> Color {
+            if self.reading { super::ui::palette(self.dark).sidebar } else { sidebar(self.dark) }
+        }
+        pub fn title_font(self) -> iced::Font {
+            if self.reading { super::appearance::reply_font() } else { super::appearance::DISPLAY_FONT }
+        }
+        pub fn caption_font(self) -> iced::Font {
+            if self.reading { super::appearance::font() } else { super::mono() }
+        }
+    }
+
     /// --portal-sidebar-background.
     pub fn sidebar(dark: bool) -> Color { super::shell_art::ground(dark).sidebar }
     /// --portal-surface-stage-veil-conversation.

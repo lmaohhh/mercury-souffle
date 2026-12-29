@@ -7,8 +7,8 @@
 //! The native tray shows updates, the introduction and an unanswered check-in.
 use crate::i18n::tr;
 use super::{Mercury, Message, Session, onboarding, settings, updates};
-use crate::appearance::{DISPLAY_FONT, text};
-use crate::portal_shell::{mono, roles};
+use crate::appearance::text;
+use crate::portal_shell::roles;
 use crate::ui::{icon, medium};
 use iced::{
     Alignment, Border, Color, Element, Fill, Padding, Shadow, Task, Vector,
@@ -126,7 +126,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
 /// The rail's bell: the tray's trigger, with the news dot.
 pub(super) fn bell<'a>(app: &Mercury, face: Element<'a, Message>) -> Element<'a, Message> {
     if !has_news(app) { return face; }
-    let (brand, ring) = (crate::shell_art::accent().fill(), roles::sidebar(app.dark));
+    let (brand, ring) = (crate::shell_art::accent().fill(), roles::Discovery::new(app.reading, app.dark).background());
     let dot = container(Space::new().width(8).height(8)).style(move |_| container::Style {
         background: Some(brand.into()), border: Border { radius: 4.0.into(), width: 1.5, color: ring }, ..Default::default()
     });
@@ -135,30 +135,30 @@ pub(super) fn bell<'a>(app: &Mercury, face: Element<'a, Message>) -> Element<'a,
 
 /// One row (TrayCard): the glyph, the title with its New badge and its line, the action with its
 /// chevron, then the × that clears it.
-fn card<'a>(item: Item, unseen: bool, renamed: bool, dark: bool) -> Element<'a, Message> {
+fn card<'a>(item: Item, unseen: bool, renamed: bool, surface: roles::Discovery) -> Element<'a, Message> {
     let (glyph, title, line, action) = match item {
         Item::AppUpdate => ("zap", tr("Update available"), tr("Install when you’re ready"), tr("Update")),
         Item::Introduction if renamed => ("sparkle", tr("Mercury got a new look"), tr("New names, familiar concepts."), tr("Open")),
         Item::Introduction => ("sparkle", tr("Meet Mercury"), tr("See what your agent can do."), tr("Open")),
         Item::CheckIn => ("comment-discussion", tr("How’s Mercury going so far?"), tr("Keep going with what works, or try something new."), tr("Open")),
     };
-    let mut heading = row![text(title).size(14).color(roles::ink(dark, 0.95))].spacing(8).align_y(Alignment::Center);
+    let mut heading = row![text(title).size(14).color(surface.ink(0.95))].spacing(8).align_y(Alignment::Center);
     if unseen {
         let brand = crate::shell_art::accent().fill();
         heading = heading.push(container(text(tr("New")).size(10).font(medium()).color(Color::WHITE)).padding([1, 6])
             .style(move |_| crate::ui::panel(brand, 3.0, None)));
     }
-    let run = button(row![text(action).size(13).font(medium()), icon("chevron-right", 11, roles::ink(dark, 0.7))].spacing(3).align_y(Alignment::Center))
+    let run = button(row![text(action).size(13).font(medium()), icon("chevron-right", 11, surface.ink(0.7))].spacing(3).align_y(Alignment::Center))
         .padding([4, 6]).on_press(Message::Tray(Action::Run(item)))
-        .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| roles::ink(dark, 0.06).into()),
-            text_color: roles::ink(dark, 0.95), border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
-    let clear = tooltip(button(container(icon("close", 11, roles::ink(dark, 0.55))).center_x(22).center_y(22)).padding(0)
+        .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| surface.ink(0.06).into()),
+            text_color: surface.ink(0.95), border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
+    let clear = tooltip(button(container(icon("close", 11, surface.ink(0.55))).center_x(22).center_y(22)).padding(0)
         .on_press(Message::Tray(Action::Clear(item)))
-        .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| roles::ink(dark, 0.07).into()),
+        .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| surface.ink(0.07).into()),
             border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }), text(tr("Dismiss")).size(11), tooltip::Position::Top);
     row![
-        icon(glyph, 16, roles::ink(dark, 0.6)),
-        column![heading, text(line).size(12).color(roles::ink(dark, 0.55))].spacing(3).width(Fill),
+        icon(glyph, 16, surface.ink(0.6)),
+        column![heading, text(line).size(12).color(surface.ink(0.55))].spacing(3).width(Fill),
         run, clear,
     ].spacing(16).align_y(Alignment::Center).padding([12, 0]).into()
 }
@@ -166,7 +166,7 @@ fn card<'a>(item: Item, unseen: bool, renamed: bool, dark: bool) -> Element<'a, 
 #[test]
 fn introduction_distinguishes_an_upgrade_from_a_fresh_install() {
     for (renamed, title) in [(true, "Mercury got a new look"), (false, "Meet Mercury")] {
-        let labels = crate::interaction_tests::element_texts(card(Item::Introduction, false, renamed, false));
+        let labels = crate::interaction_tests::element_texts(card(Item::Introduction, false, renamed, roles::Discovery::new(false, false)));
         assert!(labels.iter().any(|label| label == title), "{labels:?}");
     }
 }
@@ -175,17 +175,18 @@ fn introduction_distinguishes_an_upgrade_from_a_fresh_install() {
 pub(super) fn popover(app: &Mercury, left: f32, bottom: f32) -> Option<Element<'_, Message>> {
     if !app.tray.open { return None; }
     let dark = app.dark;
+    let surface = roles::Discovery::new(app.reading, dark);
     let rows = listed(app);
-    let mut body = column![container(text(tr("Notifications & updates")).size(30).font(DISPLAY_FONT).line_height(1.1)).padding([0, 16])].spacing(24);
+    let mut body = column![container(text(tr("Notifications & updates")).size(30).font(surface.title_font()).color(surface.ink(0.95)).line_height(1.1)).padding([0, 16])].spacing(24);
     if rows.is_empty() {
-        body = body.push(container(text(tr("Nothing new right now.")).size(13).color(roles::ink(dark, 0.7))).padding([0, 16]));
+        body = body.push(container(text(tr("Nothing new right now.")).size(13).color(surface.ink(0.7))).padding([0, 16]));
     } else {
         let mut list = column![];
         for (index, (item, _)) in rows.iter().enumerate() {
-            if index > 0 { list = list.push(container(Space::new().height(1)).width(Fill).style(move |_| crate::ui::panel(roles::ink(dark, 0.08), 0.0, None))); }
-            list = list.push(card(*item, app.tray.new_on_open.contains(item), app.onboarding.kind == onboarding::Kind::Rename, dark));
+            if index > 0 { list = list.push(container(Space::new().height(1)).width(Fill).style(move |_| crate::ui::panel(surface.ink(0.08), 0.0, None))); }
+            list = list.push(card(*item, app.tray.new_on_open.contains(item), app.onboarding.kind == onboarding::Kind::Rename, surface));
         }
-        body = body.push(container(list).padding([8, 16]).width(Fill).style(move |_| crate::ui::panel(roles::ink(dark, 0.04), 15.0, None)));
+        body = body.push(container(list).padding([8, 16]).width(Fill).style(move |_| crate::ui::panel(surface.ink(0.04), 15.0, None)));
         let introduction = rows.iter().any(|(item, _)| *item == Item::Introduction);
         if introduction || !app.tray.new_on_open.is_empty() {
             let mut actions = row![].spacing(12);
@@ -200,16 +201,16 @@ pub(super) fn popover(app: &Mercury, left: f32, bottom: f32) -> Option<Element<'
             if !app.tray.new_on_open.is_empty() {
                 actions = actions.push(button(container(text(tr("Mark all read")).size(14).font(medium())).center_y(44)).padding([0, 16])
                     .on_press(Message::Tray(Action::MarkAllRead))
-                    .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.1 } else { 0.06 }).into()),
-                        text_color: roles::ink(dark, 0.95), border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }));
+                    .style(move |_, status| button::Style { background: Some(surface.ink(if matches!(status, button::Status::Hovered) { 0.1 } else { 0.06 }).into()),
+                        text_color: surface.ink(0.95), border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }));
             }
             body = body.push(container(actions).padding([0, 16]));
         }
-        body = body.push(container(text(tr("Updates stay here until you clear them.")).size(12).font(mono()).color(roles::ink(dark, 0.45))).padding([0, 16]));
+        body = body.push(container(text(tr("Updates stay here until you clear them.")).size(12).font(surface.caption_font()).color(surface.ink(0.45))).padding([0, 16]));
     }
     let panel = container(body).width(432).padding([24, 16]).style(move |_| container::Style {
-        background: Some(roles::sidebar(dark).into()),
-        border: Border { radius: 8.0.into(), width: 1.0, color: roles::ink(dark, 0.1) },
+        background: Some(surface.background().into()),
+        border: Border { radius: 8.0.into(), width: 1.0, color: surface.ink(0.1) },
         shadow: Shadow { color: Color { a: if dark { 0.45 } else { 0.16 }, ..Color::BLACK }, offset: Vector::new(0.0, 8.0), blur_radius: 28.0 },
         ..Default::default()
     });
