@@ -65,7 +65,7 @@ async fn capture_reading() {
     let (mut app, _boot) = Mercury::new();
     // Render an idle empty page, not the pending startup create (no live gateway).
     app.chat = Default::default();
-    app.onboarding.open = false;
+    let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     app.sidebar_open = true;
     app.backdrop = false;
     let _ = app.update(Message::Reading(ReadingAction::Layout));
