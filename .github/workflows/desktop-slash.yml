@@ -199,6 +199,9 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - name: Check steer-now versus queued and interrupting sends
+        run: >-
+          cargo test --locked -p mercury-desktop --lib chat_view::steering_tests:: -- --nocapture
       - name: Check privacy, explicit guest registration and Soufflé updates
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture

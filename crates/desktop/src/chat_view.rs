@@ -14,6 +14,8 @@ mod plugin_command_tests;
 mod quick_entry_tests;
 #[cfg(test)]
 mod stock_transcript_tests;
+#[cfg(test)]
+mod steering_tests;
 
 /// `(audience_available, project_scope_available)` from a session-list reply. Project scopes are a
 /// feature of the audience surface, so they stay off when it is off: a gateway that reports the one
