@@ -3,6 +3,7 @@ use super::*;
 use serde_json::{Value, json};
 
 pub(super) mod approval_mode;
+pub(super) mod steering;
 pub(crate) mod submission;
 pub(crate) use self::submission::{Delivery, Origin, PendingSubmission, kept_target, retry_interrupt, retry_shape};
 pub(super) mod listing;
@@ -96,6 +97,7 @@ impl ChannelModel {
 pub(super) struct View {
     pub(super) connection: Option<Arc<remote::Connection>>,
     approval: approval_mode::State,
+    steering: steering::State,
     pub(super) goal: approval_mode::goal::State,
     listing_revision: u64,
     recovery: Option<listing::recovery::Repair>,
@@ -170,6 +172,7 @@ impl Drop for View {
 impl View {
     fn mark_unready(&mut self) {
         self.ready = false;
+        self.steering.cancel();
         self.approval = Default::default();
         self.goal.reset();
     }
@@ -1589,6 +1592,7 @@ impl Mercury {
                     .unwrap_or_default();
                 self.running = snapshot["running"].as_bool().unwrap_or(false);
                 self.chat.pause.snapshot(self.chat.generation, self.running);
+                self.chat.steering.observe(self.chat.generation, self.running);
                 let pending = snapshot["pending"].as_array().into_iter().flatten();
                 self.chat.active_admission = pending
                     .clone()
@@ -1694,6 +1698,7 @@ impl Mercury {
                         if generation >= self.chat.generation
                             && let Some(status) = remote::terminal_status(p)
                         {
+                            self.chat.steering.observe(generation, false);
                             if self.chat.terminal_status.as_ref().is_none_or(|(cached, _)| generation >= *cached) {
                                 self.chat.terminal_status = Some((generation, status.clone()));
                                 self.chat.pause.completed(status == mercury_engine::Status::Interrupted && p["paused"] == true, frame["execution_generation"].as_u64());

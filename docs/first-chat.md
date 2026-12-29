@@ -75,6 +75,14 @@ From the floating HUD, opening **Keyboard Shortcuts** or another settings page b
 
 A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link. When another window changes the usage-sharing choice for this profile, returning to this window refreshes the consent prompt and Settings.
 
+## Steer a running reply or queue a follow-up
+
+Send `/steer <message>` (or `/s <message>`) with Enter to correct the selected chat's current reply without interrupting it. This uses the native gateway's `session.steer` control for that execution, locally or remotely. It does not start a new turn or add a queued prompt. The gateway checks the active controller and running generation; an unsupported connection or a turn that has already ended refuses the correction, with no queue fallback.
+
+Steering takes nonblank text only. Remove attachments first; selected, loading or unfinished attachments stay in your draft rather than being dropped. A rejected or unconfirmed correction keeps the command. Acceptance clears only the unchanged composer that sent it. If you edit the draft, switch chats, profiles or connections, or the reply changes before confirmation, the current draft is not consumed. Acknowledgement means the gateway accepted the correction, not that the model necessarily used it before finishing. After a timeout, check the conversation before retrying; an identical retry in the same running generation reuses its correction identity.
+
+Use `/queue <prompt>` (or `/q <prompt>`) or an ordinary send during a reply for a later turn. The Queue action also remains a follow-up. **Send now** (Alt+Enter or Option+Return) is different again: it interrupts the running reply and admits your text and attachments as a replacement turn. It is not steering. When the chat is idle, ordinary send and queue send normally; `/steer` instead keeps the draft and asks for a running reply.
+
 ## Open a Hermes Cloud chat
 
 Open **Settings → Gateways → Hermes Cloud**. Choose **Account**, sign in, select a cloud agent, and choose **Connect**. If Mercury prompts for certificate trust, check the gateway and certificate before accepting.

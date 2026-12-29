@@ -201,7 +201,9 @@ jobs:
           Split-Path $python >> $env:GITHUB_PATH
       - name: Check steer-now versus queued and interrupting sends
         run: >-
-          cargo test --locked -p mercury-desktop --lib chat_view::steering_tests:: -- --nocapture
+          cargo test --locked -p mercury-desktop --lib -- --nocapture
+          chat_view::steering_tests:: chat_view::interrupt_send_tests::
+          i18n::catalog::tests::both_scripts_cover_each_key_in_strict_order
       - name: Check privacy, explicit guest registration and Soufflé updates
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture

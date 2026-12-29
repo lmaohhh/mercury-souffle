@@ -63,7 +63,7 @@ const COMMANDS: &[(&str, &[&str], &str, bool)] = &[
     ("/skin", &[], "Switch desktop theme or cycle to the next one", true),
     ("/start", &[], "Acknowledge platform start pings without a reply", false),
     ("/status", &[], "Show current session status", false),
-    ("/steer", &["/s"], "Inject a message after the next tool call without interrupting", true),
+    ("/steer", &["/s"], "Correct the running reply without interrupting (text only)", true),
     ("/stop", &[], "Stop the active turn and background processes", false),
     ("/subgoal", &[], "Add or manage extra criteria on the active goal", true),
     ("/subscription", &[], "View your Nous plan and change it in the browser", false),
@@ -194,7 +194,7 @@ pub(super) struct ComposerDraft {
 }
 
 impl ComposerDraft {
-    fn capture(app: &Mercury) -> Self {
+    pub(super) fn capture(app: &Mercury) -> Self {
         Self { epoch: app.draft_epoch, revision: app.draft_revision, text: app.composer.text(), files: app.draft_files.files.clone() }
     }
 
@@ -1027,10 +1027,7 @@ pub(super) fn run_with_origin(app: &mut Mercury, line: &str, from_composer: bool
             if arg.is_empty() { clear(app); app.note(tr("Use /queue <prompt>.")); return Some(Task::none()); }
             send_command_prompt(app, arg.to_owned(), from_composer, true)
         }
-        Some("/steer") => {
-            if arg.is_empty() { clear(app); app.note(tr("Use /steer <message>.")); return Some(Task::none()); }
-            send_command_prompt(app, arg.to_owned(), from_composer, false)
-        }
+        Some("/steer") => app.steer_gateway(arg.to_owned(), from_composer),
         Some("/resume") => { clear(app); app.update(Message::OpenCommands) }
         Some("/palette") => { clear(app); app.update(Message::OpenCommands) }
         Some("/status") => {

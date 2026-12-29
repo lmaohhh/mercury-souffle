@@ -573,6 +573,7 @@ enum Message {
     LocalSearchFinished(session_catalog::LocalSearchRequest, Result<session_catalog::LocalSearchResult, String>),
     MachineChats(chat_view::machines::Event),
     ApprovalResult(chat_view::approval_mode::Reply),
+    Steered(chat_view::steering::Reply),
     Goal(chat_view::approval_mode::goal::Action),
     Approve(String, u64, bool), Gateway(u64, remote::Update), GatewayPolicy(remote::Route, bool), GatewayOffline(std::sync::Weak<remote::Connection>), Teams(teams::Action),
     NewChat, SelectChat(String), Search(String), Navigate(Screen), GatewayScope(Option<String>), GatewayQueue(String, String, chat_view::QueueAction),
@@ -644,6 +645,7 @@ impl fmt::Debug for Message {
             Self::GatewayListing(_) => "GatewayListing",
             Self::MachineChats(_) => "MachineChats",
             Self::ApprovalResult(_) => "ApprovalResult",
+            Self::Steered(_) => "Steered",
             Self::Goal(_) => "Goal",
             Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
             Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) | Self::LocalSearchFinished(..) => return f.write_str(self.search_debug_label()), Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
@@ -2136,6 +2138,7 @@ impl Mercury {
             Message::GatewayListing(event) => return self.update_listing(event),
             Message::MachineChats(event) => return self.machine_event(event),
             Message::ApprovalResult(reply) => return self.finish_approval(reply),
+            Message::Steered(reply) => return self.finish_steering(reply),
             Message::Goal(action) => return self.update_goal(action),
             Message::GatewayPolicy(route, withdrawn) => {
                 teams::invalidate(self, &route);
