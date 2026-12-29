@@ -74,6 +74,27 @@ class GovernanceNotices(unittest.TestCase):
         self.assertTrue(all(path.is_file() for path in sources.values()))
         self.assertEqual(sources["Reliquary-MPL-2.0"].read_bytes(), b"locked repository license\n")
 
+    def test_copy_only_stage_preserves_notices_without_a_license_gate(self):
+        (self.repo / "RELIQUARY-NOTICE").write_text("source notice retained", encoding="utf-8")
+        destination = self.repo / "stage/Notices"
+        command = ["reliquary-notices.py", "stage", str(destination), "not-executed.exe", "--no-verify"]
+        with patch("sys.argv", command):
+            self.audit["main"]()
+        expected = {"Mercury-LICENSE": b"LICENSE", "Upstream-LICENSE": b"LICENSE-UPSTREAM-AGENT",
+                    "Reliquary-NOTICE": b"source notice retained", "Reliquary-MPL-2.0": self.license.read_bytes()}
+        self.assertEqual({p.name: p.read_bytes() for p in destination.iterdir()}, expected)
+
+    def test_checked_stage_remains_available_for_explicit_audits(self):
+        destination = self.repo / "checked/Notices"
+        with patch.object(Path, "resolve", return_value=self.repo / "probe.exe"), \
+             patch("sys.argv", ["reliquary-notices.py", "stage", str(destination), "probe.exe"]):
+            with patch("subprocess.check_output", side_effect=["x86_64-pc-windows-msvc", json.dumps({"packages": [{
+                "name": "reliquary-governance", "source": "git+https://example.test#" + "a" * 40,
+                "manifest_path": str(self.package / "Cargo.toml")}]}).encode(), b"no source offer"]):
+                with self.assertRaisesRegex(SystemExit, "does not report the locked"):
+                    self.audit["main"]()
+        self.assertFalse(destination.exists())
+
     def test_governance_notice_still_requires_the_locked_source_offer(self):
         (self.repo / "RELIQUARY-NOTICE").write_text("wrong revision", encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, "must offer the locked source"):
