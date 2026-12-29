@@ -34,6 +34,52 @@ class GlibBackport(unittest.TestCase):
             self.assertNotIn("--ignore", run.call_args.args[0])
 
 
+class GovernanceNotices(unittest.TestCase):
+    def setUp(self):
+        self.audit = runpy.run_path(str(ROOT / "scripts/reliquary-notices.py"))
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.repo = Path(self.temporary.name)
+        self.upstream = self.repo / "cargo-checkout"
+        self.package = self.upstream / "crates/reliquary-governance"
+        self.package.mkdir(parents=True)
+        self.license = self.upstream / "LICENSE"
+        self.license.write_bytes(b"locked repository license\n")
+        for name in ("LICENSE", "LICENSE-UPSTREAM-AGENT"):
+            (self.repo / name).write_bytes(name.encode())
+        revision = "a" * 40
+        self.offer = f"https://github.com/Lokee86/Reliquary/archive/{revision}.tar.gz"
+        (self.repo / "RELIQUARY-NOTICE").write_text(self.offer, encoding="utf-8")
+        metadata = {"packages": [{"name": "reliquary-governance",
+            "source": f"git+https://github.com/Lokee86/Reliquary?rev={revision}#{revision}",
+            "manifest_path": str(self.package / "Cargo.toml")} ]}
+        host = "x86_64-pc-windows-msvc"
+        def output(command, **kwargs):
+            if command == ["rustc", "--print", "host-tuple"]:
+                self.assertEqual(kwargs, {"text": True})
+                return host
+            self.assertEqual(command, ["cargo", "metadata", "--locked", "--filter-platform", host, "--format-version", "1"])
+            return json.dumps(metadata).encode()
+        active = patch("subprocess.check_output", side_effect=output)
+        active.start()
+        self.addCleanup(active.stop)
+        previous = Path.cwd()
+        os.chdir(self.repo)
+        self.addCleanup(os.chdir, previous)
+
+    def test_governance_notice_uses_the_locked_repository_license(self):
+        offer, sources = self.audit["notices"]()
+        self.assertEqual(offer, self.offer)
+        self.assertEqual(sources["Reliquary-MPL-2.0"], self.license)
+        self.assertTrue(all(path.is_file() for path in sources.values()))
+        self.assertEqual(sources["Reliquary-MPL-2.0"].read_bytes(), b"locked repository license\n")
+
+    def test_governance_notice_still_requires_the_locked_source_offer(self):
+        (self.repo / "RELIQUARY-NOTICE").write_text("wrong revision", encoding="utf-8")
+        with self.assertRaisesRegex(SystemExit, "must offer the locked source"):
+            self.audit["notices"]()
+
+
 class Naming(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("PITLORD") or shutil.which("pitlord"), "needs pinned Pitlord")
     def test_tracked_naming_and_exact_exceptions(self):

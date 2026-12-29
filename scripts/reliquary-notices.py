@@ -37,7 +37,8 @@ def notices():
         "Mercury-LICENSE": Path("LICENSE"),
         "Upstream-LICENSE": Path("LICENSE-UPSTREAM-AGENT"),
         "Reliquary-NOTICE": notice,
-        "Reliquary-MPL-2.0": root("reliquary-governance") / "LICENSE",
+        # Governance inherits the MPL text from the locked repository root.
+        "Reliquary-MPL-2.0": root("reliquary-governance").parents[1] / "LICENSE",
     }
     if "linux" in host.split("-"):
         glib = root("glib")
