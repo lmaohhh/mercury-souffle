@@ -5290,6 +5290,7 @@ impl Shared {
         let catalog_changed = state.source != source
             || state.config.kind != config.kind
             || state.config.base_url != config.base_url
+            || state.config.endpoint_protocol != config.endpoint_protocol
             || state.config.api_key != config.api_key
             || state.config.cliproxyapi != config.cliproxyapi
             || state.route != route;
@@ -5327,6 +5328,7 @@ impl Shared {
         config.api_key.clone_from(&rotation.api_key);
         config.base_url.clone_from(&rotation.config.base_url);
         config.kind = rotation.config.kind;
+        config.endpoint_protocol = rotation.config.endpoint_protocol;
         if let Some(endpoint) = &mut settings.model_endpoint
             && let Ok(fresh) =
                 provider_catalog::ModelEndpoint::new(endpoint.id.clone(), &config)

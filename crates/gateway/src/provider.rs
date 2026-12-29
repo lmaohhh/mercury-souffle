@@ -6,7 +6,8 @@
 use super::*;
 use mercury_engine::credentials::{EndpointStore, scope_for};
 use mercury_engine::models::NativeRoute;
-use mercury_engine::ProviderKind;
+use mercury_engine::{EndpointProtocol, ProviderKind};
+mod endpoint_protocol;
 
 pub(crate) const ACTIVE: &str = "active";
 pub(crate) const ACTIVE_NAME: &str = "Remote provider";
@@ -132,6 +133,7 @@ fn value(shared: &Shared) -> Value {
         "model": state.config.model,
         "has_key": !state.config.api_key.is_empty(),
         "kind": state.config.kind,
+        "endpoint_protocol": state.config.endpoint_protocol,
         "protocol": state.route.protocol,
         "api_base_url": state.route.base_url,
         "reasoning_field": state.route.reasoning_field,
@@ -190,6 +192,9 @@ pub(super) struct Configure {
     api_key: Option<String>,
     #[serde(default)]
     kind: ProviderKind,
+    /// Missing retains a same-endpoint choice; null clears it to legacy Auto.
+    #[serde(default, deserialize_with = "endpoint_protocol::deserialize_update")]
+    endpoint_protocol: Option<Option<EndpointProtocol>>,
     /// The native protocol chosen for the selected Go model. Absent or null clears it.
     #[serde(default)]
     protocol: Option<String>,
@@ -255,6 +260,8 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
     let current = shared.provider();
     let same_endpoint = body.kind == current.kind
         && Some(base_url.clone()) == scope_for(&current.base_url, current.kind).ok();
+    let endpoint_protocol = body.endpoint_protocol.unwrap_or(if same_endpoint { current.endpoint_protocol } else { None });
+    let route = if same_endpoint && !body.kind.uses_catalog_route() { shared.provider_route() } else { route };
     let api_key = if supplied.is_empty() {
         if same_endpoint {
             current.api_key.clone()
@@ -271,9 +278,13 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         model,
         api_key,
         kind: body.kind,
+        endpoint_protocol,
         ..if same_endpoint { current } else { Config::default() }
     };
     config.validate().map_err(invalid)?;
+    if body.endpoint_protocol.flatten().is_some() && !config.endpoint_protocol_editable() {
+        return Err(invalid("This provider manages its API format; use its sign-in or specialized controls"));
+    }
 
     if provider_busy(shared, &sessions)? {
         return Err(Error::Busy(BUSY_MESSAGE.into()));
@@ -340,7 +351,7 @@ mod tests {
         }
     }
 
-    fn gateway_config(root: &Path) -> GatewayConfig {
+    pub(super) fn gateway_config(root: &Path) -> GatewayConfig {
         fs::write(
             root.join("config.yaml"),
             "dashboard:\n  session_token_auth:\n    enabled: false\n",
@@ -365,6 +376,7 @@ mod tests {
             reasoning_field: None,
             reasoning_efforts: Vec::new(),
             zdr: None,
+            endpoint_protocol: None,
         }
     }
 
@@ -467,6 +479,7 @@ mod tests {
                 reasoning_field: Some("reasoning_content".into()),
                 reasoning_efforts: vec!["low".into(), "high".into()],
                 zdr: None,
+            endpoint_protocol: None,
             },
         )
         .await
@@ -508,6 +521,7 @@ mod tests {
             reasoning_field: Some("reasoning_content".into()),
             reasoning_efforts: vec!["low".into(), "high".into()],
             zdr: None,
+            endpoint_protocol: None,
         }).await.unwrap();
         // The session is created after the provider: it has no options of its own.
         let summary = gateway.shared.library.create_session(None, None).unwrap();
@@ -545,6 +559,7 @@ mod tests {
             reasoning_field: Some("reasoning_content".into()),
             reasoning_efforts: vec!["low".into(), "high".into()],
             zdr: None,
+            endpoint_protocol: None,
         };
         apply(&gateway.shared, go("messages", "https://opencode.ai/inference/go/anthropic/v1")).await.unwrap();
         {
@@ -600,6 +615,7 @@ mod tests {
                 reasoning_field: None,
                 reasoning_efforts: Vec::new(),
                 zdr: None,
+            endpoint_protocol: None,
             },
         )
         .await

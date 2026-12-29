@@ -1,4 +1,5 @@
 mod support;
+mod endpoint_protocol;
 
 use axum::response::IntoResponse;
 use mercury_engine::Config;

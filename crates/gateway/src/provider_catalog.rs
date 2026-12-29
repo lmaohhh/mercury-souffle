@@ -34,6 +34,11 @@ fn admission_scope(config: &Config) -> Option<[u8; 32]> {
     digest.update(endpoint.as_bytes());
     digest.update(b"\0");
     digest.update(config.api_key.trim().as_bytes());
+    // Keep legacy absent-field snapshots valid; explicit policy binds a newly admitted route.
+    if let Some(protocol) = config.endpoint_protocol.filter(|_| config.endpoint_protocol_editable()) {
+        digest.update(b"\0endpoint-protocol\0");
+        digest.update(protocol.as_str().as_bytes());
+    }
     digest.finish().as_ref().try_into().ok()
 }
 
