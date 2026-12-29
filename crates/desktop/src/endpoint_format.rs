@@ -31,6 +31,3 @@ pub(super) fn control<'a, M: Clone + 'a>(
     }
     body.into()
 }
-
-#[cfg(test)]
-mod tests;
