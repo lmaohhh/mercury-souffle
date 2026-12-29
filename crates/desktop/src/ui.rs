@@ -601,7 +601,7 @@ impl Mercury {
             let chats = if self.search.trim().is_empty() && self.has_local_jobs() { chats.push(self.cron_section()) } else { chats };
             if self.show_recents() { body = body.push(container(chats).padding([0, 10])); }
         }
-        let body = column![top, tabs, scrollable(body).height(Fill), container(rail).padding([2, 12])];
+        let body = column![top, tabs, super::tray::sidebar_scroll(body, self.reading), container(rail).padding([2, 12])];
         container(body).width(SIDEBAR_WIDTH).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into()
     }
 

@@ -6,6 +6,8 @@
 //!
 //! The native tray shows updates, the introduction and an unanswered check-in.
 use crate::i18n::tr;
+mod anchor;
+pub(super) use anchor::{before_update, sidebar_scroll, subscription};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -30,7 +32,7 @@ impl Item {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum Action { Toggle, Close, Anchor(u64, Option<iced::Rectangle>), Run(Item), Clear(Item), MarkAllRead, /** A press on the tray itself, which keeps it open. */ Hold }
+pub(super) enum Action { Toggle, Close, Anchor(u64, Option<iced::Rectangle>), Relayout, WindowChanged(iced::window::Id), Run(Item), Clear(Item), MarkAllRead, /** A press on the tray itself, which keeps it open. */ Hold }
 
 /// What has been seen and cleared, by item id: the news each was at.
 #[derive(Default, Serialize, Deserialize)]
@@ -57,6 +59,11 @@ impl State {
     pub fn load() -> Self {
         let saved = path().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         Self { saved, ..Self::default() }
+    }
+    fn close(&mut self) {
+        self.open = false;
+        self.anchor = None;
+        self.revision = self.revision.wrapping_add(1);
     }
     fn save(&self) {
         let Some(path) = path() else { return };
@@ -94,20 +101,10 @@ fn unseen(app: &Mercury) -> HashSet<Item> {
 pub(super) fn has_news(app: &Mercury) -> bool { !unseen(app).is_empty() }
 
 pub(super) const TRIGGER: &str = "notifications.trigger";
-struct FindTrigger(Option<iced::Rectangle>);
-impl iced::advanced::widget::Operation<Option<iced::Rectangle>> for FindTrigger {
-    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn iced::advanced::widget::Operation<Option<iced::Rectangle>>)) { operate(self); }
-    fn container(&mut self, id: Option<&iced::advanced::widget::Id>, bounds: iced::Rectangle) {
-        if id == Some(&iced::advanced::widget::Id::new(TRIGGER)) { self.0 = Some(bounds); }
-    }
-    fn finish(&self) -> iced::advanced::widget::operation::Outcome<Option<iced::Rectangle>> {
-        iced::advanced::widget::operation::Outcome::Some(self.0)
-    }
-}
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
-        Action::Toggle if app.tray.open => app.tray.open = false,
+        Action::Toggle if anchor::close_on_toggle(app) => app.tray.close(),
         Action::Toggle => {
             app.tray.new_on_open = unseen(app);
             for (item, news) in listed(app) { app.tray.saved.seen.insert(item.id().into(), news); }
@@ -117,14 +114,14 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             app.tray.revision = app.tray.revision.wrapping_add(1);
             if app.reading {
                 let revision = app.tray.revision;
-                return iced::advanced::widget::operate(FindTrigger(None))
+                return iced::advanced::widget::operate(anchor::FindTrigger::default())
                     .map(move |bounds| Message::Tray(Action::Anchor(revision, bounds)));
             }
         }
-        Action::Anchor(revision, bounds) => {
-            if app.reading && app.tray.open && revision == app.tray.revision { app.tray.anchor = bounds; }
-        }
-        Action::Close => app.tray.open = false,
+        Action::Anchor(revision, bounds) => anchor::apply(app, revision, bounds),
+        Action::Close => app.tray.close(),
+        // The app-level pre-update hook invalidates these before dispatch.
+        Action::Relayout | Action::WindowChanged(_) => {},
         Action::MarkAllRead => app.tray.new_on_open.clear(),
         Action::Hold => {}
         Action::Clear(item) => {
@@ -135,7 +132,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             app.tray.new_on_open.remove(&item);
         }
         Action::Run(item) => {
-            app.tray.open = false;
+            app.tray.close();
             return match item {
                 // About shows the update; the download starts at once, as upstream's Update does.
                 Item::AppUpdate => {

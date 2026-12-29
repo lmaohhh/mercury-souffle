@@ -32,7 +32,7 @@ Reading's default neutral palette uses warm paper and charcoal surfaces with cla
 
 The palette is **Claude-web-inspired, not a pixel-exact copy**. Public third-party token references report light background `#faf9f5`, dark background `#262624` and clay `#d97757`; Mercury maps those references to its own eight roles and opaque borders.[1][2] Its card, selection and border mapping is an approximation; the references are version-sensitive, not a live authenticated Claude capture. No Claude account or private conversation is required.
 
-The composer **+** menu shares the composer's centered column in Reading and Current, and its padding in Classic. HUD keeps the same actions below its composer. Reading's idea cards and Notifications & updates tray follow the resolved palette, including an explicitly chosen Skin. Tray titles follow the serif override, while controls and captions use the interface font. The visible Reading Inbox shortcut anchors its popup; Current keeps its existing lower-rail placement.
+The composer **+** menu shares the composer's centered column in Reading and Current, and its padding in Classic. HUD keeps the same actions below its composer. Reading's idea cards and Notifications & updates tray follow the resolved palette, including an explicitly chosen Skin. Tray titles follow the serif override, while controls and captions use the interface font. The visible Reading Inbox shortcut anchors its popup, accounting for sidebar scrolling and clipping. Reading closes the popup when its main window resizes or changes scale, or the sidebar/layout changes; reopen Inbox to measure its new position. Current keeps its existing lower-rail placement and resize behavior.
 
 ## Browse projects before starting a chat
 
