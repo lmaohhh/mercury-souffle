@@ -310,6 +310,11 @@ fn a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved() {
         let working = app.config.model.clone();
         let _ = app.update(Message::Models(models::Action::Preset(models::Preset::Custom)));
         let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
+        for protocol in mercury_engine::EndpointProtocol::ALL {
+            let _ = app.update(Message::Models(models::Action::EndpointProtocol(Some(protocol))));
+            assert_eq!(app.chat.settings_revision, 0, "protocol buttons edit only the form, not the connected session");
+        }
+        let _ = app.update(Message::Models(models::Action::EndpointProtocol(Some(mercury_engine::EndpointProtocol::Responses))));
         app.models.catalog = ["first", "second", "third"].into_iter()
             .map(|id| mercury_engine::models::Model { id: id.into(), ..Default::default() }).collect();
         pick(&mut app, "first");

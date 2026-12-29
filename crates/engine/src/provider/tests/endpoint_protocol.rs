@@ -129,10 +129,89 @@ async fn saved_endpoint_protocol_drives_each_native_wire_and_catalog() {
 
 #[test]
 fn explicit_generic_responses_never_enables_experimental_persistent_timing() {
-    let provider = Provider::new_with_options(Config { endpoint_protocol: Some(EndpointProtocol::Responses), ..config("https://example.test/v1") }, GenerationOptions {
+    let provider = Provider::new_with_options(Config { endpoint_protocol: Some(EndpointProtocol::Responses), model:"gpt-6.3-astra".into(), ..config("https://example.test/v1") }, GenerationOptions {
         reasoning_effort: Some(responses_reasoning::PERSISTENT_EFFORT.into()), ..Default::default()
     }).unwrap();
     assert!(!provider.persistent_turn(&[json!({"type":"function"})]));
     let chat = Provider::new(config("https://example.test/v1")).unwrap();
     assert_ne!(provider.continuation_route(), chat.continuation_route());
+}
+
+#[tokio::test]
+async fn explicit_endpoint_protocol_uses_native_structured_adapter_and_optional_bearer() {
+    let router = Router::new()
+        .route("/v1/chat/completions", post(|headers:HeaderMap, Json(body):Json<Value>| async move {
+            assert!(!headers.contains_key("authorization"));
+            assert_eq!(body["response_format"]["json_schema"]["name"],"fixture");
+            Json(json!({"choices":[{"finish_reason":"stop","message":{"content":"{\"ok\":true}"}}]}))
+        }))
+        .route("/v1/messages", post(|headers:HeaderMap, Json(body):Json<Value>| async move {
+            assert!(!headers.contains_key("x-api-key"));
+            assert_eq!(headers["anthropic-version"],"2023-06-01");
+            assert_eq!(body["output_config"]["format"]["type"],"json_schema");
+            Json(json!({"stop_reason":"end_turn","content":[{"type":"text","text":"{\"ok\":true}"}]}))
+        }))
+        .route("/v1/responses", post(|headers:HeaderMap, Json(body):Json<Value>| async move {
+            assert!(!headers.contains_key("authorization"));
+            assert!(!headers.contains_key("originator"));
+            assert_eq!(body["text"]["format"]["name"],"fixture");
+            assert!(body["input"].is_array());
+            sse(concat!("data: {\"type\":\"response.output_text.delta\",\"delta\":\"{\\\"ok\\\":true}\"}\n\n",
+                "data: {\"type\":\"response.completed\"}\n\n"))
+        }));
+    let (base,server)=serve(router).await;
+    let schema=json!({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false});
+    for protocol in EndpointProtocol::ALL {
+        let provider=Provider::new(Config { endpoint_protocol:Some(protocol), ..config(&base) }).unwrap();
+        assert_eq!(provider.complete_json("Return JSON.","Hello","fixture",&schema).await.unwrap(),json!({"ok":true}));
+    }
+    server.abort();
+}
+
+#[test]
+fn unsupported_saved_controls_are_reported_without_mutation() {
+    let mut config=config("https://example.test/v1");
+    config.endpoint_protocol=Some(EndpointProtocol::Responses);
+    let options=GenerationOptions { temperature:Some(0.5), fast:true, ..Default::default() };
+    let before=serde_json::to_value(&options).unwrap();
+    assert!(config.validate_endpoint_options(&options).unwrap_err().to_string().contains("temperature or fast"));
+    assert_eq!(serde_json::to_value(&options).unwrap(),before);
+    config.endpoint_protocol=Some(EndpointProtocol::Messages);
+    let options=GenerationOptions { reasoning_effort:Some("high".into()), ..Default::default() };
+    assert!(config.validate_endpoint_options(&options).unwrap_err().to_string().contains("reasoning"));
+}
+
+#[tokio::test]
+async fn generic_responses_tool_round_replays_encrypted_reasoning_without_timing() {
+    let bodies=Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let seen=bodies.clone();
+    let router=Router::new().route("/v1/responses",post(move |Json(body):Json<Value>| {
+        let mut requests=seen.lock().unwrap();
+        requests.push(body);
+        let first=requests.len()==1;
+        async move {
+            if first { sse(concat!(
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"fixture-sealed-reasoning\"}}\n\n",
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"call_id\":\"call_fixture\",\"name\":\"lookup\",\"arguments\":\"{}\"}}\n\n",
+                "data: {\"type\":\"response.completed\"}\n\n")) } else { sse(RESPONSES_TEXT) }
+        }
+    }));
+    let (base,server)=serve(router).await;
+    let provider=Provider::new(Config { endpoint_protocol:Some(EndpointProtocol::Responses),..config(&base) }).unwrap();
+    let tools=vec![json!({"type":"function","function":{"name":"lookup","description":"Look up fixture","parameters":{"type":"object"}}})];
+    let output=provider.stream_with_evidence(user_messages(),&tools,|_|Ok(())).await.unwrap();
+    assert_eq!(output.calls[0].id,"call_fixture");
+    let continuation=output.continuation.unwrap();
+    let mut assistant=json!({"role":"assistant","content":"","tool_calls":[{"id":"call_fixture","type":"function","function":{"name":"lookup","arguments":"{}"}}]});
+    responses_reasoning::attach(&mut assistant,&continuation.parts,true,false);
+    let mut messages=user_messages();
+    messages.extend([assistant,json!({"role":"tool","tool_call_id":"call_fixture","content":"found"})]);
+    provider.stream_with_replay(messages,&tools,Some(&continuation.route),false,|_|Ok(())).await.unwrap();
+    let bodies=bodies.lock().unwrap();
+    assert_eq!(bodies.len(),2);
+    assert_eq!(bodies[1]["include"],json!(["reasoning.encrypted_content"]));
+    assert!(bodies[1]["input"].as_array().unwrap().iter().any(|item| item["encrypted_content"]=="fixture-sealed-reasoning"));
+    assert!(bodies[1]["input"].as_array().unwrap().iter().any(|item| item["type"]=="function_call_output" && item["call_id"]=="call_fixture"));
+    assert!(bodies[1].get("reasoning_deadline").is_none());
+    server.abort();
 }

@@ -74,6 +74,18 @@ Review the image and selected model before sending. [Desktop](../crates/desktop/
 
 Desktop can connect to multiple gateways. Each gateway accepts its enrolled owner's OAuth login. The stock Teams plugin adds member enrollment and role-based access over General, project, Bot and Group chats. An owner must enable member admission. Grants apply to specific scopes. Host shell access and unrestricted tool execution stay outside ordinary member access. Teams works independently of persistent memory. [Gateway setup](../crates/gateway/README.md#teams-member-profiles) · [Teams and governance spec](../docs/teams-governance-spec-2026-12-02.md)
 
+## Endpoint API format
+
+In **Settings → Providers → Custom Endpoints** or **API keys**, choose **Chat Completions**, **Responses** or **Messages** for an ordinary custom/API-key endpoint. **Automatic (unchanged)** means no explicit setting was saved: existing URL-based defaults still apply. **Reset to automatic** clears the override; opening the form or saving it unchanged does not force Chat Completions. Official OpenAI and Anthropic API keys use the same setting.
+
+The preview shows the effective format and request path, never a credential. An explicit choice replaces only a terminal `/chat/completions`, `/responses` or `/messages` suffix, preserving custom prefixes and the saved base URL/key scope. A host-only address gets `/v1`; an explicit root `/responses` stays at the root. Generic Responses sends ordinary optional Bearer authentication and discovers sibling `/models`, not the Codex subscription catalog.
+
+Buttons, model picks and **Test connection** change only the form until **Save**. Test connection discovers the model catalog; it does not test inference. You can still type a model ID and save when discovery is empty or unavailable. **Cancel**, leaving the form or changing settings pages discards unsaved edits. Choosing an existing saved endpoint intentionally puts it in use. Unsupported saved generation controls produce validation errors instead of being erased.
+
+OAuth/subscriptions, OpenCode Go, Command Code and CLIProxyAPI keep their own routing/authentication and specialized controls. Their format is read-only; an unresolved proxy format is labeled as model/group-managed until the catalog resolves it. **Agents → Providers** in the current window uses the same draft lifecycle. Another agent's form saves only to that agent's store with **Add endpoint**; Cancel/reopen discards its draft.
+
+The engine stores one optional typed `endpoint_protocol` beside each sealed endpoint record, separately from catalog `NativeRoute` metadata and model generation options. Old records without the field retain Auto and opaque native metadata. Key rotation, reopen and gateway restart retain a saved choice. Saves use existing idle/admission fences: running or queued work is not silently moved to another wire, and a changed explicitly selected endpoint can require reselection.
+
 ## CLIProxyAPI
 
 Mercury releases use the desktop launcher from the `mercury-cliproxyapi-launcher` crate. It registers the stock provider plugin with the engine and starts the Mercury desktop. The stock `mercury-gateway` and `mercury-desktop` crates build independently.

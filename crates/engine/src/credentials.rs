@@ -594,6 +594,9 @@ fn reject_link(path: &Path) -> Result<()> {
 }
 
 #[cfg(test)]
+mod endpoint_protocol_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

@@ -1,3 +1,4 @@
+mod endpoint_protocol;
 use super::*;
 use iced::futures::StreamExt;
 use std::{sync::Arc, time::Duration};

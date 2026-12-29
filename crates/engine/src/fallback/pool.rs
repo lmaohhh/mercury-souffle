@@ -194,3 +194,5 @@ impl Chain {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod endpoint_protocol_tests;

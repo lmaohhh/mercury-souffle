@@ -225,71 +225,16 @@ pub(super) async fn set(shared: &Shared, params: &Value) -> RpcResult {
 }
 
 async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Error> {
-    if body.base_url.trim().len() > MAX_URL {
-        return Err(invalid("Enter a provider base URL up to 2048 characters"));
-    }
-    if !matches!(body.kind, ProviderKind::Auto | ProviderKind::OpenCodeGo | ProviderKind::CommandCode) {
-        return Err(invalid("This provider kind cannot be configured remotely"));
-    }
-    let base_url = scope_for(body.base_url.trim(), body.kind).map_err(invalid)?;
-    let model = body.model.trim().to_owned();
-    if model.is_empty() || model.len() > MAX_MODEL {
-        return Err(invalid("Enter a model ID up to 512 characters"));
-    }
-    let supplied = body.api_key.unwrap_or_default().trim().to_owned();
-    if supplied.len() > 4096 {
-        return Err(invalid("Enter an API key up to 4096 characters"));
-    }
-    let protocol = optional_text(body.protocol);
-    if protocol.is_some() && !body.kind.uses_catalog_route() {
-        return Err(invalid("Unsupported provider protocol"));
-    }
-    let protocol = body.kind.uses_catalog_route().then_some(protocol).flatten();
-    let route = body.kind.uses_catalog_route().then(|| NativeRoute {
-        protocol,
-        base_url: optional_text(body.api_base_url),
-        reasoning_field: optional_text(body.reasoning_field),
-        reasoning_efforts: body.reasoning_efforts,
-        zdr: body.zdr.unwrap_or(true),
-    }).unwrap_or_default();
-    // An explicit ZDR choice only applies to Command Code; other kinds stay at the default.
-    let route = if body.kind.is_commandcode() { route } else { NativeRoute { zdr: true, ..route } };
-    route.validate().map_err(invalid)?;
+    let candidate = endpoint_protocol::Candidate::parse(body)?;
     let sessions = shared.sessions.lock().await;
     let _admissions = lock(&shared.admissions);
-    let current = shared.provider();
-    let same_endpoint = body.kind == current.kind
-        && Some(base_url.clone()) == scope_for(&current.base_url, current.kind).ok();
-    let endpoint_protocol = body.endpoint_protocol.unwrap_or(if same_endpoint { current.endpoint_protocol } else { None });
-    let route = if same_endpoint && !body.kind.uses_catalog_route() { shared.provider_route() } else { route };
-    let api_key = if supplied.is_empty() {
-        if same_endpoint {
-            current.api_key.clone()
-        } else if current.api_key.is_empty() {
-            String::new()
-        } else {
-            return Err(invalid("Enter the API key for the new endpoint"));
-        }
-    } else {
-        supplied
-    };
-    let config = Config {
-        base_url,
-        model,
-        api_key,
-        kind: body.kind,
-        endpoint_protocol,
-        ..if same_endpoint { current } else { Config::default() }
-    };
-    config.validate().map_err(invalid)?;
-    if body.endpoint_protocol.flatten().is_some() && !config.endpoint_protocol_editable() {
-        return Err(invalid("This provider manages its API format; use its sign-in or specialized controls"));
-    }
+    let (config, route) = candidate.resolve(shared.provider(), shared.provider_route())?;
 
     if provider_busy(shared, &sessions)? {
         return Err(Error::Busy(BUSY_MESSAGE.into()));
     }
 
+    endpoint_protocol::validate_sessions(&config, &sessions)?;
     let vault = store(shared.library.root()).map_err(invalid)?;
     vault.save_with_route(ACTIVE, ACTIVE_NAME, &config, &route).map_err(invalid)?;
     let (old, _, catalog_changed) = shared.replace_provider(config.clone(), route.clone(), Source::Profile);
@@ -419,6 +364,7 @@ mod tests {
                     "base_url": "https://api.openai.com/v1",
                     "model": "second-model",
                     "api_key": "second-key",
+                    "endpoint_protocol": "responses",
                 }),
                 &viewer,
             )

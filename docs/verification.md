@@ -35,6 +35,17 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 | Embedded plugins and memory integration | [Python host protocol](../crates/python-host/README.md) and [profile memory](../crates/gateway/README.md#profile-memory-provider) | [Host tests](../crates/python-host/tests/plugin.rs) and [memory verification commands](../crates/gateway/README.md#verification) |
 | Build, release, and standards | [Development](development.md) and [Pitlord operations](../tools/pitlord/README.md) | [Build workflow](../.github/workflows/build.yml) and [Standards workflow](../.github/workflows/standards.yml) |
 
+## Endpoint API-format regression selectors
+
+The authored fixture suites cover the [saved endpoint setting](configuration-reference.md#endpoint-api-format):
+
+- `cargo test --locked -p mercury-engine --lib endpoint_protocol` selects public Config normalization, real loopback native streaming/structured/catalog requests, encrypted tool continuation, sealed records, opaque legacy metadata and credential-only pool isolation.
+- `cargo test --locked -p mercury-gateway-core --lib provider::endpoint_protocol` selects missing/null/invalid RPC semantics, restart, busy/nonwrite behavior, saved controls and admission ownership.
+- `cargo test --locked -p mercury-gateway --test provider endpoint_protocol` selects save/restart followed by an actual loopback Responses turn.
+- `cargo test --locked -p mercury-desktop --lib endpoint_protocol` selects draft/Save/Cancel, root isolation, current-agent embedded Providers and stale generic completions. `endpoint_format::tests` exercises the native three-button bindings; `a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved` retains the connected-session settings revision assertions.
+
+These selectors describe regression coverage, not an assertion that checks ran on a particular revision. Runtime compilation/execution and platform UI captures must be reported separately by the accepting check run.
+
 ## Durable behavior
 
 For Chinese release testing, start with an empty library in each script. Select a language on the welcome screen, restart, and confirm the selection persists. In chat, Quick Entry and the terminal, use Pinyin and Zhuyin to choose a candidate with Enter. Check that it appears once and that a separate Enter submits it. Cancel a candidate with Escape. In the command palette, confirm that choosing a candidate leaves the palette open and that a separate Enter runs the selected command. Test with a narrow window, an approval request, a custom endpoint and a saved conversation containing mixed Chinese and code. Search the sidebar for part of the chat title. Use [`session.search`](../crates/gateway/README.md#search-saved-session-history) to find a Han character present only in the message body. Repeat on Windows, macOS and Linux with Fcitx or IBus. Test actual microphones, installed voices, offline setup and provider connectivity in the target region separately from headless tests.

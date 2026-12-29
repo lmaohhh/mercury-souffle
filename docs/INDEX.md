@@ -28,7 +28,7 @@ Start with [the workflow tracker](https://github.com/itsflownium/mercury-hermes-
 
 ## References
 
-- [Configuration and build reference](configuration-reference.md) for providers, plugins, packaging and source builds.
+- [Configuration and build reference](configuration-reference.md) for providers, plugins, packaging and source builds; [endpoint API format](configuration-reference.md#endpoint-api-format) covers the native three-way saved setting and draft lifecycle.
 - [Gateway API and headless operations](../crates/gateway/README.md)
 - [Messaging adapter contract](../crates/gateway/ADAPTER_CONTRACT.md)
 - [Teams and gateway governance](teams-governance-spec-2026-12-02.md)

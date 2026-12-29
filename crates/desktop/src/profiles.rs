@@ -298,6 +298,11 @@ fn open_section(app: &mut Mercury, section: Option<Section>) -> Task<Message> {
     Task::none()
 }
 
+fn update_agent_prefs(app: &mut Mercury, action: super::agent_prefs::Action) {
+    if !owner_active(app) { return; }
+    if let Some(prefs) = app.profiles.owner.as_mut().and_then(|owner| owner.prefs.as_mut()) { super::agent_prefs::update(prefs, action); }
+}
+
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
         Action::ContextRefreshed(target, result) => {
@@ -334,11 +339,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         }
         Action::Refresh => return reload(app),
         Action::Settings(section) => return open_section(app, section),
-        Action::Prefs(action) => {
-            if !owner_active(app) { return Task::none(); }
-            if let Some(prefs) = app.profiles.owner.as_mut().and_then(|owner| owner.prefs.as_mut()) { super::agent_prefs::update(prefs, action); }
-            return Task::none();
-        }
+        Action::Prefs(action) => { update_agent_prefs(app, action); return Task::none(); }
         Action::Elsewhere(section) => {
             use super::capabilities::{Action as Show, Page};
             let (screen, page) = match section {

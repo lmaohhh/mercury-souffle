@@ -298,9 +298,12 @@ impl Default for State {
 /// How preferences name a chosen account sign-in, beside saved endpoint IDs.
 pub(super) fn account_choice(id: &str) -> String { format!("account:{id}") }
 
-/// The `provider.set` body for a remote gateway. A catalog-routed selection (OpenCode Go,
-/// Command Code) carries the whole native route so sessions created without desktop options keep
-/// the catalog's base URL and reasoning metadata, not just the protocol.
+/// Only successful endpoint saves may commit the draft to the connected session.
+pub(super) fn provider_save_applied(app: &Mercury, commit: bool) -> bool {
+    commit && !app.running && app.models.error.is_none()
+}
+
+/// Endpoint policy is separate from the complete vendor catalog route sent with a remote save.
 fn remote_provider_payload(config: &Config, options: &GenerationOptions) -> serde_json::Value {
     let mut body = serde_json::json!({
         "base_url": config.base_url.clone(),
