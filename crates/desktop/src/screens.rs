@@ -82,6 +82,15 @@ async fn capture_reading() {
     starter::prepare_greeting(&mut app);
     assert_ne!(app.appearance.reading_greeting().as_deref(), Some("Hello"));
     shoot(&app, &mut renderer, "reading-start").await;
+    app.attach_menu = true;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-fresh-plus-wide", 2560).await;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-fresh-plus-narrow", 780).await;
+    app.attach_menu = false;
+    let _ = app.update(Message::Starter(starter::Action::Show));
+    shoot(&app, &mut renderer, "reading-starter-ideas").await;
+    app.tray.open = true;
+    shoot(&app, &mut renderer, "reading-notification-palette").await;
+    app.tray.open = false;
     let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)));
     assert_eq!(app.screen, Screen::Projects);
     use iced::futures::StreamExt;
@@ -103,6 +112,10 @@ async fn capture_reading() {
     app.dark = false;
     populate_sample_history(&mut app, 1);
     shoot(&app, &mut renderer, "reading-chat").await;
+    app.attach_menu = true;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-chat-plus-wide", 2560).await;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-chat-plus-narrow", 780).await;
+    app.attach_menu = false;
     shoot_at_width(app.view(), &app, &mut renderer, "reading-narrow", 780).await;
     let _ = app.update(Message::Reading(ReadingAction::Customize));
     shoot(&app, &mut renderer, "reading-controls").await;

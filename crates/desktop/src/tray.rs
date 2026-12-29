@@ -6,6 +6,8 @@
 //!
 //! The native tray shows updates, the introduction and an unanswered check-in.
 use crate::i18n::tr;
+#[cfg(test)]
+mod tests;
 use super::{Mercury, Message, Session, onboarding, settings, updates};
 use crate::appearance::text;
 use crate::portal_shell::roles;

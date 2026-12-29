@@ -11,6 +11,8 @@ use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
 mod reading;
 #[cfg(test)]
 mod composer_menu_tests;
+#[cfg(test)]
+mod reading_surface_tests;
 
 mod remote_inbox {
     use super::{Element, Fill, button, column, container, row, scrollable, text, tr};
