@@ -38,6 +38,8 @@ Start with [the workflow tracker](https://github.com/itsflownium/mercury-hermes-
 
 ## Status and documentation
 
+- [Rebuild and validation notes](rebuild-notes/INDEX.md) separate authorized PR checks from unbuilt release payloads, including the 0.5.6 packaging hold.
+
 - [Current limits](limits.md)
 - [Architecture decisions](decisions/INDEX.md)
 - [Mercury naming and compatibility](mercury-rename-plan.md#implementation-checkpoint) and [historical gateway and terminal plan](../ONE-GATEWAY-HERDR-PLAN.md)
