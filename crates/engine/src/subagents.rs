@@ -255,6 +255,10 @@ fn child_scope(
     );
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash.update(&serde_json::to_vec(&(owner, grant, provider))?);
+    if let Some(protocol) = config.endpoint_protocol {
+        hash.update(b"\0endpoint_protocol\0");
+        hash.update(protocol.as_str().as_bytes());
+    }
     for credential in config.credential_values() {
         hash.update(&(credential.len() as u64).to_be_bytes());
         hash.update(credential.as_bytes());

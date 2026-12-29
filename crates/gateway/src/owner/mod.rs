@@ -575,6 +575,10 @@ fn provider_identity(provider: &Config, instance: &str) -> String {
         digest.update(&[0]);
         digest.update(&serde_json::to_vec(settings.as_ref()).expect("CLIProxyAPI settings are serializable"));
     }
+    if let Some(protocol) = provider.endpoint_protocol {
+        digest.update(b"\0endpoint_protocol\0");
+        digest.update(protocol.as_str().as_bytes());
+    }
     digest.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<OwnerConnection> {
@@ -593,6 +597,7 @@ async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<Owner
         .env("MERCURY_MODEL", &provider.model)
         .env("MERCURY_API_KEY", &provider.api_key)
         .env("MERCURY_PROVIDER_KIND", provider.kind.as_str())
+        .env("MERCURY_ENDPOINT_PROTOCOL", provider.endpoint_protocol.map(|p| p.as_str()).unwrap_or_default())
         .env_remove(mercury_engine::environment::legacy(mercury_engine::cliproxyapi::SETTINGS_ENV).unwrap())
         .env_remove(mercury_engine::cliproxyapi::SETTINGS_ENV)
         .stdin(Stdio::null())
@@ -957,6 +962,10 @@ mod tests {
         config.base_url.pop();
         assert_eq!(first, provider_identity(&config, "owner-a"));
         assert_ne!(first, provider_identity(&config, "owner-b"));
+        config.endpoint_protocol = Some(mercury_engine::EndpointProtocol::Responses);
+        assert_ne!(first, provider_identity(&config, "owner-a"));
+        config.endpoint_protocol = None;
+        assert_eq!(first, provider_identity(&config, "owner-a"));
         config.kind = mercury_engine::ProviderKind::CliProxyApi;
         assert_ne!(first, provider_identity(&config, "owner-a"));
         let prior = provider_identity(&config, "owner-a");
@@ -985,6 +994,9 @@ mod tests {
         let mut model_only = config.clone(); model_only.model = "second".into();
         let (same, stopping) = control_reply(&request(&model_only), &home, &gateway.shared).await;
         assert_eq!(same["result"]["configured"], true); assert!(!stopping);
+        let mut wire_only = config.clone(); wire_only.endpoint_protocol = Some(mercury_engine::EndpointProtocol::Responses);
+        let (busy_wire, stopping_wire) = control_reply(&request(&wire_only), &home, &gateway.shared).await;
+        assert_eq!(busy_wire["ok"], false); assert!(!stopping_wire);
         let mut changed = config.clone(); changed.base_url = "http://127.0.0.1:2/v1".into();
         let (busy, stopping) = control_reply(&request(&changed), &home, &gateway.shared).await;
         assert_eq!(busy["ok"], false); assert!(!stopping); assert!(!gateway.shared.shutdown.is_cancelled());

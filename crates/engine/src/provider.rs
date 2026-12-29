@@ -185,7 +185,8 @@ impl Config {
             model: crate::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| default_model.into()),
             api_key: key.unwrap_or_default(),
             kind,
-            endpoint_protocol: None,
+            endpoint_protocol: crate::environment::var("MERCURY_ENDPOINT_PROTOCOL").ok().flatten()
+                .and_then(|value| EndpointProtocol::ALL.into_iter().find(|p| p.as_str() == value)),
             commandcode_env_zdr: kind.is_commandcode().then(commandcode_zdr_env).flatten(),
             cliproxyapi: (kind == ProviderKind::CliProxyApi).then(cliproxyapi::CliproxyApiOptions::from_env)
                 .flatten().map(std::sync::Arc::new),

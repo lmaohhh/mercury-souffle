@@ -364,7 +364,7 @@ impl Connection {
         let captured = self.provider.lock().unwrap();
         captured.base_url == provider.base_url && captured.api_key == provider.api_key
             && captured.kind == provider.kind && captured.cliproxyapi == provider.cliproxyapi
-            && captured.model == provider.model
+            && captured.model == provider.model && captured.endpoint_protocol == provider.endpoint_protocol
     }
     pub fn select_settings(&self) -> u64 {
         self.selection.fetch_add(1, Ordering::SeqCst) + 1

@@ -8,13 +8,14 @@ pub(super) fn control<'a, M: Clone + 'a>(
     edit: impl Fn(Option<EndpointProtocol>) -> M,
 ) -> Element<'a, M> {
     let editable = config.endpoint_protocol_editable();
-    let mut choices = row![].spacing(6).wrap();
+    let mut choices = row![].spacing(6);
     for protocol in EndpointProtocol::ALL {
         let selected = editable && config.endpoint_protocol == Some(protocol);
         choices = choices.push(button(text(protocol.label()).size(12))
             .on_press_maybe((editable && enabled).then(|| edit(Some(protocol))))
             .padding([6, 9]).style(if selected { button::primary } else { button::secondary }));
     }
+    let choices = choices.wrap();
     let automatic = if editable && config.endpoint_protocol.is_none() { tr("Automatic (unchanged)") }
         else if editable { tr("Explicit endpoint setting — applies when saved") }
         else { tr("Managed by provider — use its sign-in or specialized controls") };

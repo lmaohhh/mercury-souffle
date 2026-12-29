@@ -209,6 +209,8 @@ pub(super) struct State {
     usage_request: Option<UsageRequest>,
     usage_apply: Option<UsageRequest>,
     provider_push: Option<ProviderPushRequest>,
+    pending_endpoint_save: Option<bool>,
+    apply_error: Option<String>,
     pub picker: bool,
     pub return_focus: Option<&'static str>,
     pub query: String,
@@ -254,6 +256,8 @@ impl Default for State {
         Self {
             picker: false,
             provider_push: None,
+            pending_endpoint_save: None,
+            apply_error: None,
             return_focus: None,
             query: String::new(),
             catalog: Vec::new(),
@@ -797,7 +801,7 @@ impl Mercury {
         self.models.loading = true;
         self.models.catalog_apply_route = if refresh { self.catalog_gateway() } else { None };
         self.models.catalog_draft = self.drafting_endpoint();
-        self.models.error = None;
+        self.models.error.clone_from(&self.models.apply_error);
         let request = CatalogRequest {
             generation: self.models.generation,
             scope: key,
@@ -851,7 +855,9 @@ impl Mercury {
     /// to the gateway that is actually running the chats.
     pub(super) fn push_provider_to_remote(&mut self) -> Task<Message> {
         match self.connections.config.mode {
-            connections::Mode::Local | connections::Mode::Cloud => return Task::none(),
+            connections::Mode::Cloud => return Task::none(),
+            connections::Mode::Local if self.is_portal() => return Task::none(),
+            connections::Mode::Local => {}
             connections::Mode::Remote | connections::Mode::Ssh => {}
         }
         if self.is_portal() {
@@ -1128,7 +1134,7 @@ impl Mercury {
                         self.models.catalog_endpoint = scope_for(&endpoint, self.config.kind).ok();
                         self.models.catalog_at = Some(Instant::now());
                         self.models.catalog_retry_at = None;
-                        self.models.error = None;
+                        self.models.error.clone_from(&self.models.apply_error);
                         self.portal_connected = portal::is_available();
                         if apply_route && self.config.kind.uses_catalog_route() {
                             let mut route_changed = false;
@@ -1485,16 +1491,20 @@ fn edit_endpoint_protocol(app: &mut Mercury, protocol: Option<EndpointProtocol>)
 }
 
 fn save_endpoint_provider(app: &mut Mercury, close: bool) -> Task<Message> {
-    match app.persist_provider(close) {
-        Ok(()) => {
-            app.note(tr("Provider settings saved"));
-            let refresh = app.refresh_perception_runtime();
-            let push = app.apply_with_usage(false);
-            if !close { return Task::batch([app.discover_saved_models(), refresh, push]); }
-            Task::batch([refresh, push])
-        }
-        Err(error) => { app.models.error = Some(error); Task::none() }
+    let valid = app.config.validate().and_then(|()| app.config.validate_endpoint_options(&app.models.options));
+    if let Err(error) = valid { app.models.error = Some(error.to_string()); return Task::none(); }
+    app.models.pending_endpoint_save = Some(close);
+    app.models.apply_error = None;
+    let push = app.apply_with_usage(false);
+    if push.units() == 0 {
+        app.models.pending_endpoint_save = None;
+        if app.models.error.is_some() { return push; }
+        return match app.persist_provider(close) {
+            Ok(()) => app.refresh_perception_runtime(),
+            Err(error) => { app.models.error = Some(error); Task::none() }
+        };
     }
+    push
 }
 
 fn cancel_endpoint_draft(app: &mut Mercury) -> Task<Message> {
@@ -1524,6 +1534,8 @@ fn settle_endpoint_protocol_draft(app: &mut Mercury, draft: EndpointDraft) -> bo
     let context = app.endpoint_form_context();
     let mut restored = false;
     if draft.context.is_some() && context != draft.context {
+        app.models.pending_endpoint_save = None;
+        app.models.provider_push = None;
         // A different settings page discards the abandoned form. A preset opens its own new form.
         let form = draft.opens_form.then(|| app.active_provider());
         if let Some(active) = app.models.held.take() {
@@ -1547,8 +1559,22 @@ fn owned_provider_pushed(app: &mut Mercury, request: ProviderPushRequest, result
 /// Specialized usage completions retain their own existing request/owner fence before calling.
 fn complete_provider_push(app: &mut Mercury, result: Result<serde_json::Value, String>) -> Task<Message> {
     match result {
-        Ok(_) => { app.note(tr("Provider applied to the remote gateway")); app.refresh_gateway_chat() }
-        Err(error) => { app.models.error = Some(error); Task::none() }
+        Ok(_) => {
+            app.models.apply_error = None;
+            if let Some(close) = app.models.pending_endpoint_save.take() {
+                if let Err(error) = app.persist_provider(close) {
+                    app.models.error = Some(error); return Task::none();
+                }
+            }
+            app.note(tr("Provider settings applied"));
+            Task::batch([app.refresh_gateway_chat(), app.refresh_perception_runtime()])
+        }
+        Err(error) => {
+            app.models.pending_endpoint_save = None;
+            app.models.apply_error = Some(error.clone());
+            app.models.error = Some(error);
+            Task::none()
+        }
     }
 }
 fn picker_title() -> iced::widget::Text<'static> {
