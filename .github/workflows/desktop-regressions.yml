@@ -287,11 +287,6 @@ jobs:
         if: success()
         run: |
           python -B -m unittest discover -s scripts -p test_ci_focused.py -v
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
-        if: success() && steps.plan.outputs.code_execution == 'true'
-        with:
-          version: 0.16.0
-          use-cache: false
       - name: Update stable Rust
         run: |
           rustup update stable
@@ -329,111 +324,120 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - name: Mark shared setup ready
+        id: shared_setup
+        run: 'true'
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        id: code_tools
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true'"
+        with:
+          version: 0.16.0
+          use-cache: false
       - name: code-execution - Check the engine crate
         id: code_execution_00
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_tools.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-00-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo check --locked -p mercury-engine
       - name: code-execution - Test the explicit CUA child environment fence
         id: code_execution_01
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_00.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-01-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-engine environment::tests::an_explicit_environment_starts_empty_before_configured_values -- --exact
       - name: code-execution - Test the trusted stdio admission fence
         id: code_execution_02
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_01.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-02-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-engine mcp::tests::uninstalled_stdio_is_denied_before_spawn -- --exact
       - name: code-execution - Test the gateway CUA semantic and authority contract
         id: code_execution_03
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_02.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-03-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-gateway-core --lib cua::
       - name: code-execution - Test the engine tool registry count and names
         id: code_execution_04
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_03.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-04-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-engine tools::tests::registry_has_mercury_names_and_closed_json_schemas -- --exact
       - name: code-execution - Test the gateway tool listing count and names
         id: code_execution_05
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_04.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-05-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-gateway-core methods::tests::profile::tools_show_lists_registered_tools_with_their_settings_state -- --exact
       - name: code-execution - Test code-execution kernel and protocol
         id: code_execution_06
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_05.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-06-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-engine code_execution::tests:: -- --nocapture
       - name: code-execution - Test prompt-snapshot tool migration
         id: code_execution_07
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_06.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-07-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-engine refresh_pinned_code_execution -- --nocapture
       - name: code-execution - Test platform process-group supervision
         id: code_execution_08
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_07.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-08-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-engine processes::group::tests:: -- --nocapture
       - name: code-execution - Test Responses reasoning reaches the subscribed chat
         id: code_execution_09
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_08.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-09-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-gateway --test provider responses_reasoning_summary_reaches_chat_as_a_fold_event -- --exact
       - name: code-execution - Test the desktop fold displays a completed reasoning block
         id: code_execution_10
-        if: success() && steps.plan.outputs.code_execution == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.code_execution == 'true' && steps.code_execution_09.outcome == 'success'"
         env:
           MERCURY_CODE_PYTHON: ${{ env.PYO3_PYTHON }}
         run: |
           python -B scripts/ci_timed.py --name code-execution-10-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib chat_view::thinking_tests::a_completed_reasoning_block_still_shows_when_no_text_streams -- --exact
       - name: slash - Check steer-now versus queued and interrupting sends
         id: slash_00
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true'"
         run: |
           python -B scripts/ci_timed.py --name slash-00-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib -- --nocapture chat_view::steering_tests:: chat_view::interrupt_send_tests:: i18n::catalog::tests::both_scripts_cover_each_key_in_strict_order
       - name: slash - Check privacy, explicit guest registration and Soufflé updates
         id: slash_01
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_00.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name slash-01-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib -- --nocapture souffle_privacy_ memory_picker_tests:: updates::tests:: teams::tests:: a_first_launch_reserves_the_free_tier_and_its_sign_in_leads_to_the_nous_account onboarding::keyboard_tests::welcome_keys_follow_the_visible_page_and_preserve_the_draft
       - name: slash - Check Markdown memory, external routing, guest rules and local usage accounting
         id: slash_02
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_01.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name slash-02-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-engine --lib -- --nocapture memory::tests:: memory::review::tests:: free_tier::tests:: usage::tests:: existing_profile_keeps_its_notes_preferences_when_switching_providers only_a_designated_memory_connector_follows_the_provider_choice python_memory::tests:: prompt_snapshot::tests:: prompt_snapshots_ memory_prompt::tests:: memory::changes::tests::
       - name: slash - Check memory placement, refresh, approvals and MCP coexistence
         id: slash_03
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_02.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name slash-03-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-engine --test turn -- --nocapture profile_memory_ external_connector_revocation_keeps_the_advertised_prefix_until_refresh
       - name: slash - Build the Python plugin host for the provider fixtures
         id: slash_04
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_03.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name slash-04-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo build --locked -p mercury-python-host
       - name: slash - Verify default gateway method inventory and private trial consent
         id: slash_05
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_04.outcome == 'success'"
         shell: bash
         env:
           MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
@@ -451,32 +455,32 @@ jobs:
           python -B scripts/ci_timed.py --name slash-05-8 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-gateway --test prompt_snapshots
       - name: slash - Check window placement and the settings surface
         id: slash_06
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_05.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name slash-06-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib -- --nocapture window_bounds::tests:: settings_surface_tests::
       - name: slash - Check Reading defaults, menu docking and Inbox geometry
         id: slash_07
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_06.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name slash-07-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib -- --nocapture ui::composer_menu_tests:: tray::tests:: tray::anchor_tests:: ui::reading_surface_tests:: shell_art::preferences_tests::
       - name: slash - Check Reading, project browsing and cross-layout controls
         id: slash_08
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_07.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name slash-08-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib -- --nocapture reading_ appearance::controls:: portal_shell::controls_tests:: appearance::tests::appearance_switches_between_the_current_and_classic_layouts commands::tests::
       - name: slash - Run Desktop slash regressions
         id: slash_09
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_08.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name slash-09-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib -- --nocapture slash::skill_tests:: slash::manual_compression_is_a_ready_chat_rpc_with_a_scoped_deadline chat_view::quick_entry_tests:: chat_view::transcript_resend_tests::reply_pause_events_follow_the_gateway_and_drop_with_the_chat chat_view::transcript_resend_tests::a_resend_reply_after_a_gateway_switch_cannot_settle_the_new_chat chat_view::transcript_resend_tests::a_retry_of_the_same_resend_reuses_its_submission_id chat_view::transcript_resend_tests::a_different_resend_never_reuses_an_earlier_submission_id chat_view::transcript_resend_tests::resends_the_original_turn_with_its_attachments_and_preserves_the_composer
       - name: slash - Check backdrop selection, rendering and blend
         id: slash_10
-        if: success() && steps.plan.outputs.slash == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_09.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name slash-10-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib -- --nocapture backdrop:: appearance::tests::backdrop_blend_ ui::user_bubble_tests::portal_bubble_has_a_theme_aware_outline_and_distinct_fill
       - name: slash - Render the native Reading layout in an empty profile
         id: slash_11
-        if: success() && steps.plan.outputs.slash == 'true' && runner.os == 'Linux'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_10.outcome == 'success' && runner.os == 'Linux'"
         shell: bash
         run: |
           set -euo pipefail
@@ -488,7 +492,7 @@ jobs:
       - name: Upload the Reading layout captures
         id: reading_upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: success() && steps.plan.outputs.slash == 'true' && runner.os == 'Linux'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_11.outcome == 'success' && runner.os == 'Linux'"
         with:
           name: mercury-reading-screens
           path: ${{ runner.temp }}/reading-shots/reading-*.png
@@ -496,17 +500,17 @@ jobs:
           retention-days: 7
       - name: local-search - Run only local chat search regressions
         id: local_search_00
-        if: success() && steps.plan.outputs.local_search == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.local_search == 'true'"
         run: |
           python -B scripts/ci_timed.py --name local-search-00-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib session_catalog::tests::local_search_ -- --nocapture
       - name: local-search - Keep closing search behavior
         id: local_search_01
-        if: success() && steps.plan.outputs.local_search == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.local_search == 'true' && steps.local_search_00.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name local-search-01-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib chat_view::listing::tests::closing_local_search_restores_the_catalog_without_gateway_tasks -- --exact
       - name: local-search - Keep remote search debounce and stale reply behavior
         id: local_search_02
-        if: success() && steps.plan.outputs.local_search == 'true'
+        if: "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.local_search == 'true' && steps.local_search_01.outcome == 'success'"
         run: |
           python -B scripts/ci_timed.py --name local-search-02-0 --report "$RUNNER_TEMP/ci-focused.jsonl" -- cargo test --locked -p mercury-desktop --lib chat_view::listing::tests::rapid_edits_send_one_query_and_late_results_cannot_replace_the_newer_list -- --exact
       - name: Remove standalone CPython from the workspace cache (Unix)

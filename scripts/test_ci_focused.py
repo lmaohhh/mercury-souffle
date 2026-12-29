@@ -271,6 +271,26 @@ class GitEventTests(unittest.TestCase):
         self.assertEqual(output.read_text(encoding="utf-8"), "slash=true\nlocal_search=true\ncode_execution=true\n")
 
 
+def condition_runs(expression, outcomes, *, failed=False, cancelled=False, os_name="Linux"):
+    """Evaluate only this workflow's literal Actions AND gates, failing on new syntax."""
+    for clause in expression.split(" && "):
+        if clause == "success()":
+            value = not failed and not cancelled
+        elif clause == "!cancelled()":
+            value = not cancelled
+        elif clause.startswith("steps.plan.outputs."):
+            value = bool(re.fullmatch(r"steps\.plan\.outputs\.(?:slash|local_search|code_execution) == 'true'", clause))
+        elif match := re.fullmatch(r"steps\.([a-z_0-9]+)\.outcome == 'success'", clause):
+            value = outcomes.get(match[1]) == "success"
+        elif clause == "runner.os == 'Linux'":
+            value = os_name == "Linux"
+        else:
+            raise AssertionError("unmodeled condition: " + clause)
+        if not value:
+            return False
+    return True
+
+
 class MigrationParityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -309,7 +329,11 @@ class MigrationParityTests(unittest.TestCase):
                 actual = self.by_id[identity]
                 self.assertEqual(without_timers(actual["run"]), command["run"], identity)
                 self.assertEqual(actual.get("shell"), command.get("shell"), identity)
-                expected_gate = "success() && steps.plan.outputs." + suite + " == 'true'"
+                expected_gate = "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs." + suite + " == 'true'"
+                if index:
+                    expected_gate += " && steps." + suite + "_" + str(index - 1).zfill(2) + ".outcome == 'success'"
+                elif suite == "code_execution":
+                    expected_gate += " && steps.code_tools.outcome == 'success'"
                 if command.get("if"):
                     expected_gate += " && " + command["if"]
                 self.assertEqual(actual["if"], expected_gate)
@@ -318,6 +342,41 @@ class MigrationParityTests(unittest.TestCase):
         actual_ids = [row["id"] for row in self.draft_steps if "id" in row and re.fullmatch(r"(?:slash|local_search|code_execution)_\d+", row["id"])]
         self.assertEqual(set(actual_ids), set(expected_ids))
         self.assertEqual(len(actual_ids), len(expected_ids))
+
+    def test_each_failed_suite_only_halts_its_own_chain(self):
+        commands = [row for row in self.draft_steps if re.fullmatch(r"(?:slash|local_search|code_execution)_\d+", row.get("id", ""))]
+        for os_name in ("Linux", "Windows"):
+            for failed_step in commands:
+                if "runner.os == 'Linux'" in failed_step["if"] and os_name != "Linux":
+                    continue
+                with self.subTest(os=os_name, failed=failed_step["id"]):
+                    outcomes = {"shared_setup": "success", "code_tools": "success"}
+                    failed = False
+                    for row in commands:
+                        runs = condition_runs(row["if"], outcomes, failed=failed, os_name=os_name)
+                        state = "failure" if runs and row["id"] == failed_step["id"] else "success" if runs else "skipped"
+                        outcomes[row["id"]] = state
+                        failed |= state == "failure"
+                    self.assertTrue(failed, "the failed suite must still make the job red")
+                    failed_suite = failed_step["id"].rsplit("_", 1)[0]
+                    for row in commands:
+                        if row["id"].rsplit("_", 1)[0] == failed_suite:
+                            continue
+                        expected = "skipped" if "runner.os == 'Linux'" in row["if"] and os_name != "Linux" else "success"
+                        self.assertEqual(outcomes[row["id"]], expected, "failure suppressed unrelated " + row["id"])
+
+    def test_code_tool_setup_failure_does_not_block_other_suites(self):
+        outcomes = {"shared_setup": "success", "code_tools": "failure"}
+        for suite in ("code_execution", "slash", "local_search"):
+            row = self.by_id[suite + "_00"]
+            self.assertEqual(condition_runs(row["if"], outcomes, failed=True), suite != "code_execution")
+        self.assertNotIn("continue-on-error", self.workflow)
+
+    def test_setup_failure_and_cancellation_stop_all_suite_commands(self):
+        commands = [row for row in self.draft_steps if re.fullmatch(r"(?:slash|local_search|code_execution)_\d+", row.get("id", ""))]
+        for row in commands:
+            self.assertFalse(condition_runs(row["if"], {"shared_setup": "failure", "code_tools": "success"}, failed=True))
+            self.assertFalse(condition_runs(row["if"], {"shared_setup": "success", "code_tools": "success"}, cancelled=True))
 
     def test_every_cargo_invocation_has_exactly_one_timer(self):
         timed = re.findall(r"^          python -B scripts/ci_timed\.py --name ([a-z0-9-]+) --report .* -- cargo ", self.workflow, re.M)
@@ -373,7 +432,7 @@ class MigrationParityTests(unittest.TestCase):
         actual = self.by_id["reading_upload"]
         self.assertEqual(actual["with"], source_upload["with"])
         self.assertEqual(actual["uses"], source_upload["uses"])
-        self.assertEqual(actual["if"], "success() && steps.plan.outputs.slash == 'true' && runner.os == 'Linux'")
+        self.assertEqual(actual["if"], "!cancelled() && steps.shared_setup.outcome == 'success' && steps.plan.outputs.slash == 'true' && steps.slash_11.outcome == 'success' && runner.os == 'Linux'")
 
     def test_runtime_cleanup_is_always_after_all_consumers_and_code_scoped(self):
         source_steps = steps(CONTRACT["suites"]["code_execution"]["source_yaml"])
