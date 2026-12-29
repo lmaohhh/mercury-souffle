@@ -83,6 +83,7 @@ class WindowsReleaseStaging(unittest.TestCase):
             archive.writestr("Mercury/Mercury.exe", b"synthetic portable bytes, never executed")
         self.tool = runpy.run_path(str(ROOT / "scripts/stage-windows-release.py"))
         self.commit = "a" * 40
+        self.legacy_installer = "Hermes-windows-AMD64-setup.exe"
 
     def stage(self, **overrides):
         arguments = dict(manifest=self.manifest, dist=self.dist, target_cpu="znver4",
@@ -97,10 +98,11 @@ class WindowsReleaseStaging(unittest.TestCase):
         self.assertEqual(result["artifact_name"], prefix)
         output = self.dist / "release"
         names = {prefix + "-setup.exe", prefix + ".zip", prefix + "-SHA256SUMS.txt",
-                 prefix + "-BUILD-INFO.txt", "Mercury-windows-AMD64-setup.exe"}
+                 prefix + "-BUILD-INFO.txt", "Mercury-windows-AMD64-setup.exe", self.legacy_installer}
         self.assertEqual({p.name for p in output.iterdir()}, names)
         self.assertEqual((output / (prefix + "-setup.exe")).read_bytes(), original[self.installer.name])
         self.assertEqual((output / self.installer.name).read_bytes(), original[self.installer.name])
+        self.assertEqual((output / self.legacy_installer).read_bytes(), original[self.installer.name])
         self.assertEqual((output / (prefix + ".zip")).read_bytes(), original[self.portable.name])
         with zipfile.ZipFile(output / (prefix + ".zip")) as archive:
             self.assertEqual(archive.namelist(), ["Mercury/Mercury.exe"])
@@ -115,8 +117,13 @@ class WindowsReleaseStaging(unittest.TestCase):
             target="x86_64-pc-windows-msvc", target_cpu="znver4", profile="release",
             installer=prefix + "-setup.exe", portable=prefix + ".zip",
             installer_sha256=sums[prefix + "-setup.exe"], portable_sha256=sums[prefix + ".zip"],
-            updater_installer="Mercury-windows-AMD64-setup.exe"))
+            updater_installer="Mercury-windows-AMD64-setup.exe", legacy_updater_installer=self.legacy_installer))
         self.assertEqual({p.name: p.read_bytes() for p in self.dist.iterdir() if p.is_file()}, original)
+
+    def test_actual_application_manifest_sets_download_names(self):
+        version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["workspace"]["package"]["version"]
+        result = self.stage(manifest=ROOT / "Cargo.toml")
+        self.assertEqual(result["artifact_name"], f"Mercury-{version}-windows-x86_64-znver4")
 
     def test_baseline_cpu_does_not_claim_zen4(self):
         result = self.stage(target_cpu="x86-64")

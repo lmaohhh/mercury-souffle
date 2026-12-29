@@ -13,6 +13,7 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 TARGET = "x86_64-pc-windows-msvc"
 INSTALLER = "Mercury-windows-AMD64-setup.exe"
+LEGACY_INSTALLER = "Hermes-windows-AMD64-setup.exe"
 PORTABLE = "Mercury-windows-AMD64.zip"
 
 
@@ -58,10 +59,12 @@ def stage_release(*, manifest: Path, dist: Path, target_cpu: str, commit: str, r
         # Existing updaters select this exact asset name and verify GitHub's asset digest.
         # It must accompany the versioned downloads when manually attaching a Release.
         shutil.copyfile(stage / installer, stage / INSTALLER)
+        # Older shipped updaters request the pre-rename asset name exactly.
+        shutil.copyfile(stage / installer, stage / LEGACY_INSTALLER)
         info = dict(version=version, commit=commit, run_id=run_id, target=TARGET,
                     target_cpu=target_cpu, profile="release", installer=installer, portable=portable,
                     installer_sha256=sha256(stage / installer), portable_sha256=sha256(stage / portable),
-                    updater_installer=INSTALLER)
+                    updater_installer=INSTALLER, legacy_updater_installer=LEGACY_INSTALLER)
         (stage / (prefix + "-BUILD-INFO.txt")).write_text(
             "".join(f"{key}={value}\n" for key, value in info.items()), encoding="utf-8", newline="\n")
         sums = "".join(f"{sha256(path)}  {path.name}\n" for path in sorted(stage.iterdir()))
