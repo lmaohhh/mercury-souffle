@@ -198,7 +198,7 @@ fn introduction_distinguishes_an_upgrade_from_a_fresh_install() {
     }
 }
 
-/// The open tray. Reading measures its sidebar/More trigger; the portal rail keeps its
+/// The open tray. Reading measures its visible sidebar trigger; the portal rail keeps its
 /// established bottom anchor. Command-palette opens without a visible trigger keep that fallback.
 pub(super) fn popover(app: &Mercury, left: f32, bottom: f32) -> Option<Element<'_, Message>> {
     if !app.tray.open { return None; }
@@ -231,7 +231,9 @@ fn panel(app: &Mercury) -> Element<'_, Message> {
     let dark = app.dark;
     let surface = roles::Discovery::new(app.reading, dark);
     let rows = listed(app);
-    let mut body = column![container(text(tr("Notifications & updates")).size(30).font(surface.title_font()).color(surface.ink(0.95)).line_height(1.1)).padding([0, 16])].spacing(24);
+    let title = text(tr("Notifications & updates")).size(30).font(surface.title_font()).line_height(1.1);
+    let title = if app.reading { title.color(surface.ink(0.95)) } else { title };
+    let mut body = column![container(title).padding([0, 16])].spacing(24);
     if rows.is_empty() {
         body = body.push(container(text(tr("Nothing new right now.")).size(13).color(surface.ink(0.7))).padding([0, 16]));
     } else {

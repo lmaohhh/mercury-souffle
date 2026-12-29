@@ -1084,7 +1084,10 @@ pub(super) fn palette(dark: bool) -> ui::Palette {
 /// Claude-web-inspired warm neutrals, projected onto Mercury's eight native roles.
 /// Public token references and approximation details: docs/first-chat.md.
 fn neutral_palette(dark: bool) -> ui::Palette {
-    let tone = |day, night| ui::hex(if dark { night } else { day });
+    let tone = |day: u32, night| {
+        let value = if dark { night } else { day };
+        Color::from_rgb8((value >> 16) as u8, (value >> 8) as u8, value as u8)
+    };
     ui::Palette {
         background: tone(0xfaf9f5, 0x262624),
         sidebar: tone(0xf5f4ed, 0x1f1e1d),
