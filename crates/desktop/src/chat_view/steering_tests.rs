@@ -4,8 +4,17 @@ use iced::futures::StreamExt;
 
 type FixtureReply = Arc<std::sync::Mutex<Option<Value>>>;
 
-async fn gateway_fixture() -> (String, tokio::sync::mpsc::UnboundedReceiver<Value>, FixtureReply, tokio::task::JoinHandle<()>) {
-    use axum::{Json, Router, extract::{WebSocketUpgrade, ws::Message as WsMessage}, routing::{get, post}};
+async fn gateway_fixture() -> (
+    String,
+    tokio::sync::mpsc::UnboundedReceiver<Value>,
+    FixtureReply,
+    tokio::task::JoinHandle<()>,
+) {
+    use axum::{
+        Json, Router,
+        extract::{WebSocketUpgrade, ws::Message as WsMessage},
+        routing::{get, post},
+    };
     let (sent, received) = tokio::sync::mpsc::unbounded_channel();
     let reply: FixtureReply = Arc::new(std::sync::Mutex::new(None));
     let response = reply.clone();
@@ -34,7 +43,9 @@ async fn gateway_fixture() -> (String, tokio::sync::mpsc::UnboundedReceiver<Valu
         }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
+    let server = tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
     (base, received, reply, server)
 }
 
@@ -44,7 +55,12 @@ async fn remote_chat(app: &mut Mercury, base: &str) -> Arc<remote::Connection> {
     app.connections.config.mode = connections::Mode::Remote;
     app.connections.config.url = base.into();
     let route = remote::Route::selected(&root, &app.connections).unwrap();
-    let summary = remote::remote_summary(&root, &route.view_key().unwrap(), &json!({"id":"steer-chat"})).unwrap();
+    let summary = remote::remote_summary(
+        &root,
+        &route.view_key().unwrap(),
+        &json!({"id":"steer-chat"}),
+    )
+    .unwrap();
     std::fs::create_dir_all(&summary.directory).unwrap();
     let connection = remote::Connection::new(root, route, app.config.clone());
     connection.connect().await.unwrap();
@@ -62,57 +78,98 @@ async fn remote_chat(app: &mut Mercury, base: &str) -> Arc<remote::Connection> {
 
 async fn task_message(task: Task<Message>) -> Message {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let mut stream = iced_runtime::task::into_stream(task).expect("the command must dispatch a task");
+        let mut stream =
+            iced_runtime::task::into_stream(task).expect("the command must dispatch a task");
         while let Some(action) = stream.next().await {
-            if let iced_runtime::Action::Output(message) = action { return message; }
+            if let iced_runtime::Action::Output(message) = action {
+                return message;
+            }
         }
         panic!("the command produced no desktop response");
-    }).await.expect("the fixture did not answer")
+    })
+    .await
+    .expect("the fixture did not answer")
 }
 
 #[test]
 fn steer_and_its_alias_use_the_running_turn_rpc_not_prompt_submission() {
     crate::interaction_tests::isolated_ui_test(|| {
-        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
-            let (base, mut received, _reply, server) = gateway_fixture().await;
-            let (mut app, _boot) = Mercury::new();
-            let connection = remote_chat(&mut app, &base).await;
-            for command in ["/steer use the existing parser", "/s use the existing parser"] {
-                app.composer = text_editor::Content::with_text(command);
-                let task = app.update(Message::Send);
-                let response = task_message(task).await;
-                let request = received.recv().await.unwrap();
-                assert_eq!(request["method"], "session.steer", "steering must not queue an ordinary prompt");
-                assert_eq!(request["params"]["session_id"], "steer-chat");
-                assert_eq!(request["params"]["text"], "use the existing parser");
-                assert_eq!(request["params"]["execution_generation"], 7);
-                assert!(request["params"]["request_id"].is_string());
-                for forbidden in ["queued", "submission_id", "interrupt_admission_id", "attachments"] {
-                    assert!(request["params"].get(forbidden).is_none(), "steering carried {forbidden}");
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let (base, mut received, _reply, server) = gateway_fixture().await;
+                let (mut app, _boot) = Mercury::new();
+                let connection = remote_chat(&mut app, &base).await;
+                for command in [
+                    "/steer use the existing parser",
+                    "/s use the existing parser",
+                ] {
+                    app.composer = text_editor::Content::with_text(command);
+                    let task = app.update(Message::Send);
+                    let response = task_message(task).await;
+                    let request = received.recv().await.unwrap();
+                    assert_eq!(
+                        request["method"], "session.steer",
+                        "steering must not queue an ordinary prompt"
+                    );
+                    assert_eq!(request["params"]["session_id"], "steer-chat");
+                    assert_eq!(request["params"]["text"], "use the existing parser");
+                    assert_eq!(request["params"]["execution_generation"], 7);
+                    assert!(request["params"]["request_id"].is_string());
+                    for forbidden in [
+                        "queued",
+                        "submission_id",
+                        "interrupt_admission_id",
+                        "attachments",
+                    ] {
+                        assert!(
+                            request["params"].get(forbidden).is_none(),
+                            "steering carried {forbidden}"
+                        );
+                    }
+                    assert_eq!(
+                        app.composer.text().trim(),
+                        command,
+                        "the command stays until acceptance"
+                    );
+                    assert!(app.chat.pending_submission_for_test().is_none());
+                    drop(app.update(response));
+                    assert!(app.composer.text().trim().is_empty());
+                    assert!(app.running);
                 }
-                assert_eq!(app.composer.text().trim(), command, "the command stays until acceptance");
-                assert!(app.chat.pending_submission_for_test().is_none());
-                drop(app.update(response));
-                assert!(app.composer.text().trim().is_empty());
-                assert!(app.running);
-            }
-            assert!(received.try_recv().is_err(), "steering must not send a fallback request");
-            connection.close();
-            server.abort();
-        });
+                assert!(
+                    received.try_recv().is_err(),
+                    "steering must not send a fallback request"
+                );
+                connection.close();
+                server.abort();
+            });
     });
 }
 
 fn isolated_async<F: std::future::Future<Output = ()>>(test: impl FnOnce() -> F) {
     crate::interaction_tests::isolated_ui_test(|| {
-        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(test());
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(test());
     });
 }
 
 fn attach_draft(app: &mut Mercury) -> mercury_engine::Attachment {
     let directory = &app.current.as_ref().unwrap().directory;
-    let file = mercury_engine::Attachment::capture_bytes(directory, "notes.txt".into(), b"keep this original").unwrap();
-    app.draft_files.replace(directory, vec![file.clone()]).unwrap();
+    let file = mercury_engine::Attachment::capture_bytes(
+        directory,
+        "notes.txt".into(),
+        b"keep this original",
+    )
+    .unwrap();
+    app.draft_files
+        .replace(directory, vec![file.clone()])
+        .unwrap();
     app.save_draft().unwrap();
     file
 }
@@ -140,7 +197,10 @@ fn queue_alias_ordinary_followup_and_interrupt_keep_their_admission_routes() {
         let result = task_message(task).await;
         let request = received.recv().await.unwrap();
         assert_eq!(request["method"], "prompt.submit");
-        assert_eq!(request["params"]["interrupt_admission_id"], "running-admission");
+        assert_eq!(
+            request["params"]["interrupt_admission_id"],
+            "running-admission"
+        );
         assert_eq!(request["params"]["text"], "replace now");
         assert!(request["params"].get("queued").is_none());
         drop(app.update(result));
@@ -176,7 +236,12 @@ fn steering_refuses_blank_idle_loading_and_attached_drafts_without_rewriting_the
         assert!(app.banner.as_ref().unwrap().text.contains("text only"));
         assert_eq!(app.composer.text().trim(), "/steer keep this");
         assert_eq!(app.draft_files.files, vec![file.clone()]);
-        assert_eq!(attachments::DraftFiles::load(&app.current.as_ref().unwrap().directory).unwrap().files, vec![file]);
+        assert_eq!(
+            attachments::DraftFiles::load(&app.current.as_ref().unwrap().directory)
+                .unwrap()
+                .files,
+            vec![file]
+        );
         app.draft_files.files.clear();
         app.draft_files.pending = 1;
         assert!(iced_runtime::task::into_stream(app.update(Message::Send)).is_none());
@@ -200,26 +265,41 @@ fn a_rejected_correction_keeps_the_command_and_retries_its_identity_without_queu
         let connection = remote_chat(&mut app, &base).await;
         app.composer = text_editor::Content::with_text("/s retry correction");
         let mut identity = None;
-        for reason in ["stale_generation", "correction_unavailable", "permission_denied", "unsupported"] {
-            *reply.lock().unwrap() = Some(json!({"error":{"code":4001,"message":reason,"data":{"reason":reason}}}));
+        for reason in [
+            "stale_generation",
+            "correction_unavailable",
+            "permission_denied",
+            "unsupported",
+        ] {
+            *reply.lock().unwrap() =
+                Some(json!({"error":{"code":4001,"message":reason,"data":{"reason":reason}}}));
             let task = app.update(Message::Send);
-            assert!(iced_runtime::task::into_stream(app.update(Message::Send)).is_none(), "a pending acknowledgement cannot double-send");
+            assert!(
+                iced_runtime::task::into_stream(app.update(Message::Send)).is_none(),
+                "a pending acknowledgement cannot double-send"
+            );
             let result = task_message(task).await;
             let request = received.recv().await.unwrap();
             assert_eq!(request["method"], "session.steer");
             let id = request["params"]["request_id"].clone();
-            assert_eq!(identity.get_or_insert_with(|| id.clone()), &id);
+            assert_eq!(&*identity.get_or_insert_with(|| id.clone()), &id);
             drop(app.update(result));
             assert_eq!(app.composer.text().trim(), "/s retry correction");
             assert!(app.banner.as_ref().unwrap().error);
             assert!(app.banner.as_ref().unwrap().text.contains(reason));
             assert!(app.chat.pending.is_none() && !app.chat.submitting);
-            assert!(received.try_recv().is_err(), "a refusal must never fall back to admission");
+            assert!(
+                received.try_recv().is_err(),
+                "a refusal must never fall back to admission"
+            );
         }
         *reply.lock().unwrap() = None;
         let task = app.update(Message::Send);
         let result = task_message(task).await;
-        assert_eq!(received.recv().await.unwrap()["params"]["request_id"], identity.unwrap());
+        assert_eq!(
+            received.recv().await.unwrap()["params"]["request_id"],
+            identity.unwrap()
+        );
         drop(app.update(result));
         assert!(app.composer.text().trim().is_empty());
         connection.close();
@@ -234,7 +314,10 @@ fn unconfirmed_receipts_preserve_the_draft_and_an_old_reply_cannot_settle_a_new_
         let (mut app, _) = Mercury::new();
         let connection = remote_chat(&mut app, &base).await;
         app.composer = text_editor::Content::with_text("/steer keep me");
-        for value in [json!({"status":"queued","execution_generation":7}), json!({"status":"accepted","execution_generation":8})] {
+        for value in [
+            json!({"status":"queued","execution_generation":7}),
+            json!({"status":"accepted","execution_generation":8}),
+        ] {
             *reply.lock().unwrap() = Some(json!({"result":value}));
             let task = app.update(Message::Send);
             let result = task_message(task).await;
@@ -253,7 +336,10 @@ fn unconfirmed_receipts_preserve_the_draft_and_an_old_reply_cannot_settle_a_new_
         drop(app.update(old));
         assert_eq!(app.composer.text().trim(), "/steer new correction");
         let result = task_message(task).await;
-        assert_ne!(received.recv().await.unwrap()["params"]["request_id"], first_id);
+        assert_ne!(
+            received.recv().await.unwrap()["params"]["request_id"],
+            first_id
+        );
         drop(app.update(result));
         assert!(app.composer.text().trim().is_empty());
         connection.close();
@@ -275,7 +361,9 @@ fn accepting_a_correction_never_consumes_an_edited_draft_or_new_attachment() {
         // Editing and restoring identical text is still a newer composer revision.
         for words in ["different draft", command] {
             drop(app.update(Message::ComposerSelectAll));
-            drop(app.update(Message::Edit(text_editor::Action::Edit(text_editor::Edit::Paste(Arc::new(words.into()))))));
+            drop(app.update(Message::Edit(text_editor::Action::Edit(
+                text_editor::Edit::Paste(Arc::new(words.into())),
+            ))));
         }
         let revision = app.draft_revision;
         drop(app.update(result));
@@ -305,7 +393,8 @@ fn non_composer_steering_leaves_the_main_draft_and_attachments_alone() {
         let connection = remote_chat(&mut app, &base).await;
         app.composer = text_editor::Content::with_text("unrelated draft");
         let file = attach_draft(&mut app);
-        let task = crate::slash::run_with_origin(&mut app, "/s correction from elsewhere", false).unwrap();
+        let task =
+            crate::slash::run_with_origin(&mut app, "/s correction from elsewhere", false).unwrap();
         let result = task_message(task).await;
         let request = received.recv().await.unwrap();
         assert_eq!(request["method"], "session.steer");
@@ -325,7 +414,14 @@ fn delayed_steering_replies_cannot_touch_another_chat_profile_connection_or_gene
         let (base, mut received, _reply, server) = gateway_fixture().await;
         let (mut app, _) = Mercury::new();
         let library = app.library.clone();
-        for change in ["chat", "profile", "connection", "route", "generation", "terminal"] {
+        for change in [
+            "chat",
+            "profile",
+            "connection",
+            "route",
+            "generation",
+            "terminal",
+        ] {
             app.library = library.clone();
             let connection = remote_chat(&mut app, &base).await;
             app.composer = text_editor::Content::with_text("/steer old correction");
@@ -336,13 +432,26 @@ fn delayed_steering_replies_cannot_touch_another_chat_profile_connection_or_gene
             match change {
                 "chat" => {
                     let root = app.library.as_ref().unwrap().root();
-                    let other = remote::remote_summary(root, &connection.route.view_key().unwrap(), &json!({"id":"other-chat"})).unwrap();
+                    let other = remote::remote_summary(
+                        root,
+                        &connection.route.view_key().unwrap(),
+                        &json!({"id":"other-chat"}),
+                    )
+                    .unwrap();
                     app.sessions.push(other);
                     drop(app.update(Message::SelectChat("other-chat".into())));
                 }
-                "profile" => app.library = Some(mercury_library::Library::open(other_profile.path()).unwrap()),
-                "connection" => app.chat.connection = Some(remote::Connection::new(
-                    app.library.as_ref().unwrap().root().to_owned(), connection.route.clone(), app.config.clone())),
+                "profile" => {
+                    app.library =
+                        Some(mercury_library::Library::open(other_profile.path()).unwrap())
+                }
+                "connection" => {
+                    app.chat.connection = Some(remote::Connection::new(
+                        app.library.as_ref().unwrap().root().to_owned(),
+                        connection.route.clone(),
+                        app.config.clone(),
+                    ))
+                }
                 "route" => app.connections.config.mode = connections::Mode::Local,
                 "generation" => app.chat.generation = 8,
                 "terminal" => {
@@ -359,9 +468,19 @@ fn delayed_steering_replies_cannot_touch_another_chat_profile_connection_or_gene
             assert_eq!(app.composer.text().trim(), "new draft", "{change}");
             assert_eq!(app.draft_files.files, vec![file], "{change}");
             if matches!(change, "generation" | "terminal") {
-                assert!(app.banner.as_ref().unwrap().text.contains("changed before steering"));
+                assert!(
+                    app.banner
+                        .as_ref()
+                        .unwrap()
+                        .text
+                        .contains("changed before steering")
+                );
             } else {
-                assert_eq!(app.banner.as_ref().unwrap().text, "new selection notice", "{change}");
+                assert_eq!(
+                    app.banner.as_ref().unwrap().text,
+                    "new selection notice",
+                    "{change}"
+                );
             }
             assert!(app.chat.pending.is_none() && !app.chat.submitting);
             app.draft_files = Default::default();
@@ -399,7 +518,10 @@ fn a_chat_switch_connection_reset_or_terminal_frame_retires_unpolled_steering() 
             app.composer = text_editor::Content::with_text("preserved after change");
             let result = task_message(task).await;
             drop(app.update(result));
-            assert!(received.try_recv().is_err(), "{change} must cancel before wire dispatch");
+            assert!(
+                received.try_recv().is_err(),
+                "{change} must cancel before wire dispatch"
+            );
             assert_eq!(app.composer.text().trim(), "preserved after change");
             connection.close();
         }
@@ -419,8 +541,14 @@ fn a_closed_or_stock_or_unselected_connection_never_redirects_steering() {
                 "closed" => connection.close(),
                 "stock" => {
                     let mut route = connection.route.clone();
-                    if let remote::Route::Remote { stock_base, .. } = &mut route { *stock_base = Some(base.clone()); }
-                    let stock = remote::Connection::new(app.library.as_ref().unwrap().root().to_owned(), route, app.config.clone());
+                    if let remote::Route::Remote { stock_base, .. } = &mut route {
+                        *stock_base = Some(base.clone());
+                    }
+                    let stock = remote::Connection::new(
+                        app.library.as_ref().unwrap().root().to_owned(),
+                        route,
+                        app.config.clone(),
+                    );
                     stock.connect().await.unwrap();
                     app.chat.connection = Some(stock);
                 }
@@ -431,9 +559,14 @@ fn a_closed_or_stock_or_unselected_connection_never_redirects_steering() {
             assert!(iced_runtime::task::into_stream(app.update(Message::Send)).is_none());
             assert_eq!(app.composer.text().trim(), "/steer keep correction");
             assert!(app.banner.as_ref().unwrap().text.contains("draft was kept"));
-            assert!(received.try_recv().is_err(), "{change} must never reconnect, resume or submit");
+            assert!(
+                received.try_recv().is_err(),
+                "{change} must never reconnect, resume or submit"
+            );
             connection.close();
-            if let Some(connection) = app.chat.connection() { connection.close(); }
+            if let Some(connection) = app.chat.connection() {
+                connection.close();
+            }
         }
         server.abort();
     });

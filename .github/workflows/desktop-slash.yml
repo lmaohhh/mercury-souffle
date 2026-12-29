@@ -68,6 +68,9 @@ on:
       - crates/desktop/src/picker.rs
       - crates/desktop/src/picker_portable.rs
       - crates/desktop/src/chat_view/quick_entry_tests.rs
+      - crates/desktop/src/chat_view/steering.rs
+      - crates/desktop/src/chat_view/steering_tests.rs
+      - crates/desktop/src/chat_view/steering_tests/**
       - crates/desktop/src/chat_view/transcript_resend_tests.rs
       - crates/desktop/src/quick_entry.rs
       - crates/desktop/src/remote.rs
@@ -143,6 +146,9 @@ on:
       - crates/desktop/src/picker.rs
       - crates/desktop/src/picker_portable.rs
       - crates/desktop/src/chat_view/quick_entry_tests.rs
+      - crates/desktop/src/chat_view/steering.rs
+      - crates/desktop/src/chat_view/steering_tests.rs
+      - crates/desktop/src/chat_view/steering_tests/**
       - crates/desktop/src/chat_view/transcript_resend_tests.rs
       - crates/desktop/src/quick_entry.rs
       - crates/desktop/src/remote.rs
