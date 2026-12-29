@@ -69,6 +69,19 @@ class PhaseTimer(unittest.TestCase):
         self.assertFalse(marker.exists())
         self.assertFalse(self.report.exists())
 
+    def test_stdout_file_with_spaces_preserves_stderr_and_failure(self):
+        artifact = self.root / "directory with spaces" / "artifacts.jsonl"
+        result = subprocess.run(
+            [sys.executable, "-B", str(RUNNER), "--name", "compile-tests",
+             "--report", str(self.report), "--stdout-file", str(artifact), "--",
+             sys.executable, "-c", "import sys; print('artifact-row'); print('compile-detail', file=sys.stderr); sys.exit(7)"],
+            capture_output=True, text=True, timeout=15,
+        )
+        self.assertEqual(result.returncode, 7)
+        self.assertEqual(artifact.read_text().strip(), "artifact-row")
+        self.assertIn("compile-detail", result.stderr)
+        self.assertEqual(self.records()[0]["exit_code"], 7)
+
     def test_no_summary_environment_is_supported(self):
         env = os.environ.copy()
         env.pop("GITHUB_STEP_SUMMARY", None)

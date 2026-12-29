@@ -1,5 +1,6 @@
 """Time one CI phase without capturing output or changing command semantics."""
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -19,6 +20,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--name", required=True, type=phase_name)
     parser.add_argument("--report", required=True, type=Path)
+    parser.add_argument("--stdout-file", type=Path, help="write command stdout directly, without a nested shell")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     command = args.command[1:] if args.command[:1] == ["--"] else args.command
@@ -36,7 +38,12 @@ def main():
     try:
         # Inherit the runner's cwd, environment, stdout/stderr and process ownership.
         # No shell, retries, ignored failures, altered test threads or captured output.
-        code = subprocess.run(command, check=False).returncode
+        with contextlib.ExitStack() as stack:
+            stdout = None
+            if args.stdout_file:
+                args.stdout_file.parent.mkdir(parents=True, exist_ok=True)
+                stdout = stack.enter_context(args.stdout_file.open("wb"))
+            code = subprocess.run(command, check=False, stdout=stdout).returncode
     except OSError as error:
         code = 127
         row["error"] = str(error)

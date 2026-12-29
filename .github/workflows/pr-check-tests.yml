@@ -114,11 +114,14 @@ jobs:
         run: |
           set -euo pipefail
           test -f "$MERCURY_PYTHON_HOST"
-          "$PYO3_PYTHON" -B scripts/ci_timed.py --name compile-workspace-tests --report "$RUNNER_TEMP/workspace-phases.jsonl" -- bash -euo pipefail -c 'cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/workspace-artifacts.jsonl"'
+          "$PYO3_PYTHON" -B scripts/ci_timed.py --name compile-workspace-tests --report "$RUNNER_TEMP/workspace-phases.jsonl" --stdout-file "$RUNNER_TEMP/workspace-artifacts.jsonl" -- cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-run --message-format=json-render-diagnostics
       - name: Verify no compiled binary or ordinary test is filtered out
         id: inventory
         env:
           MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
+          # Listing must not execute the single-threaded custom harness's worker assertion.
+          MERCURY_TEST_REPORT_PROCESS: worker
+          GATEWAY_STATUS_REPORT_URL: https://receiver.invalid/listing-must-not-execute
         run: |
           set -euo pipefail
           cargo +stable nextest list --locked --workspace --features mercury-cliproxyapi-launcher/gateway --message-format json > "$RUNNER_TEMP/workspace-inventory.json"

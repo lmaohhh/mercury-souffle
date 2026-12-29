@@ -65,6 +65,20 @@ class InventoryGuard(unittest.TestCase):
             with self.subTest(name=name), self.assertRaises(ValueError):
                 ci.verify(inventory(), report(f'<testcase name="ordinary"/><testcase name="{name}"/>'), artifacts())
 
+    def test_known_custom_harness_must_list_its_single_case(self):
+        data = inventory()
+        binary = "mercury-gateway::status_report_environment"
+        data["rust-suites"][binary] = {"binary-id": binary, "binary-path": "/tmp/status-test", "status": "listed", "testcases": {}}
+        rows = artifacts() + [{"reason": "compiler-artifact", "profile": {"test": True}, "executable": "/tmp/status-test"}]
+        with self.assertRaises(ValueError):
+            ci.verify(data, report(), rows)
+
+    def test_legitimate_empty_libtest_binary_is_not_a_missing_assertion(self):
+        data = inventory()
+        data["rust-suites"]["empty-bin"] = {"binary-id": "empty-bin", "binary-path": "/tmp/empty-test", "status": "listed", "testcases": {}}
+        rows = artifacts() + [{"reason": "compiler-artifact", "profile": {"test": True}, "executable": "/tmp/empty-test"}]
+        self.assertEqual(ci.verify(data, report(), rows)["executed"], 2)
+
     def test_empty_or_inconsistent_inventory_is_rejected(self):
         for data in ({"test-count": 0, "rust-suites": {}}, {**inventory(), "test-count": 99}):
             with self.assertRaises(ValueError):

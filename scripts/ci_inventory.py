@@ -31,6 +31,10 @@ def selected_tests(inventory, artifacts):
     for binary, suite in inventory["rust-suites"].items():
         if suite["status"] != "listed" or suite["binary-id"] != binary:
             raise ValueError(f"unlisted or mismatched test binary: {binary}")
+        if binary == "mercury-gateway::status_report_environment":
+            if (set(suite["testcases"]) != {"status_report_environment"}
+                    or suite["testcases"]["status_report_environment"]["ignored"]):
+                raise ValueError("the single-threaded status harness must expose its ordinary assertion-bearing case")
         path = binary_path(suite["binary-path"])
         if path in paths:
             raise ValueError(f"duplicate test executable: {path}")
