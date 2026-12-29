@@ -1288,19 +1288,7 @@ impl Mercury {
                 }
             }
             Action::SaveEndpoint | Action::ApplyProvider(_) if !self.running => {
-                let close = matches!(action, Action::ApplyProvider(true));
-                match self.persist_provider(close) {
-                    Ok(()) => {
-                        self.note(tr("Provider settings saved"));
-                        let refresh = self.refresh_perception_runtime();
-                        let push = self.apply_with_usage(false);
-                        if !close {
-                            return Task::batch([self.discover_saved_models(), refresh, push]);
-                        }
-                        return Task::batch([refresh, push]);
-                    }
-                    Err(error) => self.models.error = Some(error),
-                }
+                return endpoint_protocol::save(self, matches!(action, Action::ApplyProvider(true)));
             }
             Action::Disconnect if !self.running && !self.models.disconnecting => {
                 if let Some(cancel) = self.portal_cancel.take() {

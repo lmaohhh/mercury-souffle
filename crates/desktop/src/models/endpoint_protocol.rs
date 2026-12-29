@@ -11,6 +11,19 @@ pub(super) fn edit(app: &mut Mercury, protocol: Option<EndpointProtocol>) {
     app.models.invalidate();
 }
 
+pub(super) fn save(app: &mut Mercury, close: bool) -> Task<Message> {
+    match app.persist_provider(close) {
+        Ok(()) => {
+            app.note(tr("Provider settings saved"));
+            let refresh = app.refresh_perception_runtime();
+            let push = app.apply_with_usage(false);
+            if !close { return Task::batch([app.discover_saved_models(), refresh, push]); }
+            Task::batch([refresh, push])
+        }
+        Err(error) => { app.models.error = Some(error); Task::none() }
+    }
+}
+
 pub(super) fn cancel(app: &mut Mercury) -> Task<Message> {
     if app.running || app.chat.submitting || app.chat.held.applying || !app.drafting_endpoint() {
         return Task::none();

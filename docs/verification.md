@@ -42,7 +42,7 @@ The authored fixture suites cover the [saved endpoint setting](configuration-ref
 - `cargo test --locked -p mercury-engine --lib endpoint_protocol` selects public Config normalization, real loopback native streaming/structured/catalog requests, encrypted tool continuation, sealed records, opaque legacy metadata and credential-only pool isolation.
 - `cargo test --locked -p mercury-gateway-core --lib provider::endpoint_protocol` selects missing/null/invalid RPC semantics, restart, busy/nonwrite behavior, saved controls and admission ownership.
 - `cargo test --locked -p mercury-gateway --test provider endpoint_protocol` selects save/restart followed by an actual loopback Responses turn.
-- `cargo test --locked -p mercury-desktop --lib endpoint_protocol` selects draft/Save/Cancel, root isolation, current-agent embedded Providers and stale generic completions. `endpoint_format::tests` exercises the native three-button bindings; `a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved` retains the connected-session settings revision assertions.
+- `cargo test --locked -p mercury-desktop --lib endpoint_protocol` selects draft/Save/Cancel, current-agent embedded Providers and stale generic completions. Also select `agent_prefs::tests` for other-agent root isolation and `endpoint_format::tests` for native three-button bindings. `a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved` retains connected-session settings revision assertions.
 
 These selectors describe regression coverage, not an assertion that checks ran on a particular revision. Runtime compilation/execution and platform UI captures must be reported separately by the accepting check run.
 

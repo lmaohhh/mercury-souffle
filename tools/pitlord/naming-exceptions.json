@@ -216,7 +216,7 @@
   {"path": "crates/engine/src/provider.rs", "literal": "HermesAgent/", "count": 1, "reason": "Provider client identity", "remove_when": "Provider accepts a new client identity"},
   {"path": "crates/engine/src/provider.rs", "literal": "hermes-agent", "count": 1, "reason": "Provider client identity", "remove_when": "Provider accepts a new client identity"},
   {"path": "crates/engine/src/provider/tests.rs", "literal": "\"hermes\"", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
-  {"path": "crates/engine/src/provider/tests.rs", "literal": "hermes-agent", "count": 2, "reason": "Provider client identity", "remove_when": "Provider accepts a new client identity"},
+  {"path": "crates/engine/src/provider/tests.rs", "literal": "hermes-agent", "count": 1, "reason": "Provider client identity", "remove_when": "Provider accepts a new client identity"},
   {"path": "crates/engine/src/provider/tests.rs", "literal": "hermes/hook", "count": 2, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
   {"path": "crates/engine/src/python_memory.rs", "literal": "hermes/memory.call", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
   {"path": "crates/engine/src/python_memory.rs", "literal": "hermes_home", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
