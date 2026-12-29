@@ -63,7 +63,7 @@ fn touch_fixture(library: &Library, count: usize) -> (SessionSummary, SessionSum
 fn record_fixture_turn(target: &SessionSummary) {
     mercury_engine::Session::open(&target.directory)
         .unwrap()
-        .record_turn(mercury_engine::Turn {
+        .record_turn(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             prompt: "Synthetic catalog title".into(),
             context: String::new(),

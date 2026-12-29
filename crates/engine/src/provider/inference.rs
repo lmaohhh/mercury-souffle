@@ -354,6 +354,9 @@ impl Provider {
         ensure!(limit > 0, "No provider response budget");
         let (response, scope) = self.model_request(endpoint, body, replay, RequestFormat::Json { limit }, |_| Ok(())).await?;
         let ModelResponse::Json(reply) = response else { unreachable!("expected model JSON response") };
+        if endpoint == &self.endpoint {
+            super::watch_json(&reply, self.protocol, self.options.reasoning_field.as_deref().unwrap_or_default())?;
+        }
         Ok((reply, scope))
     }
 

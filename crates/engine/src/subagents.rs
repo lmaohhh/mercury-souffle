@@ -513,6 +513,7 @@ async fn forward_child_events(
                 }
             }
             Event::Snapshot(history) => if let Some(turn) = history.turns.last() {
+                let turn = turn.accepted_view();
                 let calls: Vec<_> = turn.entries.iter().filter_map(|e| if let Entry::Assistant { calls, .. } = e { Some(calls) } else { None }).flatten().collect();
                 let done = turn.entries.iter().filter(|e| matches!(e, Entry::Tool { .. })).count();
                 live.tool_count = previous_calls + calls.len();
@@ -523,7 +524,7 @@ async fn forward_child_events(
                 live.updated_at = now();
                 if let Some(events) = &events { let _ = events.send(Event::Subagent(live.clone())).await; }
             },
-            Event::Text(_) | Event::ReasoningSummary(_) | Event::Warning(_) | Event::Subagent(_) | Event::MemoryRecall(_) | Event::Usage(_) | Event::Clarification { .. } | Event::Correction { .. } => {}
+            Event::Text(_) | Event::ReasoningSummary(_) | Event::Warning(_) | Event::LoopGuard(_) | Event::Subagent(_) | Event::MemoryRecall(_) | Event::Usage(_) | Event::Clarification { .. } | Event::Correction { .. } => {}
         }
     }
 }

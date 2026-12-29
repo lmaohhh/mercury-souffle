@@ -375,7 +375,12 @@ async fn published_password_login_and_tickets_are_bound_to_profile_purpose_and_a
         .insert("origin", "https://other.example".parse().unwrap());
     assert_eq!(status(connect_async(wrong_origin).await.unwrap_err()), 403);
 
-    let multipart = "--test-boundary\r\nContent-Disposition: form-data; name=\"file\"; filename=\"fixture.txt\"\r\n\r\nhello\r\n--test-boundary--\r\n";
+    let multipart = "--test-boundary
+\nContent-Disposition: form-data; name=\"file\"; filename=\"fixture.txt\"
+\n
+\nhello
+\n--test-boundary--
+\n";
     let upload = |profile: &str| {
         client
             .post(format!("{base}/api/chat/file-upload?profile={profile}"))
@@ -452,7 +457,7 @@ async fn stock_history_pages_are_read_only_and_use_canonical_rows() {
         .unwrap();
     let id = &summary.id;
     let mut history = History::default();
-    history.turns.push(Turn { message_times: vec![],
+    history.turns.push(Turn { guards: Default::default(), message_times: vec![],
         prompt: "First".into(),
         model: "fixture".into(),
         context: String::new(),

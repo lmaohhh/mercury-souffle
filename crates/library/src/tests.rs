@@ -101,7 +101,7 @@ fn title_comes_from_first_prompt_and_user_rename_is_retained() {
     let library = Library::open(temporary.path()).unwrap();
     let session = library.create_session(None, None).unwrap();
     let mut history = History::default();
-    history.turns.push(Turn { message_times: vec![], context: String::new(),
+    history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(),
         attachments: vec![],
         prompt: "  Help\n with   release notes  ".to_owned(),
         model: "test".to_owned(),
@@ -136,7 +136,7 @@ fn title_comes_from_first_prompt_and_user_rename_is_retained() {
 fn legacy_rust_history_is_copied_once_and_original_is_untouched() {
     let temporary = tempfile::tempdir().unwrap();
     let mut history = History::default();
-    history.turns.push(Turn { message_times: vec![], context: String::new(),
+    history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(),
         attachments: vec![],
         prompt: "Legacy synthetic prompt".to_owned(),
         model: "test".to_owned(),
@@ -607,7 +607,7 @@ fn branch_copies_transcript_and_keeps_source_under_same_project() {
         .unwrap();
     let mut history = History::default();
     for prompt in ["first question", "second question", " ", "", " "] {
-        history.turns.push(Turn {
+        history.turns.push(Turn { guards: Default::default(),
             message_times: vec![],
             context: String::new(),
             attachments: vec![],
@@ -725,7 +725,7 @@ fn branch_with_an_exhausted_title_suffix_requires_an_explicit_title() {
         .create_session(None, Some(&format!("Topic #{}", u64::MAX)))
         .unwrap();
     let mut history = History::default();
-    history.turns.push(Turn {
+    history.turns.push(Turn { guards: Default::default(),
         message_times: vec![],
         context: String::new(),
         attachments: vec![],
@@ -914,7 +914,7 @@ fn a_guarded_deletion_asks_inside_each_catalog_write() {
 
 fn send_turn(library: &Library, session: &SessionSummary, prompt: &str) {
     let mut history = History::default();
-    history.turns.push(Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: prompt.to_owned(), model: "test".to_owned(), entries: vec![], status: Status::Complete });
+    history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![], prompt: prompt.to_owned(), model: "test".to_owned(), entries: vec![], status: Status::Complete });
     save_history(&session.directory, &history);
     library.touch_session(&session.id).unwrap();
 }
@@ -993,7 +993,7 @@ fn choosing_no_project_never_opens_a_bot_chat() {
 fn the_original_conversation_moves_with_its_attachments_and_running_turn() {
     let temporary = tempfile::tempdir().unwrap();
     let file = mercury_engine::Attachment::capture_bytes(temporary.path(), "notes.txt".into(), b"saved notes").unwrap();
-    let turn = |entries: Vec<Entry>| Turn { message_times: vec![], context: String::new(), attachments: vec![file.clone()], prompt: "Read it".into(),
+    let turn = |entries: Vec<Entry>| Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![file.clone()], prompt: "Read it".into(),
         model: "test".into(), entries, status: Status::Interrupted };
     let mut history = History::default();
     history.turns.push(turn(vec![Entry::Assistant { continuation: None, text: "First".into(), calls: vec![] }]));
@@ -1038,7 +1038,7 @@ fn a_chat_saved_without_its_activity_is_listed_and_never_reused() {
         let library = Library::open(home).unwrap();
         let chat = library.create_session(None, None).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Saved before a crash".into(),
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![], prompt: "Saved before a crash".into(),
             model: "test".into(), entries: vec![], status: Status::Complete });
         // The turn is saved, and the process stops before the catalog records it.
         save_history(&chat.directory, &history);

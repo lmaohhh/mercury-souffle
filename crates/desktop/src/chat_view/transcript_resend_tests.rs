@@ -115,7 +115,7 @@ fn image_submission_uses_only_the_selected_route_verdict() {
 fn paced_deltas_respect_utf16_offsets_and_correction_boundaries() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
-        app.history.turns.push(mercury_engine::Turn {
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             prompt: "question".into(), context: String::new(), model: "fixture".into(),
             attachments: vec![], entries: vec![], status: mercury_engine::Status::Running,
@@ -136,7 +136,7 @@ fn paced_deltas_respect_utf16_offsets_and_correction_boundaries() {
 fn consecutive_batches_continue_the_utf16_offset_across_the_stream() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
-        app.history.turns.push(mercury_engine::Turn {
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             prompt: "question".into(), context: String::new(), model: "fixture".into(),
             attachments: vec![], entries: vec![], status: mercury_engine::Status::Running,
@@ -430,7 +430,8 @@ fn a_late_completion_cannot_settle_the_next_turn() {
         let (mut app, _boot) = Mercury::new();
         app.chat.generation = 7;
         app.running = true;
-        app.history.turns.push(mercury_engine::Turn { message_times: vec![],
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
+            message_times: vec![],
             prompt: "next prompt".into(),
             context: String::new(),
             model: "fixture".into(),
@@ -487,7 +488,8 @@ fn resend_chat(app: &mut Mercury) -> SessionSummary {
 }
 
 fn saved_turn(prompt: &str, attachments: Vec<mercury_engine::Attachment>) -> mercury_engine::Turn {
-    mercury_engine::Turn { message_times: vec![],
+    mercury_engine::Turn { guards: Default::default(),
+            message_times: vec![],
         prompt: prompt.into(), context: String::new(), model: "fixture".into(),
         attachments, entries: vec![], status: mercury_engine::Status::Complete,
     }

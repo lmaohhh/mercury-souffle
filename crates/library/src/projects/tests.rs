@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 
 fn turn(prompt: &str, attachments: Vec<Attachment>) -> Turn {
-    Turn {
+    Turn { guards: Default::default(),
         message_times: vec![],
         context: String::new(),
         attachments,

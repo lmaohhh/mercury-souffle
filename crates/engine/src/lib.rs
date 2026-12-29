@@ -12,6 +12,8 @@ pub mod language;
 pub mod text;
 pub mod herdr;
 mod history;
+pub mod loop_guard;
+mod output_runtime;
 pub mod native_root;
 pub mod history_search;
 mod hosted_effects;
@@ -118,6 +120,7 @@ pub enum Event {
     /// A provider-supplied readable reasoning summary; never the opaque replay payload.
     ReasoningSummary(String),
     Warning(String),
+    LoopGuard(loop_guard::GuardReceipt),
     Approval { call: ToolCall, answer: Sender<bool>, expires_ms: i64 },
     Clarification { question: String, choices: Vec<String>, answer: Sender<String> },
     Correction { text: String },
@@ -578,7 +581,7 @@ impl Session {
             }
         };
         let stopped = context.is_none();
-        self.history.turns.push(Turn { message_times: vec![], context: context.unwrap_or_default(), prompt, model, attachments, entries:vec![], status:Status::Running });
+        self.history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: context.unwrap_or_default(), prompt, model, attachments, entries:vec![], status:Status::Running });
         self.publish(&events, controls.defer_history())?;
         if stopped {
             self.history.turns[index].status = Status::Interrupted;
@@ -605,6 +608,7 @@ impl Session {
                 self.publish(&events, controls.defer_history())?;
             }
         }
+        let output_guard = output_runtime::OutputSlot::default();
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
@@ -689,10 +693,19 @@ impl Session {
             let route = active_provider_route(&provider);
             // Keep the model-turn state out of the nested route and lease futures.
             let model_turn = Box::pin(self.run_model(
-                index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls,
+                index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls, &output_guard,
             ));
             plugin_worker::scope_route(route, model_turn).await
         }).await;
+        if matches!(&result, Ok(None) | Err(_)) { let _ = output_guard.finish(true); }
+        let loop_error = output_guard.take().or_else(|| result.as_ref().ok()?.as_ref()?.as_ref().err()?.downcast_ref::<loop_guard::output::OutputLoop>().cloned());
+        if let Some(error) = loop_error {
+            if let Some(usage) = error.usage {
+                record_reply_usage(&self.directory, self.effective_route.as_ref(), index, (usage, None), &events)?;
+            }
+            self.history.turns[index].guards.record(error.receipt.clone());
+            let _ = events.try_send(Event::LoopGuard(error.receipt));
+        }
         let result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -900,7 +913,7 @@ impl Session {
         &mut self, index: usize, mut provider: Provider, mut fallbacks: fallback::Chain,
         mut tried: std::collections::HashSet<[u8; 32]>,
         python_memory: Option<plugins::PythonMemory>, events: &Sender<Event>,
-        cancel: &CancellationToken, controls: &TurnControls,
+        cancel: &CancellationToken, controls: &TurnControls, output_guard: &output_runtime::OutputSlot,
     ) -> Result<()> {
         self.reasoning_summaries.clear();
         let mut summary_dispatch_budget = context::SummaryDispatchBudget::default();
@@ -1343,7 +1356,8 @@ impl Session {
                     self.configure_cache_tier(&mut provider, &identity);
                 }
                 self.effective_route = Some(identity);
-                let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
+                output_guard.bind(self.history.turns[index].entries.len().saturating_sub(1), 0);
+                let reply = output_guard.scope(provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
                     streamed = true;
                     turn_has_delivered_text |= !delta.is_empty();
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
@@ -1355,7 +1369,7 @@ impl Session {
                         saved = Instant::now();
                     }
                     Ok(())
-                });
+                }));
                 let reply = {
                     tokio::pin!(reply);
                     loop {
@@ -1371,6 +1385,7 @@ impl Session {
                     }
                 };
                 let Some(reply) = reply else {
+                    output_guard.finish(true)?;
                     if matches!(self.history.turns[index].entries.last(),
                         Some(Entry::Assistant { text, calls, .. }) if text.is_empty() && calls.is_empty())
                     {
@@ -1378,6 +1393,7 @@ impl Session {
                     }
                     continue 'round;
                 };
+                if reply.as_ref().err().is_some_and(loop_guard::output::is_loop) { return Err(reply.err().expect("loop error")); }
                 if let Some(reason) = provider::RefitRequired::pending(&reply, streamed, retried) {
                     hosted_effects::check()?;
                     if let (Some(query), Some(handoff)) = (context_query, handoff.as_ref()) {

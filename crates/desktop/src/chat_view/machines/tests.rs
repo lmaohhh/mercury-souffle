@@ -60,7 +60,7 @@ fn local() -> (Mercury, SessionSummary) {
     let row = lib.create_session(None, Some("Local digest")).unwrap();
     Session::open(&row.directory)
         .unwrap()
-        .record_turn(mercury_engine::Turn {
+        .record_turn(mercury_engine::Turn { guards: Default::default(),
             prompt: "Local".into(),
             context: String::new(),
             attachments: vec![],

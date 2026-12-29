@@ -3,7 +3,7 @@ use crate::tests::save_history;
 use mercury_engine::{Attachment, History, Status, Turn};
 
 fn turn(prompt: &str, status: Status, attachments: Vec<Attachment>) -> Turn {
-    Turn {
+    Turn { guards: Default::default(),
         message_times: vec![],
         context: String::new(),
         attachments,

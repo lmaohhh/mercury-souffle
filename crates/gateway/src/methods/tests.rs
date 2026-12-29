@@ -175,7 +175,7 @@ async fn subagent_tail_pages_the_persisted_child_transcript() {
     let child = "fixture-child";
     let child_dir = dir.path().join("subagents").join(child);
     let mut history = History::default();
-    history.turns.push(mercury_engine::Turn {
+    history.turns.push(mercury_engine::Turn { guards: Default::default(),
         prompt: "child prompt".into(),
         attachments: Vec::new(),
         context: String::new(),
@@ -1386,7 +1386,7 @@ async fn session_branch_forks_a_live_session() {
     let parent = library.create_session(None, Some("Parent chat")).unwrap();
     let mut history = mercury_engine::History::default();
     for prompt in ["first question", "second question"] {
-        history.turns.push(mercury_engine::Turn {
+        history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             context: String::new(),
             attachments: vec![],

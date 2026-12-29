@@ -421,7 +421,7 @@ mod tests {
         let profile = tempfile::tempdir().unwrap();
         let mut session = Session::open(profile.path()).unwrap();
         session.settings.tool_output_bytes = 512;
-        session.history.turns.push(Turn {
+        session.history.turns.push(Turn { guards: Default::default(),
             prompt: "fixture".into(),
             message_times: vec![],
             attachments: vec![],

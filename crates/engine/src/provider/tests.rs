@@ -560,7 +560,8 @@ fn config_rejects_remote_http_embedded_credentials_and_invalid_keys() {
         assert!(config(base).validate().is_err());
     }
     let mut invalid = config("http://127.0.0.1:1234/v1");
-    invalid.api_key = "test\r\nheader".into();
+    invalid.api_key = "test
+\nheader".into();
     assert!(invalid.validate().is_err());
     assert!(
         config(crate::portal::INFERENCE).validate().is_ok(),
@@ -1046,7 +1047,7 @@ fn codex_subscription_uses_the_responses_protocol() {
 #[test]
 fn a_stopped_reply_stays_in_the_conversation_with_every_tool_call_answered() {
     let call = |id: &str, arguments: &str| ToolCall { id: id.into(), name: "read_file".into(), arguments: arguments.into() };
-    let turn = |status: Status, entries: Vec<Entry>| crate::Turn { message_times: vec![],
+    let turn = |status: Status, entries: Vec<Entry>| crate::Turn { guards: Default::default(), message_times: vec![],
         attachments: vec![], prompt: "look".into(), context: String::new(), model: "m".into(), entries, status,
     };
     let mut history = History::default();

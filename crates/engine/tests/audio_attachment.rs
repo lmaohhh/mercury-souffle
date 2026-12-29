@@ -72,7 +72,7 @@ async fn a_resumed_tool_pdf_skips_unlisted_and_image_only_fallbacks() {
     }}]});
     let call = ToolCall { id: "report".into(), name: "files__read".into(), arguments: "{}".into() };
     let mut history = History::default();
-    history.turns.push(Turn {
+    history.turns.push(Turn { guards: Default::default(),
         attachments: vec![], prompt: "Read the report".into(), context: String::new(),
         model: "primary".into(), status: Status::Complete, message_times: vec![],
         entries: vec![

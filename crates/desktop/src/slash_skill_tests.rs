@@ -585,7 +585,7 @@ fn new_dispatch_queue_and_resend_supersede_the_previous_lookup() {
 
         app.running = false;
         app.chat.submitting = false;
-        app.history.turns.push(mercury_engine::Turn {
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
             prompt: "earlier prompt".into(), model: String::new(), context: String::new(),
             attachments: vec![], entries: vec![], message_times: vec![], status: mercury_engine::Status::Complete,
         });

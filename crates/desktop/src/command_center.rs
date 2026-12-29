@@ -614,7 +614,7 @@ fn the_spawn_tree_groups_interleaved_delegations_and_reads_only_local_child_hist
         let profile = tempfile::tempdir().unwrap();
         let (writer, _) = ConversationWriter::open(profile.path()).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn {
+        history.turns.push(Turn { guards: Default::default(),
             attachments: vec![], prompt: "Local task".into(), context: String::new(),
             message_times: vec![],
             model: "fixture".into(), status: Status::Complete,

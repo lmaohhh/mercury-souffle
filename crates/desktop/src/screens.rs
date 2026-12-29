@@ -44,7 +44,7 @@ async fn desktop_renderer() -> iced::Renderer {
 }
 
 pub(super) fn populate_sample_history(app: &mut Mercury, count: usize) {
-    app.history.turns = (0..count).map(|_| mercury_engine::Turn {
+    app.history.turns = (0..count).map(|_| mercury_engine::Turn { guards: Default::default(),
         message_times: vec![], context: String::new(), attachments: vec![],
         prompt: "What can I grow next to the tomatoes?".into(), model: "m".into(),
         entries: vec![mercury_engine::Entry::Assistant {
@@ -138,7 +138,7 @@ async fn capture_screens() {
         for prompt in ["hi", "second chat", "third chat"] {
             let session = library.create_session(None, None).unwrap();
             let mut history = History::default();
-            history.turns.push(mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: prompt.into(), model: "m".into(), entries: vec![], status: mercury_engine::Status::Complete });
+            history.turns.push(mercury_engine::Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![], prompt: prompt.into(), model: "m".into(), entries: vec![], status: mercury_engine::Status::Complete });
             mercury_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
             library.touch_session(&session.id).unwrap();
         }
@@ -301,7 +301,7 @@ async fn capture_screens() {
     let _ = app.update(Message::Connection(connections::Action::Mode(connections::Mode::Local)));
     let _ = app.update(Message::Navigate(Screen::Chat));
     if let Some(id) = app.sessions.iter().find(|s| s.title == "third chat").map(|s| s.id.clone()) { let _ = app.update(Message::SelectChat(id)); }
-    app.history.turns = vec![mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Plan a three-day trip to Kyoto in spring".into(), model: "m".into(),
+    app.history.turns = vec![mercury_engine::Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![], prompt: "Plan a three-day trip to Kyoto in spring".into(), model: "m".into(),
         entries: vec![mercury_engine::Entry::Assistant { continuation: None, calls: vec![], text: "Here's a relaxed plan.\n\n**Day 1 — Higashiyama.** Kiyomizu-dera at opening, then the lanes down to Yasaka Shrine. Evening walk along the Shirakawa canal.\n\n**Day 2 — Arashiyama.** The bamboo grove early, Tenryū-ji's garden, and a boat on the Hozu river.\n\n**Day 3 — North.** Kinkaku-ji, then the Philosopher's Path while the cherries are out.".into() }],
         status: mercury_engine::Status::Complete }];
     app.rebuild_markdown();
@@ -309,7 +309,7 @@ async fn capture_screens() {
     // A pinned chat in its own section, and a turn whose tool calls fold into one line.
     if let Some(chat) = app.sessions.iter_mut().find(|s| s.title == "second chat") { chat.pinned = true; }
     let tool = |name: &str, result: &str| mercury_engine::Entry::Tool { id: name.into(), name: name.into(), approved: true, result: result.into(), content: None };
-    app.history.turns = vec![mercury_engine::Turn { context: String::new(), attachments: vec![], message_times: vec![], prompt: "What time is it, and what's in my notes?".into(), model: "m".into(),
+    app.history.turns = vec![mercury_engine::Turn { guards: Default::default(), context: String::new(), attachments: vec![], message_times: vec![], prompt: "What time is it, and what's in my notes?".into(), model: "m".into(),
         entries: vec![tool("get_current_time", r#"{"local":"2026-12-09T07:58:00-07:00"}"#), tool("list_directory", "notes/"), tool("read_file", "Kyoto: book the Hozu boat."),
             mercury_engine::Entry::Assistant { continuation: None, calls: vec![], text: "It's 7:58 AM. Your notes have one open item: **book the Hozu river boat** for Kyoto.".into() }],
         status: mercury_engine::Status::Complete }];
@@ -400,7 +400,7 @@ pub(super) fn seed_library(app: &Mercury) {
     reply.push_str("\n\nSources: [Kyoto City guide](https://kyoto.travel/en/), [JR West rail passes](https://www.westjr.co.jp/global/en/), [Japan weather](https://www.jma.go.jp/jma/indexe.html)");
     let session = library.create_session(None, Some("Kyoto trip files")).unwrap();
     let mut history = History::default();
-    history.turns.push(mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Put together the trip files".into(), model: "m".into(),
+    history.turns.push(mercury_engine::Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![], prompt: "Put together the trip files".into(), model: "m".into(),
         entries: vec![Entry::Assistant { continuation: None, text: reply, calls: vec![] }], status: mercury_engine::Status::Complete });
     mercury_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
     library.touch_session(&session.id).unwrap();
@@ -423,7 +423,7 @@ setTimeout(()=>{ try { window.open('https://popup.example/'); } catch(e) {} }, 3
     let library = Library::open(&data).unwrap();
     let session = library.create_session(None, Some("HTML report")).unwrap();
     let mut history = History::default();
-    history.turns.push(mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "make a report".into(), model: "m".into(),
+    history.turns.push(mercury_engine::Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![], prompt: "make a report".into(), model: "m".into(),
         entries: vec![Entry::Assistant { continuation: None, text: format!("Here it is: [report.html]({})", site.join("report.html").display()), calls: vec![] }], status: mercury_engine::Status::Complete });
     mercury_engine::restore_conversation(&session.directory, serde_json::to_value(&history).unwrap()).unwrap();
     library.touch_session(&session.id).unwrap();

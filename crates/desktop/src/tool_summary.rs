@@ -158,7 +158,7 @@ mod tests {
     }
 
     fn turn(entries: Vec<Entry>, status: Status) -> Turn {
-        Turn { attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(), model: "m".into(), entries, status }
+        Turn { guards: Default::default(), attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(), model: "m".into(), entries, status }
     }
 
     fn label(name: &str) -> &str { if name == "get_current_time" { "Read system clock" } else { name } }

@@ -224,6 +224,7 @@ impl PendingMemoryCapture {
     }
 
     fn echo(&self, turn: &Turn) -> Vec<CapturedEcho> {
+        let turn = turn.accepted_view();
         if !self.archive_by_entry {
             return Vec::new();
         }
@@ -501,7 +502,7 @@ mod tests {
             rel_id: "rel".into(),
             phy_id: "phy".into(),
         };
-        let mut turn = Turn { message_times: vec![],
+        let mut turn = Turn { guards: Default::default(), message_times: vec![],
             attachments: vec![],
             prompt: "password=example".into(),
             context: "private file content".into(),

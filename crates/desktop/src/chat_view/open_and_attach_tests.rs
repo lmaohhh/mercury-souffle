@@ -55,7 +55,7 @@ fn reasoning_frame(text: &str) -> serde_json::Value {
 fn reasoning_lands_only_on_the_running_reply() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        let turn = mercury_engine::Turn {
+        let turn = mercury_engine::Turn { guards: Default::default(),
             attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
             model: "m".into(), entries: vec![], status: mercury_engine::Status::Running,
         };
@@ -83,7 +83,7 @@ fn reasoning_lands_only_on_the_running_reply() {
 fn a_paced_batch_keeps_reasoning_and_reply_text_apart() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        app.history.turns.push(mercury_engine::Turn {
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
             attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
             model: "m".into(), entries: vec![], status: mercury_engine::Status::Running,
         });

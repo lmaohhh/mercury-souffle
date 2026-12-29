@@ -107,7 +107,7 @@ mod tests {
     use mercury_engine::{History, Status, Turn};
 
     fn turn(prompt: impl Into<String>) -> Turn {
-        Turn {
+        Turn { guards: Default::default(),
             prompt: prompt.into(), status: Status::Complete, model: "fixture".into(),
             context: String::new(), entries: vec![], attachments: vec![], message_times: vec![],
         }
@@ -120,7 +120,8 @@ mod tests {
         fs::create_dir(source.path().join("attachments")).unwrap();
         let notes = b"cached";
         let image_cap = MAX_ATTACHMENT_BYTES as usize;
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut png = b"\x89PNG
+\n\x1a\n".to_vec();
         png.resize(image_cap, 0);
         let second_size = MAX_ATTACHMENT_TOTAL_BYTES - image_cap - notes.len();
         let plan = [

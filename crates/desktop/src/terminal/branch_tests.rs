@@ -29,7 +29,7 @@ async fn branch_project_rewind_and_terminal_survive_a_window_reopen() {
     let parent = library.create_session(Some(&a.id), Some("Parent")).unwrap();
     let mut history = History::default();
     for prompt in ["keep", "drop"] {
-        history.turns.push(Turn { prompt: prompt.into(), status: Status::Complete,
+        history.turns.push(Turn { guards: Default::default(), prompt: prompt.into(), status: Status::Complete,
             model: "fixture".into(), attachments: vec![], entries: vec![], context: String::new(), message_times: vec![] });
     }
     mercury_engine::restore_conversation(&parent.directory, serde_json::to_value(&history).unwrap()).unwrap();

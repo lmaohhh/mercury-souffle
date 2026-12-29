@@ -687,7 +687,7 @@ mod listing_tests {
     }
 
     fn turn(prompt: &str) -> mercury_engine::Turn {
-        mercury_engine::Turn { message_times: vec![],
+        mercury_engine::Turn { guards: Default::default(), message_times: vec![],
             prompt: prompt.into(), context: String::new(), attachments: vec![], model: "fixture".into(),
             entries: vec![Entry::Assistant { continuation: None, text: format!("re: {prompt}"), calls: vec![] }],
             status: mercury_engine::Status::Complete,
@@ -1006,7 +1006,7 @@ mod listing_tests {
         // A tool log the shipped client asks to see 2048 characters of, twice over.
         let log = "é".repeat(3_000);
         let mut history = History::default();
-        history.turns.push(mercury_engine::Turn {
+        history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![], prompt: "run it".into(), context: String::new(), attachments: vec![],
             model: "fixture".into(), status: mercury_engine::Status::Complete,
             entries: vec![
@@ -1657,7 +1657,7 @@ pub mod inbound {
     }
 
     fn seed_turn(attachments: Vec<Attachment>, model: &str, user: &str, assistant: &str) -> Turn {
-        Turn {
+        Turn { guards: Default::default(),
             attachments,
             prompt: user.to_owned(),
             context: String::new(),

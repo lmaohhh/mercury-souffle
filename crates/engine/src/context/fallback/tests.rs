@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 fn turn(prompt: &str) -> Turn {
-    Turn {
+    Turn { guards: Default::default(),
         prompt: prompt.into(),
         attachments: vec![],
         message_times: vec![],

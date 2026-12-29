@@ -210,7 +210,7 @@ fn rebuilding_search_counts_active_and_archived_messages_without_roster_rows() {
         let row = lib.create_session(None, Some(title)).unwrap();
         mercury_engine::Session::open(&row.directory)
             .unwrap()
-            .record_turn(mercury_engine::Turn {
+            .record_turn(mercury_engine::Turn { guards: Default::default(),
                 message_times: vec![],
                 prompt: title.into(),
                 context: String::new(),

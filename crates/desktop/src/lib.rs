@@ -3072,6 +3072,9 @@ fn hides_as_draft(fresh_draft: bool, remote: bool, current: bool) -> bool {
 type MarkdownRow = Vec<Option<markdown::Content>>;
 
 fn update_row(row: &mut MarkdownRow, old: Option<&mercury_engine::Turn>, turn: &mercury_engine::Turn) {
+    let turn = turn.accepted_view();
+    let previous = old.map(mercury_engine::Turn::accepted_view);
+    let old = previous.as_deref();
     row.resize_with(turn.entries.len(), || None);
     for (index, (slot, entry)) in row.iter_mut().zip(&turn.entries).enumerate() {
         let Entry::Assistant { text, .. } = entry else {
@@ -3741,7 +3744,7 @@ mod sidebar_row_tests {
             let summary = app.library.as_ref().unwrap().create_session(None, Some("Thinking")).unwrap();
             app.open_gateway_chat(summary);
             app.chat.ready = true;
-            app.history.turns.push(mercury_engine::Turn {
+            app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
                 attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
                 model: "m".into(), status: mercury_engine::Status::Complete,
                 entries: vec![mercury_engine::Entry::Assistant { text: "the answer".into(), calls: vec![], continuation: None }],

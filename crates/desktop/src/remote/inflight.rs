@@ -109,7 +109,7 @@ pub(super) fn restore(
     model: &str,
 ) {
     if !matched {
-        history.turns.push(Turn {
+        history.turns.push(Turn { guards: Default::default(),
             prompt: prompt.into(),
             model: model.into(),
             context: String::new(),

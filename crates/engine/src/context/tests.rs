@@ -7,7 +7,7 @@ use axum::{
 use std::{convert::Infallible, sync::Arc};
 
 fn turn(prompt: &str, reply: &str) -> Turn {
-    Turn {
+    Turn { guards: Default::default(),
         message_times: vec![],
         attachments: vec![],
         prompt: prompt.into(),
@@ -164,7 +164,7 @@ fn attachments_count_toward_the_retained_context_and_reach_the_summary() {
     )
     .unwrap();
     let mut history = History::default();
-    history.turns.push(Turn {
+    history.turns.push(Turn { guards: Default::default(),
         attachments: vec![file],
         ..turn("summarize it", "ok")
     });

@@ -42,7 +42,7 @@ fn groups_remain_readable_and_deletable_after_the_last_bot_is_removed() {
         {
             let mut session = mercury_engine::Session::open(&chat.directory).unwrap();
             session
-                .record_turn(mercury_engine::Turn {
+                .record_turn(mercury_engine::Turn { guards: Default::default(),
                     context: String::new(),
                     attachments: vec![],
                     prompt: "Keep this discussion".into(),

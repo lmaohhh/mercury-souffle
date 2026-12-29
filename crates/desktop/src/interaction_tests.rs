@@ -1674,7 +1674,7 @@ fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        app.history.turns.push(mercury_engine::Turn {
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: "Partial".into(), calls: vec![] }],
@@ -1698,7 +1698,7 @@ fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
 fn a_redirected_remote_reply_streams_into_its_own_entry() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        app.history.turns.push(mercury_engine::Turn { message_times: vec![],
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(), message_times: vec![],
             attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: "The old partial answer".into(), calls: vec![] }],
             status: mercury_engine::Status::Running,
@@ -1715,7 +1715,7 @@ fn a_redirected_remote_reply_streams_into_its_own_entry() {
 }
 
 fn compacted_history(app: &mut Mercury, summary: &str) {
-    let turn = |prompt: String, reply: &str| mercury_engine::Turn { message_times: vec![],
+    let turn = |prompt: String, reply: &str| mercury_engine::Turn { guards: Default::default(), message_times: vec![],
         attachments: vec![], prompt, context: String::new(), model: "m".into(),
         entries: vec![
             Entry::Tool { id: "t".into(), name: "clock".into(), approved: true, result: "12345678".into(), content: None },
@@ -1746,7 +1746,8 @@ fn the_context_gauge_counts_retained_references_and_attachments() {
         let (mut app, _boot) = Mercury::new();
         let session = tempfile::tempdir().unwrap();
         let text = mercury_engine::Attachment::capture_bytes(session.path(), "notes.txt".into(), &vec![b'a'; 120_000]).unwrap();
-        let image = mercury_engine::Attachment::capture_bytes(session.path(), "image.png".into(), b"\x89PNG\r\n\x1a\nfixture").unwrap();
+        let image = mercury_engine::Attachment::capture_bytes(session.path(), "image.png".into(), b"\x89PNG
+\n\x1a\nfixture").unwrap();
         compacted_history(&mut app, &"s".repeat(400));
         // Compacted source material is represented by the summary, not counted twice.
         app.history.turns[0].context = "old reference".repeat(10_000);

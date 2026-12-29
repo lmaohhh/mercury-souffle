@@ -494,7 +494,7 @@ async fn producer_result_is_committed_once_across_restart() {
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config())).await.unwrap();
     let chat = gateway.shared.library.create_session(None, None).unwrap();
     let session = gateway.shared.session(&chat.id).await.unwrap();
-    let turn = mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![mercury_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: mercury_engine::Status::Complete };
+    let turn = mercury_engine::Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![mercury_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: mercury_engine::Status::Complete };
     assert!(gateway.shared.try_publish_background_turn(&session, "run-1", &turn, || Ok(())).unwrap());
     assert!(gateway.shared.try_publish_background_turn(&session, "run-1", &turn, || Ok(())).unwrap());
     assert_eq!(lock(&session.view).history.turns.len(), 1);
@@ -517,7 +517,7 @@ async fn publishing_a_routine_result_never_waits_for_settings_under_the_view() {
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let chat = gateway.shared.library.create_session(None, None).unwrap();
     let session = gateway.shared.session(&chat.id).await.unwrap();
-    let turn = mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![mercury_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: mercury_engine::Status::Complete };
+    let turn = mercury_engine::Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![], prompt: "scheduled".into(), model: "fixture".into(), entries: vec![mercury_engine::Entry::Assistant { continuation: None, text: "done".into(), calls: vec![] }], status: mercury_engine::Status::Complete };
     // A session read holds settings while waiting for view, so publication must not
     // need settings after it has taken view.
     let settings = lock(&session.settings);

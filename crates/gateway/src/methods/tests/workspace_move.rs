@@ -359,7 +359,7 @@ async fn a_member_cannot_smuggle_a_move_across_scopes() {
     library.add_folder(&docs_project.id, &docs, None, false).unwrap();
     let with_turn = |summary: &mercury_library::SessionSummary| {
         let mut history = mercury_engine::History::default();
-        history.turns.push(mercury_engine::Turn {
+        history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             context: String::new(),
             attachments: vec![],
@@ -498,7 +498,7 @@ async fn a_member_needs_cwd_permission_on_the_scopes_a_live_branch_touches() {
     let docs_project = library.create_project(&docs, Some("Docs"), false).unwrap();
     let with_turn = |summary: &mercury_library::SessionSummary| {
         let mut history = mercury_engine::History::default();
-        history.turns.push(mercury_engine::Turn {
+        history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             context: String::new(),
             attachments: vec![],

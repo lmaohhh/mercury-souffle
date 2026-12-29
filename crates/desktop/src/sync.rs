@@ -40,7 +40,7 @@ mod tests {
         let other = mercury_library::Library::open(&root).unwrap();
         let made = other.create_session(None, None).unwrap();
         other.rename_session(&made.id, "Made elsewhere").unwrap();
-        mercury_engine::Session::open(&made.directory).unwrap().record_turn(mercury_engine::Turn { message_times: vec![], context: String::new(), attachments: vec![], prompt: "Hi".into(),
+        mercury_engine::Session::open(&made.directory).unwrap().record_turn(mercury_engine::Turn { guards: Default::default(), message_times: vec![], context: String::new(), attachments: vec![], prompt: "Hi".into(),
             model: "m".into(), entries: vec![mercury_engine::Entry::Assistant { continuation: None, text: "Hello".into(), calls: vec![] }], status: mercury_engine::Status::Complete }).unwrap();
         other.touch_session(&made.id).unwrap();
         assert!(!app.sessions.iter().any(|s| s.id == made.id));

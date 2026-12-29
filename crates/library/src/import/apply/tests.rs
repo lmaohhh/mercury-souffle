@@ -534,7 +534,7 @@ fn interrupted_profile_staging_keeps_later_turns_and_one_paused_routine() {
     let chats = library.sessions(None).unwrap();
     let chat = chats.iter().find(|c| c.title == "Plan the launch").unwrap();
     let (writer, mut history) = mercury_engine::ConversationWriter::open(&chat.directory).unwrap();
-    history.turns.push(Turn {
+    history.turns.push(Turn { guards: Default::default(),
         prompt: "After import".into(), model: "test".into(), status: Status::Complete,
         context: String::new(), entries: vec![], message_times: vec![], attachments: vec![],
     });

@@ -7,7 +7,7 @@ fn batch(recorded: &str) -> Turn {
         name: "write_file".into(),
         arguments: format!(r#"{{"path":"{id}"}}"#),
     });
-    Turn {
+    Turn { guards: Default::default(),
         prompt: "Save both drafts".into(),
         context: String::new(),
         model: "fixture-model".into(),
@@ -76,7 +76,7 @@ async fn missing_results_are_unconfirmed_only_in_provider_replay() -> Result<()>
         let (writer, mut recovered) = ConversationWriter::open(dir)?;
         assert_eq!(recovered.turns[0].status, Status::Interrupted);
         let durable = recovered.turns[0].clone();
-        recovered.turns.push(Turn {
+        recovered.turns.push(Turn { guards: Default::default(),
             prompt: "Continue".into(),
             entries: vec![],
             ..batch(recorded)

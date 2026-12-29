@@ -12,7 +12,7 @@ async fn a_pending_restore_refreshes_the_saved_chat_after_its_notice_is_dismisse
     let library = Library::open(&root).unwrap();
     let saved = library.create_session(None, Some("Saved conversation")).unwrap();
     let mut history = History::default();
-    history.turns.push(mercury_engine::Turn {
+    history.turns.push(mercury_engine::Turn { guards: Default::default(),
         prompt: "Keep this saved conversation".into(), context: String::new(), attachments: vec![],
         model: "archive-fixture".into(), entries: vec![Entry::Assistant {
             text: "A saved answer".into(), calls: vec![], continuation: None,

@@ -1229,7 +1229,7 @@ fn admit_hidden_prompt(history: &mut History, row: &Value, model: &str, open_hid
     let text = row["text"].as_str().or_else(|| row["content"].as_str()).unwrap_or_default();
     let stopped = history.turns.last().is_some_and(|turn| turn.status == Status::Interrupted);
     if starts_hidden_turn(text, stopped) {
-        history.turns.push(Turn {
+        history.turns.push(Turn { guards: Default::default(),
             message_times: vec![],
             context: String::new(),
             attachments: vec![],
@@ -1253,7 +1253,7 @@ fn admit_user_row(history: &mut History, row: &Value, text: &str, hidden: bool, 
         if let Some(turn) = history.turns.last_mut() { turn.entries.push(Entry::User { text: text.into() }); }
         return;
     }
-    history.turns.push(Turn {
+    history.turns.push(Turn { guards: Default::default(),
         message_times: vec![],
         context: String::new(),
         attachments: vec![],

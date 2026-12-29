@@ -4722,6 +4722,7 @@ impl Shared {
                 self.emit(session, "session.usage", json!({"usage": usage, "latest": true}))
             }
             Event::Warning(message) => self.emit(session, "message.warning", json!({"message":message})),
+            Event::LoopGuard(guard) => self.emit(session, "message.warning", json!({"message":guard.message,"guard":guard})),
             Event::Clarification { question, choices, answer } => {
                 if stream.unattended {
                     return;
@@ -5008,6 +5009,7 @@ fn settled_reply(stream: &TurnStream, turn: Option<&mercury_engine::Turn>, statu
         String::new()
     } else {
         turn.and_then(|turn| {
+            let turn = turn.accepted_view();
             turn.entries.iter().rev().find_map(|entry| match entry {
                 Entry::Assistant { text, .. } => Some(text.clone()),
                 _ => None,

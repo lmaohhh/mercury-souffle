@@ -552,7 +552,7 @@ mod tests {
             .create_session(None, Some("A durable conversation"))
             .unwrap();
         let mut history = History::default();
-        history.turns.push(Turn { message_times: vec![], context: String::new(),
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(),
             attachments: vec![],
             prompt: "Synthetic original prompt".into(),
             model: "fixture".into(),
@@ -777,7 +777,7 @@ mod tests {
         let visible = library.create_session(None, Some("Open chat")).unwrap();
         // A branch child shares the lineage: hiding the parent hides it too.
         let mut history = History::default();
-        history.turns.push(Turn { message_times: vec![], context: String::new(),
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(),
             attachments: vec![],
             prompt: "Synthetic parent prompt".into(),
             model: "fixture".into(),
@@ -930,7 +930,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let library = Library::open(temp.path()).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn { message_times: vec![], context: String::new(),
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(),
             attachments: vec![],
             prompt: "Synthetic prompt".into(),
             model: "fixture".into(),
@@ -963,7 +963,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let library = Library::open(temp.path()).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn { message_times: vec![], context: String::new(),
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(),
             attachments: vec![],
             prompt: "Synthetic prompt".into(),
             model: "fixture".into(),
@@ -991,7 +991,7 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let library = Library::open(temp.path()).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn { message_times: vec![], context: String::new(),
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(),
             attachments: vec![],
             prompt: "Synthetic prompt".into(),
             model: "fixture".into(),

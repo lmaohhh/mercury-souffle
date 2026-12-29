@@ -146,7 +146,7 @@ mod agent_pty_tests {
     use super::*;
 
     fn turn(arguments: &str) -> mercury_engine::Turn {
-        mercury_engine::Turn { message_times: vec![],
+        mercury_engine::Turn { guards: Default::default(), message_times: vec![],
             attachments: vec![],
             prompt: String::new(),
             context: String::new(),

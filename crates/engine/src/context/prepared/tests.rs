@@ -13,7 +13,7 @@ use axum::{Json, Router, routing::post};
 use std::{future::IntoFuture, sync::Arc};
 
 fn turn(prompt: &str) -> Turn {
-    Turn {
+    Turn { guards: Default::default(),
         prompt: prompt.into(),
         context: String::new(),
         model: "m".into(),

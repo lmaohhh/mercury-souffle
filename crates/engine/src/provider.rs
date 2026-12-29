@@ -1,4 +1,5 @@
 use crate::{cliproxyapi, history::{Entry, History, Status, ToolCall}};
+use crate::{output_runtime::OutputSlot, loop_guard::{OutputChannel, output::is_loop}};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
@@ -36,6 +37,8 @@ const RESPONSES_FIRST_EVENT_GRACE: Duration = Duration::from_secs(2390);
 const TURN_LIMIT_MESSAGE: &str = "当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.";
 
 mod endpoint_protocol;
+mod output_guards;
+use output_guards::{watch_details, watch_json};
 pub use endpoint_protocol::{EndpointProtocol, EndpointRoutePreview};
 mod audio;
 mod checkpoints;
@@ -620,6 +623,7 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
     let remaining = &history.turns[skipped.min(history.turns.len())..];
     let latest_turn = remaining.len().saturating_sub(1);
     for (turn_index, turn) in remaining.iter().enumerate() {
+        let turn = turn.accepted_view();
         let current_turn = turn_index == latest_turn;
         // A running turn maps one entry to one message; callers rely on that.
         let stopped = match turn.status {
@@ -884,6 +888,7 @@ fn delta_reasoning<'a>(delta: &'a Delta, field: &str) -> Option<&'a str> {
 
 #[derive(Default)]
 struct OpenAiStream {
+    guard: OutputSlot,
     cache_refresh: bool,
     reasoning_content: Option<String>,
     reasoning_field: String,
@@ -927,7 +932,9 @@ impl OpenAiStream {
                     "Provider sent conflicting response data after its finish reason");
                 continue;
             }
+            watch_details(&self.guard, choice.delta.other.get("reasoning_details"))?;
             if let Some(part) = delta_reasoning(&choice.delta, field).map(str::to_owned) {
+                self.guard.push(OutputChannel::Reasoning, &part)?;
                 let saved = self.reasoning_content.get_or_insert_with(String::new);
                 ensure!(saved.len() + part.len() <= MAX_REPLY_BYTES, "Provider continuation exceeded the maximum size");
                 saved.push_str(&part);
@@ -992,6 +999,7 @@ impl OpenAiStream {
 
 enum Block {
     Text,
+    Thinking,
     Tool {
         call: ToolCall,
         initial_input: Value,
@@ -1002,6 +1010,7 @@ enum Block {
 
 #[derive(Default)]
 struct AnthropicStream {
+    guard: OutputSlot,
     cache_refresh: bool,
     blocks: BTreeMap<usize, (Block, bool)>,
     started: bool,
@@ -1052,6 +1061,10 @@ impl AnthropicStream {
                             emit,
                         )?;
                         Block::Text
+                    }
+                    Some("thinking") => {
+                        self.guard.push(OutputChannel::Reasoning, content["thinking"].as_str().unwrap_or_default())?;
+                        Block::Thinking
                     }
                     Some("tool_use") => {
                         self.tool_count += 1;
@@ -1119,7 +1132,11 @@ impl AnthropicStream {
                         call.arguments.push_str(partial);
                         check_call_size(call)?;
                     }
-                    _ => {} // Thinking/signature and future deltas are not user-facing text.
+                    Some("thinking_delta") => {
+                        ensure!(matches!(block, Block::Thinking), "Anthropic thinking delta does not match its block");
+                        self.guard.push(OutputChannel::Reasoning, delta["thinking"].as_str().unwrap_or_default())?;
+                    }
+                    _ => {} // Signatures and encrypted thinking are opaque.
                 }
             }
             "content_block_stop" => {
@@ -2862,6 +2879,7 @@ impl Provider {
     }
 
     fn summary_failure(&self, error: anyhow::Error) -> anyhow::Error {
+        if is_loop(&error) { return error; }
         let mut failure = Self::request_failure(error);
         failure.message = self.error_message(&failure.message);
         failure.cooldown_route = Some(self.cooldown_identity());
@@ -2986,6 +3004,7 @@ impl Provider {
                 Ok(output) => return Ok((output, scope)),
                 Err(error) => error,
             };
+            if is_loop(&error) { return Err(error); }
             let mut failure = Self::request_failure(error);
             if let Some(attempt) = &compact {
                 // Only the turn has the budget and readable history needed for a retry.
@@ -3198,13 +3217,22 @@ impl Provider {
         let mut events = Box::pin(bytes.eventsource());
         // Paid maintenance must meter truncated responses. Ordinary turns
         // must still reject incomplete answers, including ones with usage.
+        let guard = OutputSlot::current();
+        guard.begin()?;
+        let mut watched_emit = |text: &str| -> Result<()> {
+            guard.push(OutputChannel::Visible, text)?;
+            emit(text)
+        };
+        let emit = &mut watched_emit;
         let mut openai = OpenAiStream {
+            guard: guard.clone(),
             cache_refresh,
             reasoning_field: reasoning_carrier_field(self.options.reasoning_field.as_deref().unwrap_or_default()).to_owned(),
             ..OpenAiStream::default()
         };
-        let mut anthropic = AnthropicStream { cache_refresh, ..Default::default() };
+        let mut anthropic = AnthropicStream { guard: guard.clone(), cache_refresh, ..Default::default() };
         let mut responses = ResponsesStream {
+            guard: guard.clone(),
             keep_items,
             aliases: self.aliases_reserved_tools(),
             sealing: self.compaction.triggers(),
@@ -3237,10 +3265,14 @@ impl Provider {
                     Protocol::Anthropic => !anthropic.blocks.is_empty(),
                     Protocol::Responses => responses.has_output || responses.content_bytes > 0 || !responses.calls.is_empty(),
                 };
+                guard.usage(match self.protocol {
+                    Protocol::OpenAi => openai.usage, Protocol::Anthropic => anthropic.usage, Protocol::Responses => responses.usage,
+                });
                 if done? {
                     break;
                 }
             }
+            guard.finish(false)?;
             let final_event = stream_final_event(self.protocol, &openai, &anthropic, &responses);
             let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
             let response_items = std::mem::take(&mut responses.items);
@@ -3270,7 +3302,12 @@ impl Provider {
                 final_event, rejected_reasoning: false, replay_route: None, cache_body: None,
             })
         }.await;
+        let result = match guard.finish(false) {
+            Err(error) => Err(error.into()),
+            Ok(()) => result,
+        };
         result.map_err(|error: anyhow::Error| {
+            if is_loop(&error) { return error; }
             let mut failure = match error.downcast::<ProviderFailure>() {
                 Ok(failure) => failure,
                 Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
@@ -3430,6 +3467,8 @@ fn responses_body_aliased(
 
 #[derive(Default)]
 struct ResponsesStream {
+    guard: OutputSlot,
+    reasoning_shown: BTreeMap<(u64, usize, bool), usize>,
     has_output: bool,
     calls: Vec<ToolCall>,
     content_bytes: usize,
@@ -3535,7 +3574,11 @@ impl ResponsesStream {
                 emit_text(&mut self.content_bytes, delta, emit)?;
                 *self.shown.entry((index, part)).or_default() += delta.len();
             },
-            "response.reasoning_summary_text.delta" => if let Some(delta) = event["delta"].as_str() {
+            "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => if let Some(delta) = event["delta"].as_str() {
+                let summary = kind == "response.reasoning_summary_text.delta";
+                let part = event[if summary { "summary_index" } else { "content_index" }].as_u64().unwrap_or(0) as usize;
+                self.guard.push(if summary { OutputChannel::ReasoningDetails } else { OutputChannel::Reasoning }, delta)?;
+                *self.reasoning_shown.entry((index, part, summary)).or_default() += delta.len();
                 let available = (8 * 1024usize).saturating_sub(self.reasoning_summary.len());
                 self.reasoning_summary.push_str(&delta[..delta.floor_char_boundary(available.min(delta.len()))]);
             },
@@ -3545,15 +3588,20 @@ impl ResponsesStream {
             "response.output_item.done" if event["item"]["type"] == "message" => {
                 self.complete_message(index, &event["item"], emit)?;
             }
+            "response.output_item.done" if event["item"]["type"] == "reasoning" => {
+                self.complete_reasoning(index, &event["item"])?;
+            }
             "response.completed" | "response.done" => {
                 if let Some(usage) = event.pointer("/response/usage").and_then(crate::usage::Usage::responses) {
                     self.usage = Some(usage);
+                    self.guard.usage(self.usage);
                 }
-                if let Some(items) = completed_output(&event) {
+                if let Some(items) = completed_output(&event)
                     let mut final_ids = HashSet::new();
                     for (index, item) in items.iter().enumerate() {
                         match item["type"].as_str() {
                             Some("message") => self.complete_message(index as u64, item, emit)?,
+                            Some("reasoning") => self.complete_reasoning(index as u64, item)?,
                             Some("function_call") => {
                                 let id = item["call_id"].as_str().unwrap_or_default();
                                 ensure!(final_ids.insert(id), "Duplicate tool-call ID in final output");

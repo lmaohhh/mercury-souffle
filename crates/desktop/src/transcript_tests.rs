@@ -5,7 +5,7 @@ use serde_json::json;
 fn conversation(count: usize) -> History {
     let mut history = History::default();
     history.turns = (0..count)
-        .map(|index| mercury_engine::Turn {
+        .map(|index| mercury_engine::Turn { guards: Default::default(),
             prompt: format!("Question {index}"),
             entries: vec![Entry::Assistant {
                 text: format!(

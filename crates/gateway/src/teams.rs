@@ -1492,7 +1492,7 @@ mod tests {
         // needs permission to affect that descendant in the other scope.
         let lineage = library.create_session(Some(&site_project.id), Some("Lineage")).unwrap();
         let mut history = mercury_engine::History::default();
-        history.turns.push(mercury_engine::Turn {
+        history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![], context: String::new(), attachments: vec![],
             prompt: "Fixture prompt".into(), model: "fixture".into(), entries: vec![],
             status: mercury_engine::Status::Complete,
