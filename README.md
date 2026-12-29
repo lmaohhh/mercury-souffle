@@ -8,7 +8,7 @@ Mercury Soufflé is our fork of [Mercury](https://github.com/itsflownium/mercury
 
 ## Downloads
 
-**Source version: 0.5.5.** [What’s new in Mercury Soufflé 0.5.5](releases/v0.5.5.md). The Windows download below is still **0.5.0**. It predates Reading and the new greetings.
+**Source version: 0.5.6 (release preparation; CI held).** [Mercury Soufflé 0.5.6 preparation notes](releases/v0.5.6.md). No 0.5.6 binary has been built or published by this preparation. The Windows download below is still **0.5.0**. It predates Reading and the new greetings.
 
 ### Windows x64 for AMD Zen 4
 
@@ -23,7 +23,7 @@ Extract the download, then choose one:
 
 To verify the installer, compare its SHA-256 with `SHA256SUMS.txt`. `BUILD-INFO.txt` lists the source commit and CPU target.
 
-The December 26, 2026 build is a GitHub Actions artifact, not a tagged release. Its download expires on **January 25, 2027**. For a newer build, open a successful `main` run in the [Zen 4 workflow](https://github.com/lmaohhh/mercury-souffle/actions/workflows/zen4-windows.yml) and select `mercury-windows-x86_64-znver4-installer` under **Artifacts**.
+The December 26, 2026 build is a GitHub Actions artifact, not a tagged release. Its download expires on **January 25, 2027**. For later authorized builds, open the successful run in the [Zen 4 workflow](https://github.com/lmaohhh/mercury-souffle/actions/workflows/zen4-windows.yml) and select `Mercury-<version>-windows-x86_64-znver4` under **Artifacts**. The [release attachment guide](docs/development.md#prepare-windows-release-attachments) describes the versioned installer, portable archive, checksums and provenance. The older download linked above retains its original filenames.
 
 ### Earlier Windows and CachyOS test builds
 
