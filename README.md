@@ -8,7 +8,7 @@ Mercury Soufflé is our fork of [Mercury](https://github.com/itsflownium/mercury
 
 ## Downloads
 
-**Source version: 0.5.5.** [What’s new in Mercury Soufflé 0.5.5](releases/v0.5.5.md). The Windows download below is still **0.5.0**. It predates Reading and the new greetings.
+**Source version: 0.5.6 (release preparation; CI held).** [Mercury Soufflé 0.5.6 preparation notes](releases/v0.5.6.md). No 0.5.6 binary has been built or published by this preparation. The Windows download below is still **0.5.0**. It predates Reading and the new greetings.
 
 ### Windows x64 for AMD Zen 4
 
