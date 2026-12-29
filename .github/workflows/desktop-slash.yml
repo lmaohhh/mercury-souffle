@@ -76,6 +76,11 @@ on:
       - crates/desktop/src/chat_view/transcript_resend_tests.rs
       - crates/desktop/src/quick_entry.rs
       - crates/desktop/src/remote.rs
+      - crates/desktop/src/tray.rs
+      - crates/desktop/src/tray/**
+      - crates/desktop/src/shell_art/**
+      - crates/desktop/src/interaction_tests/**
+      - crates/desktop/src/ui_performance.rs
       - crates/desktop/src/starter.rs
       - crates/engine/src/skill_catalog.rs
       - scripts/ci-apt-install.sh
@@ -156,6 +161,11 @@ on:
       - crates/desktop/src/chat_view/transcript_resend_tests.rs
       - crates/desktop/src/quick_entry.rs
       - crates/desktop/src/remote.rs
+      - crates/desktop/src/tray.rs
+      - crates/desktop/src/tray/**
+      - crates/desktop/src/shell_art/**
+      - crates/desktop/src/interaction_tests/**
+      - crates/desktop/src/ui_performance.rs
       - crates/desktop/src/starter.rs
       - crates/engine/src/skill_catalog.rs
       - scripts/ci-apt-install.sh
@@ -251,6 +261,11 @@ jobs:
       - name: Check window placement and the settings surface
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture window_bounds::tests:: settings_surface_tests::
+      - name: Check Reading defaults, menu docking and Inbox geometry
+        run: >-
+          cargo test --locked -p mercury-desktop --lib -- --nocapture
+          ui::composer_menu_tests:: tray::tests:: tray::anchor_tests::
+          ui::reading_surface_tests:: shell_art::preferences_tests::
       - name: Check Reading, project browsing and cross-layout controls
         run: >-
           cargo test --locked -p mercury-desktop --lib -- --nocapture

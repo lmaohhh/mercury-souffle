@@ -75,5 +75,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Check the workspace in the dev profile
         run: cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway
+      - name: Build the Python plugin host for provider fixtures
+        run: cargo +stable build --locked -p mercury-python-host
       - name: Test the workspace in the dev profile
-        run: cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast
+        env:
+          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          set -euo pipefail
+          test -f "$MERCURY_PYTHON_HOST"
+          cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast
