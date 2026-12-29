@@ -235,11 +235,9 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
 
 #[tokio::test]
 async fn plugin_prompt_and_context_contributions_follow_the_session_snapshot_and_live_owner() {
-    use mercury_engine::native_memory::{MemoryQuery, MemoryRequest, MemorySelection, MemoryTool};
     use mercury_engine::plugins::{self, CatalogEntry, Installed, PluginProvenance, PluginSource};
     use mercury_engine::settings::ProfileSettings;
     use std::path::Path;
-    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
 
     if plugins::python_host().is_none() {
         return; // This integration also runs against the packaged host in the workspace build.
@@ -269,7 +267,16 @@ def excess_section(context):
     (data / "excess-section-called").write_text("called")
     return "section past the budget"
 
+class MemoryProbe:
+    name = "Recall fixture"
+    def initialize(self, session_id, **kwargs): pass
+    def prefetch(self, query, **kwargs):
+        with (data / "recalls").open("a", encoding="utf-8") as log:
+            log.write(query)
+        return "automatic recall marker"
+
 def register(ctx):
+    ctx.register_memory_provider(MemoryProbe())
     ctx.register_context_reference(Reference())
     if "{tag}" == "bounded":
         ctx.register_system_prompt_section("first", "x" * 4000)
@@ -300,18 +307,6 @@ def register(ctx):
         requests.lock().unwrap().push(body);
         model_reply(json!({"content":"ready"}), "stop")
     }
-    #[derive(Default)]
-    struct MemoryProbe(AtomicUsize);
-    impl MemoryQuery for MemoryProbe {
-        fn tools(&self) -> Vec<MemoryTool> { vec![] }
-        fn invoke(&self, _: MemoryRequest, _: &Config) -> anyhow::Result<MemorySelection> {
-            anyhow::bail!("fixture did not request memory tools")
-        }
-        fn context_notice(&self, _: &str, _: &Config) -> anyhow::Result<Option<String>> {
-            self.0.fetch_add(1, SeqCst);
-            Ok(None)
-        }
-    }
     let profile = tempdir().unwrap();
     let requests = Requests::default();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -331,18 +326,29 @@ def register(ctx):
     };
 
     install(profile.path(), 1, "first");
-    let path = profile.path().join("first-chat");
+    ProfileSettings::update(profile.path(), json!({"memory_provider":"plugin:contributor"}).as_object().unwrap()).unwrap();
+    let runtime = plugins::PluginRuntime::new(profile.path().to_owned(), Some(config.clone()));
+    let plugin = runtime.inventory().await.into_iter().find(|p| p.id == "contributor").unwrap().handle.unwrap();
+    let session_id = "first-chat";
+    let opened = plugin.request("hermes/memory.open", json!({"session_id":session_id,"context":{"hermes_home":profile.path()}})).await.unwrap();
+    assert_eq!(opened["available"], true, "{opened}");
+    let memory = plugins::PythonMemory {
+        plugin, session_id: session_id.into(),
+        selection_revision: ProfileSettings::load(profile.path()).unwrap().memory_provider_revision,
+    };
+    let recalled = || std::fs::read_to_string(profile.path().join("plugin-data/contributor/recalls")).unwrap();
+    let path = profile.path().join(session_id);
     let mut first = Session::open_for_profile(&path, Some(profile.path()), profile.path()).unwrap();
-    let memory = Arc::new(MemoryProbe::default());
-    first.set_native_memory(true, Some(memory.clone()));
+    first.set_plugin_runtime(runtime);
+    first.set_python_memory(Some(memory.clone()));
     first.turn(config.clone(), "Start a chat".into(), events.clone(), CancellationToken::new()).await.unwrap();
-    assert_model(0, "first-frozen-section", None);
-    assert_eq!(memory.0.load(SeqCst), 1);
-    first.set_native_memory(true, Some(memory.clone()));
+    assert_model(0, "first-frozen-section", Some("automatic recall marker"));
+    assert_eq!(recalled(), "Start a chat");
+    first.set_python_memory(Some(memory));
     first.turn(config.clone(), "Read @guide:one and @guide:also".into(), events.clone(), CancellationToken::new()).await.unwrap();
     assert_model(1, "first-frozen-section", Some("doc-first:one"));
     assert!(first.history().turns[1].context.contains("doc-first:also"));
-    assert_eq!(memory.0.load(SeqCst), 1, "an explicit plugin reference excludes automatic recall");
+    assert_eq!(recalled(), "Start a chat", "an explicit plugin reference excludes automatic recall");
 
     install(profile.path(), 2, "second");
     first.turn(config.clone(), "Read @guide:two".into(), events.clone(), CancellationToken::new()).await.unwrap();

@@ -93,7 +93,6 @@ fn recovery_keeps_each_providers_records_and_selection_with_the_source() -> Resu
         "auto",
         "notes",
         "off",
-        "reliquary",
         "external",
         "plugin:fixture",
     ] {
@@ -112,6 +111,7 @@ fn recovery_keeps_each_providers_records_and_selection_with_the_source() -> Resu
         }
         let source_settings = settings(&source)?;
         let target_settings = settings(&target)?;
+        // A retired provider is not selectable, even if its old records are present.
         let private = [
             "reliquary/capture-enrollment-v1.json",
             "plugin-data/fixture/records",
@@ -122,6 +122,9 @@ fn recovery_keeps_each_providers_records_and_selection_with_the_source() -> Resu
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, "provider-owned")?;
         }
+        let retired = json!({"memory_provider":"reliquary"});
+        assert!(ProfileSettings::update(source.root(), retired.as_object().unwrap()).is_err());
+        assert_eq!(settings(&source)?, source_settings);
         fs::write(source.root().join("memories/USER.md"), "Use metric units.")?;
         fs::create_dir_all(target.root().join("memories"))?;
         let active = target.root().join("memories/USER.md");

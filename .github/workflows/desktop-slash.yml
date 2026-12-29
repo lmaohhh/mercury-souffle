@@ -15,6 +15,9 @@ on:
       - crates/desktop/src/interaction_tests.rs
       - crates/desktop/src/updates.rs
       - crates/gateway/src/methods/dispatch.rs
+      - crates/gateway/src/methods/tests.rs
+      - crates/gateway/src/teams.rs
+      - crates/library/src/native_backup/memory_tests.rs
       - crates/gateway/tests/owner.rs
       - crates/gateway/src/profile_memory.rs
       - crates/gateway/src/python_memory.rs
@@ -87,6 +90,9 @@ on:
       - crates/desktop/src/interaction_tests.rs
       - crates/desktop/src/updates.rs
       - crates/gateway/src/methods/dispatch.rs
+      - crates/gateway/src/methods/tests.rs
+      - crates/gateway/src/teams.rs
+      - crates/library/src/native_backup/memory_tests.rs
       - crates/gateway/tests/owner.rs
       - crates/gateway/src/profile_memory.rs
       - crates/gateway/src/python_memory.rs
@@ -218,6 +224,9 @@ jobs:
         run: |
           set -euo pipefail
           test -f "$MERCURY_PYTHON_HOST"
+          cargo test --locked -p mercury-engine --test turn -- plugin_prompt_and_context_contributions_follow_the_session_snapshot_and_live_owner --exact
+          cargo test --locked -p mercury-gateway-core --lib -- methods::tests::every_advertised_method_answers_in_its_published_shape teams::tests::all_advertised_rpc_methods_are_explicitly_classified --exact
+          cargo test --locked -p mercury-library --lib -- native_backup::memory_tests::recovery_keeps_each_providers_records_and_selection_with_the_source --exact
           cargo test --locked -p mercury-gateway-core --lib gateway_inventory::
           cargo test --locked -p mercury-gateway-core --lib -- --nocapture souffle_privacy_ private_notes_check_profile_revision_and_provider_without_a_timeline deleting_a_profile_never_follows_a_retired_storage_registration python_memory::tests:: client_hello::
           cargo test --locked -p mercury-gateway-core --lib owner::migration::

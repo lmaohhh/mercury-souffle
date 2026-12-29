@@ -998,6 +998,12 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     call("session.close", json!({"session_id":shape_session})).await.unwrap();
 
     // Its url and outcome are required, as upstream's FreeTierChallengeResultParams.
+    // A configured loopback provider blocks guest creation, even with explicit opt-in.
+    let missing = call("free_tier.provision", json!({})).await.unwrap_err();
+    assert!(missing.message.contains("opt_in: true"), "{}", missing.message);
+    assert_eq!(call("free_tier.status", json!({})).await.unwrap()["enabled"], false);
+    assert_eq!(call("free_tier.provision", json!({"opt_in":true})).await.unwrap(),
+        json!({"has_guest":false,"enabled":false}));
     assert!(call("free_tier.challenge_result", json!({"url":"https://challenge.example/a","outcome":"closed"})).await.unwrap()["accepted"].is_boolean());
     // The screen's lease: one viewer takes over, and the public view never carries its id.
     let taken = call("display.lease.acquire", json!({"viewer_id":"viewer-a"})).await.unwrap();
@@ -1202,6 +1208,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
         "free_tier.challenge_result", "display.start", "display.lease.acquire",
     ];
     let exercised_with_arguments = [
+        "free_tier.provision",
         "cron.cancel", "cron.recover", "cron.status", "cron.submit",
         "worker.register", "worker.adopt", "worker.persist",
         "bot_relay.cancel", "bot_relay.deliver", "bot_relay.reply", "bot_relay.settle",

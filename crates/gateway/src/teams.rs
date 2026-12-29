@@ -1150,7 +1150,10 @@ mod tests {
             .chain(crate::methods::METHODS)
             .copied()
             .collect();
-        assert_eq!(methods.len(), 249);
+        assert_eq!(methods.len(), 247);
+        for retired in ["plugins.memory.sync", "plugins.memory.archive_search", "plugins.memory.source_read"] {
+            assert!(!methods.contains(retired), "{retired} must not be advertised");
+        }
         assert!(methods.contains("peer.cancel"));
         assert!(methods.contains("pdf.attach"));
         assert!(!member_profile_read("profiles.configure"));
