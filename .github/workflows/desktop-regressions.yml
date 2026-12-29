@@ -264,11 +264,20 @@ concurrency:
 
 jobs:
   focused:
-    name: Desktop focused regressions (${{ matrix.os }})
+    name: Desktop focused regressions (${{ matrix.name }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022]
+        include:
+          - os: ubuntu-24.04
+            lane: all
+            name: ubuntu-24.04
+          - os: windows-2022
+            lane: code_execution
+            name: windows-2022 code execution
+          - os: windows-2022
+            lane: desktop
+            name: windows-2022 desktop
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     defaults:
@@ -282,20 +291,22 @@ jobs:
       - name: Select focused suites conservatively
         id: plan
         run: |
-          python -B scripts/ci_focused.py
+          python -B scripts/ci_focused.py --lane "${{ matrix.lane }}"
       - name: Test the focused planner and frozen migration contract
         if: success()
         run: |
           python -B -m unittest discover -s scripts -p test_ci_focused.py -v
       - name: Update stable Rust
+        if: success() && steps.plan.outputs.any_selected == 'true'
         run: |
           rustup update stable
       - name: Keep Windows Cargo checkout paths short
-        if: runner.os == 'Windows'
+        if: success() && steps.plan.outputs.any_selected == 'true' && runner.os == 'Windows'
         shell: pwsh
         run: |
           "CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: success() && steps.plan.outputs.any_selected == 'true'
         with:
           shared-key: desktop-regressions
       - name: Remove cached Python before pinned-checksum download (Unix)
@@ -309,22 +320,23 @@ jobs:
         run: |
           Remove-Item -LiteralPath target/python-runtime -Recurse -Force -ErrorAction SilentlyContinue
       - name: Install Linux desktop libraries
-        if: runner.os == 'Linux'
+        if: success() && steps.plan.outputs.any_selected == 'true' && runner.os == 'Linux'
         run: |
           scripts/ci-apt-install.sh libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
       - name: Install pinned CPython on Unix
-        if: runner.os != 'Windows'
+        if: success() && steps.plan.outputs.any_selected == 'true' && runner.os != 'Windows'
         shell: bash
         run: |
           scripts/python-runtime.sh >> "$GITHUB_ENV"
       - name: Install pinned CPython on Windows
-        if: runner.os == 'Windows'
+        if: success() && steps.plan.outputs.any_selected == 'true' && runner.os == 'Windows'
         shell: pwsh
         run: |
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
       - name: Mark shared setup ready
+        if: success() && steps.plan.outputs.any_selected == 'true'
         id: shared_setup
         run: 'true'
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
@@ -525,9 +537,9 @@ jobs:
           Remove-Item -LiteralPath target/python-runtime -Recurse -Force -ErrorAction SilentlyContinue
       - name: Upload focused phase timings
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: always()
+        if: always() && steps.plan.outputs.any_selected == 'true'
         with:
-          name: ci-focused-timings-${{ matrix.os }}
+          name: ci-focused-timings-${{ matrix.os }}-${{ matrix.lane }}
           path: ${{ runner.temp }}/ci-focused.jsonl
           if-no-files-found: warn
           retention-days: 7

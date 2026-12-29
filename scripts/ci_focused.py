@@ -9,6 +9,7 @@ import re
 import subprocess
 
 SUITES = ("slash", "local_search", "code_execution")
+LANES = {"all": SUITES, "desktop": ("slash", "local_search"), "code_execution": ("code_execution",)}
 SHARED_PATHS = (
     ".github/workflows/desktop-regressions.yml",
     "scripts/ci_focused.py",
@@ -141,17 +142,21 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", type=Path, default=Path(os.environ.get("GITHUB_WORKSPACE", ".")))
     parser.add_argument("--contract", type=Path, default=Path(__file__).with_name("ci_focused_source_contract.json"))
+    parser.add_argument("--lane", choices=tuple(LANES), default="all")
     args = parser.parse_args(argv)
     selected = plan_suites(
         args.repo, os.environ.get("GITHUB_EVENT_NAME", ""),
         os.environ.get("GITHUB_EVENT_PATH", ""), args.contract,
     )
+    # Keep conservative global selection; only then partition fixed matrix lanes.
+    selected = {suite: selected[suite] and suite in LANES[args.lane] for suite in SUITES}
     print(json.dumps(selected, sort_keys=True))
     output = os.environ.get("GITHUB_OUTPUT")
     if output:
         with open(output, "a", encoding="utf-8", newline="\n") as stream:
             for suite in SUITES:
                 stream.write(f"{suite}={str(selected[suite]).lower()}\n")
+            stream.write(f"any_selected={str(any(selected.values())).lower()}\n")
     return 0
 
 

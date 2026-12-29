@@ -71,6 +71,11 @@ def steps(text):
     return result
 
 
+def lane_rows(text):
+    pattern = r"^          - os: ([^\n]+)\n            lane: ([^\n]+)\n            name: ([^\n]+)"
+    return [dict(zip(("os", "lane", "name"), values)) for values in re.findall(pattern, text, re.M)]
+
+
 def without_timers(body):
     return re.sub(
         r'^python -B scripts/ci_timed\.py --name [a-z0-9-]+ --report "\$RUNNER_TEMP/ci-focused\.jsonl" -- ',
@@ -260,7 +265,7 @@ class GitEventTests(unittest.TestCase):
         environment = {"GITHUB_EVENT_NAME": "pull_request", "GITHUB_EVENT_PATH": str(self.event), "GITHUB_OUTPUT": str(output)}
         with patch.dict(os.environ, environment), patch.object(planner.subprocess, "run", side_effect=self.fake.run), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(planner.main(["--repo", str(self.repo), "--contract", str(self.contract_path)]), 0)
-        self.assertEqual(output.read_text(encoding="utf-8"), "existing=value\nslash=false\nlocal_search=true\ncode_execution=false\n")
+        self.assertEqual(output.read_text(encoding="utf-8"), "existing=value\nslash=false\nlocal_search=true\ncode_execution=false\nany_selected=true\n")
 
     def test_real_cli_manual_uses_no_git_and_emits_all(self):
         output = self.root / "real-cli-output.txt"
@@ -268,27 +273,59 @@ class GitEventTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-B", str(Path(planner.__file__)), "--repo", str(self.repo), "--contract", str(self.root / "missing contract.json")], env=environment, capture_output=True, text=True, timeout=30)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout), ALL)
-        self.assertEqual(output.read_text(encoding="utf-8"), "slash=true\nlocal_search=true\ncode_execution=true\n")
+        self.assertEqual(output.read_text(encoding="utf-8"), "slash=true\nlocal_search=true\ncode_execution=true\nany_selected=true\n")
 
 
-def condition_runs(expression, outcomes, *, failed=False, cancelled=False, os_name="Linux"):
+def condition_runs(expression, outcomes, *, failed=False, cancelled=False, os_name="Linux", selected=None):
     """Evaluate only this workflow's literal Actions AND gates, failing on new syntax."""
+    selected = ALL if selected is None else selected
     for clause in expression.split(" && "):
         if clause == "success()":
             value = not failed and not cancelled
         elif clause == "!cancelled()":
             value = not cancelled
-        elif clause.startswith("steps.plan.outputs."):
-            value = bool(re.fullmatch(r"steps\.plan\.outputs\.(?:slash|local_search|code_execution) == 'true'", clause))
+        elif match := re.fullmatch(r"steps\.plan\.outputs\.(slash|local_search|code_execution|any_selected) == 'true'", clause):
+            name = match[1]
+            value = any(selected.values()) if name == "any_selected" else selected[name]
         elif match := re.fullmatch(r"steps\.([a-z_0-9]+)\.outcome == 'success'", clause):
             value = outcomes.get(match[1]) == "success"
-        elif clause == "runner.os == 'Linux'":
-            value = os_name == "Linux"
+        elif match := re.fullmatch(r"runner\.os (==|!=) '(Linux|Windows)'", clause):
+            value = (os_name == match[2]) == (match[1] == "==")
         else:
             raise AssertionError("unmodeled condition: " + clause)
         if not value:
             return False
     return True
+
+
+class LanePartitionTests(unittest.TestCase):
+    def test_fixed_lanes_preserve_each_selected_suite_once_per_os(self):
+        rows = lane_rows(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        self.assertEqual(len(rows), 3)
+        allowed = {"all": set(ALL), "desktop": {"slash", "local_search"}, "code_execution": {"code_execution"}}
+        for bits in range(8):
+            selected = {suite: bool(bits & (1 << index)) for index, suite in enumerate(ALL)}
+            counts = {os_name: dict.fromkeys(ALL, 0) for os_name in ("ubuntu-24.04", "windows-2022")}
+            for row in rows:
+                output = io.StringIO()
+                with patch.object(planner, "plan_suites", return_value=selected), patch.dict(os.environ, {"GITHUB_OUTPUT": ""}), contextlib.redirect_stdout(output):
+                    self.assertEqual(planner.main(["--lane", row["lane"]]), 0)
+                actual = json.loads(output.getvalue())
+                expected = {suite: chosen and suite in allowed[row["lane"]] for suite, chosen in selected.items()}
+                self.assertEqual(actual, expected)
+                for suite, chosen in actual.items():
+                    counts[row["os"]][suite] += chosen
+            for count in counts.values():
+                self.assertEqual(count, {suite: int(chosen) for suite, chosen in selected.items()})
+
+    def test_local_search_only_code_lane_emits_no_setup_or_cargo_admission(self):
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "outputs.txt"
+            stdout = io.StringIO()
+            with patch.object(planner, "plan_suites", return_value=LOCAL), patch.dict(os.environ, {"GITHUB_OUTPUT": str(output)}), contextlib.redirect_stdout(stdout):
+                self.assertEqual(planner.main(["--lane", "code_execution"]), 0)
+            self.assertEqual(json.loads(stdout.getvalue()), dict.fromkeys(ALL, False))
+            self.assertEqual(output.read_text(encoding="utf-8"), "slash=false\nlocal_search=false\ncode_execution=false\nany_selected=false\n")
 
 
 class MigrationParityTests(unittest.TestCase):
@@ -297,6 +334,37 @@ class MigrationParityTests(unittest.TestCase):
         cls.workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
         cls.draft_steps = steps(cls.workflow)
         cls.by_id = {step["id"]: step for step in cls.draft_steps if "id" in step}
+
+    def test_matrix_keeps_linux_shared_and_windows_parallel(self):
+        rows = lane_rows(self.workflow)
+        self.assertEqual([(row["os"], row["lane"]) for row in rows], [
+            ("ubuntu-24.04", "all"), ("windows-2022", "code_execution"), ("windows-2022", "desktop"),
+        ])
+        self.assertEqual(len({row["name"] for row in rows}), 3)
+        self.assertIn('python -B scripts/ci_focused.py --lane "${{ matrix.lane }}"', self.workflow)
+        self.assertIn("name: Desktop focused regressions (${{ matrix.name }})", self.workflow)
+        self.assertIn("fail-fast: false", self.workflow)
+        self.assertNotIn("    needs:", self.workflow)
+
+    def test_empty_lane_does_not_install_restore_or_compile(self):
+        expensive = {"Update stable Rust", "Keep Windows Cargo checkout paths short", "Install Linux desktop libraries",
+                     "Install pinned CPython on Unix", "Install pinned CPython on Windows", "Mark shared setup ready"}
+        checked = 0
+        for row in self.draft_steps:
+            if row.get("name") not in expensive and not row.get("uses", "").startswith("Swatinem/rust-cache@"):
+                continue
+            checked += 1
+            for os_name in ("Linux", "Windows"):
+                self.assertFalse(condition_runs(row.get("if", "success()"), {}, os_name=os_name, selected=dict.fromkeys(ALL, False)), row)
+        self.assertEqual(checked, 7)
+
+    def test_timing_upload_names_are_unique_for_concurrent_windows_lanes(self):
+        upload = next(row for row in self.draft_steps if row.get("name") == "Upload focused phase timings")
+        self.assertIn("${{ matrix.lane }}", upload["with"]["name"])
+        self.assertIn("steps.plan.outputs.any_selected == 'true'", upload["if"])
+        names = [upload["with"]["name"].replace("${{ matrix.os }}", row["os"]).replace("${{ matrix.lane }}", row["lane"]) for row in lane_rows(self.workflow)]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(len(names), 3)
 
     def test_frozen_originals_and_path_lists_are_exact(self):
         self.assertEqual(CONTRACT["source_commit"], "fcf4b84d3d03466477b91e34a7c87ed1ab5e25b2")
@@ -365,6 +433,27 @@ class MigrationParityTests(unittest.TestCase):
                         expected = "skipped" if "runner.os == 'Linux'" in row["if"] and os_name != "Linux" else "success"
                         self.assertEqual(outcomes[row["id"]], expected, "failure suppressed unrelated " + row["id"])
 
+    def test_failure_independence_in_each_actual_lane(self):
+        allowed = {"all": set(ALL), "desktop": {"slash", "local_search"}, "code_execution": {"code_execution"}}
+        commands = [row for row in self.draft_steps if re.fullmatch(r"(?:slash|local_search|code_execution)_\d+", row.get("id", ""))]
+        for lane in lane_rows(self.workflow):
+            os_name = "Linux" if lane["os"] == "ubuntu-24.04" else "Windows"
+            selected = {suite: suite in allowed[lane["lane"]] for suite in ALL}
+            eligible = [row for row in commands if selected[row["id"].rsplit("_", 1)[0]] and (os_name == "Linux" or "runner.os == 'Linux'" not in row["if"])]
+            for failed_step in eligible:
+                outcomes = {"shared_setup": "success", "code_tools": "success"}
+                failed = False
+                for row in commands:
+                    runs = condition_runs(row["if"], outcomes, failed=failed, os_name=os_name, selected=selected)
+                    state = "failure" if runs and row["id"] == failed_step["id"] else "success" if runs else "skipped"
+                    outcomes[row["id"]] = state
+                    failed |= state == "failure"
+                self.assertTrue(failed)
+                failed_suite = failed_step["id"].rsplit("_", 1)[0]
+                for row in eligible:
+                    if row["id"].rsplit("_", 1)[0] != failed_suite:
+                        self.assertEqual(outcomes[row["id"]], "success", (lane, failed_step["id"], row["id"]))
+
     def test_code_tool_setup_failure_does_not_block_other_suites(self):
         outcomes = {"shared_setup": "success", "code_tools": "failure"}
         for suite in ("code_execution", "slash", "local_search"):
@@ -396,7 +485,7 @@ class MigrationParityTests(unittest.TestCase):
         self.assertEqual(sum(row.get("name") == "Update stable Rust" for row in self.draft_steps), 1)
         for name in ("Install Linux desktop libraries", "Install pinned CPython on Unix", "Install pinned CPython on Windows"):
             self.assertEqual(sum(row.get("name") == name for row in self.draft_steps), 1)
-        self.assertIn("os: [ubuntu-24.04, windows-2022]", self.workflow)
+        self.assertEqual({row["os"] for row in lane_rows(self.workflow)}, {"ubuntu-24.04", "windows-2022"})
         self.assertIn("fail-fast: false", self.workflow)
         self.assertNotIn("continue-on-error", self.workflow)
         for row in self.draft_steps:
