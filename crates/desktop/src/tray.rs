@@ -8,6 +8,8 @@
 use crate::i18n::tr;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod anchor_tests;
 use super::{Mercury, Message, Session, onboarding, settings, updates};
 use crate::appearance::text;
 use crate::portal_shell::roles;
