@@ -64,6 +64,12 @@ impl<'a> Batch<'a> {
         profile: &Path,
         events: &Sender<Event>,
     ) -> Result<Vec<(bool, Value)>> {
+        let guard = crate::tool_runtime::ToolRuntime::current();
+        if let Some(guard) = &guard {
+            let calls: Vec<_> = self.calls.iter().map(|(call,_)|(*call).clone()).collect();
+            let admissions = calls.iter().map(|call|guard.claim(call)).collect();
+            guard.1.lock().expect("tool journal poisoned").begin(&calls,admissions);
+        }
         let mut approved = Vec::new();
         let mut results = vec![(false, unavailable_tool()); self.calls.len()];
         for (index, (call, spec)) in self.calls.into_iter().enumerate() {
@@ -75,16 +81,30 @@ impl<'a> Batch<'a> {
             }
             if let Some(message) = plugin_hooks::pre_tool_call(servers, call, None).await {
                 results[index].1 = json!({"error":message});
+                journal_complete(&guard,index,&results[index]);
                 continue;
             }
             let Ok(args @ Value::Object(_)) = serde_json::from_str(&call.arguments) else {
                 results[index].1 = json!({"error":"Tool arguments must be a JSON object"});
+                journal_complete(&guard,index,&results[index]);
                 continue;
             };
+            if let Some(guard) = &guard {
+                let refused = {
+                    let mut journal = guard.1.lock().expect("tool journal poisoned");
+                    if matches!(journal.slots[index].admission,Some(crate::loop_guard::tools::Admission::Refuse(_))) { journal.slots[index].admission.take() } else { None }
+                };
+                if let Some(crate::loop_guard::tools::Admission::Refuse(receipt)) = refused {
+                    results[index].1 = guard.refuse(receipt,call,None,events);
+                    journal_complete(&Some(guard.clone()),index,&results[index]);
+                    continue;
+                }
+            }
             if settings.needs_approval(&call.name, false, true)
                 && !request_approval(call.clone(), events, settings.approval_timeout).await?
             {
                 results[index].1 = denial_result();
+                journal_complete(&guard,index,&results[index]);
                 continue;
             }
             approved.push((index, call, spec, args));
@@ -117,22 +137,37 @@ impl<'a> Batch<'a> {
                 ready.push((index, server.prepare_parallel(&call.name, args)?));
             } else {
                 let _effect = hosted_effects::enter()?;
+                if let Some(guard) = &guard { guard.1.lock().expect("tool journal poisoned").dispatched(index); }
                 results[index] = result(server.call(&call.name, &args).await.map(Some));
+                journal_complete(&guard,index,&results[index]);
             }
         }
 
         let finished = stream::iter(
             ready
                 .into_iter()
-                .map(|(index, call)| async move { (index, result(call.run().await)) }),
+                .map(|(index, call)| {
+                    let guard = guard.clone();
+                    async move {
+                        if let Some(guard) = &guard { guard.1.lock().expect("tool journal poisoned").dispatched(index); }
+                        let value = result(call.run().await);
+                        journal_complete(&guard,index,&value);
+                        (index,value)
+                    }
+                }),
         )
         .buffer_unordered(IN_FLIGHT_LIMIT);
         futures_util::pin_mut!(finished);
         while let Some((index, value)) = finished.next().await {
             results[index] = value;
         }
+        if let Some(guard) = &guard { guard.observe_journal(events); }
         Ok(results)
     }
+}
+
+fn journal_complete(guard: &Option<crate::tool_runtime::ToolRuntime>,index: usize,value: &(bool,Value)) {
+    if let Some(guard) = guard { guard.1.lock().expect("tool journal poisoned").complete(index,value.clone()); }
 }
 
 fn result(value: Result<Option<Value>>) -> (bool, Value) {

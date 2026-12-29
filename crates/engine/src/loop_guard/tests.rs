@@ -1,4 +1,4 @@
-use super::{fingerprint as fp, output::*};
+use super::{fingerprint as fp, output::*, tools::*};
 use serde_json::json;
 
 fn prose(n: usize) -> String {
@@ -69,4 +69,110 @@ fn argument_and_result_identity_is_canonical_but_not_fuzzy() {
         fp::effect(&json!({"created_at":2,"comment_id":"two","ok":true})));
     assert_ne!(fp::value(&json!({"id":1})), fp::value(&json!({"id":2})));
     assert!(fp::value(&json!("x".repeat(fp::MAX_BYTES + 1))).is_none());
+}
+
+fn admit(guard: &mut ToolLoopGuard, name: &str, args: serde_json::Value, policy: ToolPolicy) -> Admission {
+    guard.admit_batch(&[("native", name, &args, policy)]).unwrap().pop().unwrap()
+}
+fn executed(guard: &mut ToolLoopGuard, name: &str, args: serde_json::Value, value: serde_json::Value, policy: ToolPolicy) -> Vec<super::GuardReceipt> {
+    let Admission::Permit(permit) = admit(guard, name, args, policy) else { panic!("unexpected refusal") };
+    guard.observe(permit, OutcomeKind::Executed, &value)
+}
+fn refusal(admission: Admission) -> super::GuardCode {
+    let Admission::Refuse(receipt) = admission else { panic!("expected refusal") };
+    receipt.code
+}
+
+#[test]
+fn repeated_failures_warn_second_refuse_sixth() {
+    let mut guard = ToolLoopGuard::new(100);
+    for attempt in 1..=5 {
+        let notices = executed(&mut guard,"read_file",json!({"path":"secret-fixture"}),json!({"error":format!("different {attempt}")}),ToolPolicy::Read);
+        assert_eq!(notices.iter().any(|n| n.code == super::GuardCode::ExactFailure), attempt == 2);
+        assert!(!serde_json::to_string(&notices).unwrap().contains("secret-fixture"));
+    }
+    assert_eq!(refusal(admit(&mut guard,"read_file",json!({"path":"secret-fixture"}),ToolPolicy::Read)), super::GuardCode::ExactFailure);
+    assert!(matches!(admit(&mut guard,"read_file",json!({"path":"other"}),ToolPolicy::Read), Admission::Permit(_)));
+    for i in 0..8 { executed(&mut guard,"other",json!({"i":i}),json!({"error":"failed"}),ToolPolicy::Effect); }
+}
+
+#[test]
+fn unchanged_reads_warn_second_refuse_sixth_across_interleaving() {
+    let mut guard = ToolLoopGuard::new(100);
+    for attempt in 1..=5 {
+        let notices = executed(&mut guard,"read_file",json!({"path":"a"}),json!({"content":"same"}),ToolPolicy::Read);
+        assert_eq!(notices.iter().any(|n| n.code == super::GuardCode::UnchangedRead), attempt == 2);
+        executed(&mut guard,"read_file",json!({"path":format!("b{attempt}")}),json!(attempt),ToolPolicy::Read);
+    }
+    assert_eq!(refusal(admit(&mut guard,"read_file",json!({"path":"a"}),ToolPolicy::Read)),super::GuardCode::UnchangedRead);
+}
+
+#[test]
+fn real_change_resets_streak_once_but_refusals_do_not() {
+    let mut guard = ToolLoopGuard::new(100);
+    for _ in 0..5 { executed(&mut guard,"read_file",json!({}),json!({"error":"failed"}),ToolPolicy::Read); }
+    assert!(matches!(admit(&mut guard,"read_file",json!({}),ToolPolicy::Read),Admission::Refuse(_)));
+    executed(&mut guard,"patch",json!({"hunks":[1]}),json!({"ok":true}),ToolPolicy::Mutation);
+    executed(&mut guard,"read_file",json!({}),json!({"error":"still failed"}),ToolPolicy::Read);
+    assert!(matches!(admit(&mut guard,"read_file",json!({}),ToolPolicy::Read),Admission::Refuse(_)));
+    let Admission::Permit(permit) = admit(&mut guard,"write_file",json!({}),ToolPolicy::Mutation) else { panic!() };
+    assert!(guard.observe(permit,OutcomeKind::NotRun,&json!({"ok":true})).is_empty());
+    assert!(matches!(admit(&mut guard,"read_file",json!({}),ToolPolicy::Read),Admission::Refuse(_)));
+}
+
+#[test]
+fn cycles_two_to_four_advise_after_three_and_five_laps() {
+    for period in 2..=4 {
+        let mut guard = ToolLoopGuard::new(100);
+        let mut laps = Vec::new();
+        for lap in 1..=5 {
+            for i in 0..period {
+                let notices = executed(&mut guard,"observe",json!({"i":i}),json!({"i":i}),ToolPolicy::Diagnostic);
+                if i + 1 == period && notices.iter().any(|n| n.code == super::GuardCode::ShortCycle) { laps.push(lap); }
+            }
+        }
+        assert_eq!(laps,vec![3,5]);
+    }
+}
+
+#[test]
+fn repeatable_polling_and_changed_results_are_not_loops() {
+    let mut guard = ToolLoopGuard::new(100);
+    for _ in 0..20 { assert!(executed(&mut guard,"process_manage",json!({"action":"wait"}),json!({"status":"running"}),ToolPolicy::Poll).is_empty()); }
+    for i in 0..20 { executed(&mut guard,"read_file",json!({}),json!({"id":i}),ToolPolicy::Read); }
+    assert!(matches!(admit(&mut guard,"read_file",json!({}),ToolPolicy::Read),Admission::Permit(_)));
+    for _ in 0..5 { executed(&mut guard,"poll",json!({}),json!({"isError":true}),ToolPolicy::Poll); }
+    assert!(matches!(admit(&mut guard,"poll",json!({}),ToolPolicy::Poll),Admission::Refuse(_)));
+}
+
+#[test]
+fn successful_side_effect_replays_ignore_receipt_ids_not_business_changes() {
+    let mut guard = ToolLoopGuard::new(100);
+    for i in 0..5 {
+        let notices = executed(&mut guard,"post",json!({"body":"same"}),json!({"ok":true,"comment_id":i,"created_at":i,"url":format!("/{i}")}),ToolPolicy::Effect);
+        assert_eq!(notices.iter().any(|n| n.code == super::GuardCode::RepeatedEffect),i==2);
+    }
+    assert_eq!(refusal(admit(&mut guard,"post",json!({"body":"same"}),ToolPolicy::Effect)),super::GuardCode::RepeatedEffect);
+    executed(&mut guard,"post",json!({"body":"new"}),json!({"ok":true}),ToolPolicy::Effect);
+    assert!(matches!(admit(&mut guard,"post",json!({"body":"same"}),ToolPolicy::Effect),Admission::Permit(_)));
+}
+
+#[test]
+fn typed_failures_and_rate_limits_do_not_misclassify_success() {
+    for value in [json!({"error":"failure"}),json!({"isError":true}),json!({"status":"failed"}),json!({"exit_code":1})] { assert!(failed(&value)); }
+    for value in [json!({"content":"quoted error"}),json!({"data":{"error":"nested"}}),json!({"success":false}),json!({"stderr":"warning"}),json!({"status":"running"}),json!({"guardrail_refusal":true,"error":"real failure"})] {
+        assert_eq!(failed(&value), value.get("error").is_some());
+    }
+}
+
+#[test]
+fn state_caps_bound_work_without_global_false_refusal() {
+    let mut guard = ToolLoopGuard::new(5000);
+    for _ in 0..5 { executed(&mut guard,"hot",json!({}),json!({"error":"no"}),ToolPolicy::Read); }
+    for i in 0..4500 { executed(&mut guard,"novel",json!({"i":i}),json!({"i":i}),ToolPolicy::Read); }
+    assert_eq!(refusal(admit(&mut guard,"hot",json!({}),ToolPolicy::Read)),super::GuardCode::ExactFailure);
+    assert!(guard.retained() <= 5000);
+    assert!(guard.history_len() <= 64);
+    let fresh = ToolLoopGuard::new(8 * 2 * 51);
+    assert_eq!(fresh.retained(),0);
 }

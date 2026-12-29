@@ -1,0 +1,105 @@
+//! Engine-owned turn/job guard state. No mutex guard crosses an await.
+use crate::{Event, ToolCall, loop_guard::{GuardLog, GuardReceipt, tools::{Admission, OutcomeKind, ToolLoopGuard, ToolPolicy}}};
+use anyhow::Result;
+use async_channel::Sender;
+use serde_json::Value;
+use std::{collections::HashMap, sync::{Arc, Mutex}};
+
+#[derive(Clone)]
+pub(crate) struct ToolRuntime(Arc<Mutex<State>>, pub Arc<Mutex<crate::tool_journal::PendingBatch>>);
+struct State {
+    guard: ToolLoopGuard,
+    reply: HashMap<String, Admission>,
+    log: GuardLog,
+    entry: usize,
+}
+tokio::task_local! { static CURRENT: ToolRuntime; }
+
+impl ToolRuntime {
+    pub fn new(allowance: usize) -> Self {
+        Self(Arc::new(Mutex::new(State { guard: ToolLoopGuard::new(allowance),reply:HashMap::new(),log:GuardLog::default(),entry:0 })),Arc::default())
+    }
+    pub fn current() -> Option<Self> { CURRENT.try_with(Clone::clone).ok() }
+    pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output { CURRENT.scope(self.clone(),future).await }
+    pub fn freeze(&self, entry: usize, calls: &[ToolCall], owners: &std::collections::BTreeMap<String,String>) -> Result<()> {
+        let args: Vec<_> = calls.iter().map(|call| serde_json::from_str(&call.arguments).unwrap_or(Value::Null)).collect();
+        let candidates: Vec<_> = calls.iter().zip(&args).map(|(call,args)| {
+            let owner = owners.get(&call.name).map(String::as_str).unwrap_or("unavailable");
+            (owner,call.name.as_str(),args,policy(&call.name,args,owner))
+        }).collect();
+        let mut state = self.0.lock().expect("tool guard poisoned");
+        let admissions = state.guard.admit_batch(&candidates)?;
+        state.entry = entry;
+        state.reply = calls.iter().zip(admissions).map(|(call,a)|(call.id.clone(),a)).collect();
+        Ok(())
+    }
+    pub fn claim(&self, call: &ToolCall) -> Option<Admission> { self.0.lock().expect("tool guard poisoned").reply.remove(&call.id) }
+    pub fn nested(&self, owner: &str, name: &str, args: &Value) -> Result<Admission> {
+        Ok(self.0.lock().expect("tool guard poisoned").guard.admit_batch(&[(owner,name,args,policy(name,args,owner))])?.pop().expect("one leaf"))
+    }
+    pub fn observe(&self, admission: Option<Admission>, kind: OutcomeKind, value: &Value, call: &ToolCall, parent: Option<(&str,u32)>, events: &Sender<Event>) -> Vec<GuardReceipt> {
+        let Some(Admission::Permit(permit)) = admission else { return Vec::new(); };
+        let mut state = self.0.lock().expect("tool guard poisoned");
+        let notices = state.guard.observe(permit,kind,value);
+        notices.into_iter().map(|notice| record(&mut state,notice,call,parent,events)).collect()
+    }
+    pub fn refuse(&self, receipt: GuardReceipt, call: &ToolCall, parent: Option<(&str,u32)>, events: &Sender<Event>) -> Value {
+        let mut state = self.0.lock().expect("tool guard poisoned");
+        record(&mut state,receipt,call,parent,events).refusal()
+    }
+    pub fn log(&self) -> GuardLog { self.0.lock().expect("tool guard poisoned").log.clone() }
+    pub fn observe_journal(&self, events: &Sender<Event>) {
+        let observations: Vec<_> = {
+            let mut journal = self.1.lock().expect("tool journal poisoned");
+            journal.slots.iter_mut().filter_map(|slot| {
+                let crate::tool_journal::Phase::Completed(approved,value) = &slot.phase else { return None; };
+                if slot.observed { return None; }
+                slot.observed = true;
+                Some((slot.call.clone(),slot.admission.take(),*approved,value.clone()))
+            }).collect()
+        };
+        for (call,admission,approved,value) in observations { self.observe(admission,disposition(approved),&value,&call,None,events); }
+    }
+    pub fn settle_journal(&self, turn: &mut crate::Turn, events: &Sender<Event>) {
+        self.observe_journal(events);
+        let mut journal = self.1.lock().expect("tool journal poisoned");
+        for slot in journal.slots.drain(..).filter(|slot| !slot.acknowledged) {
+            if turn.entries.iter().any(|entry|matches!(entry,crate::Entry::Tool { id,.. } if id == &slot.call.id)) { continue; }
+            let (approved,value) = match slot.phase {
+                crate::tool_journal::Phase::Completed(approved,value) => (approved,value),
+                crate::tool_journal::Phase::Dispatched => (false,serde_json::json!({"status":"unknown","code":"tool_effect_unconfirmed","message":"The request was dispatched but its outcome is unconfirmed. Do not replay it."})),
+                crate::tool_journal::Phase::NotStarted => (false,serde_json::json!({"status":"not_run","message":"The turn stopped before dispatch."})),
+            };
+            let mut result = value.to_string();
+            if result.len() > 98_304 { result.truncate(result.floor_char_boundary(98_000)); result.push_str(" [result clipped after interruption]"); }
+            turn.entries.push(crate::Entry::Tool { id:slot.call.id,name:slot.call.name,approved,result,content:None });
+        }
+    }
+}
+
+fn record(state: &mut State, mut notice: GuardReceipt, call: &ToolCall, parent: Option<(&str,u32)>, events: &Sender<Event>) -> GuardReceipt {
+    notice.entry_index = state.entry;
+    if let Some((parent,ordinal)) = parent {
+        notice.parent_tool_call_id = Some(parent.to_owned()); notice.helper_ordinal = Some(ordinal);
+    } else { notice.tool_call_id = Some(call.id.clone()); }
+    state.log.record(notice.clone());
+    let _ = events.try_send(Event::LoopGuard(notice.clone()));
+    notice
+}
+
+pub(crate) fn policy(name: &str, args: &Value, owner: &str) -> ToolPolicy {
+    if name.ends_with("_get_result") || name.ends_with("_poll") { return ToolPolicy::Poll; }
+    match name {
+        "process_manage" if matches!(args["action"].as_str(),Some("wait" | "list" | "status")) => ToolPolicy::Poll,
+        "execute_code" => ToolPolicy::Container,
+        "terminal" | "get_current_time" | "clarify" => ToolPolicy::Diagnostic,
+        "read_file" | "search_files" | "web_search" | "web_extract" | "skills_list" | "skill_view" | "tool_search" | "tool_describe" | "code_output_read" => ToolPolicy::Read,
+        "write_file" | "patch" => ToolPolicy::Mutation,
+        _ if owner.contains("browser") || owner.contains("computer") || name.contains("browser") || name.contains("computer") => ToolPolicy::Diagnostic,
+        _ => ToolPolicy::Effect,
+    }
+}
+
+pub(crate) fn disposition(approved: bool) -> OutcomeKind {
+    if approved { OutcomeKind::Executed } else { OutcomeKind::NotRun }
+}

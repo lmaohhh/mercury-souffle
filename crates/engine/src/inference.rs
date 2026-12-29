@@ -432,16 +432,17 @@ impl CompletionInference {
         tool: StructuredTool<'_>,
         run: &mut dyn FnMut(Value) -> Result<Value>,
     ) -> Result<Value> {
+        let guard = crate::tool_runtime::ToolRuntime::new(tool.max_results);
         let tool_invoked = std::sync::atomic::AtomicBool::new(false);
         let mut tracked = |args: Value| {
             tool_invoked.store(true, std::sync::atomic::Ordering::Relaxed);
             run(args)
         };
-        run_structured!(self, true, !tool_invoked.load(std::sync::atomic::Ordering::Relaxed), |provider| {
+        guard.scope(async { run_structured!(self, true, !tool_invoked.load(std::sync::atomic::Ordering::Relaxed), |provider| {
             provider
                 .complete_json_with_tool(system, input, name, schema, StructuredTool { ..tool }, &mut tracked)
                 .await
-        }).map(|(value, _)| value)
+        }).map(|(value, _)| value) }).await
     }
 }
 

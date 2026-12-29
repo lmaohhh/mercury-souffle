@@ -14,6 +14,8 @@ pub mod herdr;
 mod history;
 pub mod loop_guard;
 mod output_runtime;
+mod tool_runtime;
+mod tool_journal;
 pub mod native_root;
 pub mod history_search;
 mod hosted_effects;
@@ -609,6 +611,9 @@ impl Session {
             }
         }
         let output_guard = output_runtime::OutputSlot::default();
+        let allowance = provider::MAX_TOOL_CALLS.checked_mul(self.settings.max_turns)
+            .and_then(|n| n.checked_mul(code_execution::RPC_BUDGET + 1)).context("Native tool allowance overflow")?;
+        let tool_guard = tool_runtime::ToolRuntime::new(allowance);
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
@@ -695,8 +700,10 @@ impl Session {
             let model_turn = Box::pin(self.run_model(
                 index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls, &output_guard,
             ));
-            plugin_worker::scope_route(route, model_turn).await
+            tool_guard.scope(plugin_worker::scope_route(route, model_turn)).await
         }).await;
+        tool_guard.settle_journal(&mut self.history.turns[index],&events);
+        self.history.turns[index].guards = tool_guard.log();
         if matches!(&result, Ok(None) | Err(_)) { let _ = output_guard.finish(true); }
         let loop_error = output_guard.take().or_else(|| result.as_ref().ok()?.as_ref()?.as_ref().err()?.downcast_ref::<loop_guard::output::OutputLoop>().cloned());
         if let Some(error) = loop_error {
@@ -1519,6 +1526,8 @@ impl Session {
             }
             self.publish(events, controls.defer_history())?;
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
+            let tool_guard = tool_runtime::ToolRuntime::current().context("Missing turn tool guard")?;
+            tool_guard.freeze(self.history.turns[index].entries.len().saturating_sub(1), &calls, &snapshot.owners)?;
             let mut memory_called = false;
             let mut remaining = calls.as_slice();
             while let Some((call, next)) = remaining.split_first() {
@@ -1528,6 +1537,7 @@ impl Session {
                     let results = batch.run(&mut mcp, &self.settings, &self.profile_root, events).await?;
                     let count = std::num::NonZeroUsize::new(results.len())
                         .context("MCP batch returned no results")?;
+                    self.history.turns[index].guards = tool_guard.log();
                     for (call, (approved, value)) in remaining.iter().zip(results) {
                         let (result, media) = if approved && tool_media::has_media(&value) {
                             (String::new(), Some(value))
@@ -1536,6 +1546,7 @@ impl Session {
                         };
                         self.finish_tool(index, call.clone(), (approved, result, media, None), &mut mcp,
                             allowed_skills, events, controls.defer_history()).await?;
+                        tool_guard.1.lock().expect("tool journal poisoned").acknowledge(&call.id);
                     }
                     remaining = &remaining[count.get()..];
                     continue;
@@ -1586,7 +1597,17 @@ impl Session {
                     #[cfg(feature = "warlock")]
                     warlock: warlock.as_ref(),
                 });
-                let (approved, result) = if !available {
+                let admission = tool_guard.claim(&call);
+                let mut admission = admission;
+                let refusal = if available {
+                    if matches!(admission, Some(loop_guard::tools::Admission::Refuse(_))) {
+                        let Some(loop_guard::tools::Admission::Refuse(receipt)) = admission.take() else { unreachable!() };
+                        Some(tool_guard.refuse(receipt,&call,None,events).to_string())
+                    } else { None }
+                } else { None };
+                let (approved, result) = if let Some(refusal) = refusal {
+                    (false,refusal)
+                } else if !available {
                     (false, unavailable_tool().to_string())
                 } else if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
@@ -1745,6 +1766,9 @@ impl Session {
                         },
                     ).await?
                 };
+                let raw = media_result.clone().unwrap_or_else(|| serde_json::from_str(&result).unwrap_or_else(|_| Value::String(result.clone())));
+                tool_guard.observe(admission,tool_runtime::disposition(approved),&raw,&call,None,events);
+                self.history.turns[index].guards = tool_guard.log();
                 self.finish_tool(index, call, (approved, result, media_result, skill_read), &mut mcp,
                     allowed_skills, events, controls.defer_history()).await?;
             }
@@ -1944,6 +1968,9 @@ impl Session {
             profile: &self.profile_root,
             session_id,
             live_specs: &nested_specs,
+            live_owners: &live.owners,
+            parent_call: &call.id,
+            ordinal: 0,
         };
         let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, dispatcher).await;
         self.code_execution = kernels;
@@ -1992,6 +2019,10 @@ impl Session {
             None => page,
         };
         if approved && let Some(hints) = self.tools.project_hints(&call.arguments) { result.push_str(&hints); }
+        if let Some(guard) = tool_runtime::ToolRuntime::current() {
+            let notices: Vec<_> = guard.log().guard_receipts.into_iter().filter(|n| n.tool_call_id.as_deref() == Some(&call.id)).collect();
+            for notice in notices { result.push_str(&format!("\n[Mercury guard: {}]",notice.message)); }
+        }
         self.history.turns[index].entries.push(Entry::Tool { id: call.id, name: call.name, approved, result, content });
         self.publish(events, defer_history)
     }
@@ -2090,15 +2121,19 @@ struct CodeRpcDispatcher<'a> {
     profile: &'a Path,
     session_id: Option<String>,
     live_specs: &'a [Value],
+    live_owners: &'a std::collections::BTreeMap<String,String>,
+    parent_call: &'a str,
+    ordinal: u32,
 }
 
 impl code_execution::RpcDispatcher for CodeRpcDispatcher<'_> {
     fn dispatch<'a>(&'a mut self, rpc: code_execution::RpcCall) -> impl std::future::Future<Output = Value> + Send + 'a {
+        self.ordinal = self.ordinal.saturating_add(1);
         dispatch_code_rpc(
             rpc, self.index, self.events, self.context,
             self.processes.as_deref_mut(), self.mcp.as_mut_slice(),
             self.settings, self.profile,
-            self.session_id.clone(), self.live_specs,
+            self.session_id.clone(), self.live_specs, self.live_owners, self.parent_call, self.ordinal,
         )
     }
 }
@@ -2109,6 +2144,7 @@ async fn dispatch_code_rpc(
     mcp: &mut [mcp::Mcp], settings: &settings::ProfileSettings, profile: &Path,
     session_id: Option<String>,
     live_specs: &[Value],
+    live_owners: &std::collections::BTreeMap<String,String>, parent_call: &str, ordinal: u32,
 ) -> Value {
     let name = rpc.name;
     let mut args = rpc.args;
@@ -2151,6 +2187,16 @@ async fn dispatch_code_rpc(
     if let Some(message) = plugin_hooks::pre_tool_call(mcp, &call, None).await {
         return json!({"error":message});
     }
+    let Some(owner) = live_owners.get(&name) else { return unavailable_tool(); };
+    let guard = tool_runtime::ToolRuntime::current();
+    let admission = match &guard {
+        Some(guard) => match guard.nested(owner,&name,&args) {
+            Ok(loop_guard::tools::Admission::Refuse(receipt)) => return guard.refuse(receipt,&call,Some((parent_call,ordinal)),events),
+            Ok(admission) => Some(admission),
+            Err(error) => return json!({"error":error.to_string()}),
+        },
+        None => None,
+    };
     let mut skill_read = None;
     let contract = ToolContract {
         #[cfg(feature = "warlock")]
@@ -2161,14 +2207,16 @@ async fn dispatch_code_rpc(
         session_id,
         skill_read: &mut skill_read,
     };
-    match handle_tool(&call,index,events,context,processes,mcp,settings,profile,contract).await {
-        Ok((true,value)) => {
-            let transformed = plugin_hooks::after_tool_call(mcp,&call,value.to_string()).await;
-            serde_json::from_str(&transformed).unwrap_or_else(|_| Value::String(transformed))
-        }
-        Ok((false,value)) => value,
-        Err(error) => json!({"error":format!("{error:#}")}),
-    }
+    let (approved,value) = match handle_tool(&call,index,events,context,processes,mcp,settings,profile,contract).await {
+        Ok(result) => result,
+        Err(error) => (true,json!({"error":format!("{error:#}")})),
+    };
+    let notices = guard.as_ref().map(|guard| guard.observe(admission,tool_runtime::disposition(approved),&value,&call,Some((parent_call,ordinal)),events)).unwrap_or_default();
+    let value = if approved {
+        let transformed = plugin_hooks::after_tool_call(mcp,&call,value.to_string()).await;
+        serde_json::from_str(&transformed).unwrap_or_else(|_| Value::String(transformed))
+    } else { value };
+    if notices.is_empty() { value } else { json!({"result":value,"_mercury_guard":notices}) }
 }
 
 fn tool_enabled_now(profile: &Path, name: &str) -> bool {

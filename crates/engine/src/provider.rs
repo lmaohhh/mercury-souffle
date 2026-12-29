@@ -27,7 +27,7 @@ pub const DEFAULT_MODEL: &str = "openrouter/free";
 const COMMANDCODE_DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash";
 
 const MAX_REPLY_BYTES: usize = 1_048_576;
-const MAX_TOOL_CALLS: usize = 8;
+pub(crate) const MAX_TOOL_CALLS: usize = 8;
 const MAX_ARGUMENT_BYTES: usize = 65_536;
 const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -3597,7 +3597,7 @@ impl ResponsesStream {
                     self.usage = Some(usage);
                     self.guard.usage(self.usage);
                 }
-                if let Some(items) = completed_output(&event)
+                if let Some(items) = completed_output(&event) {
                     let mut final_ids = HashSet::new();
                     for (index, item) in items.iter().enumerate() {
                         match item["type"].as_str() {

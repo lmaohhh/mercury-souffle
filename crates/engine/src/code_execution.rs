@@ -10,7 +10,7 @@ use tokio_util::sync::CancellationToken;
 
 pub const NESTED_TOOL_NAMES: [&str; 7] = ["web_search", "web_extract", "read_file", "write_file", "search_files", "patch", "terminal"];
 const TIMEOUT: Duration = Duration::from_secs(300);
-const RPC_BUDGET: usize = 50;
+pub(crate) const RPC_BUDGET: usize = 50;
 const MAX_RPC_LINE: usize = 64 * 1024;
 const MAX_RPC_REPLY: usize = 1024 * 1024;
 const MAX_FRAME: usize = 40 * 1024 * 1024; // Covers worst-case JSON escaping of all bounded runner text.

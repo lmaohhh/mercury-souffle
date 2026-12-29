@@ -141,6 +141,8 @@ impl Provider {
                 body
             }
         };
+        let guard = crate::tool_runtime::ToolRuntime::current().unwrap_or_else(|| crate::tool_runtime::ToolRuntime::new(tool.max_results));
+        let (guard_events, _guard_events_rx) = async_channel::unbounded();
         let mut ids = std::collections::BTreeSet::new();
         let mut replay = None::<String>;
         for iteration in 0..=tool.max_results {
@@ -257,7 +259,15 @@ impl Provider {
                     && arguments.is_object(),
                 "Unexpected, repeated, or exhausted local tool call"
             );
-            let result = run(arguments)?.to_string();
+            let call = crate::ToolCall { id:id.clone(),name:function.clone(),arguments:arguments.to_string() };
+            let result = match guard.nested("structured",&function,&arguments)? {
+                crate::loop_guard::tools::Admission::Refuse(receipt) => guard.refuse(receipt,&call,None,&guard_events),
+                admission => {
+                    let value = run(arguments)?;
+                    guard.observe(Some(admission),crate::loop_guard::tools::OutcomeKind::Executed,&value,&call,None,&guard_events);
+                    value
+                }
+            }.to_string();
             let (field, continuation) = match self.protocol {
                 Protocol::OpenAi => (
                     "messages",
