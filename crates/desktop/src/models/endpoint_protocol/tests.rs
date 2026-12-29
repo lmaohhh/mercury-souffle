@@ -1,4 +1,4 @@
-use super::*;
+use super::super::*;
 use mercury_engine::EndpointProtocol;
 
 #[test]

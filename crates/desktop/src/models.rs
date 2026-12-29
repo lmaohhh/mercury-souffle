@@ -25,8 +25,6 @@ pub(super) mod cliproxyapi;
 pub(super) mod fallbacks;
 mod endpoint_protocol;
 use endpoint_protocol::{ProviderPushOwner, ProviderPushRequest};
-#[cfg(test)]
-mod endpoint_protocol_tests;
 
 #[cfg(test)]
 mod image_tests;
