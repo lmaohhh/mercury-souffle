@@ -3,6 +3,8 @@
 //! One artwork is picked per launch, in ARTWORKS order after the previous
 //! launch's; its geometry is Figma's, in frame units, scaled to cover the window.
 use iced::{Color, Element, Length, widget::{Space, container, image, pin, responsive, stack, svg}};
+#[cfg(test)]
+mod preferences_tests;
 use std::{
     path::Path,
     sync::{Mutex, OnceLock},
@@ -310,14 +312,31 @@ pub(super) fn ground(dark: bool) -> GroundColors { ACTIVE_GROUND.lock().expect("
 pub(super) fn set_ground(value: Ground) { *ACTIVE_GROUND.lock().expect("ground lock") = value; }
 
 /// The "Make it yours" choices, remembered in the library.
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-#[serde(default)]
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(from = "SavedChoices")]
 pub(super) struct Choices {
     pub accent: String, pub accent_custom: Option<String>, pub background: String, pub background_custom: Option<String>, pub artwork: Option<String>,
     /// The classic layout: the earlier Mercury desktop shell, without artwork.
     pub classic: bool,
-    /// Old profiles have no such key. Keep their artwork and classic choice intact.
     pub reading: bool,
+}
+/// Presence matters: explicit false means Current, not an absent layout choice.
+#[derive(Default, serde::Deserialize)]
+#[serde(default)]
+struct SavedChoices {
+    accent: String, accent_custom: Option<String>, background: String, background_custom: Option<String>, artwork: Option<String>,
+    classic: Option<bool>, reading: Option<bool>,
+}
+impl From<SavedChoices> for Choices {
+    fn from(saved: SavedChoices) -> Self {
+        let reading = saved.reading.unwrap_or(saved.classic.is_none() && saved.artwork.is_none());
+        Self { accent: saved.accent, accent_custom: saved.accent_custom, background: saved.background,
+            background_custom: saved.background_custom, artwork: saved.artwork,
+            classic: saved.classic.unwrap_or(false), reading }
+    }
+}
+impl Default for Choices {
+    fn default() -> Self { SavedChoices::default().into() }
 }
 fn choices_path(root: &Path) -> std::path::PathBuf { root.join("portal-preferences.json") }
 /// Parse `#rgb`/`#rrggbb` into an opaque colour.
@@ -335,8 +354,10 @@ pub(super) fn hex(color: Color) -> String {
     let b = |v: f32| (v.clamp(0.0, 1.0) * 255.0).round() as u8;
     format!("#{:02x}{:02x}{:02x}", b(color.r), b(color.g), b(color.b))
 }
-/// Resolve a saved id (+ its custom hex) to an accent, defaulting to Blue.
-fn saved_accent(id: &str, custom: Option<&str>) -> Accent {
+/// Reading's unsaved Color follows Claude's clay; explicit presets/custom colors stay literal.
+/// Public color provenance and the approximate native role mapping are in docs/first-chat.md.
+fn saved_accent(id: &str, custom: Option<&str>, reading: bool) -> Accent {
+    if id.is_empty() && reading { return Accent::Custom(rgb(0xd9, 0x77, 0x57)); }
     if id == "custom" { return Accent::Custom(custom.and_then(parse_hex).unwrap_or(rgb(0, 0, 242))); }
     ACCENTS.iter().copied().find(|a| a.id() == id).unwrap_or(Accent::Blue)
 }
@@ -347,7 +368,7 @@ fn saved_ground(id: &str, custom: Option<&str>) -> Ground {
 }
 pub(super) fn load_choices(root: &Path) -> Choices {
     let choices: Choices = std::fs::read(choices_path(root)).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
-    set_accent(saved_accent(&choices.accent, choices.accent_custom.as_deref()));
+    set_accent(saved_accent(&choices.accent, choices.accent_custom.as_deref(), choices.reading));
     set_ground(saved_ground(&choices.background, choices.background_custom.as_deref()));
     choices
 }
@@ -689,21 +710,21 @@ mod ground_tests {
     #[test]
     fn saved_choices_resolve_by_id_and_fall_back_when_unknown() {
         // A known id resolves to that preset, whatever the custom hex says.
-        assert_eq!(saved_accent("violet", None), Accent::Violet);
+        assert_eq!(saved_accent("violet", None, false), Accent::Violet);
         assert_eq!(saved_ground("plum", None), Ground::Plum);
         // An unknown or empty id falls back rather than panicking.
-        assert_eq!(saved_accent("", None), Accent::Blue);
-        assert_eq!(saved_accent("not-an-accent", None), Accent::Blue);
+        assert_eq!(saved_accent("", None, false), Accent::Blue);
+        assert_eq!(saved_accent("not-an-accent", None, false), Accent::Blue);
         assert_eq!(saved_ground("", None), Ground::Navy);
         assert_eq!(saved_ground("not-a-ground", None), Ground::Navy);
         // The custom id always reads its hex; a missing or bad one falls back to the default fill.
-        assert_eq!(saved_accent("custom", Some("#123456")), Accent::Custom(Color::from_rgb8(0x12, 0x34, 0x56)));
-        assert_eq!(saved_accent("custom", None), Accent::Custom(rgb(0, 0, 242)));
-        assert_eq!(saved_accent("custom", Some("garbage")), Accent::Custom(rgb(0, 0, 242)));
+        assert_eq!(saved_accent("custom", Some("#123456"), false), Accent::Custom(Color::from_rgb8(0x12, 0x34, 0x56)));
+        assert_eq!(saved_accent("custom", None, false), Accent::Custom(rgb(0, 0, 242)));
+        assert_eq!(saved_accent("custom", Some("garbage"), false), Accent::Custom(rgb(0, 0, 242)));
         assert_eq!(saved_ground("custom", Some("#0a0b0c")), Ground::Custom(Color::from_rgb8(0x0a, 0x0b, 0x0c)));
         assert_eq!(saved_ground("custom", None), Ground::Custom(roles::NAVY_STAGE));
         // A custom id never resolves to a preset, even when the hex is unusable.
-        assert!(saved_accent("custom", Some("garbage")).is_custom());
+        assert!(saved_accent("custom", Some("garbage"), false).is_custom());
         assert!(saved_ground("custom", Some("garbage")).is_custom());
     }
 

@@ -24,6 +24,7 @@ fn portal_sidebar_keeps_stock_profiles_separate_from_local_agents() {
 
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         let root = app.library.as_ref().unwrap().root().to_owned();
         let dashboard = "https://stock.example";
         let local = profiles::current_name();
@@ -91,6 +92,7 @@ fn portal_sidebar_keeps_new_sessions_and_routines_in_their_own_context() {
 
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         let can_start = |app: &Mercury| click_label(app.portal_sidebar(), "New session")
             .iter().any(|message| matches!(message, Message::NewChat));
         assert!(can_start(&app));
@@ -135,6 +137,7 @@ fn a_folder_fold_closes_its_chats_until_a_search_or_a_click_opens_it() {
 
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         let root = app.library.as_ref().unwrap().root().to_owned();
         let summary = |id: &str| crate::remote::remote_summary(&root, "fixture", &json!({"id": id, "title": id})).unwrap();
         let (alpha, unfiled) = (summary("chat-a"), summary("unfiled"));
@@ -193,6 +196,7 @@ fn chats_group_under_the_workspace_folder_and_keep_unfiled_ones_last() {
 
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         let root = app.library.as_ref().unwrap().root().to_owned();
         let summary = |id: &str| crate::remote::remote_summary(&root, "fixture", &json!({"id": id, "title": id})).unwrap();
         let (alpha, beta, unfiled) = (summary("alpha"), summary("beta"), summary("unfiled"));
@@ -252,6 +256,7 @@ mod sidebar_click_tests {
 
     fn remote_app() -> (Mercury, remote::Route) {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         let root = app.library.as_ref().unwrap().root().to_owned();
         app.connections.config.mode = connections::Mode::Remote;
         let origin = "http://127.0.0.1:1";
@@ -373,6 +378,7 @@ mod sidebar_click_tests {
     fn a_fresh_local_draft_is_not_drawn_when_the_listing_omits_it() {
         isolated_ui_test(|| {
             let (mut app, _boot) = crate::Mercury::new();
+            let _ = app.update(Message::PortalLayout { classic: false });
             let draft = app.library.as_ref().unwrap().create_session(None, Some("Draft row")).unwrap();
             app.open_gateway_chat(draft);
             app.fresh_draft = true;
@@ -424,6 +430,7 @@ fn search_shows_matches_inside_folded_sections_and_a_fold_belongs_to_its_agent()
 
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         let root = app.library.as_ref().unwrap().root().to_owned();
         let agent = profiles::current_name();
         let chats: Vec<SessionSummary> = [("pinned chat", true), ("plain chat", false)].into_iter().map(|(title, pinned)| {
@@ -511,6 +518,26 @@ pub(super) mod roles {
             super::shell_art::mix(ground, ink, alpha)
         }
     }
+    /// Discovery cards live in both shells. Reading resolves the active palette and font
+    /// overrides; Current/Classic keep the original portal paint and display typography.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Discovery { reading: bool, dark: bool }
+    impl Discovery {
+        pub fn new(reading: bool, dark: bool) -> Self { Self { reading, dark } }
+        pub fn ink(self, alpha: f32) -> Color {
+            if self.reading { super::ui::palette(self.dark).ink(alpha) } else { ink(self.dark, alpha) }
+        }
+        pub fn background(self) -> Color {
+            if self.reading { super::ui::palette(self.dark).sidebar } else { sidebar(self.dark) }
+        }
+        pub fn title_font(self) -> iced::Font {
+            if self.reading { super::appearance::reply_font() } else { super::appearance::DISPLAY_FONT }
+        }
+        pub fn caption_font(self) -> iced::Font {
+            if self.reading { super::appearance::font() } else { super::mono() }
+        }
+    }
+
     /// --portal-sidebar-background.
     pub fn sidebar(dark: bool) -> Color { super::shell_art::ground(dark).sidebar }
     /// --portal-surface-stage-veil-conversation.
@@ -1318,6 +1345,7 @@ fn portal_composer_shows_the_owners_approval_mode_in_the_current_language() {
 
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         app.current = None;
         app.chat = crate::chat_view::View::default();
         app.connections.config.mode = crate::connections::Mode::Local;

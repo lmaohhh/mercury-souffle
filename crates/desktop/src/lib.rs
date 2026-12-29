@@ -819,7 +819,7 @@ impl Mercury {
             agents_menu: false, thinking_open: Default::default(), session_menu: None, composer_menu: false, message_menu: None, tool_runs_open: std::collections::HashMap::new(), pinned_collapsed: false, agent_chats_folded: None, folded_folders: Default::default(), pin_drag: None, free_tier: free_tier::State::default(), reveal: motion::Reveal::default(), session_filter_menu: false, archive_filter: ArchiveFilter::Active, session_order: session_order::SessionOrder::default(), has_archived_sessions: false, modifiers: keyboard::Modifiers::default(),
             command_search: String::new(), command_source: command_center::Source::All, command_sessions: Vec::new(), command_error: None,
             reasoning:reasoning::State::default(), return_to_composer:false, hud: hud::State::default(), catalog: session_catalog::CatalogCache::default(), secondary: false, recovery: None, recovery_notice: None, main_window_ready: false, stream_mode: tokio::sync::watch::channel(stream_pacing::Mode::Visible).0, visibility_revision: 0, minimized: false, accounts: accounts::State::default(), webhooks: webhooks::State::default(), profiles: profiles::State::default(), starmap: starmap::State::default(), subagents: Vec::new(), subagent_open: None, quick_entry: quick_entry::State::default(), overlays: overlays::State::default(), window_frame: window_frame::State::default(), pets: pets::State::default(), cron_ui: CronSidebar { open: true, visible: 3, ..Default::default() }, statusbar: statusbar::State::default(), bots: bots::State::default(), artwork: None, chat_search: false, connections: connections::State::default(), onboarding: onboarding::State::default(), slash: slash::State::default(), webview: webview::Host::default(), plugin_page: None, updates: updates::State::open(), machine_versions: machine_versions::State::default(), tray: tray::State::load(), starter: starter::State::load(), bot_screen: bot_screen::State::default(),
-            reading: false, more_open: false, developer_open: false, recents_collapsed: false, composer_tools: false,
+            reading: true, more_open: false, developer_open: false, recents_collapsed: false, composer_tools: false,
             project_browser: Default::default(), browser_owner: None, project_start: None,
             appearance: appearance::State::default(), system_dark: false, color_picker: color_picker::State::default(), portal_dark: false,
             tabs: tabs::State::default(),
@@ -866,6 +866,7 @@ impl Mercury {
             }
             Err(error) => app.error(crate::tr_format!("Could not open your chat library: {error:#}", "无法打开聊天库：{error:#}", "無法開啟聊天資料庫：{error:#}")),
         }
+        app.appearance.set_reading(app.reading);
         app.voice = voice::State::open();
         let mut initial = vec![];
         if app.profile_settings.saved.auto_archive { initial.push(Task::done(Message::ProfileSetting(profile_settings::Action::Maintain))); }
@@ -947,7 +948,7 @@ impl Mercury {
         // The main window's id, for the native preview webview (window::latest can run before it opens).
         let window=iced::window::open_events().map(|id|Message::WindowId(Some(id)));
         let window = if window_frame::INTEGRATED { Subscription::batch([window, window_frame::subscription()]) } else { window };
-        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,goal,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.reveal.subscription().map(Message::Motion), self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
+        Subscription::batch([if HANDOFF_PRIMARY.load(std::sync::atomic::Ordering::Relaxed) { iced::time::every(std::time::Duration::from_secs(1)).map(|_| Message::HandoffTick) } else { Subscription::none() },pin_drag,tab_drag,maintain,memory,clock,preview,goal,window,iced::event::listen_with(notifications::focus),iced::event::listen_with(attachments::drop_event), iced::event::listen_with(paste_image_event), iced::event::listen_with(palette_keyboard_event), iced::window::close_requests().map(Message::WindowClose), self.quick_entry.subscription(), if self.voice.preferences.wake_word && !self.voice.wake_listening { iced::time::every(std::time::Duration::from_secs(5)).map(|_| Message::Voice(voice::Action::WakeArm)) } else { Subscription::none() }, overlays::subscription(self), tray::subscription(self), iced::event::listen_with(quick_entry_window_event), system_theme, iced::system::theme_changes().map(Message::SystemTheme), self.scheduled.subscription().map(Message::Scheduled), sync::subscription(), self.reveal.subscription().map(Message::Motion), self.hud.subscription().map(Message::Hud), self.free_tier.subscription(self.running), if self.updates.at_startup && !self.secondary { iced::time::every(updates::RECHECK).map(|_| Message::Updates(updates::Action::Recheck)) } else { Subscription::none() }, bot_screen::subscription(self)])
     }
     /// Read the clipboard's image and attach it. `fallback_to_text` pastes the clipboard's text
     /// when it holds no image (the menu); the Ctrl+V listener passes false.
@@ -1780,6 +1781,7 @@ impl Mercury {
         self.webview.sync(file, revision, background, scale, Message::WebviewBounds)
     }
     fn update(&mut self, message: Message) -> Task<Message> {
+        tray::before_update(self, &message);
         // Ignore a repeated trial click before batching unrelated window work.
         if self.free_tier.claiming && matches!(&message, Message::FreeTier(free_tier::Action::OptIn)) {
             return Task::none();

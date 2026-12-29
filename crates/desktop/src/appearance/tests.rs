@@ -154,6 +154,7 @@ fn existing_light_and_dark_palettes_are_preserved() {
 fn saved_theme_modes_and_system_changes_repaint_the_selected_brightness() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         let root = app.library.as_ref().unwrap().root().to_path_buf();
         for skin in Skin::ALL {
             let _ = app.update(Message::Appearance(Action::Skin(skin)));
@@ -202,7 +203,8 @@ fn saved_theme_modes_and_system_changes_repaint_the_selected_brightness() {
 fn appearance_switches_between_the_current_and_classic_layouts() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
-        assert!(app.artwork.is_some(), "the current layout is the default");
+        let _ = app.update(Message::PortalLayout { classic: false });
+        assert!(app.artwork.is_some(), "this fixture explicitly uses Current");
         let texts = |element| crate::interaction_tests::element_texts(element);
         assert!(texts(super::view(&app)).iter().any(|line| line == "Classic"), "Appearance offers the layouts");
         assert!(!texts(super::make_it_yours(&app)).iter().any(|line| line == "Classic"), "onboarding keeps its own panel");
@@ -325,10 +327,10 @@ fn reading_defaults_are_runtime_only_and_restore_the_previous_appearance() {
         assert_eq!(reply_font(), Font::with_name("Lexend"));
         let original = palette(true);
         state.set_reading(true);
-        assert_eq!(palette(false).background, rgb(0xfdfdfd));
-        assert_eq!(palette(false).sidebar, rgb(0xf4f4f4));
-        assert_eq!(palette(true).background, rgb(0x191919));
-        assert_eq!(palette(true).sidebar, rgb(0x202020));
+        assert_eq!(palette(false).background, rgb(0xfaf9f5));
+        assert_eq!(palette(false).sidebar, rgb(0xf5f4ed));
+        assert_eq!(palette(true).background, rgb(0x262624));
+        assert_eq!(palette(true).sidebar, rgb(0x1f1e1d));
         assert_ne!(reply_font(), font());
         assert_eq!(font(), Font::with_name("Lexend"));
         assert_eq!(terminal_font(), Font::with_name("Menlo"));
@@ -355,7 +357,7 @@ fn reading_palette_and_serif_overrides_are_independent_and_persist() {
         state = State::load(root);
         for reading in [false, true] {
             state.set_reading(reading);
-            assert_eq!(palette(true).background, rgb(0x191919));
+            assert_eq!(palette(true).background, rgb(0x262624));
             assert_eq!(reply_font(), font());
         }
         // Choosing a theme must have an immediate effect, even in Reading.
@@ -372,7 +374,7 @@ fn reading_palette_and_serif_overrides_are_independent_and_persist() {
         assert_eq!(palette(true).background, rgb(0x1e1e2e), "failed change rolled back");
         let _ = state.update(Action::Neutral(None), root).unwrap();
         let _ = state.update(Action::Serif(None), root).unwrap();
-        assert_eq!(palette(true).background, rgb(0x191919));
+        assert_eq!(palette(true).background, rgb(0x262624));
         state.set_reading(false);
         assert_eq!(reply_font(), font());
         assert_eq!(state.preferences.skin, Skin::Catppuccin);
@@ -462,13 +464,14 @@ fn reading_layout_button_enters_reading_and_preserves_both_original_routes() {
     use crate::interaction_tests::{click_label, element_texts};
     isolated(|| {
         let (mut app, _) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         assert!(!app.reading);
         assert!(!element_texts(make_it_yours(&app)).iter().any(|s| s == "Reading"));
         let mut messages = click_label(view(&app), "Reading");
         assert!(matches!(messages.as_slice(), [Message::Reading(crate::ReadingAction::Layout)]));
         let _ = app.update(messages.pop().unwrap());
         assert!(app.reading && app.artwork.is_none());
-        assert_eq!(ui::palette(true).background, rgb(0x191919));
+        assert_eq!(ui::palette(true).background, rgb(0x262624));
         let (mut reopened, _) = Mercury::new();
         assert!(reopened.reading && reopened.artwork.is_none());
         assert_ne!(reply_font(), font());

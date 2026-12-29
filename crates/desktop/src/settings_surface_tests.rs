@@ -9,6 +9,7 @@ use crate::interaction_tests::{element_texts, isolated_ui_test};
 fn settings_is_a_page_in_the_portal_and_a_card_over_the_chat_in_the_classic_shell() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         for (artwork, floating) in [(Some(shell_art::Artwork::Ascend), None), (None, Some("Provider".to_owned()))] {
             app.artwork = artwork;
             app.screen = Screen::Chat;
@@ -30,7 +31,7 @@ fn settings_is_a_page_in_the_portal_and_a_card_over_the_chat_in_the_classic_shel
 fn reading_layout_round_trips_without_replacing_the_project_or_draft() {
     isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
-        assert!(!app.reading);
+        assert!(app.reading && app.artwork.is_none(), "an unsaved layout starts in Reading");
         let _ = app.update(Message::PortalArtwork(shell_art::Artwork::Ascend));
         let id = app.current.as_ref().map(|chat| chat.id.clone());
         let project = app.project.as_ref().map(|p| p.id.clone());
