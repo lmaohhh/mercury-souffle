@@ -1,0 +1,79 @@
+name: PR checks and tests
+
+# Check/test-only companion to the tag-only Build workflow. No release payloads.
+on:
+  pull_request:
+    types: [labeled]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pr-check-tests-${{ github.event.label.name == 'run-ci' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event.label.name == 'run-ci' }}
+
+jobs:
+  workspace:
+    name: Workspace checks and tests (${{ matrix.os }})
+    if: github.event.label.name == 'run-ci'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Update stable Rust
+        run: rustup update stable
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: pr-check-tests
+      - name: Install Linux desktop libraries
+        if: runner.os == 'Linux'
+        run: >-
+          scripts/ci-apt-install.sh
+          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
+          libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
+      - name: Install pinned CPython on Unix
+        if: runner.os != 'Windows'
+        run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - name: Install pinned CPython on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $python = ./scripts/python-runtime.ps1
+          "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
+          Split-Path $python >> $env:GITHUB_PATH
+      - name: Verify the Warlock MCP test server
+        run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
+      - name: Check release file contracts with synthetic payloads on Unix
+        if: runner.os != 'Windows'
+        run: '"$PYO3_PYTHON" -B scripts/test_windows_release.py'
+      - name: Check release file contracts with synthetic payloads on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:PYO3_PYTHON -B scripts/test_windows_release.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Check the workspace in the dev profile
+        run: cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway
+      - name: Test the workspace in the dev profile
+        run: cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast
