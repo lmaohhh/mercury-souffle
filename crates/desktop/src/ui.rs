@@ -1391,6 +1391,10 @@ impl Mercury {
         ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
     }
 
+    fn attachment_menu_above(&self) -> Option<Element<'_, Message>> {
+        (self.attach_menu && !self.hud.on).then(|| self.attachment_menu())
+    }
+
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
@@ -1475,7 +1479,7 @@ impl Mercury {
         dock = dock.extend(self.goal_row());
         // Share the composer's padding and centered width instead of the viewport's origin.
         // The stable dock/surface slots below keep the editor's focus and selection intact.
-        if self.attach_menu && !self.hud.on { dock = dock.push(self.attachment_menu()); }
+        dock = dock.extend(self.attachment_menu_above());
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
         if self.composer_menu {
             let has_text = !self.composer.is_empty();
