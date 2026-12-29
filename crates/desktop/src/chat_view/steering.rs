@@ -78,7 +78,7 @@ fn accepting_turn(app: &Mercury) -> bool {
 }
 
 impl Mercury {
-    pub(super) fn steer_gateway(&mut self, text: String, from_composer: bool) -> Task<Message> {
+    pub(crate) fn steer_gateway(&mut self, text: String, from_composer: bool) -> Task<Message> {
         if text.trim().is_empty() {
             self.note(tr("Use /steer <message>."));
             return Task::none();

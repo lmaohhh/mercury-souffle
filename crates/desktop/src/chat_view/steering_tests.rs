@@ -531,28 +531,15 @@ fn a_chat_switch_connection_reset_or_terminal_frame_retires_unpolled_steering() 
 }
 
 #[test]
-fn a_closed_or_stock_or_unselected_connection_never_redirects_steering() {
+fn a_closed_or_unselected_connection_never_redirects_steering() {
     isolated_async(|| async {
         let (base, mut received, _reply, server) = gateway_fixture().await;
         let (mut app, _) = Mercury::new();
-        for change in ["closed", "stock", "unselected", "no-session"] {
+        for change in ["closed", "unselected", "no-session"] {
             let connection = remote_chat(&mut app, &base).await;
             app.composer = text_editor::Content::with_text("/steer keep correction");
             match change {
                 "closed" => connection.close(),
-                "stock" => {
-                    let mut route = connection.route.clone();
-                    if let remote::Route::Remote { stock_base, .. } = &mut route {
-                        *stock_base = Some(base.clone());
-                    }
-                    let stock = remote::Connection::new(
-                        app.library.as_ref().unwrap().root().to_owned(),
-                        route,
-                        app.config.clone(),
-                    );
-                    stock.connect().await.unwrap();
-                    app.chat.connection = Some(stock);
-                }
                 "unselected" => app.connections.config.mode = connections::Mode::Local,
                 "no-session" => app.chat.sid = None,
                 _ => unreachable!(),
@@ -569,6 +556,44 @@ fn a_closed_or_stock_or_unselected_connection_never_redirects_steering() {
                 connection.close();
             }
         }
+        server.abort();
+    });
+}
+
+#[test]
+fn an_open_stock_transport_refuses_steering_before_any_wire_request() {
+    isolated_async(|| async {
+        let (base, mut received, _reply, server) = gateway_fixture().await;
+        let (mut app, _) = Mercury::new();
+        let connection = remote_chat(&mut app, &base).await;
+        let mut route = connection.route.clone();
+        let remote::Route::Remote { stock_base, .. } = &mut route else {
+            panic!("the fixture must provide a remote route");
+        };
+        *stock_base = Some(base.clone());
+        let stock = remote::Connection::new(
+            app.library.as_ref().unwrap().root().to_owned(),
+            route,
+            app.config.clone(),
+        );
+        stock.connect().await.unwrap();
+        assert!(
+            stock.is_open(),
+            "a disconnected socket must not mask the stock guard"
+        );
+        assert!(stock.is_stock());
+        let cancel = CancellationToken::new();
+        let error = stock
+            .steer_request("steer-chat", 7, "keep correction", "stock-refusal", &cancel)
+            .await
+            .unwrap_err();
+        assert!(error.contains("Steering is unavailable"));
+        assert!(
+            received.try_recv().is_err(),
+            "stock steering must stop before any RPC"
+        );
+        stock.close();
+        connection.close();
         server.abort();
     });
 }
