@@ -73,14 +73,89 @@ jobs:
         run: |
           & $env:PYO3_PYTHON -B scripts/test_windows_release.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Check the workspace in the dev profile
-        run: cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway
+      - name: Verify the CI timing and inventory guards
+        run: |
+          "$PYO3_PYTHON" -B scripts/test_ci_timed.py
+          "$PYO3_PYTHON" -B scripts/test_ci_inventory.py
+      - name: Install checksum-pinned nextest 0.9.154
+        run: |
+          set -euo pipefail
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            target=x86_64-pc-windows-msvc
+            digest=f87b8ed439cdcee1a9d623a9535babf964ab02854904c8a25380d8bded267b40
+            binary=cargo-nextest.exe
+          else
+            target=x86_64-unknown-linux-gnu
+            digest=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
+            binary=cargo-nextest
+          fi
+          archive="$RUNNER_TEMP/mercury-nextest.tar.gz"
+          install="$RUNNER_TEMP/mercury-nextest"
+          curl -fsSL --retry 3 --max-time 120 "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-$target.tar.gz" -o "$archive"
+          printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
+          mkdir -p "$install"
+          tar -xzf "$archive" -C "$install" "$binary"
+          echo "$install" >> "$GITHUB_PATH"
+          PATH="$install:$PATH" cargo nextest --version
+      - name: Check the normal workspace feature configuration
+        run: >-
+          "$PYO3_PYTHON" -B scripts/ci_timed.py --name normal-workspace-check
+          --report "$RUNNER_TEMP/workspace-phases.jsonl" --
+          cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway
       - name: Build the Python plugin host for provider fixtures
-        run: cargo +stable build --locked -p mercury-python-host
-      - name: Test the workspace in the dev profile
+        run: >-
+          "$PYO3_PYTHON" -B scripts/ci_timed.py --name python-host-build
+          --report "$RUNNER_TEMP/workspace-phases.jsonl" --
+          cargo +stable build --locked -p mercury-python-host
+      - name: Compile the complete workspace test inventory once
+        id: build-tests
         env:
           MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           set -euo pipefail
           test -f "$MERCURY_PYTHON_HOST"
-          cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast
+          "$PYO3_PYTHON" -B scripts/ci_timed.py --name compile-workspace-tests --report "$RUNNER_TEMP/workspace-phases.jsonl" -- bash -euo pipefail -c 'cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-run --message-format=json-render-diagnostics > "$RUNNER_TEMP/workspace-artifacts.jsonl"'
+      - name: Verify no compiled binary or ordinary test is filtered out
+        id: inventory
+        env:
+          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: |
+          set -euo pipefail
+          cargo +stable nextest list --locked --workspace --features mercury-cliproxyapi-launcher/gateway --message-format json > "$RUNNER_TEMP/workspace-inventory.json"
+          "$PYO3_PYTHON" -B scripts/ci_inventory.py --inventory "$RUNNER_TEMP/workspace-inventory.json" --artifacts "$RUNNER_TEMP/workspace-artifacts.jsonl"
+      - name: Execute every non-ignored workspace test without retries
+        id: execute-tests
+        env:
+          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: >-
+          "$PYO3_PYTHON" -B scripts/ci_timed.py --name execute-workspace-tests
+          --report "$RUNNER_TEMP/workspace-phases.jsonl" --
+          cargo +stable nextest run --locked --workspace --features mercury-cliproxyapi-launcher/gateway
+          --profile ci --no-fail-fast --retries 0 --no-tests fail
+      - name: Check every selected test actually executed exactly once
+        if: ${{ !cancelled() && steps.inventory.outcome == 'success' }}
+        run: >-
+          "$PYO3_PYTHON" -B scripts/ci_inventory.py
+          --inventory "$RUNNER_TEMP/workspace-inventory.json" --artifacts "$RUNNER_TEMP/workspace-artifacts.jsonl"
+          --junit target/nextest/ci/junit.xml --output "$RUNNER_TEMP/workspace-coverage.json"
+      - name: Run the full workspace doctests separately
+        if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
+        env:
+          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
+        run: >-
+          "$PYO3_PYTHON" -B scripts/ci_timed.py --name workspace-doctests
+          --report "$RUNNER_TEMP/workspace-phases.jsonl" --
+          cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --doc --no-fail-fast
+      - name: Upload truthful phase timings and full coverage evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-test-evidence-${{ matrix.os }}
+          path: |
+            ${{ runner.temp }}/workspace-phases.jsonl
+            ${{ runner.temp }}/workspace-artifacts.jsonl
+            ${{ runner.temp }}/workspace-inventory.json
+            ${{ runner.temp }}/workspace-coverage.json
+            target/nextest/ci/junit.xml
+          if-no-files-found: error
+          retention-days: 7
