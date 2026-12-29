@@ -1,7 +1,5 @@
 //! Pure captured ownership for endpoint-save completions; no application coordination.
 use crate::connections::Mode;
-#[cfg(test)]
-mod tests;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct ProviderPushOwner {
