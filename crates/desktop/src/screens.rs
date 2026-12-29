@@ -65,7 +65,7 @@ async fn capture_reading() {
     let (mut app, _boot) = Mercury::new();
     // Render an idle empty page, not the pending startup create (no live gateway).
     app.chat = Default::default();
-    app.onboarding.open = false;
+    let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     app.sidebar_open = true;
     app.backdrop = false;
     let _ = app.update(Message::Reading(ReadingAction::Layout));
@@ -82,6 +82,15 @@ async fn capture_reading() {
     starter::prepare_greeting(&mut app);
     assert_ne!(app.appearance.reading_greeting().as_deref(), Some("Hello"));
     shoot(&app, &mut renderer, "reading-start").await;
+    app.attach_menu = true;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-fresh-plus-wide", 2560).await;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-fresh-plus-narrow", 780).await;
+    app.attach_menu = false;
+    let _ = app.update(Message::Starter(starter::Action::Show));
+    shoot(&app, &mut renderer, "reading-starter-ideas").await;
+    app.tray.open = true;
+    shoot(&app, &mut renderer, "reading-notification-palette").await;
+    app.tray.open = false;
     let _ = app.update(Message::Reading(ReadingAction::Projects(project_discovery::Browse::Index)));
     assert_eq!(app.screen, Screen::Projects);
     use iced::futures::StreamExt;
@@ -103,6 +112,10 @@ async fn capture_reading() {
     app.dark = false;
     populate_sample_history(&mut app, 1);
     shoot(&app, &mut renderer, "reading-chat").await;
+    app.attach_menu = true;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-chat-plus-wide", 2560).await;
+    shoot_at_width(app.view(), &app, &mut renderer, "reading-chat-plus-narrow", 780).await;
+    app.attach_menu = false;
     shoot_at_width(app.view(), &app, &mut renderer, "reading-narrow", 780).await;
     let _ = app.update(Message::Reading(ReadingAction::Customize));
     shoot(&app, &mut renderer, "reading-controls").await;
@@ -113,6 +126,7 @@ async fn capture_reading() {
 async fn capture_screens() {
     let mut renderer = desktop_renderer().await;
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     assert!(app.onboarding.open, "a new library opens the welcome splash");
     shoot(&app, &mut renderer, "00-welcome").await;
     let _ = app.update(Message::Onboarding(onboarding::Action::Next));
@@ -426,6 +440,7 @@ async fn capture_round_two() {
         }
     }
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     app.screen = Screen::Provider; app.settings_view = settings::View::Accounts;
@@ -466,6 +481,7 @@ async fn capture_round_three() {
         }
     }
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     let _ = app.update(Message::Navigate(Screen::Webhooks));
@@ -500,6 +516,7 @@ async fn capture_routines() {
         }
     }
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     let mut renderer = <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), None).await.unwrap();
     let _ = app.update(Message::Onboarding(onboarding::Action::Close));
     app.screen = Screen::Cron;
@@ -654,6 +671,7 @@ async fn hud_band_takes_clicks_and_typing() {
     }
     use iced::{Point, keyboard, mouse, Event as E};
     let (mut app, _) = Mercury::new();
+    let _ = app.update(Message::PortalLayout { classic: false });
     app.onboarding.open = false;
     app.hud.on = true;
     let id = iced::window::Id::unique();

@@ -1,0 +1,15 @@
+# CI-only execution profile: keep the full inventory, preserve failures, never retry green.
+# Tests retain their own isolated-profile/child-process guards.
+[profile.ci]
+fail-fast = false
+retries = 0
+test-threads = "num-cpus"
+# A progress warning, not a shorter test deadline or a terminate-after rule.
+slow-timeout = "60s"
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = false
+store-failure-output = true
+report-skipped = "none"
+flaky-fail-status = "failure"

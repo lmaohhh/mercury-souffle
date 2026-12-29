@@ -2,7 +2,6 @@
 //! interrupting retry names.
 use serde_json::Value;
 
-use crate::Mercury;
 use crate::slash::ComposerDraft;
 
 /// What a composer send does with a running reply: wait behind it, or replace the one it names.
@@ -32,15 +31,6 @@ impl PendingSubmission {
     /// target is not part of the input: after a lost acknowledgement that turn may be gone.
     pub(crate) fn same_submission(&self, params: &Value, origin: Origin) -> bool {
         self.origin == origin && retry_shape(&self.params) == retry_shape(params)
-    }
-
-    /// A skill submission clears the composer only while its captured draft is still current;
-    /// a plain send compares the text directly.
-    pub(crate) fn matches_composer(&self, app: &Mercury) -> bool {
-        match &self.skill_draft {
-            Some(draft) => draft.current(app),
-            None => self.params["text"].as_str() == Some(app.composer.text().trim()),
-        }
     }
 
     /// The send names the turn it replaces, so its acknowledgement may be lost while that

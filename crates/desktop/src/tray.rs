@@ -6,13 +6,18 @@
 //!
 //! The native tray shows updates, the introduction and an unanswered check-in.
 use crate::i18n::tr;
+mod anchor;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod anchor_tests;
 use super::{Mercury, Message, Session, onboarding, settings, updates};
-use crate::appearance::{DISPLAY_FONT, text};
-use crate::portal_shell::{mono, roles};
+use crate::appearance::text;
+use crate::portal_shell::roles;
 use crate::ui::{icon, medium};
 use iced::{
-    Alignment, Border, Color, Element, Fill, Padding, Shadow, Task, Vector,
-    widget::{Space, button, column, container, mouse_area, row, stack, tooltip},
+    Alignment, Border, Color, Element, Event, Fill, Padding, Shadow, Subscription, Task, Vector,
+    widget::{Scrollable, Space, button, column, container, mouse_area, row, scrollable, stack, tooltip},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, HashSet}, path::PathBuf};
@@ -26,7 +31,7 @@ impl Item {
 }
 
 #[derive(Clone, Debug)]
-pub(super) enum Action { Toggle, Close, Run(Item), Clear(Item), MarkAllRead, /** A press on the tray itself, which keeps it open. */ Hold }
+pub(super) enum Action { Toggle, Close, Anchor(u64, Option<iced::Rectangle>), Relayout, WindowChanged(iced::window::Id), Run(Item), Clear(Item), MarkAllRead, /** A press on the tray itself, which keeps it open. */ Hold }
 
 /// What has been seen and cleared, by item id: the news each was at.
 #[derive(Default, Serialize, Deserialize)]
@@ -40,6 +45,8 @@ struct Saved {
 #[derive(Default)]
 pub(super) struct State {
     pub open: bool,
+    anchor: Option<iced::Rectangle>,
+    revision: u64,
     /// What was new when the tray opened: seeing it clears the bell, not the rows' marks.
     new_on_open: HashSet<Item>,
     saved: Saved,
@@ -52,6 +59,11 @@ impl State {
         let saved = path().and_then(|path| std::fs::read(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
         Self { saved, ..Self::default() }
     }
+    fn close(&mut self) {
+        self.open = false;
+        self.anchor = None;
+        self.revision = self.revision.wrapping_add(1);
+    }
     fn save(&self) {
         let Some(path) = path() else { return };
         if let Some(folder) = path.parent() && std::fs::create_dir_all(folder).is_ok()
@@ -59,6 +71,77 @@ impl State {
             && serde_json::to_writer(file.as_file(), &self.saved).is_ok() {
             let _ = file.persist(path);
         }
+    }
+}
+
+const SIDEBAR: &str = "reading.sidebar";
+
+pub(crate) fn sidebar_scroll<'a>(
+    body: impl Into<Element<'a, Message>>,
+    reading: bool,
+) -> Scrollable<'a, Message> {
+    let body = scrollable(body).height(iced::Fill);
+    if reading {
+        body.id(SIDEBAR)
+            .on_scroll(|_| Message::Tray(Action::Relayout))
+    } else {
+        body
+    }
+}
+
+pub(crate) fn subscription(app: &Mercury) -> Subscription<Message> {
+    if app.reading && app.tray.open {
+        iced::event::listen_with(window_event)
+    } else {
+        Subscription::none()
+    }
+}
+
+pub(super) fn window_event(
+    event: Event,
+    _: iced::event::Status,
+    window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        Event::Window(iced::window::Event::Resized(_) | iced::window::Event::Rescaled(_)) => {
+            Some(Message::Tray(Action::WindowChanged(window)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn before_update(app: &mut Mercury, message: &Message) {
+    if !app.reading || !app.tray.open {
+        return;
+    }
+    let changed = match message {
+        Message::WindowFrame(crate::window_frame::Action::Resized(id))
+        | Message::Tray(Action::WindowChanged(id)) => Some(*id) == app.webview.window,
+        Message::Tray(Action::Relayout)
+        | Message::FlipPanes
+        | Message::ToggleSidebar
+        | Message::ToggleLayout
+        | Message::Reading(_)
+        | Message::Appearance(_)
+        | Message::PortalLayout { .. }
+        | Message::PortalArtwork(_)
+        | Message::Navigate(_)
+        | Message::Hud(_)
+        | Message::WindowId(_) => true,
+        _ => false,
+    };
+    if changed {
+        app.tray.close();
+    }
+}
+
+pub(super) fn close_on_toggle(app: &Mercury) -> bool {
+    app.tray.open || (app.reading && app.hud.on)
+}
+
+pub(super) fn apply(app: &mut Mercury, revision: u64, bounds: Option<iced::Rectangle>) {
+    if app.reading && !app.hud.on && app.tray.open && revision == app.tray.revision {
+        app.tray.anchor = bounds;
     }
 }
 
@@ -87,16 +170,28 @@ fn unseen(app: &Mercury) -> HashSet<Item> {
 /// The dot on the bell.
 pub(super) fn has_news(app: &Mercury) -> bool { !unseen(app).is_empty() }
 
+pub(super) const TRIGGER: &str = "notifications.trigger";
+
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
-        Action::Toggle if app.tray.open => app.tray.open = false,
+        Action::Toggle if close_on_toggle(app) => app.tray.close(),
         Action::Toggle => {
             app.tray.new_on_open = unseen(app);
             for (item, news) in listed(app) { app.tray.saved.seen.insert(item.id().into(), news); }
             app.tray.save();
             app.tray.open = true;
+            app.tray.anchor = None;
+            app.tray.revision = app.tray.revision.wrapping_add(1);
+            if app.reading {
+                let revision = app.tray.revision;
+                return iced::advanced::widget::operate(anchor::FindTrigger::new(TRIGGER))
+                    .map(move |bounds| Message::Tray(Action::Anchor(revision, bounds)));
+            }
         }
-        Action::Close => app.tray.open = false,
+        Action::Anchor(revision, bounds) => apply(app, revision, bounds),
+        Action::Close => app.tray.close(),
+        // The app-level pre-update hook invalidates these before dispatch.
+        Action::Relayout | Action::WindowChanged(_) => {},
         Action::MarkAllRead => app.tray.new_on_open.clear(),
         Action::Hold => {}
         Action::Clear(item) => {
@@ -107,7 +202,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             app.tray.new_on_open.remove(&item);
         }
         Action::Run(item) => {
-            app.tray.open = false;
+            app.tray.close();
             return match item {
                 // About shows the update; the download starts at once, as upstream's Update does.
                 Item::AppUpdate => {
@@ -125,8 +220,9 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
 
 /// The rail's bell: the tray's trigger, with the news dot.
 pub(super) fn bell<'a>(app: &Mercury, face: Element<'a, Message>) -> Element<'a, Message> {
+    let face = container(face).id(TRIGGER).into();
     if !has_news(app) { return face; }
-    let (brand, ring) = (crate::shell_art::accent().fill(), roles::sidebar(app.dark));
+    let (brand, ring) = (crate::shell_art::accent().fill(), roles::Discovery::new(app.reading, app.dark).background());
     let dot = container(Space::new().width(8).height(8)).style(move |_| container::Style {
         background: Some(brand.into()), border: Border { radius: 4.0.into(), width: 1.5, color: ring }, ..Default::default()
     });
@@ -135,30 +231,30 @@ pub(super) fn bell<'a>(app: &Mercury, face: Element<'a, Message>) -> Element<'a,
 
 /// One row (TrayCard): the glyph, the title with its New badge and its line, the action with its
 /// chevron, then the × that clears it.
-fn card<'a>(item: Item, unseen: bool, renamed: bool, dark: bool) -> Element<'a, Message> {
+fn card<'a>(item: Item, unseen: bool, renamed: bool, surface: roles::Discovery) -> Element<'a, Message> {
     let (glyph, title, line, action) = match item {
         Item::AppUpdate => ("zap", tr("Update available"), tr("Install when you’re ready"), tr("Update")),
         Item::Introduction if renamed => ("sparkle", tr("Mercury got a new look"), tr("New names, familiar concepts."), tr("Open")),
         Item::Introduction => ("sparkle", tr("Meet Mercury"), tr("See what your agent can do."), tr("Open")),
         Item::CheckIn => ("comment-discussion", tr("How’s Mercury going so far?"), tr("Keep going with what works, or try something new."), tr("Open")),
     };
-    let mut heading = row![text(title).size(14).color(roles::ink(dark, 0.95))].spacing(8).align_y(Alignment::Center);
+    let mut heading = row![text(title).size(14).color(surface.ink(0.95))].spacing(8).align_y(Alignment::Center);
     if unseen {
         let brand = crate::shell_art::accent().fill();
         heading = heading.push(container(text(tr("New")).size(10).font(medium()).color(Color::WHITE)).padding([1, 6])
             .style(move |_| crate::ui::panel(brand, 3.0, None)));
     }
-    let run = button(row![text(action).size(13).font(medium()), icon("chevron-right", 11, roles::ink(dark, 0.7))].spacing(3).align_y(Alignment::Center))
+    let run = button(row![text(action).size(13).font(medium()), icon("chevron-right", 11, surface.ink(0.7))].spacing(3).align_y(Alignment::Center))
         .padding([4, 6]).on_press(Message::Tray(Action::Run(item)))
-        .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| roles::ink(dark, 0.06).into()),
-            text_color: roles::ink(dark, 0.95), border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
-    let clear = tooltip(button(container(icon("close", 11, roles::ink(dark, 0.55))).center_x(22).center_y(22)).padding(0)
+        .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| surface.ink(0.06).into()),
+            text_color: surface.ink(0.95), border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() });
+    let clear = tooltip(button(container(icon("close", 11, surface.ink(0.55))).center_x(22).center_y(22)).padding(0)
         .on_press(Message::Tray(Action::Clear(item)))
-        .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| roles::ink(dark, 0.07).into()),
+        .style(move |_, status| button::Style { background: matches!(status, button::Status::Hovered).then(|| surface.ink(0.07).into()),
             border: Border { radius: 3.0.into(), ..Default::default() }, ..Default::default() }), text(tr("Dismiss")).size(11), tooltip::Position::Top);
     row![
-        icon(glyph, 16, roles::ink(dark, 0.6)),
-        column![heading, text(line).size(12).color(roles::ink(dark, 0.55))].spacing(3).width(Fill),
+        icon(glyph, 16, surface.ink(0.6)),
+        column![heading, text(line).size(12).color(surface.ink(0.55))].spacing(3).width(Fill),
         run, clear,
     ].spacing(16).align_y(Alignment::Center).padding([12, 0]).into()
 }
@@ -166,26 +262,56 @@ fn card<'a>(item: Item, unseen: bool, renamed: bool, dark: bool) -> Element<'a, 
 #[test]
 fn introduction_distinguishes_an_upgrade_from_a_fresh_install() {
     for (renamed, title) in [(true, "Mercury got a new look"), (false, "Meet Mercury")] {
-        let labels = crate::interaction_tests::element_texts(card(Item::Introduction, false, renamed, false));
+        let labels = crate::interaction_tests::element_texts(card(Item::Introduction, false, renamed, roles::Discovery::new(false, false)));
         assert!(labels.iter().any(|label| label == title), "{labels:?}");
     }
 }
 
-/// The open tray, beside the bell; a press anywhere else closes it.
+/// The open tray. Reading measures its visible sidebar trigger; the portal rail keeps its
+/// established bottom anchor. Command-palette opens without a visible trigger keep that fallback.
 pub(super) fn popover(app: &Mercury, left: f32, bottom: f32) -> Option<Element<'_, Message>> {
     if !app.tray.open { return None; }
+    let backdrop = mouse_area(container(Space::new().width(Fill).height(Fill)).width(Fill).height(Fill)).on_press(Message::Tray(Action::Close));
+    let placed: Element<'_, Message> = if let Some(anchor) = app.tray.anchor.filter(|_| app.reading) {
+        iced::widget::responsive(move |size| {
+            let bounds = reading_popup_bounds(anchor, size);
+            let panel = mouse_area(container(panel(app)).width(bounds.width)).on_press(Message::Tray(Action::Hold));
+            container(container(iced::widget::scrollable(panel).height(iced::Length::Shrink)).max_height(bounds.height))
+                .width(Fill).height(Fill).padding(Padding { left: bounds.x, top: bounds.y, right: 8.0, bottom: 8.0 }).into()
+        }).into()
+    } else {
+        container(mouse_area(container(panel(app)).width(432)).on_press(Message::Tray(Action::Hold)))
+            .width(Fill).height(Fill).align_bottom(Fill).padding(Padding { left, bottom, ..Padding::ZERO }).into()
+    };
+    Some(stack![backdrop, placed].into())
+}
+
+/// Beside the actual Inbox trigger, with viewport-limited width and scrollable height.
+fn reading_popup_bounds(anchor: iced::Rectangle, size: iced::Size) -> iced::Rectangle {
+    let width = 432.0_f32.min((size.width - 16.0).max(0.0));
+    let right = anchor.x + anchor.width + 8.0;
+    let preferred = if right + width <= size.width - 8.0 { right } else { anchor.x - width - 8.0 };
+    let x = preferred.clamp(8.0, (size.width - width - 8.0).max(8.0));
+    let y = anchor.y.clamp(8.0, (size.height - 8.0).max(8.0));
+    iced::Rectangle { x, y, width, height: (size.height - y - 8.0).max(0.0) }
+}
+
+fn panel(app: &Mercury) -> Element<'_, Message> {
     let dark = app.dark;
+    let surface = roles::Discovery::new(app.reading, dark);
     let rows = listed(app);
-    let mut body = column![container(text(tr("Notifications & updates")).size(30).font(DISPLAY_FONT).line_height(1.1)).padding([0, 16])].spacing(24);
+    let title = text(tr("Notifications & updates")).size(30).font(surface.title_font()).line_height(1.1);
+    let title = if app.reading { title.color(surface.ink(0.95)) } else { title };
+    let mut body = column![container(title).padding([0, 16])].spacing(24);
     if rows.is_empty() {
-        body = body.push(container(text(tr("Nothing new right now.")).size(13).color(roles::ink(dark, 0.7))).padding([0, 16]));
+        body = body.push(container(text(tr("Nothing new right now.")).size(13).color(surface.ink(0.7))).padding([0, 16]));
     } else {
         let mut list = column![];
         for (index, (item, _)) in rows.iter().enumerate() {
-            if index > 0 { list = list.push(container(Space::new().height(1)).width(Fill).style(move |_| crate::ui::panel(roles::ink(dark, 0.08), 0.0, None))); }
-            list = list.push(card(*item, app.tray.new_on_open.contains(item), app.onboarding.kind == onboarding::Kind::Rename, dark));
+            if index > 0 { list = list.push(container(Space::new().height(1)).width(Fill).style(move |_| crate::ui::panel(surface.ink(0.08), 0.0, None))); }
+            list = list.push(card(*item, app.tray.new_on_open.contains(item), app.onboarding.kind == onboarding::Kind::Rename, surface));
         }
-        body = body.push(container(list).padding([8, 16]).width(Fill).style(move |_| crate::ui::panel(roles::ink(dark, 0.04), 15.0, None)));
+        body = body.push(container(list).padding([8, 16]).width(Fill).style(move |_| crate::ui::panel(surface.ink(0.04), 15.0, None)));
         let introduction = rows.iter().any(|(item, _)| *item == Item::Introduction);
         if introduction || !app.tray.new_on_open.is_empty() {
             let mut actions = row![].spacing(12);
@@ -200,22 +326,17 @@ pub(super) fn popover(app: &Mercury, left: f32, bottom: f32) -> Option<Element<'
             if !app.tray.new_on_open.is_empty() {
                 actions = actions.push(button(container(text(tr("Mark all read")).size(14).font(medium())).center_y(44)).padding([0, 16])
                     .on_press(Message::Tray(Action::MarkAllRead))
-                    .style(move |_, status| button::Style { background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.1 } else { 0.06 }).into()),
-                        text_color: roles::ink(dark, 0.95), border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }));
+                    .style(move |_, status| button::Style { background: Some(surface.ink(if matches!(status, button::Status::Hovered) { 0.1 } else { 0.06 }).into()),
+                        text_color: surface.ink(0.95), border: Border { radius: 6.0.into(), ..Default::default() }, ..Default::default() }));
             }
             body = body.push(container(actions).padding([0, 16]));
         }
-        body = body.push(container(text(tr("Updates stay here until you clear them.")).size(12).font(mono()).color(roles::ink(dark, 0.45))).padding([0, 16]));
+        body = body.push(container(text(tr("Updates stay here until you clear them.")).size(12).font(surface.caption_font()).color(surface.ink(0.45))).padding([0, 16]));
     }
-    let panel = container(body).width(432).padding([24, 16]).style(move |_| container::Style {
-        background: Some(roles::sidebar(dark).into()),
-        border: Border { radius: 8.0.into(), width: 1.0, color: roles::ink(dark, 0.1) },
+    container(body).width(Fill).padding([24, 16]).style(move |_| container::Style {
+        background: Some(surface.background().into()),
+        border: Border { radius: 8.0.into(), width: 1.0, color: surface.ink(0.1) },
         shadow: Shadow { color: Color { a: if dark { 0.45 } else { 0.16 }, ..Color::BLACK }, offset: Vector::new(0.0, 8.0), blur_radius: 28.0 },
         ..Default::default()
-    });
-    let backdrop = mouse_area(container(Space::new().width(Fill).height(Fill)).width(Fill).height(Fill)).on_press(Message::Tray(Action::Close));
-    // The panel itself swallows presses, so only the area around it closes the tray.
-    let placed = container(mouse_area(panel).on_press(Message::Tray(Action::Hold)))
-        .width(Fill).height(Fill).align_bottom(Fill).padding(Padding { left, bottom, ..Padding::ZERO });
-    Some(stack![backdrop, placed].into())
+    }).into()
 }

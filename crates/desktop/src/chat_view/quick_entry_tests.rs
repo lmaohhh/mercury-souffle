@@ -109,7 +109,6 @@ fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
         let (mut app, _boot) = Mercury::new();
         for (line, expected) in [
             ("/queue later", "later"),
-            ("/steer now", "now"),
             (
                 "/btw where",
                 "Side question — answer it without changing the current task:\n\nwhere",
@@ -135,7 +134,6 @@ fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
         for (running, line, sends_literal) in [
             (true, "/queue /skills", true),
             (false, "/queue /skills", false),
-            (true, "/steer /skills", false),
         ] {
             draft_chat(&mut app, false);
             app.screen = Screen::Chat;
@@ -147,6 +145,24 @@ fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
                 assert!(app.chat.pending.is_none());
                 assert_eq!(app.screen, Screen::Tools);
             }
+        }
+        // A correction is not a second prompt or an instruction to navigate locally.
+        // These idle/disconnected fixtures refuse it and preserve the unrelated main draft.
+        for (running, line, notice) in [
+            (false, "/steer now", "needs a running reply"),
+            (false, "/s now", "needs a running reply"),
+            (true, "/steer /skills", "unavailable on this connection"),
+            (true, "/s /skills", "unavailable on this connection"),
+        ] {
+            let summary = draft_chat(&mut app, false);
+            app.screen = Screen::Chat;
+            app.running = running;
+            let task = crate::slash::run_with_origin(&mut app, line, false).unwrap();
+            assert!(iced_runtime::task::into_stream(task).is_none());
+            assert!(app.chat.pending.is_none() && !app.chat.submitting);
+            assert_eq!(app.screen, Screen::Chat, "a correction never opens Tools");
+            assert!(app.banner.as_ref().unwrap().text.contains(notice));
+            assert_draft(&app, &summary);
         }
         assert!(crate::slash::run(&mut app, "/retry").is_some());
         assert_eq!(app.banner.as_ref().unwrap().text, "Nothing to retry yet.");

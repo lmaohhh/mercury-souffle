@@ -221,7 +221,7 @@ fn check_in(app: &Mercury) -> Element<'_, Message> {
         text(tr("How’s Mercury going so far?")).size(40).font(DISPLAY_FONT).line_height(1.1),
         text(tr("Keep going with what works, or try something new.")).size(15).color(roles::ink(dark, 0.65)),
         container(rows).width(Fill).style(move |_| crate::ui::panel(roles::ink(dark, 0.04), 12.0, Some(roles::ink(dark, 0.08)))),
-        row![going_well, secondary(text(tr("Could be better")).size(13).font(medium()).into(), act(Action::CheckInAnswer), dark)].spacing(10),
+        row![going_well, secondary(text(tr("Could be better")).size(13).font(medium()).into(), act(Action::CheckInAnswer), roles::Discovery::new(false, dark))].spacing(10),
         dismiss,
     ].spacing(12).align_x(Alignment::Center).max_width(crate::portal_shell::COMPOSER_WIDTH)).center_x(Fill).padding(iced::Padding { bottom: 24.0, ..iced::Padding::ZERO }).into()
 }
@@ -310,16 +310,19 @@ pub(super) fn greeting(app: &Mercury) -> Option<Element<'_, Message>> {
     Some(container(column).center_x(Fill).padding(iced::Padding { bottom: 24.0, ..iced::Padding::ZERO }).into())
 }
 
-fn secondary<'a>(content: Element<'a, Message>, message: Message, dark: bool) -> button::Button<'a, Message> {
-    button(content).padding([10, 14]).on_press(message).style(move |_, status| button::Style {
-        background: Some(roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.10 } else { 0.05 }).into()),
-        text_color: roles::ink(dark, 0.9), border: Border { radius: 6.0.into(), width: 1.0, color: roles::ink(dark, 0.08) }, ..Default::default()
-    })
+fn secondary_style(surface: roles::Discovery, status: button::Status) -> button::Style {
+    button::Style {
+        background: Some(surface.ink(if matches!(status, button::Status::Hovered) { 0.10 } else { 0.05 }).into()),
+        text_color: surface.ink(0.9), border: Border { radius: 6.0.into(), width: 1.0, color: surface.ink(0.08) }, ..Default::default()
+    }
+}
+fn secondary<'a>(content: Element<'a, Message>, message: Message, surface: roles::Discovery) -> button::Button<'a, Message> {
+    button(content).padding([10, 14]).on_press(message).style(move |_, status| secondary_style(surface, status))
 }
 
-fn quiet<'a>(label: &'a str, message: Message, dark: bool) -> Element<'a, Message> {
+fn quiet<'a>(label: &'a str, message: Message, surface: roles::Discovery) -> Element<'a, Message> {
     button(text(tr(label)).size(13)).padding([4, 8]).on_press(message).style(move |_, status| button::Style {
-        text_color: roles::ink(dark, if matches!(status, button::Status::Hovered) { 0.9 } else { 0.55 }), ..Default::default()
+        text_color: surface.ink(if matches!(status, button::Status::Hovered) { 0.9 } else { 0.55 }), ..Default::default()
     }).into()
 }
 
@@ -327,29 +330,29 @@ fn quiet<'a>(label: &'a str, message: Message, dark: bool) -> Element<'a, Messag
 pub(super) fn ideas_view(app: &Mercury) -> Option<Element<'_, Message>> {
     if app.starter.held.is_some() { return None; }
     let state = ideas(app)?;
-    let dark = app.dark;
+    let surface = roles::Discovery::new(app.reading, app.dark);
     let act = Message::Starter;
     if moment(app) == Some(Moment::Away) && !app.starter.away_ideas {
         let mut actions = row![].spacing(10);
         if let Some((id, _)) = newest_chat(app) {
-            actions = actions.push(secondary(text(tr("Continue a recent chat")).size(13).font(medium()).into(), act(Action::ContinueChat(id.to_owned())), dark));
+            actions = actions.push(secondary(text(tr("Continue a recent chat")).size(13).font(medium()).into(), act(Action::ContinueChat(id.to_owned())), surface));
         }
-        actions = actions.push(secondary(text(tr("Show ideas")).size(13).into(), act(Action::Show), dark));
+        actions = actions.push(secondary(text(tr("Show ideas")).size(13).into(), act(Action::Show), surface));
         return Some(container(actions).center_x(Fill).padding([16, 0]).into());
     }
     let body: Element<'_, Message> = match state {
         Ideas::Shown => {
             let idea = |index: usize| {
                 let (glyph, label) = IDEAS[index];
-                secondary(row![icon(glyph, 14, roles::ink(dark, 0.6)), text(tr(label)).size(13)].spacing(10).align_y(Alignment::Center).into(), act(Action::Pick(index)), dark).width(Fill)
+                secondary(row![icon(glyph, 14, surface.ink(0.6)), text(tr(label)).size(13)].spacing(10).align_y(Alignment::Center).into(), act(Action::Pick(index)), surface).width(Fill)
             };
             column![
                 row![idea(0), idea(1)].spacing(10),
                 row![idea(2), idea(3)].spacing(10),
-                container(quiet(tr("Hide ideas"), act(Action::Hide), dark)).center_x(Fill),
+                container(quiet(tr("Hide ideas"), act(Action::Hide), surface)).center_x(Fill),
             ].spacing(10).into()
         }
-        Ideas::Retired => container(quiet(tr("Show ideas"), act(Action::Show), dark)).center_x(Fill).into(),
+        Ideas::Retired => container(quiet(tr("Show ideas"), act(Action::Show), surface)).center_x(Fill).into(),
     };
     Some(container(container(body).max_width(crate::portal_shell::COMPOSER_WIDTH)).center_x(Fill).padding([16, 0]).into())
 }

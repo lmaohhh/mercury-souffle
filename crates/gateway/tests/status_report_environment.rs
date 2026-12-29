@@ -4,7 +4,23 @@ use std::process::Command;
 const STAMP: &str = "GATEWAY_STATUS_REPORT_URL";
 const ROLE: &str = "MERCURY_TEST_REPORT_PROCESS";
 
+const TEST_NAME: &str = "status_report_environment";
+
 fn main() {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    // This harness must enter before libtest would start worker threads. Listing is
+    // nevertheless a pure protocol operation: nextest discovers, then runs this one case.
+    if args.iter().any(|arg| arg == "--list") {
+        if !args.iter().any(|arg| arg == "--ignored") {
+            println!("{TEST_NAME}: test");
+        }
+        return;
+    }
+    if args.iter().any(|arg| arg == "--ignored")
+        || (args.iter().any(|arg| arg == "--exact") && !args.iter().any(|arg| arg == TEST_NAME))
+    {
+        return;
+    }
     let exe = std::env::current_exe().unwrap();
     match std::env::var(ROLE).as_deref() {
         Ok("worker") => assert!(std::env::var_os(STAMP).is_none()),

@@ -470,6 +470,19 @@ impl Connection {
         };
         self.client.request_with_cancel(method, params, Duration::from_secs(10), Some(cancel)).await.ok()
     }
+    /// Corrections use only the already-attached native socket. No reconnect, model mutation,
+    /// stock-dialect replay or prompt-submission fallback can retarget a running-turn control.
+    pub async fn steer_request(
+        &self, sid: &str, generation: u64, text: &str, id: &str, cancel: &CancellationToken,
+    ) -> Result<Value, String> {
+        if !self.is_open() || self.is_stock() {
+            return Err(tr("Steering is unavailable on this connection. Your draft was kept; nothing was queued.").into());
+        }
+        self.client.request_with_cancel("session.steer", json!({
+            "session_id":sid, "execution_generation":generation, "text":text, "request_id":id,
+        }), mercury_gateway::client::DEFAULT_REQUEST_TIMEOUT, Some(cancel)).await
+            .map_err(|error| describe_error("session.steer", &error))
+    }
     pub async fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         self.request_with_deadline(method, params, None).await
     }

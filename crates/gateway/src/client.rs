@@ -899,10 +899,12 @@ impl Inner {
         self.socket_generation.fetch_add(1, Ordering::AcqRel);
         let actions = lock(&self.replay).closed();
         self.apply(actions);
+        // Pending callers may resume on another worker as soon as their error is sent.
+        // Publish closure first, while registration and socket replacement stay fenced.
+        self.set_state(ConnectionState::Closed);
         for (_, reply) in lock(&self.pending).drain() {
             let _ = reply.send(Err(ClientError::NotConnected));
         }
-        self.set_state(ConnectionState::Closed);
     }
     async fn request(
         &self,
@@ -1134,6 +1136,56 @@ mod tests {
         let result = timeout(Duration::from_secs(2), short.deliver(&mut client, "question", &live)).await.unwrap();
         assert!(matches!(result, Err(ClientError::Timeout)));
         assert!(lock(&client.inner.pending).is_empty());
+    }
+
+    #[tokio::test]
+    async fn closed_state_precedes_pending_disconnect_notifications() {
+        use std::task::{Context, Poll, Wake, Waker};
+        struct StateAtWake {
+            state: watch::Receiver<ConnectionState>,
+            seen: Mutex<Vec<ConnectionState>>,
+        }
+        impl Wake for StateAtWake {
+            fn wake(self: Arc<Self>) { self.wake_by_ref(); }
+            fn wake_by_ref(self: &Arc<Self>) {
+                // Disconnect owns the connection/pending locks here. Observe only
+                // the public state; never poll the RPC again inside its wake.
+                lock(&self.seen).push(self.state.borrow().clone());
+            }
+        }
+        for explicit_close in [false, true] {
+            let (client, mut outgoing) = synthetic_connection();
+            let observer = Arc::new(StateAtWake {
+                state: client.inner.state.subscribe(),
+                seen: Mutex::new(Vec::new()),
+            });
+            let waker = Waker::from(observer.clone());
+            let mut context = Context::from_waker(&waker);
+            let mut request = Box::pin(client.request_with_cancel(
+                "synthetic.lost-ack", json!({}), Duration::ZERO, None,
+            ));
+            assert!(std::future::Future::poll(request.as_mut(), &mut context).is_pending());
+            assert_eq!(outgoing.try_recv().unwrap()["method"], "synthetic.lost-ack");
+            assert_eq!(lock(&client.inner.pending).len(), 1);
+            assert!(lock(&observer.seen).is_empty());
+
+            // An obsolete worker must neither close this socket nor settle its RPC.
+            client.inner.disconnect_generation(0);
+            assert_eq!(client.connection_state(), ConnectionState::Open);
+            assert_eq!(lock(&client.inner.connection).as_ref().unwrap().generation, 1);
+            assert_eq!(lock(&client.inner.pending).len(), 1);
+            assert!(lock(&observer.seen).is_empty());
+
+            if explicit_close { client.close(); } else { client.inner.disconnect_generation(1); }
+            assert_eq!(*lock(&observer.seen), vec![ConnectionState::Closed],
+                "a pending disconnect error must never wake an observer while state is Open");
+            assert!(matches!(std::future::Future::poll(request.as_mut(), &mut context),
+                Poll::Ready(Err(ClientError::NotConnected))));
+            assert_eq!(client.connection_state(), ConnectionState::Closed);
+            assert!(lock(&client.inner.connection).is_none());
+            assert!(lock(&client.inner.pending).is_empty());
+            assert!(outgoing.try_recv().is_err(), "disconnect must not replay the request");
+        }
     }
 
     #[test]

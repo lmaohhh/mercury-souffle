@@ -22,11 +22,17 @@ The interface language does not select a model region or change where your messa
 
 ## Choose a layout and arrange your shortcuts
 
-Go to **Settings → Appearance**. **Current** keeps the artwork and rails. **Classic** uses the flat sidebar. **Reading** puts replies in a narrower column, with the model and reasoning controls below the editor. The arrow beside Send expands the composer tools. Switching layouts does not start a chat or replace your saved artwork or backdrop.
+Go to **Settings → Appearance**. **Reading** is the default when no layout or artwork has been saved; it puts replies in a narrower column, with the model and reasoning controls below the editor. **Current** keeps the artwork and rails. **Classic** uses the flat sidebar. Saved layout and artwork choices, including older Current and Classic choices, remain selected. The arrow beside Send expands the composer tools. Switching layouts does not start a chat or replace your saved artwork or backdrop.
 
 In **Reading**, the greeting changes on a new chat, not while you type. In **Appearance → Reading greeting**, choose **Rotating** for local, time-aware greetings, **Fixed** for “Hello” with your optional name, or **Custom** for your own list. Separate custom lines with `|`, for example `What’s next? | Hello, {name}`. Lines with `{name}` need a greeting name. An empty list falls back to “Hello”. Turn the greeting off to hide it. Greetings stay on this device and never enter the conversation.
 
 Use **Customize interface** in Appearance to keep a shortcut visible, put it in **More**, or hide it. Hiding a shortcut does not disable the feature. If you hide the wrong one, search for **Customize interface** in the command palette and restore the defaults. You can also use the neutral palette and serif replies without switching layouts.
+
+Reading's default neutral palette uses warm paper and charcoal surfaces with clay/salmon accents. **Make it yours → Color** controls the button and switch accent, independently of **Skin**, the neutral-palette option and serif replies. With no saved Color, Reading uses clay (`#d97757`); saved Color presets and custom hex values are never replaced. Current and Classic retain their Blue fallback. Light, Dark and System still choose the brightness. Choosing a Skin explicitly still turns off the neutral palette, without changing Color or the serif option.
+
+The palette is **Claude-web-inspired, not a pixel-exact copy**. Public third-party token references report light background `#faf9f5`, dark background `#262624` and clay `#d97757`; Mercury maps those references to its own eight roles and opaque borders.[1][2] Its card, selection and border mapping is an approximation; the references are version-sensitive, not a live authenticated Claude capture. No Claude account or private conversation is required.
+
+The composer **+** menu shares the composer's centered column in Reading and Current, and its padding in Classic. HUD keeps the same actions below its composer. Reading's idea cards and Notifications & updates tray follow the resolved palette, including an explicitly chosen Skin. Tray titles follow the serif override, while controls and captions use the interface font. The visible Reading Inbox shortcut anchors its popup, accounting for sidebar scrolling and clipping. Reading closes the popup when its main window resizes or changes scale, or the sidebar/layout changes; reopen Inbox to measure its new position. Current keeps its existing lower-rail placement and resize behavior.
 
 ## Browse projects before starting a chat
 
@@ -74,6 +80,14 @@ In the Chats sidebar, expand **Cron jobs** and choose a routine to see its five 
 From the floating HUD, opening **Keyboard Shortcuts** or another settings page brings the main window forward. The chat model picker opens inside the HUD.
 
 A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link. When another window changes the usage-sharing choice for this profile, returning to this window refreshes the consent prompt and Settings.
+
+## Steer a running reply or queue a follow-up
+
+Send `/steer <message>` (or `/s <message>`) with Enter to correct the selected chat's current reply without interrupting it. This uses the native gateway's `session.steer` control for that execution, locally or remotely. It does not start a new turn or add a queued prompt. The gateway checks the active controller and running generation; an unsupported connection or a turn that has already ended refuses the correction, with no queue fallback.
+
+Steering takes nonblank text only. Remove attachments first; selected, loading or unfinished attachments stay in your draft rather than being dropped. A rejected or unconfirmed correction keeps the command. Acceptance clears only the unchanged composer that sent it. If you edit the draft, switch chats, profiles or connections, or the reply changes before confirmation, the current draft is not consumed. Acknowledgement means the gateway accepted the correction, not that the model necessarily used it before finishing. After a timeout, check the conversation before retrying; an identical retry in the same running generation reuses its correction identity.
+
+Use `/queue <prompt>` (or `/q <prompt>`) or an ordinary send during a reply for a later turn. The Queue action also remains a follow-up. **Send now** (Alt+Enter or Option+Return) is different again: it interrupts the running reply and admits your text and attachments as a replacement turn. It is not steering. When the chat is idle, ordinary send and queue send normally; `/steer` instead keeps the draft and asks for a running reply.
 
 ## Open a Hermes Cloud chat
 
@@ -198,3 +212,8 @@ Right-click the composer to paste, or select text and right-click to copy or cut
 On Plasma Wayland the composer uses direct keyboard input when no input method is configured. Set `MERCURY_WAYLAND_IME=1` before launching Mercury to enable native composition, or `MERCURY_WAYLAND_IME=0` to use direct input if Backspace or symbols stop working.
 
 Mercury draws with the GPU and uses its software renderer only when no GPU renderer starts. If the window flickers or fails to draw, set `ICED_BACKEND=tiny-skia` before launch to select the software renderer.
+
+## Sources
+
+[1] https://github.com/patrickjaja/claude-desktop-extra/blob/master/baseline/THEME_TOKEN_MAP.md
+[2] https://github.com/SonnyTaylor/rust-service/commit/a5018bd6c47537f68b3f4e3f08103a15a9e69b84

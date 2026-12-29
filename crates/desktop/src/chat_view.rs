@@ -3,6 +3,7 @@ use super::*;
 use serde_json::{Value, json};
 
 pub(super) mod approval_mode;
+pub(super) mod steering;
 pub(crate) mod submission;
 pub(crate) use self::submission::{Delivery, Origin, PendingSubmission, kept_target, retry_interrupt, retry_shape};
 pub(super) mod listing;
@@ -14,6 +15,8 @@ mod plugin_command_tests;
 mod quick_entry_tests;
 #[cfg(test)]
 mod stock_transcript_tests;
+#[cfg(test)]
+mod steering_tests;
 
 /// `(audience_available, project_scope_available)` from a session-list reply. Project scopes are a
 /// feature of the audience surface, so they stay off when it is off: a gateway that reports the one
@@ -94,6 +97,7 @@ impl ChannelModel {
 pub(super) struct View {
     pub(super) connection: Option<Arc<remote::Connection>>,
     approval: approval_mode::State,
+    steering: steering::State,
     pub(super) goal: approval_mode::goal::State,
     listing_revision: u64,
     recovery: Option<listing::recovery::Repair>,
@@ -168,6 +172,7 @@ impl Drop for View {
 impl View {
     fn mark_unready(&mut self) {
         self.ready = false;
+        self.steering.cancel();
         self.approval = Default::default();
         self.goal.reset();
     }
@@ -225,6 +230,17 @@ fn remove_client_fields(params: &mut Value) {
     object.remove("client_model");
     object.remove("client_options");
     object.remove("client_provider");
+}
+
+impl PendingSubmission {
+    /// A skill submission clears the composer only while its captured draft is still current;
+    /// a plain send compares the text directly.
+    pub(crate) fn matches_composer(&self, app: &Mercury) -> bool {
+        match &self.skill_draft {
+            Some(draft) => draft.current(app),
+            None => self.params["text"].as_str() == Some(app.composer.text().trim()),
+        }
+    }
 }
 
 enum SendOutcome {
@@ -1587,6 +1603,7 @@ impl Mercury {
                     .unwrap_or_default();
                 self.running = snapshot["running"].as_bool().unwrap_or(false);
                 self.chat.pause.snapshot(self.chat.generation, self.running);
+                self.chat.steering.observe(self.chat.generation, self.running);
                 let pending = snapshot["pending"].as_array().into_iter().flatten();
                 self.chat.active_admission = pending
                     .clone()
@@ -1692,6 +1709,7 @@ impl Mercury {
                         if generation >= self.chat.generation
                             && let Some(status) = remote::terminal_status(p)
                         {
+                            self.chat.steering.observe(generation, false);
                             if self.chat.terminal_status.as_ref().is_none_or(|(cached, _)| generation >= *cached) {
                                 self.chat.terminal_status = Some((generation, status.clone()));
                                 self.chat.pause.completed(status == mercury_engine::Status::Interrupted && p["paused"] == true, frame["execution_generation"].as_u64());

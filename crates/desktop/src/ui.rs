@@ -9,6 +9,10 @@ use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
 mod reading;
+#[cfg(test)]
+mod composer_menu_tests;
+#[cfg(test)]
+mod reading_surface_tests;
 
 mod remote_inbox {
     use super::{Element, Fill, button, column, container, row, scrollable, text, tr};
@@ -597,7 +601,7 @@ impl Mercury {
             let chats = if self.search.trim().is_empty() && self.has_local_jobs() { chats.push(self.cron_section()) } else { chats };
             if self.show_recents() { body = body.push(container(chats).padding([0, 10])); }
         }
-        let body = column![top, tabs, scrollable(body).height(Fill), container(rail).padding([2, 12])];
+        let body = column![top, tabs, super::tray::sidebar_scroll(body, self.reading), container(rail).padding([2, 12])];
         container(body).width(SIDEBAR_WIDTH).height(Fill).style(move |_| panel(p.sidebar, 0.0, None)).into()
     }
 
@@ -1051,15 +1055,7 @@ impl Mercury {
         let fresh = self.history.turns.is_empty() && !self.running && self.approvals.is_empty();
         if !(portal && fresh) { content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) }); }
         else { content = content.push(Space::new().height(Fill)); }
-        if self.attach_menu {
-            let p = palette(self.dark);
-            content = content.push(container(column![
-                menu_action("files", tr("Attach file…"), Message::Attachment(attachments::Action::Choose), p),
-                menu_action("folder", tr("Folders"), Message::Navigate(Screen::Workspaces), p),
-                menu_action("files", tr("Files"), Message::Navigate(Screen::Files), p),
-                menu_action("symbol-misc", tr("Skills & Tools"), Message::Navigate(Screen::Tools), p),
-            ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border))));
-        }
+
         if !self.follow_stream && self.running {
             content = content.push(container(button(icon("arrow-down", 14, palette(self.dark).muted)).on_press(Message::HistoryPage(self.run_id, Direction::Latest)).padding(6).style(quiet_button)).center_x(Fill));
         }
@@ -1118,12 +1114,7 @@ impl Mercury {
         band = band.push(container(self.composer_view()).padding([0, 10]));
         // The composer's + menu opens under it, as the main window's opens above it.
         if self.attach_menu {
-            band = band.push(container(container(column![
-                menu_action("files", tr("Attach file…"), Message::Attachment(attachments::Action::Choose), p),
-                menu_action("folder", tr("Folders"), Message::Navigate(Screen::Workspaces), p),
-                menu_action("files", tr("Files"), Message::Navigate(Screen::Files), p),
-                menu_action("symbol-misc", tr("Skills & Tools"), Message::Navigate(Screen::Tools), p),
-            ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border)))).padding([0, 10]));
+            band = band.push(container(self.attachment_menu()).padding([0, 26]));
         }
         if !self.draft_files.files.is_empty() || self.draft_files.pending > 0 {
             band = band.push(container(self.draft_files.view().map(Message::Attachment)).padding([2, 10]));
@@ -1390,6 +1381,20 @@ impl Mercury {
                 Some(if has_payload || self.running { p.accent } else if self.dark { Color { a: 0.4, ..p.accent } } else { p.border }))).into()
     }
 
+    fn attachment_menu(&self) -> Element<'_, Message> {
+        let p = palette(self.dark);
+        container(column![
+            menu_action("files", tr("Attach file…"), Message::Attachment(attachments::Action::Choose), p),
+            menu_action("folder", tr("Folders"), Message::Navigate(Screen::Workspaces), p),
+            menu_action("files", tr("Files"), Message::Navigate(Screen::Files), p),
+            menu_action("symbol-misc", tr("Skills & Tools"), Message::Navigate(Screen::Tools), p),
+        ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border))).into()
+    }
+
+    fn attachment_menu_above(&self) -> Option<Element<'_, Message>> {
+        (self.attach_menu && !self.hud.on).then(|| self.attachment_menu())
+    }
+
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let bindings = self.shortcuts.bindings();
@@ -1472,6 +1477,9 @@ impl Mercury {
                 .on_press(Message::Navigate(Screen::Git)).padding([2, 6]).style(quiet_button));
         }
         dock = dock.extend(self.goal_row());
+        // Share the composer's padding and centered width instead of the viewport's origin.
+        // The stable dock/surface slots below keep the editor's focus and selection intact.
+        dock = dock.extend(self.attachment_menu_above());
         if let Some(popup) = slash::popup(self) { dock = dock.push(popup); }
         if self.composer_menu {
             let has_text = !self.composer.is_empty();

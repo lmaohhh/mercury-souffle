@@ -504,6 +504,7 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
 }
 
 mod profile_environment;
+mod portal_chrome_tests;
 #[cfg(feature = "onboarding-guide")]
 mod onboarding_guide_tests;
 #[path = "interaction_tests/isolation_tests.rs"]
@@ -528,48 +529,7 @@ pub(super) fn label_shown(mut element: Element<'_, Message>, window: iced::Size,
     label.bounds()
 }
 
-#[test]
-fn a_rail_button_shows_its_label_beside_it_on_the_side_that_faces_into_the_window() {
-    isolated_ui_test(|| {
-        let window = iced::Size::new(1220.0, 800.0);
-        let (mut app, _boot) = Mercury::new();
-        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        // Terminal, the developer rail's second button: 30 wide in the middle of its column.
-        let terminal = iced::Point::new(window.width - portal_shell::DEV_RAIL / 2.0, portal_shell::DEV_RAIL_TOP + 65.0);
-        let label = label_shown(app.view(), window, terminal);
-        assert_eq!(label.x + label.width, terminal.x - 15.0 - 8.0, "the label ends a gap before the button");
-        assert!(label.x >= 0.0 && label.y < terminal.y && terminal.y < label.y + label.height, "and stays level with it");
-        // Chats, the global rail's first button: 36 wide in the middle of its column.
-        let chats = iced::Point::new(portal_shell::RAIL / 2.0, 88.0);
-        let label = label_shown(app.view(), window, chats);
-        assert_eq!(label.x, chats.x + 18.0 + 8.0, "the label starts a gap after the button");
-        assert!(label.y < chats.y && chats.y < label.y + label.height);
-    });
-}
 
-#[test]
-fn the_developer_rail_fills_the_button_of_the_pane_that_is_open() {
-    isolated_ui_test(|| {
-        use iced_core::renderer::Headless;
-        let (mut app, _boot) = Mercury::new();
-        let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        app.right_pane = Some(RightPane::Files);
-        let theme = ui::theme_for(app.dark);
-        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), Some("tiny-skia"))).unwrap();
-        let mut ui = iced_runtime::UserInterface::build(app.view(), iced::Size::new(1220.0, 800.0), iced_runtime::user_interface::Cache::new(), &mut renderer);
-        ui.draw(&mut renderer, &theme, &iced_core::renderer::Style { text_color: theme.palette().text }, iced::mouse::Cursor::Unavailable);
-        let pixels = renderer.screenshot(iced::Size::new(1220, 800), 1.0, iced::Color::BLACK);
-        // A button's fill, in its corner clear of the glyph. The rail's buttons are 30 wide and 40 apart, from 10 under its top.
-        let fill = |button: usize| {
-            let (x, y) = (1220 - portal_shell::DEV_RAIL as usize / 2 - 11, portal_shell::DEV_RAIL_TOP as usize + 10 + 40 * button + 4);
-            pixels[(y * 1220 + x) * 4..][..4].to_vec()
-        };
-        // Library is never a pane, so its button shows the rail's plain fill over the same artwork.
-        let apart = |button: usize| fill(button).iter().zip(fill(3)).map(|(one, other)| u32::from(one.abs_diff(other))).sum::<u32>();
-        let (files, terminal) = (apart(0), apart(1));
-        assert!(files > 3 * terminal.max(2), "only Files is open: it is {files} from the plain fill, Terminal {terminal}");
-    });
-}
 
 #[test]
 fn a_first_launch_reserves_the_free_tier_and_its_sign_in_leads_to_the_nous_account() {
@@ -599,6 +559,7 @@ fn library_image_cards_are_laid_out_on_the_page() {
     }
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         screens::seed_library(&app);
         app.artifacts.load_now(app.library.as_ref().unwrap());
         let _ = app.update(Message::Navigate(Screen::Artifacts));
@@ -706,6 +667,7 @@ pub(super) fn element_text_layout(element: Element<'_, Message>) -> Vec<(String,
 fn agents_overview_is_drawn_once_in_both_shells() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         app.current = None;
         app.screen = Screen::Agents;
         for artwork in [None, Some(shell_art::Artwork::Ascend)] {
@@ -760,7 +722,8 @@ fn connections_opens_webhooks_from_the_default_shell() {
 
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        assert!(app.artwork.is_some(), "use the default portal shell");
+        let _ = app.update(Message::PortalLayout { classic: false });
+        assert!(app.artwork.is_some(), "use the explicit Current shell");
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         app.library.as_ref().unwrap().create_webhook(mercury_library::webhooks::Webhook {
             name: "deployment-events".into(), description: "Build notifications".into(), deliver_only: true,
@@ -817,6 +780,7 @@ fn connections_opens_webhooks_from_the_default_shell() {
 fn portal_tabs_show_the_context_menu_for_the_current_target() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         app.tabs.entries = ["First", "Second", "Third"].into_iter().map(|name| {
@@ -838,6 +802,7 @@ fn portal_tabs_show_the_context_menu_for_the_current_target() {
 fn an_agents_settings_tab_trades_the_agent_list_for_its_menu_and_draws_each_section_in_place() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         let _ = app.update(Message::Navigate(Screen::Profiles));
@@ -877,6 +842,7 @@ fn the_capabilities_page_draws_in_place_of_the_chat() {
 fn the_check_in_waits_for_the_welcome_screen_instead_of_covering_an_opened_chat() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         starter::note_finished(&mut app, "a");
@@ -905,6 +871,7 @@ fn the_check_in_waits_for_the_welcome_screen_instead_of_covering_an_opened_chat(
 fn a_newcomers_starter_ideas_leave_after_two_finished_chats_or_a_hide_and_show_ideas_brings_them_back() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         assert_eq!(starter::moment(&app), Some(starter::Moment::First));
@@ -936,6 +903,7 @@ fn a_newcomers_starter_ideas_leave_after_two_finished_chats_or_a_hide_and_show_i
 fn someone_with_chats_from_before_meets_the_rename_splash_and_is_not_a_newcomer() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         app.artwork = Some(shell_art::Artwork::Ascend);
         let root = app.library.as_ref().unwrap().root().to_owned();
         app.onboarding = onboarding::State::load(&root, true);
@@ -1182,6 +1150,7 @@ fn the_portal_library_counts_its_kinds_and_steps_through_an_open_image_by_keyboa
     let page = |app: &mut Mercury, message: artifacts::PortalMsg| { let _ = app.update(Message::Artifacts(artifacts::Message::Portal(message))); app.artifacts.portal_settle(); };
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         app.artwork = Some(shell_art::Artwork::Ascend);
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
         screens::seed_library(&app);
@@ -1959,6 +1928,7 @@ async fn an_open_files_pane_follows_a_switch_to_another_chat() {
 fn the_agents_destination_is_a_page_in_the_portal_and_an_overlay_in_the_classic_shell() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
+        let _ = app.update(Message::PortalLayout { classic: false });
         let count = |app: &Mercury| element_texts(app.view()).iter().filter(|text| *text == "Provider").count();
         for (artwork, floating) in [(Some(shell_art::Artwork::Ascend), None), (None, Some("Agents".to_owned()))] {
             app.artwork = artwork;

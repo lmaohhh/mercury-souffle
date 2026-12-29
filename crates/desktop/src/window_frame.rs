@@ -381,6 +381,11 @@ mod tests {
     fn the_frame_lies_over_an_open_dialog_and_clear_of_the_developer_rail() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = crate::Mercury::new();
+            // This fixed-coordinate regression targets Current's persistent developer rail.
+            let _ = app.update(Message::PortalLayout { classic: false });
+            assert!(!app.reading && app.artwork.is_some());
+            let saved = crate::shell_art::load_choices(app.library.as_ref().unwrap().root());
+            assert!(!saved.reading && !saved.classic);
             assert!(app.onboarding.open, "a first launch opens on the welcome dialog");
             let closes = matches!(press(app.view(), Point::new(WINDOW.width - 16.0, 28.0)).0.as_slice(), [Message::Close]);
             assert_eq!(closes, INTEGRATED);
