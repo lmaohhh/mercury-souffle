@@ -23,7 +23,7 @@ Extract the download, then choose one:
 
 To verify the installer, compare its SHA-256 with `SHA256SUMS.txt`. `BUILD-INFO.txt` lists the source commit and CPU target.
 
-The December 26, 2026 build is a GitHub Actions artifact, not a tagged release. Its download expires on **January 25, 2027**. For a newer build, open a successful `main` run in the [Zen 4 workflow](https://github.com/lmaohhh/mercury-souffle/actions/workflows/zen4-windows.yml) and select `mercury-windows-x86_64-znver4-installer` under **Artifacts**.
+The December 26, 2026 build is a GitHub Actions artifact, not a tagged release. Its download expires on **January 25, 2027**. For later authorized builds, open the successful run in the [Zen 4 workflow](https://github.com/lmaohhh/mercury-souffle/actions/workflows/zen4-windows.yml) and select `Mercury-<version>-windows-x86_64-znver4` under **Artifacts**. The [release attachment guide](docs/development.md#prepare-windows-release-attachments) describes the versioned installer, portable archive, checksums and provenance. The older download linked above retains its original filenames.
 
 ### Earlier Windows and CachyOS test builds
 

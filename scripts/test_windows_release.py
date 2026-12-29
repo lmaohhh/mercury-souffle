@@ -1,0 +1,189 @@
+#!/usr/bin/env python3
+"""Offline release metadata and synthetic Windows artifact contract checks."""
+from pathlib import Path
+import hashlib
+import plistlib
+import runpy
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+import zipfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+class ReleaseMetadata(unittest.TestCase):
+    def test_workspace_and_bundle_versions_agree(self):
+        manifest = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        version = manifest["workspace"]["package"]["version"]
+        lock = tomllib.loads((ROOT / "Cargo.lock").read_text(encoding="utf-8"))
+        applications = {}
+        for path in (ROOT / "crates").rglob("Cargo.toml"):
+            package = tomllib.loads(path.read_text(encoding="utf-8")).get("package", {})
+            if package.get("version") == {"workspace": True}:
+                applications[package["name"]] = version
+        local = {p["name"]: p["version"] for p in lock["package"]
+                 if "source" not in p and p["name"] in applications}
+        self.assertEqual(local, applications)
+        with (ROOT / "packaging/macos/Info.plist").open("rb") as source:
+            self.assertEqual(plistlib.load(source)["CFBundleShortVersionString"], version)
+
+
+class WorkflowContract(unittest.TestCase):
+    def test_release_downloads_use_manifest_derived_staging(self):
+        for workflow in ("zen4-windows.yml", "build.yml"):
+            with self.subTest(workflow=workflow):
+                source = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
+                self.assertIn("scripts/stage-windows-release.py", source)
+                self.assertIn("--target-cpu znver4", source)
+                self.assertIn("steps.windows_release.outputs.artifact_name", source)
+                self.assertIn("path: dist/release/*", source)
+                self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4", source)
+
+    def test_windows_notices_remain_advisory(self):
+        package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
+        self.assertIn('"$root/Mercury.exe" --no-verify', package)
+        self.assertIn('Write-Warning "Notice staging exited', package)
+        build = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+        notice_step = build.split("- name: Verify release license and source notices", 1)[1].split("      - ", 1)[0]
+        self.assertIn("if: runner.os == 'Linux' && github.event_name == 'pull_request'", notice_step)
+        self.assertNotIn("runner.os == 'Windows'", notice_step)
+
+    def test_installer_updater_and_publisher_keep_required_compatibility_names(self):
+        updater = (ROOT / "crates/desktop/src/updates.rs").read_text(encoding="utf-8")
+        self.assertIn('("windows", "x86_64") => "Mercury-windows-AMD64-setup.exe"', updater)
+        installer = (ROOT / "packaging/windows/mercury.iss").read_text(encoding="utf-8")
+        self.assertIn("AppId={{6C0B1F4E-5B1D-4C57-9E0C-6E6F7C1D2A90}", installer)
+        self.assertIn("OutputBaseFilename=Mercury-windows-AMD64-setup", installer)
+        cua = (ROOT / ".github/workflows/cua-installer.yml").read_text(encoding="utf-8")
+        publisher = (ROOT / ".github/workflows/cachyos-v3.yml").read_text(encoding="utf-8")
+        self.assertIn("name: Mercury-CUA-Windows-Installer", cua)
+        self.assertIn('--name Mercury-CUA-Windows-Installer --dir', publisher)
+        self.assertIn('tag="souffle-test-$version"', publisher)
+        self.assertIn('tomllib.loads(Path("Cargo.toml").read_text())', publisher)
+        self.assertIn('$RUNNER_TEMP/windows/Mercury-windows-AMD64-setup.exe', publisher)
+
+
+class WindowsReleaseStaging(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="mercury-release-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.dist = self.root / "dist with spaces"
+        self.dist.mkdir()
+        self.manifest = self.root / "Cargo.toml"
+        self.manifest.write_text('[workspace.package]\nversion = "1.2.3"\n', encoding="utf-8")
+        self.installer = self.dist / "Mercury-windows-AMD64-setup.exe"
+        self.installer.write_bytes(b"synthetic installer bytes, never executed\n")
+        self.portable = self.dist / "Mercury-windows-AMD64.zip"
+        with zipfile.ZipFile(self.portable, "w") as archive:
+            archive.writestr("Mercury/Mercury.exe", b"synthetic portable bytes, never executed")
+        self.tool = runpy.run_path(str(ROOT / "scripts/stage-windows-release.py"))
+        self.commit = "a" * 40
+
+    def stage(self, **overrides):
+        arguments = dict(manifest=self.manifest, dist=self.dist, target_cpu="znver4",
+                         commit=self.commit, run_id="123")
+        arguments.update(overrides)
+        return self.tool["stage_release"](**arguments)
+
+    def test_versioned_files_hashes_provenance_and_updater_alias(self):
+        original = {p.name: p.read_bytes() for p in self.dist.iterdir()}
+        result = self.stage()
+        prefix = "Mercury-1.2.3-windows-x86_64-znver4"
+        self.assertEqual(result["artifact_name"], prefix)
+        output = self.dist / "release"
+        names = {prefix + "-setup.exe", prefix + ".zip", prefix + "-SHA256SUMS.txt",
+                 prefix + "-BUILD-INFO.txt", "Mercury-windows-AMD64-setup.exe"}
+        self.assertEqual({p.name for p in output.iterdir()}, names)
+        self.assertEqual((output / (prefix + "-setup.exe")).read_bytes(), original[self.installer.name])
+        self.assertEqual((output / self.installer.name).read_bytes(), original[self.installer.name])
+        self.assertEqual((output / (prefix + ".zip")).read_bytes(), original[self.portable.name])
+        with zipfile.ZipFile(output / (prefix + ".zip")) as archive:
+            self.assertEqual(archive.namelist(), ["Mercury/Mercury.exe"])
+        sums = dict(line.split("  ", 1)[::-1] for line in
+                    (output / (prefix + "-SHA256SUMS.txt")).read_text(encoding="utf-8").splitlines())
+        self.assertEqual(set(sums), names - {prefix + "-SHA256SUMS.txt"})
+        for name, expected in sums.items():
+            self.assertEqual(hashlib.sha256((output / name).read_bytes()).hexdigest(), expected)
+        info = dict(line.split("=", 1) for line in
+                    (output / (prefix + "-BUILD-INFO.txt")).read_text(encoding="utf-8").splitlines())
+        self.assertEqual(info, dict(version="1.2.3", commit=self.commit, run_id="123",
+            target="x86_64-pc-windows-msvc", target_cpu="znver4", profile="release",
+            installer=prefix + "-setup.exe", portable=prefix + ".zip",
+            installer_sha256=sums[prefix + "-setup.exe"], portable_sha256=sums[prefix + ".zip"],
+            updater_installer="Mercury-windows-AMD64-setup.exe"))
+        self.assertEqual({p.name: p.read_bytes() for p in self.dist.iterdir() if p.is_file()}, original)
+
+    def test_baseline_cpu_does_not_claim_zen4(self):
+        result = self.stage(target_cpu="x86-64")
+        self.assertEqual(result["artifact_name"], "Mercury-1.2.3-windows-x86_64")
+        self.assertIn("target_cpu=x86-64\n", (self.dist / "release" /
+            "Mercury-1.2.3-windows-x86_64-BUILD-INFO.txt").read_text(encoding="utf-8"))
+
+    def test_manifest_drives_prerelease_and_future_version(self):
+        self.manifest.write_text('[workspace.package]\nversion = "9.10.11-rc.2+test"\n', encoding="utf-8")
+        self.assertEqual(self.stage()["artifact_name"], "Mercury-9.10.11-rc.2+test-windows-x86_64-znver4")
+
+    def test_missing_or_empty_payload_is_rejected_before_output(self):
+        for payload in (self.installer, self.portable):
+            original = payload.read_bytes()
+            for missing in (True, False):
+                with self.subTest(payload=payload.name, missing=missing):
+                    if missing:
+                        payload.unlink()
+                    else:
+                        payload.write_bytes(b"")
+                    with self.assertRaisesRegex(ValueError, "Missing or empty"):
+                        self.stage()
+                    self.assertFalse((self.dist / "release").exists())
+                    payload.write_bytes(original)
+
+    def test_existing_release_directory_is_not_overwritten(self):
+        output = self.dist / "release"
+        output.mkdir()
+        marker = output / "keep.txt"
+        marker.write_bytes(b"do not overwrite")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            self.stage()
+        self.assertEqual(marker.read_bytes(), b"do not overwrite")
+
+    def test_invalid_identity_is_rejected(self):
+        for override in (dict(target_cpu="native"), dict(commit="bad"),
+                         dict(commit=self.commit + "\n"), dict(run_id="123\nartifact_name=bad")):
+            with self.subTest(override=override), self.assertRaises(ValueError):
+                self.stage(**override)
+            self.assertFalse((self.dist / "release").exists())
+
+    def test_invalid_or_missing_manifest_version_is_rejected(self):
+        for source in ('[workspace.package]\nversion = "../1.2.3"\n',
+                       '[workspace.package]\n', '[workspace.package]\nversion = 123\n'):
+            self.manifest.write_text(source, encoding="utf-8")
+            with self.subTest(source=source), self.assertRaises(ValueError):
+                self.stage()
+            self.assertFalse((self.dist / "release").exists())
+
+    def test_failed_copy_leaves_no_release_or_partial_stage(self):
+        with patch("shutil.copyfile", side_effect=OSError("synthetic copy failure")):
+            with self.assertRaisesRegex(OSError, "synthetic copy failure"):
+                self.stage()
+        self.assertEqual({p.name for p in self.dist.iterdir()}, {self.installer.name, self.portable.name})
+
+    def test_cli_writes_real_github_outputs_without_building(self):
+        github_output = self.root / "github-output.txt"
+        command = [sys.executable, "-B", str(ROOT / "scripts/stage-windows-release.py"),
+                   "--manifest", str(self.manifest), "--dist", str(self.dist),
+                   "--target-cpu", "znver4", "--commit", self.commit, "--run-id", "123",
+                   "--github-output", str(github_output)]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        outputs = dict(line.split("=", 1) for line in github_output.read_text(encoding="utf-8").splitlines())
+        self.assertEqual(outputs, {"version": "1.2.3", "artifact_name": "Mercury-1.2.3-windows-x86_64-znver4"})
+        self.assertIn("SHA256SUMS.txt", result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()
