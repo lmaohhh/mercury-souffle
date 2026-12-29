@@ -81,11 +81,7 @@ fn acknowledge(app: &mut Mercury, prompt: &str) {
     assert!(pending.params.get("attachments").is_none());
     assert_eq!(pending.origin, Origin::QuickEntry);
     let id = pending.id.clone();
-    let _ = app.gateway_update(remote::Update::Submitted(
-        app.chat.submission_generation,
-        id,
-        Ok(json!({})),
-    ));
+    let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
     assert!(app.chat.pending.is_none());
     assert!(!app.chat.submitting);
 }
@@ -131,14 +127,8 @@ fn slash_prompts_keep_their_command_semantics_outside_the_composer() {
         let summary = draft_chat(&mut app, false);
         let task = crate::slash::run_with_origin(&mut app, "/goal finish", false).unwrap();
         assert!(app.banner.is_none(), "the goal command runs natively");
-        assert!(
-            app.chat.pending.is_none(),
-            "a goal command submits no model prompt"
-        );
-        assert!(
-            app.chat.pending_plugin.is_none(),
-            "a ready chat dispatches at once"
-        );
+        assert!(app.chat.pending.is_none(), "a goal command submits no model prompt");
+        assert!(app.chat.pending_plugin.is_none(), "a ready chat dispatches at once");
         drop(task);
         assert_draft(&app, &summary);
         for (running, line, sends_literal) in [
@@ -237,37 +227,22 @@ fn failed_capture_retries_keep_the_draft_and_submission_identity() {
             Err("fixture failure".into()),
         ));
         assert_draft(&app, &summary);
-        assert!(
-            app.quick_entry.window.is_none(),
-            "sending closed Quick Entry"
-        );
+        assert!(app.quick_entry.window.is_none(), "sending closed Quick Entry");
         // Reopening offers the rejected capture, so Enter retries it without retyping.
         let reopen = |app: &mut Mercury| {
-            let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(
-                iced::window::Id::unique(),
-            )));
+            let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
         };
         reopen(&mut app);
         let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
-        assert!(
-            app.quick_entry.window.is_none(),
-            "Enter sent the offered capture"
-        );
+        assert!(app.quick_entry.window.is_none(), "Enter sent the offered capture");
         assert!(app.chat.submitting);
-        assert_eq!(
-            app.chat.pending.as_ref().unwrap().id,
-            id,
-            "the retry keeps the submission identity"
-        );
+        assert_eq!(app.chat.pending.as_ref().unwrap().id, id, "the retry keeps the submission identity");
         assert_draft(&app, &summary);
         acknowledge(&mut app, DRAFT);
         assert_draft(&app, &summary);
         reopen(&mut app);
         let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
-        assert!(
-            app.quick_entry.window.is_some(),
-            "a delivered capture is not offered again"
-        );
+        assert!(app.quick_entry.window.is_some(), "a delivered capture is not offered again");
     });
 }
 
@@ -278,27 +253,14 @@ fn a_failed_composer_send_is_not_offered_in_quick_entry() {
         draft_chat(&mut app, false);
         app.composer = text_editor::Content::with_text("Sent from the composer");
         let _ = app.update(Message::Send);
-        let pending = app
-            .chat
-            .pending
-            .as_ref()
-            .expect("the composer submits its prompt");
+        let pending = app.chat.pending.as_ref().expect("the composer submits its prompt");
         assert_eq!(pending.origin, Origin::Composer);
         let id = pending.id.clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id,
-            Err("fixture failure".into()),
-        ));
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Err("fixture failure".into())));
         // Only a Quick Entry capture is kept for retry; the composer still holds its own text.
-        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(
-            iced::window::Id::unique(),
-        )));
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
         let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
-        assert!(
-            app.quick_entry.window.is_some(),
-            "Quick Entry offered the composer's prompt"
-        );
+        assert!(app.quick_entry.window.is_some(), "Quick Entry offered the composer's prompt");
         assert_eq!(app.composer.text().trim(), "Sent from the composer");
     });
 }
@@ -381,66 +343,35 @@ fn a_rejected_new_chat_capture_retries_in_the_chat_it_created() {
         let (mut app, _boot) = Mercury::new();
         let old = draft_chat(&mut app, false);
         submit(&mut app, "A new conversation", quick_entry::Target::NewChat);
-        let new = app
-            .library
-            .as_ref()
-            .unwrap()
-            .create_session(None, Some("Capture destination"))
-            .unwrap();
+        let new = app.library.as_ref().unwrap().create_session(None, Some("Capture destination")).unwrap();
         let _ = app.gateway_update(remote::Update::Created(Ok(new.id.clone())));
-        let _ = app.gateway_update(remote::Update::snapshot(
-            json!({"messages":[],"info":{},"running":false}),
-        ));
+        let _ = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));
         let id = app.chat.pending.as_ref().unwrap().id.clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id.clone(),
-            Err("fixture failure".into()),
-        ));
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id.clone(), Err("fixture failure".into())));
 
         // Reopening offers the capture aimed at the chat it created; Enter retries it there.
-        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(
-            iced::window::Id::unique(),
-        )));
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
         let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
-        assert!(
-            !app.chat.creating,
-            "the retry does not create a second chat"
-        );
+        assert!(!app.chat.creating, "the retry does not create a second chat");
         assert_eq!(app.current.as_ref().unwrap().id, new.id);
         let pending = app.chat.pending.as_ref().unwrap();
-        assert_eq!(
-            (pending.id.as_str(), pending.params["session_id"].as_str()),
-            (id.as_str(), Some(new.id.as_str())),
-            "the retry keeps the first chat and submission"
-        );
+        assert_eq!((pending.id.as_str(), pending.params["session_id"].as_str()), (id.as_str(), Some(new.id.as_str())),
+            "the retry keeps the first chat and submission");
         acknowledge(&mut app, "A new conversation");
-        assert_eq!(
-            std::fs::read_to_string(old.directory.join("draft.txt"))
-                .unwrap()
-                .trim(),
-            DRAFT
-        );
+        assert_eq!(std::fs::read_to_string(old.directory.join("draft.txt")).unwrap().trim(), DRAFT);
     });
 }
 
 /// Open `summary` the way the sidebar does, then let it connect.
 fn navigate(app: &mut Mercury, summary: &SessionSummary) {
     app.open_gateway_chat(summary.clone());
-    assert_eq!(
-        app.current.as_ref().map(|current| current.id.as_str()),
-        Some(summary.id.as_str())
-    );
-    let _ = app.gateway_update(remote::Update::snapshot(
-        json!({"messages":[],"info":{},"running":false}),
-    ));
+    assert_eq!(app.current.as_ref().map(|current| current.id.as_str()), Some(summary.id.as_str()));
+    let _ = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));
     app.chat.ready = true;
 }
 
 fn reopen_and_send(app: &mut Mercury) {
-    let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(
-        iced::window::Id::unique(),
-    )));
+    let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
     let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
 }
 
@@ -449,64 +380,28 @@ fn a_rejected_capture_retries_with_its_submission_after_opening_its_chat_again()
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
         let first = draft_chat(&mut app, false);
-        submit(
-            &mut app,
-            "Meant for the first chat",
-            quick_entry::Target::Current,
-        );
+        submit(&mut app, "Meant for the first chat", quick_entry::Target::Current);
         let id = app.chat.pending.as_ref().unwrap().id.clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id.clone(),
-            Err("fixture failure".into()),
-        ));
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id.clone(), Err("fixture failure".into())));
 
-        let other = app
-            .library
-            .as_ref()
-            .unwrap()
-            .create_session(None, Some("Another chat"))
-            .unwrap();
+        let other = app.library.as_ref().unwrap().create_session(None, Some("Another chat")).unwrap();
         navigate(&mut app, &other);
         reopen_and_send(&mut app);
-        assert!(
-            !app.chat.submitting,
-            "nothing is sent to a chat the capture was not meant for"
-        );
+        assert!(!app.chat.submitting, "nothing is sent to a chat the capture was not meant for");
 
         app.open_gateway_chat(first.clone());
         assert!(!app.chat.ready, "the original chat is still connecting");
-        assert!(
-            app.chat.pending.is_none(),
-            "opening the chat cleared its pending submission"
-        );
+        assert!(app.chat.pending.is_none(), "opening the chat cleared its pending submission");
         reopen_and_send(&mut app);
-        assert!(
-            app.chat.quick_prompt.is_none(),
-            "a retry must not become an unbound deferred prompt"
-        );
-        assert!(
-            app.chat.pending.is_none(),
-            "submission state is restored only at dispatch"
-        );
-        assert!(
-            app.quick_entry.window.is_some(),
-            "the retry stays available"
-        );
-        let _ = app.gateway_update(remote::Update::snapshot(
-            json!({"messages":[],"info":{},"running":false}),
-        ));
-        assert!(
-            !app.chat.submitting,
-            "connecting alone does not send the capture"
-        );
+        assert!(app.chat.quick_prompt.is_none(), "a retry must not become an unbound deferred prompt");
+        assert!(app.chat.pending.is_none(), "submission state is restored only at dispatch");
+        assert!(app.quick_entry.window.is_some(), "the retry stays available");
+        let _ = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));
+        assert!(!app.chat.submitting, "connecting alone does not send the capture");
         reopen_and_send(&mut app);
         let pending = app.chat.pending.as_ref().expect("the retry is sent");
-        assert_eq!(
-            (pending.id.as_str(), pending.params["session_id"].as_str()),
-            (id.as_str(), Some(first.id.as_str())),
-            "the retry keeps the chat and the submission it was first sent with"
-        );
+        assert_eq!((pending.id.as_str(), pending.params["session_id"].as_str()), (id.as_str(), Some(first.id.as_str())),
+            "the retry keeps the chat and the submission it was first sent with");
     });
 }
 
@@ -517,48 +412,21 @@ fn changing_a_rejected_capture_or_choosing_new_chat_starts_a_new_submission() {
         draft_chat(&mut app, false);
         submit(&mut app, "Original capture", quick_entry::Target::Current);
         let id = app.chat.pending.as_ref().unwrap().id.clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id.clone(),
-            Err("fixture failure".into()),
-        ));
-        let other = app
-            .library
-            .as_ref()
-            .unwrap()
-            .create_session(None, Some("Another chat"))
-            .unwrap();
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id.clone(), Err("fixture failure".into())));
+        let other = app.library.as_ref().unwrap().create_session(None, Some("Another chat")).unwrap();
         navigate(&mut app, &other);
         submit(&mut app, "Edited capture", quick_entry::Target::Current);
-        let pending = app
-            .chat
-            .pending
-            .as_ref()
-            .expect("edited capture can be sent in another chat");
+        let pending = app.chat.pending.as_ref().expect("edited capture can be sent in another chat");
         assert_ne!(pending.id, id);
         assert_eq!(pending.params["session_id"], other.id);
         let edited = pending.id.clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            edited.clone(),
-            Err("fixture failure".into()),
-        ));
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, edited.clone(), Err("fixture failure".into())));
 
         submit(&mut app, "Edited capture", quick_entry::Target::NewChat);
-        assert!(
-            app.chat.creating,
-            "explicit New chat creates a separate destination"
-        );
-        let new = app
-            .library
-            .as_ref()
-            .unwrap()
-            .create_session(None, Some("New capture"))
-            .unwrap();
+        assert!(app.chat.creating, "explicit New chat creates a separate destination");
+        let new = app.library.as_ref().unwrap().create_session(None, Some("New capture")).unwrap();
         let _ = app.gateway_update(remote::Update::Created(Ok(new.id.clone())));
-        let _ = app.gateway_update(remote::Update::snapshot(
-            json!({"messages":[],"info":{},"running":false}),
-        ));
+        let _ = app.gateway_update(remote::Update::snapshot(json!({"messages":[],"info":{},"running":false})));
         let pending = app.chat.pending.as_ref().expect("new chat capture is sent");
         assert_ne!(pending.id, edited);
         assert_eq!(pending.params["session_id"], new.id);
@@ -570,17 +438,9 @@ fn a_rejected_capture_waits_for_its_own_gateway() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
         draft_chat(&mut app, false);
-        submit(
-            &mut app,
-            "Meant for this gateway",
-            quick_entry::Target::Current,
-        );
+        submit(&mut app, "Meant for this gateway", quick_entry::Target::Current);
         let id = app.chat.pending.as_ref().unwrap().id.clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id.clone(),
-            Err("fixture failure".into()),
-        ));
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id.clone(), Err("fixture failure".into())));
         let local = app.chat.connection.clone().unwrap();
 
         // The same session id on another gateway is another chat.
@@ -592,18 +452,12 @@ fn a_rejected_capture_waits_for_its_own_gateway() {
         let elsewhere = remote::Route::selected(&root, &app.connections).unwrap();
         app.chat.connection = Some(remote::Connection::new(root, elsewhere, app.config.clone()));
         reopen_and_send(&mut app);
-        assert!(
-            !app.chat.submitting,
-            "a session id from another gateway is not the capture's chat"
-        );
+        assert!(!app.chat.submitting, "a session id from another gateway is not the capture's chat");
 
         app.connections.config.mode = connections::Mode::Local;
         app.chat.connection = Some(local);
         reopen_and_send(&mut app);
-        assert_eq!(
-            app.chat.pending.as_ref().map(|pending| pending.id.as_str()),
-            Some(id.as_str())
-        );
+        assert_eq!(app.chat.pending.as_ref().map(|pending| pending.id.as_str()), Some(id.as_str()));
     });
 }
 
@@ -612,36 +466,15 @@ fn a_rejected_capture_is_not_retried_into_a_different_chat() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
         draft_chat(&mut app, false);
-        submit(
-            &mut app,
-            "Meant for the first chat",
-            quick_entry::Target::Current,
-        );
+        submit(&mut app, "Meant for the first chat", quick_entry::Target::Current);
         let id = app.chat.pending.as_ref().unwrap().id.clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id,
-            Err("fixture failure".into()),
-        ));
-        let other = app
-            .library
-            .as_ref()
-            .unwrap()
-            .create_session(None, Some("Another chat"))
-            .unwrap();
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Err("fixture failure".into())));
+        let other = app.library.as_ref().unwrap().create_session(None, Some("Another chat")).unwrap();
         app.current = Some(other);
-        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(
-            iced::window::Id::unique(),
-        )));
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
         let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
-        assert!(
-            !app.chat.submitting,
-            "nothing is sent to a chat the capture was not meant for"
-        );
-        assert!(
-            app.quick_entry.window.is_some(),
-            "Quick Entry stays open with the capture"
-        );
+        assert!(!app.chat.submitting, "nothing is sent to a chat the capture was not meant for");
+        assert!(app.quick_entry.window.is_some(), "Quick Entry stays open with the capture");
     });
 }
 
@@ -731,11 +564,7 @@ fn ordinary_composer_commands_still_send_and_clear_their_own_attachments() {
         assert_eq!(pending.origin, Origin::Composer);
         assert_eq!(pending.params["attachments"], json!(app.draft_files.files));
         let id = pending.id.clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id,
-            Ok(json!({})),
-        ));
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
         assert!(app.composer.text().trim().is_empty());
         assert!(app.draft_files.files.is_empty());
         assert!(!summary.directory.join("draft.txt").exists());
@@ -763,23 +592,13 @@ fn a_capture_started_during_submission_releases_its_count_when_the_send_lands() 
         let task = app.update_inner(Message::PastedImage(epoch, draft, false, Ok(Some(path))));
         assert!(iced_runtime::task::into_stream(task).is_some());
         assert_eq!(app.draft_files.pending, 1);
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id,
-            Ok(json!({})),
-        ));
-        assert_eq!(
-            app.draft_files.pending, 0,
-            "the sent draft cannot block future sends"
-        );
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
+        assert_eq!(app.draft_files.pending, 0, "the sent draft cannot block future sends");
 
         // The next draft can have its own capture by the time the old callback arrives.
         let _ = app.attachment_action(attachments::Action::Drop(source.path().join("new.txt")));
         let _ = app.attachment_action(attachments::Action::Captured(
-            chat.id,
-            epoch,
-            draft,
-            Err("stale capture".into()),
+            chat.id, epoch, draft, Err("stale capture".into()),
         ));
         assert_eq!(app.draft_files.pending, 1, "keep the new draft's capture");
     });
@@ -796,66 +615,29 @@ fn a_clipboard_read_from_an_ended_draft_lands_nowhere() {
         let pending = app.chat.pending.as_ref().expect("the composer submits");
         assert_eq!(pending.origin, Origin::Composer);
         let id = pending.id.clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id,
-            Ok(json!({})),
-        ));
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
         assert!(app.composer.text().is_empty());
         assert!(app.draft_files.files.is_empty());
-        assert_eq!(
-            app.draft_epoch,
-            read.wrapping_add(1),
-            "sending ends the draft the read started in"
-        );
+        assert_eq!(app.draft_epoch, read.wrapping_add(1), "sending ends the draft the read started in");
         let epoch = app.run_id;
 
         let source = tempfile::tempdir().unwrap();
         let path = source.path().join("paste.png");
         std::fs::write(&path, b"png").unwrap();
-        let out = app.update_inner(Message::PastedImage(
-            epoch,
-            read,
-            false,
-            Ok(Some(path.clone())),
-        ));
-        assert!(
-            iced_runtime::task::into_stream(out).is_none(),
-            "the old image starts no capture"
-        );
+        let out = app.update_inner(Message::PastedImage(epoch, read, false, Ok(Some(path.clone()))));
+        assert!(iced_runtime::task::into_stream(out).is_none(), "the old image starts no capture");
         assert!(!path.exists(), "and its copy is removed");
         assert_eq!(app.draft_files.pending, 0, "and it counts against nothing");
-        assert!(
-            app.draft_files.files.is_empty(),
-            "the next draft keeps its own attachments"
-        );
+        assert!(app.draft_files.files.is_empty(), "the next draft keeps its own attachments");
 
         let out = app.update_inner(Message::PastedImage(epoch, read, true, Ok(None)));
-        assert!(
-            iced_runtime::task::into_stream(out).is_none(),
-            "the menu's text fallback is not read for an ended draft"
-        );
-        let _ = app.update_inner(Message::PasteIntoComposer(
-            epoch,
-            read,
-            Some("late text".into()),
-        ));
-        assert!(
-            app.composer.text().is_empty(),
-            "and its text cannot join the next draft"
-        );
+        assert!(iced_runtime::task::into_stream(out).is_none(), "the menu's text fallback is not read for an ended draft");
+        let _ = app.update_inner(Message::PasteIntoComposer(epoch, read, Some("late text".into())));
+        assert!(app.composer.text().is_empty(), "and its text cannot join the next draft");
 
         let current = app.draft_epoch;
-        let _ = app.update_inner(Message::PasteIntoComposer(
-            epoch,
-            current,
-            Some("pasted once".into()),
-        ));
-        assert_eq!(
-            app.composer.text(),
-            "pasted once",
-            "a paste into the live draft still inserts once"
-        );
+        let _ = app.update_inner(Message::PasteIntoComposer(epoch, current, Some("pasted once".into())));
+        assert_eq!(app.composer.text(), "pasted once", "a paste into the live draft still inserts once");
     });
 }
 
@@ -865,13 +647,7 @@ fn a_changed_attachment_keeps_the_composer_draft_until_acknowledgement() {
         let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         let _ = app.update(Message::Send);
-        let id = app
-            .chat
-            .pending
-            .as_ref()
-            .expect("the composer submits")
-            .id
-            .clone();
+        let id = app.chat.pending.as_ref().expect("the composer submits").id.clone();
         let extra = mercury_engine::Attachment::capture_bytes(
             &summary.directory,
             "extra.txt".into(),
@@ -884,26 +660,10 @@ fn a_changed_attachment_keeps_the_composer_draft_until_acknowledgement() {
         let expected = app.draft_files.files.clone();
         assert_eq!(expected.len(), 2);
 
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id,
-            Ok(json!({})),
-        ));
-        assert_eq!(
-            app.composer.text().trim(),
-            DRAFT,
-            "changing only attachments keeps the typed draft"
-        );
-        assert_eq!(
-            app.draft_files.files, expected,
-            "the edited attachment list stays in the draft"
-        );
-        assert_eq!(
-            std::fs::read_to_string(summary.directory.join("draft.txt"))
-                .unwrap()
-                .trim(),
-            DRAFT
-        );
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
+        assert_eq!(app.composer.text().trim(), DRAFT, "changing only attachments keeps the typed draft");
+        assert_eq!(app.draft_files.files, expected, "the edited attachment list stays in the draft");
+        assert_eq!(std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap().trim(), DRAFT);
     });
 }
 
@@ -913,35 +673,14 @@ fn edited_text_keeps_the_composer_draft_until_acknowledgement() {
         let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         let _ = app.update(Message::Send);
-        let id = app
-            .chat
-            .pending
-            .as_ref()
-            .expect("the composer submits")
-            .id
-            .clone();
+        let id = app.chat.pending.as_ref().expect("the composer submits").id.clone();
         app.composer = text_editor::Content::with_text("edited while waiting");
         app.save_draft().unwrap();
 
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id,
-            Ok(json!({})),
-        ));
-        assert_eq!(
-            app.composer.text(),
-            "edited while waiting",
-            "editing only text keeps the edited draft"
-        );
-        assert_eq!(
-            app.draft_files.files.len(),
-            1,
-            "the attachment stays with the edited draft"
-        );
-        assert_eq!(
-            std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap(),
-            "edited while waiting"
-        );
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
+        assert_eq!(app.composer.text(), "edited while waiting", "editing only text keeps the edited draft");
+        assert_eq!(app.draft_files.files.len(), 1, "the attachment stays with the edited draft");
+        assert_eq!(std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap(), "edited while waiting");
     });
 }
 
@@ -951,18 +690,8 @@ fn an_unchanged_composer_clears_on_acknowledgement() {
         let (mut app, _boot) = Mercury::new();
         let summary = draft_chat(&mut app, false);
         let _ = app.update(Message::Send);
-        let id = app
-            .chat
-            .pending
-            .as_ref()
-            .expect("the composer submits")
-            .id
-            .clone();
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id,
-            Ok(json!({})),
-        ));
+        let id = app.chat.pending.as_ref().expect("the composer submits").id.clone();
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
         assert!(app.composer.text().is_empty());
         assert!(app.draft_files.files.is_empty());
         assert!(!summary.directory.join("draft.txt").exists());
@@ -975,13 +704,7 @@ fn a_composer_acknowledgement_keeps_a_quick_entry_retry() {
         let (mut app, _boot) = Mercury::new();
         let _summary = draft_chat(&mut app, false);
         submit(&mut app, "retry me", quick_entry::Target::Current);
-        let quick_id = app
-            .chat
-            .pending
-            .as_ref()
-            .expect("the capture is journaled")
-            .id
-            .clone();
+        let quick_id = app.chat.pending.as_ref().expect("the capture is journaled").id.clone();
         let _ = app.gateway_update(remote::Update::Submitted(
             app.chat.submission_generation,
             quick_id.clone(),
@@ -989,35 +712,16 @@ fn a_composer_acknowledgement_keeps_a_quick_entry_retry() {
         ));
 
         let _ = app.update(Message::Send);
-        let composer_id = app
-            .chat
-            .pending
-            .as_ref()
-            .expect("the composer submits")
-            .id
-            .clone();
+        let composer_id = app.chat.pending.as_ref().expect("the composer submits").id.clone();
         assert_ne!(composer_id, quick_id);
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            composer_id,
-            Ok(json!({})),
-        ));
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, composer_id, Ok(json!({}))));
 
-        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(
-            iced::window::Id::unique(),
-        )));
+        let _ = app.update(Message::QuickEntry(quick_entry::Action::Opened(iced::window::Id::unique())));
         let _ = app.update(Message::QuickEntry(quick_entry::Action::Submit));
-        let retried = app
-            .chat
-            .pending
-            .as_ref()
-            .expect("the rejected capture is still offered for retry");
+        let retried = app.chat.pending.as_ref().expect("the rejected capture is still offered for retry");
         assert_eq!(retried.origin, Origin::QuickEntry);
         assert_eq!(retried.params["text"], json!("retry me"));
-        assert_eq!(
-            retried.id, quick_id,
-            "the retry keeps its original submission id"
-        );
+        assert_eq!(retried.id, quick_id, "the retry keeps its original submission id");
     });
 }
 
@@ -1030,32 +734,12 @@ fn a_quick_entry_acknowledgement_keeps_matching_composer_text() {
         app.composer = text_editor::Content::with_text("matching words");
         app.save_draft().unwrap();
         submit(&mut app, "matching words", quick_entry::Target::Current);
-        let id = app
-            .chat
-            .pending
-            .as_ref()
-            .expect("the capture is journaled")
-            .id
-            .clone();
-        assert_eq!(
-            app.chat.pending.as_ref().unwrap().origin,
-            Origin::QuickEntry
-        );
+        let id = app.chat.pending.as_ref().expect("the capture is journaled").id.clone();
+        assert_eq!(app.chat.pending.as_ref().unwrap().origin, Origin::QuickEntry);
 
-        let _ = app.gateway_update(remote::Update::Submitted(
-            app.chat.submission_generation,
-            id,
-            Ok(json!({})),
-        ));
-        assert_eq!(
-            app.composer.text(),
-            "matching words",
-            "a Quick Entry acknowledgement never clears the main composer"
-        );
+        let _ = app.gateway_update(remote::Update::Submitted(app.chat.submission_generation, id, Ok(json!({}))));
+        assert_eq!(app.composer.text(), "matching words", "a Quick Entry acknowledgement never clears the main composer");
         assert!(app.draft_files.files.is_empty());
-        assert_eq!(
-            std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap(),
-            "matching words"
-        );
+        assert_eq!(std::fs::read_to_string(summary.directory.join("draft.txt")).unwrap(), "matching words");
     });
 }
