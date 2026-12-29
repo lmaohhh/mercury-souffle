@@ -1053,15 +1053,7 @@ impl Mercury {
         let fresh = self.history.turns.is_empty() && !self.running && self.approvals.is_empty();
         if !(portal && fresh) { content = content.push(if self.history.turns.is_empty() { welcome::view(self) } else { self.transcript(false) }); }
         else { content = content.push(Space::new().height(Fill)); }
-        if self.attach_menu {
-            let p = palette(self.dark);
-            content = content.push(container(column![
-                menu_action("files", tr("Attach file…"), Message::Attachment(attachments::Action::Choose), p),
-                menu_action("folder", tr("Folders"), Message::Navigate(Screen::Workspaces), p),
-                menu_action("files", tr("Files"), Message::Navigate(Screen::Files), p),
-                menu_action("symbol-misc", tr("Skills & Tools"), Message::Navigate(Screen::Tools), p),
-            ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border))));
-        }
+
         if !self.follow_stream && self.running {
             content = content.push(container(button(icon("arrow-down", 14, palette(self.dark).muted)).on_press(Message::HistoryPage(self.run_id, Direction::Latest)).padding(6).style(quiet_button)).center_x(Fill));
         }
@@ -1120,12 +1112,7 @@ impl Mercury {
         band = band.push(container(self.composer_view()).padding([0, 10]));
         // The composer's + menu opens under it, as the main window's opens above it.
         if self.attach_menu {
-            band = band.push(container(container(column![
-                menu_action("files", tr("Attach file…"), Message::Attachment(attachments::Action::Choose), p),
-                menu_action("folder", tr("Folders"), Message::Navigate(Screen::Workspaces), p),
-                menu_action("files", tr("Files"), Message::Navigate(Screen::Files), p),
-                menu_action("symbol-misc", tr("Skills & Tools"), Message::Navigate(Screen::Tools), p),
-            ].spacing(3)).padding(6).width(180).style(move |_| panel(p.background, 8.0, Some(p.border)))).padding([0, 10]));
+            band = band.push(container(self.attachment_menu()).padding([0, 26]));
         }
         if !self.draft_files.files.is_empty() || self.draft_files.pending > 0 {
             band = band.push(container(self.draft_files.view().map(Message::Attachment)).padding([2, 10]));

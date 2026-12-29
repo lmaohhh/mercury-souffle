@@ -710,21 +710,21 @@ mod ground_tests {
     #[test]
     fn saved_choices_resolve_by_id_and_fall_back_when_unknown() {
         // A known id resolves to that preset, whatever the custom hex says.
-        assert_eq!(saved_accent("violet", None), Accent::Violet);
+        assert_eq!(saved_accent("violet", None, false), Accent::Violet);
         assert_eq!(saved_ground("plum", None), Ground::Plum);
         // An unknown or empty id falls back rather than panicking.
-        assert_eq!(saved_accent("", None), Accent::Blue);
-        assert_eq!(saved_accent("not-an-accent", None), Accent::Blue);
+        assert_eq!(saved_accent("", None, false), Accent::Blue);
+        assert_eq!(saved_accent("not-an-accent", None, false), Accent::Blue);
         assert_eq!(saved_ground("", None), Ground::Navy);
         assert_eq!(saved_ground("not-a-ground", None), Ground::Navy);
         // The custom id always reads its hex; a missing or bad one falls back to the default fill.
-        assert_eq!(saved_accent("custom", Some("#123456")), Accent::Custom(Color::from_rgb8(0x12, 0x34, 0x56)));
-        assert_eq!(saved_accent("custom", None), Accent::Custom(rgb(0, 0, 242)));
-        assert_eq!(saved_accent("custom", Some("garbage")), Accent::Custom(rgb(0, 0, 242)));
+        assert_eq!(saved_accent("custom", Some("#123456"), false), Accent::Custom(Color::from_rgb8(0x12, 0x34, 0x56)));
+        assert_eq!(saved_accent("custom", None, false), Accent::Custom(rgb(0, 0, 242)));
+        assert_eq!(saved_accent("custom", Some("garbage"), false), Accent::Custom(rgb(0, 0, 242)));
         assert_eq!(saved_ground("custom", Some("#0a0b0c")), Ground::Custom(Color::from_rgb8(0x0a, 0x0b, 0x0c)));
         assert_eq!(saved_ground("custom", None), Ground::Custom(roles::NAVY_STAGE));
         // A custom id never resolves to a preset, even when the hex is unusable.
-        assert!(saved_accent("custom", Some("garbage")).is_custom());
+        assert!(saved_accent("custom", Some("garbage"), false).is_custom());
         assert!(saved_ground("custom", Some("garbage")).is_custom());
     }
 
