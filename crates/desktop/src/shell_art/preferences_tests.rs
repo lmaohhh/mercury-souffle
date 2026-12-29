@@ -55,3 +55,26 @@ fn loading_missing_partial_and_saved_layouts_does_not_rewrite_preferences() {
         }
     });
 }
+
+#[test]
+fn reading_color_round_trips_through_the_real_preferences_without_becoming_a_saved_default() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let root = tempfile::tempdir().unwrap();
+        let defaults = load_choices(root.path());
+        assert!(defaults.reading);
+        assert_eq!(accent().fill(), rgb(0xd9, 0x77, 0x57));
+        assert!(!choices_path(root.path()).exists(), "resolving a default is read-only");
+        choose(root.path(), Choice { background: Some(Ground::Espresso), ..Default::default() }).unwrap();
+        assert!(load_choices(root.path()).accent.is_empty(), "saving another setting must not pin the fallback Color");
+        for color in [Accent::Green, Accent::Custom(rgb(0x12, 0x34, 0x56))] {
+            choose(root.path(), Choice { accent: Some(color), ..Default::default() }).unwrap();
+            for reading in [false, true] {
+                choose(root.path(), Choice { classic: Some(false), reading: Some(reading), ..Default::default() }).unwrap();
+                let saved = load_choices(root.path());
+                assert_eq!(accent(), color);
+                assert_eq!(saved.reading, reading);
+                assert_eq!(chosen_ground(), Ground::Espresso);
+            }
+        }
+    });
+}

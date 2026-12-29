@@ -32,7 +32,7 @@ Reading's default neutral palette uses warm paper and charcoal surfaces with cla
 
 The palette is **Claude-web-inspired, not a pixel-exact copy**. Public third-party token references report light background `#faf9f5`, dark background `#262624` and clay `#d97757`; Mercury maps those references to its own eight roles and opaque borders.[1][2] Its card, selection and border mapping is an approximation; the references are version-sensitive, not a live authenticated Claude capture. No Claude account or private conversation is required.
 
-The composer **+** menu shares the composer's centered column in Reading and Current, and its padding in Classic. HUD keeps the same actions below its composer.
+The composer **+** menu shares the composer's centered column in Reading and Current, and its padding in Classic. HUD keeps the same actions below its composer. Reading's idea cards and Notifications & updates tray follow the resolved palette, including an explicitly chosen Skin. Tray titles follow the serif override, while controls and captions use the interface font. The visible Reading Inbox shortcut anchors its popup; Current keeps its existing lower-rail placement.
 
 ## Browse projects before starting a chat
 
@@ -204,3 +204,8 @@ Right-click the composer to paste, or select text and right-click to copy or cut
 On Plasma Wayland the composer uses direct keyboard input when no input method is configured. Set `MERCURY_WAYLAND_IME=1` before launching Mercury to enable native composition, or `MERCURY_WAYLAND_IME=0` to use direct input if Backspace or symbols stop working.
 
 Mercury draws with the GPU and uses its software renderer only when no GPU renderer starts. If the window flickers or fails to draw, set `ICED_BACKEND=tiny-skia` before launch to select the software renderer.
+
+## Sources
+
+[1] https://github.com/patrickjaja/claude-desktop-extra/blob/master/baseline/THEME_TOKEN_MAP.md
+[2] https://github.com/SonnyTaylor/rust-service/commit/a5018bd6c47537f68b3f4e3f08103a15a9e69b84

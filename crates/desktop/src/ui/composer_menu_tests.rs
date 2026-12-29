@@ -83,3 +83,46 @@ fn attachment_menu_tracks_the_composer_across_layouts_chats_and_resizes() {
         }
     });
 }
+
+#[derive(Default)]
+struct EditorFocus(bool);
+impl Operation for EditorFocus {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) { operate(self); }
+    fn focusable(&mut self, id: Option<&Id>, _: Rectangle, state: &mut dyn iced_core::widget::operation::Focusable) {
+        if id == Some(&Id::new(COMPOSER_ID)) { self.0 = state.is_focused(); }
+    }
+}
+
+#[test]
+fn attachment_menu_keeps_editor_focus_and_selection_in_main_and_hud() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        app.onboarding.open = false;
+        let mut renderer = iced::futures::executor::block_on(
+            <iced::Renderer as Headless>::new(appearance::UI_FONT, 16.into(), Some("tiny-skia"))).unwrap();
+        for layout in [Message::Reading(ReadingAction::Layout), Message::PortalLayout { classic: false },
+            Message::PortalLayout { classic: true }] {
+            let _ = app.update(layout);
+            for hud in [false, true] {
+                app.hud.on = hud;
+                app.attach_menu = false;
+                app.composer = text_editor::Content::with_text("retain selected text");
+                let _ = app.update(Message::ComposerSelectAll);
+                let size = iced::Size::new(1220.0, 900.0);
+                let mut ui = iced_runtime::UserInterface::build(menu_element(&app), size, Default::default(), &mut renderer);
+                ui.operate(&renderer, &mut iced_core::widget::operation::focusable::focus(Id::new(COMPOSER_ID)));
+                let mut cache = ui.into_cache();
+                for expected_open in [true, false] {
+                    let _ = app.update(Message::ToggleAttach);
+                    assert_eq!(app.attach_menu, expected_open);
+                    let mut ui = iced_runtime::UserInterface::build(menu_element(&app), size, cache, &mut renderer);
+                    let mut focused = EditorFocus::default();
+                    ui.operate(&renderer, &mut focused);
+                    assert!(focused.0, "opening/closing the + menu must not recreate or blur the editor");
+                    cache = ui.into_cache();
+                    assert_eq!(app.composer.selection().as_deref(), Some("retain selected text"));
+                }
+            }
+        }
+    });
+}
