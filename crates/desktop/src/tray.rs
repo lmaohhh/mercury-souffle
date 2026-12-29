@@ -139,7 +139,7 @@ pub(super) fn close_on_toggle(app: &Mercury) -> bool {
     app.tray.open || (app.reading && app.hud.on)
 }
 
-pub(super) fn apply(app: &mut Mercury, revision: u64, bounds: Option<Rectangle>) {
+pub(super) fn apply(app: &mut Mercury, revision: u64, bounds: Option<iced::Rectangle>) {
     if app.reading && !app.hud.on && app.tray.open && revision == app.tray.revision {
         app.tray.anchor = bounds;
     }
