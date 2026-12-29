@@ -899,10 +899,12 @@ impl Inner {
         self.socket_generation.fetch_add(1, Ordering::AcqRel);
         let actions = lock(&self.replay).closed();
         self.apply(actions);
+        // Pending callers may resume on another worker as soon as their error is sent.
+        // Publish closure first, while registration and socket replacement stay fenced.
+        self.set_state(ConnectionState::Closed);
         for (_, reply) in lock(&self.pending).drain() {
             let _ = reply.send(Err(ClientError::NotConnected));
         }
-        self.set_state(ConnectionState::Closed);
     }
     async fn request(
         &self,

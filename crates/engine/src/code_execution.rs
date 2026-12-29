@@ -782,11 +782,26 @@ mod tests{
         assert_eq!(result["status"],"interrupted");assert_eq!(result["kernel"]["state_lost"],true);
         interrupted.shutdown().await;
 
-        let mut timeout_registry=KernelRegistry::default();timeout_registry.timeout_override=Some(Duration::from_millis(100));
+        let mut timeout_registry=KernelRegistry::default();
+        let seeded=timeout_registry.execute("timeout-owner","timeout_value=41",false,empty.clone(),&cancel,|_|json!(null)).await;
+        assert_eq!(seeded["status"],"success");
+        let (timed_scratch,timed_pid)={
+            let kernel=timeout_registry.kernels.values().next().expect("seeded timeout kernel remains live");
+            (kernel.staging.path().to_path_buf(),kernel.child.id().expect("timeout kernel exposes child PID"))
+        };
+        assert!(timed_scratch.exists());assert!(process_group_alive(timed_pid));
+        timeout_registry.timeout_override=Some(Duration::from_millis(100));
         let timed=timeout_registry.execute("timeout-owner","import time; time.sleep(5)",false,empty.clone(),&cancel,|_|json!(null)).await;
         assert_eq!(timed["status"],"timeout");assert_eq!(timed["kernel"]["state_lost"],true);
-        let after_timeout=timeout_registry.execute("timeout-owner","print('fresh')",false,empty.clone(),&cancel,|_|json!(null)).await;
+        assert!(timeout_registry.kernels.is_empty());
+        assert!(!timed_scratch.exists());assert!(!process_group_alive(timed_pid));
+        // Only the forced sleeper has a 100ms deadline, not fresh startup or process death.
+        timeout_registry.timeout_override=None;
+        assert!(timeout_registry.timeout_override.is_none());
+        let after_timeout=timeout_registry.execute("timeout-owner","assert 'timeout_value' not in globals()\nprint('fresh')",false,empty.clone(),&cancel,|_|json!(null)).await;
+        assert_eq!(after_timeout["status"],"success");
         assert_eq!(after_timeout["output"],"fresh\n");assert_eq!(after_timeout["kernel"]["reused"],false);
+        assert_eq!(after_timeout["kernel"]["execution_count"],1);
 
         let dead=timeout_registry.execute("death-owner","import os; os._exit(7)",false,empty.clone(),&cancel,|_|json!(null)).await;
         assert_eq!(dead["status"],"error");assert_eq!(dead["kernel"]["state_lost"],true);
