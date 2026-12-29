@@ -89,14 +89,21 @@ jobs:
             digest=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
             binary=cargo-nextest
           fi
-          archive="$RUNNER_TEMP/mercury-nextest.tar.gz"
-          install="$RUNNER_TEMP/mercury-nextest"
+          temp_root="$RUNNER_TEMP"
+          if [[ "$RUNNER_OS" == Windows ]]; then temp_root="$(cygpath -u "$RUNNER_TEMP")"; fi
+          archive="$temp_root/mercury-nextest.tar.gz"
+          install="$temp_root/mercury-nextest"
           curl -fsSL --retry 3 --max-time 120 "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-$target.tar.gz" -o "$archive"
           printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
           mkdir -p "$install"
           tar -xzf "$archive" -C "$install" "$binary"
-          echo "$install" >> "$GITHUB_PATH"
-          PATH="$install:$PATH" cargo nextest --version
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            cygpath -w "$install" >> "$GITHUB_PATH"
+          else
+            echo "$install" >> "$GITHUB_PATH"
+          fi
+      - name: Verify the pinned nextest command on the runner PATH
+        run: cargo nextest --version
       - name: Check the normal workspace feature configuration
         run: >-
           "$PYO3_PYTHON" -B scripts/ci_timed.py --name normal-workspace-check
@@ -119,7 +126,8 @@ jobs:
         id: inventory
         env:
           MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
-          # Listing must not execute the single-threaded custom harness's worker assertion.
+          # Listing must not execute either assertion-bearing custom harness.
+          MERCURY_CI_LIST_ONLY: discovery
           MERCURY_TEST_REPORT_PROCESS: worker
           GATEWAY_STATUS_REPORT_URL: https://receiver.invalid/listing-must-not-execute
         run: |

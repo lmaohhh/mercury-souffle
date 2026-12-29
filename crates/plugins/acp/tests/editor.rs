@@ -17,8 +17,23 @@ use tokio::{
 };
 use tokio_tungstenite::{WebSocketStream, accept_async};
 
+const TEST_NAME: &str = "editor_stdio";
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<ExitCode> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.iter().any(|arg| arg == "--list") {
+        if !args.iter().any(|arg| arg == "--ignored") {
+            println!("{TEST_NAME}: test");
+        }
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.iter().any(|arg| arg == "--ignored")
+        || (args.iter().any(|arg| arg == "--exact") && !args.iter().any(|arg| arg == TEST_NAME))
+    {
+        return Ok(ExitCode::SUCCESS);
+    }
+    assert!(std::env::var_os("MERCURY_CI_LIST_ONLY").is_none());
     match std::env::args().nth(1).as_deref() {
         Some("fixture") => server()?,
         Some("adapter") => {

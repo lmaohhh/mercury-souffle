@@ -8,6 +8,12 @@ import sys
 import xml.etree.ElementTree as ET
 
 
+CUSTOM_CASES = {
+    "mercury-gateway::status_report_environment": "status_report_environment",
+    "mercury-acp-plugin::editor": "editor_stdio",
+}
+
+
 def unique_members(pairs):
     result = {}
     for key, value in pairs:
@@ -31,10 +37,10 @@ def selected_tests(inventory, artifacts):
     for binary, suite in inventory["rust-suites"].items():
         if suite["status"] != "listed" or suite["binary-id"] != binary:
             raise ValueError(f"unlisted or mismatched test binary: {binary}")
-        if binary == "mercury-gateway::status_report_environment":
-            if (set(suite["testcases"]) != {"status_report_environment"}
-                    or suite["testcases"]["status_report_environment"]["ignored"]):
-                raise ValueError("the single-threaded status harness must expose its ordinary assertion-bearing case")
+        custom_case = CUSTOM_CASES.get(binary)
+        if custom_case is not None:
+            if set(suite["testcases"]) != {custom_case} or suite["testcases"][custom_case]["ignored"]:
+                raise ValueError(f"custom harness must expose its ordinary assertion-bearing case: {binary}")
         path = binary_path(suite["binary-path"])
         if path in paths:
             raise ValueError(f"duplicate test executable: {path}")

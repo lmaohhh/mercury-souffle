@@ -1,6 +1,7 @@
 """Synthetic inventory/report guards; not workload or speed measurements."""
 import copy
 import importlib.util
+import tomllib
 from pathlib import Path
 import unittest
 
@@ -73,6 +74,14 @@ class InventoryGuard(unittest.TestCase):
         with self.assertRaises(ValueError):
             ci.verify(data, report(), rows)
 
+    def test_acp_stdio_custom_harness_must_list_its_assertion_case(self):
+        data = inventory()
+        binary = "mercury-acp-plugin::editor"
+        data["rust-suites"][binary] = {"binary-id": binary, "binary-path": "/tmp/editor-test", "status": "listed", "testcases": {}}
+        rows = artifacts() + [{"reason": "compiler-artifact", "profile": {"test": True}, "executable": "/tmp/editor-test"}]
+        with self.assertRaises(ValueError):
+            ci.verify(data, report(), rows)
+
     def test_legitimate_empty_libtest_binary_is_not_a_missing_assertion(self):
         data = inventory()
         data["rust-suites"]["empty-bin"] = {"binary-id": "empty-bin", "binary-path": "/tmp/empty-test", "status": "listed", "testcases": {}}
@@ -90,6 +99,15 @@ class InventoryGuard(unittest.TestCase):
                     report().replace('time="0.2"', 'time="NaN"')):
             with self.assertRaises(ValueError):
                 ci.verify(inventory(), xml, artifacts())
+
+    def test_all_declared_custom_harnesses_have_explicit_protocol_accounting(self):
+        declared = set()
+        for manifest in Path(__file__).resolve().parents[1].joinpath("crates").rglob("Cargo.toml"):
+            data = tomllib.loads(manifest.read_text(encoding="utf-8"))
+            for target in data.get("test", []):
+                if target.get("harness") is False:
+                    declared.add(data["package"]["name"] + "::" + target["name"])
+        self.assertEqual(declared, set(ci.CUSTOM_CASES))
 
     def test_duplicate_json_members_are_rejected(self):
         with self.assertRaises(ValueError):
