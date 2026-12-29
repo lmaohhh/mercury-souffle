@@ -1,5 +1,5 @@
 //! Presentational native endpoint API-format control. The caller owns the draft and Save.
-use crate::{appearance::text, i18n::tr, ui};
+use crate::{appearance::{self, text}, i18n::tr};
 use mercury_engine::{Config, EndpointProtocol, models::GenerationOptions};
 use iced::{Element, widget::{button, column, row}};
 
@@ -23,7 +23,7 @@ pub(super) fn control<'a, M: Clone + 'a>(
         Ok(route) => format!("{} · POST {}", route.protocol.label(), route.path),
         Err(_) => tr("Enter a valid base URL to preview the request path.").to_owned(),
     };
-    let mut body = column![text(tr("API format")).size(12).font(ui::medium()), choices,
+    let mut body = column![text(tr("API format")).size(12).font(iced::Font { weight:iced::font::Weight::Medium, ..appearance::font() }), choices,
         text(automatic).size(12), text(preview).size(12)].spacing(6);
     if editable && config.endpoint_protocol.is_some() {
         body = body.push(button(text(tr("Reset to automatic")).size(11))
