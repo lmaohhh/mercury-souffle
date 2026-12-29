@@ -2,6 +2,8 @@
 #![cfg(test)]
 use super::*;
 
+const NATIVE_STEER_TOKEN: &str = "native-steer-fixture-token-0123456789abcdef";
+
 async fn provider_fixture() -> (
     Config,
     tokio::sync::mpsc::UnboundedReceiver<Value>,
@@ -48,7 +50,7 @@ async fn attach_native(
     };
     if remote_route {
         app.connections.config.url = base.into();
-        connections::save_test_token(&root, base, "native-steer-fixture-token").unwrap();
+        connections::save_test_token(&root, base, NATIVE_STEER_TOKEN).unwrap();
     }
     let route = remote::Route::selected(&root, &app.connections).unwrap();
     let connection = remote::Connection::new(root.clone(), route.clone(), app.config.clone());
@@ -85,7 +87,7 @@ async fn native_contract(remote_route: bool) {
         .await
         .unwrap();
     let mut gateway = mercury_gateway::GatewayConfig::new(&root, config);
-    gateway.token = "native-steer-fixture-token".into();
+    gateway.token = NATIVE_STEER_TOKEN.into();
     let owner = host.start_profile(gateway).await.unwrap();
     let connection = attach_native(&mut app, remote_route, &owner.api_base_url()).await;
     let sid = app.chat.sid.clone().unwrap();

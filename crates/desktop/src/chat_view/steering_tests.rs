@@ -77,6 +77,33 @@ async fn remote_chat(app: &mut Mercury, base: &str) -> Arc<remote::Connection> {
     connection
 }
 
+// The application batches even empty tasks. Prove no scheduled units or emitted actions,
+// then retain the direct slash guard's literal no-stream contract as a separate check.
+async fn assert_refused_send(app: &mut Mercury) {
+    let command = app.composer.text();
+    let task = app.update(Message::Send);
+    assert_eq!(task.units(), 0, "a refused steering command scheduled work");
+    if let Some(mut stream) = iced_runtime::task::into_stream(task) {
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+                .await
+                .expect("a refused steering command did not finish")
+                .is_none(),
+            "a refused steering command emitted an Iced action"
+        );
+    }
+    assert!(
+        app.chat.pending.is_none() && !app.chat.submitting,
+        "a refusal must not create a prompt admission"
+    );
+    let direct = crate::slash::run_with_origin(app, &command, true)
+        .expect("the fixture supplies a steering command");
+    assert!(
+        iced_runtime::task::into_stream(direct).is_none(),
+        "the steering guard itself must return a true no-op"
+    );
+}
+
 async fn task_message(task: Task<Message>) -> Message {
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
         let mut stream =
@@ -103,9 +130,11 @@ fn steer_and_its_alias_use_the_running_turn_rpc_not_prompt_submission() {
                 let (base, mut received, _reply, server) = gateway_fixture().await;
                 let (mut app, _boot) = Mercury::new();
                 let connection = remote_chat(&mut app, &base).await;
-                for command in [
-                    "/steer use the existing parser",
-                    "/s use the existing parser",
+                for (command, correction) in [
+                    ("/steer use the existing parser", "use the existing parser"),
+                    ("/s use the existing parser", "use the existing parser"),
+                    ("/steer /skills", "/skills"),
+                    ("/s /skills", "/skills"),
                 ] {
                     app.composer = text_editor::Content::with_text(command);
                     let task = app.update(Message::Send);
@@ -116,7 +145,7 @@ fn steer_and_its_alias_use_the_running_turn_rpc_not_prompt_submission() {
                         "steering must not queue an ordinary prompt"
                     );
                     assert_eq!(request["params"]["session_id"], "steer-chat");
-                    assert_eq!(request["params"]["text"], "use the existing parser");
+                    assert_eq!(request["params"]["text"], correction);
                     assert_eq!(request["params"]["execution_generation"], 7);
                     assert!(request["params"]["request_id"].is_string());
                     for forbidden in [
@@ -221,19 +250,19 @@ fn steering_refuses_blank_idle_loading_and_attached_drafts_without_rewriting_the
         let connection = remote_chat(&mut app, &base).await;
         for command in ["/steer", "/s   "] {
             app.composer = text_editor::Content::with_text(command);
-            assert!(iced_runtime::task::into_stream(app.update(Message::Send)).is_none());
+            assert_refused_send(&mut app).await;
             assert_eq!(app.composer.text().trim(), command.trim());
             assert_eq!(app.banner.as_ref().unwrap().text, "Use /steer <message>.");
         }
         app.composer = text_editor::Content::with_text("/steer keep this");
         app.running = false;
-        assert!(iced_runtime::task::into_stream(app.update(Message::Send)).is_none());
+        assert_refused_send(&mut app).await;
         app.running = true;
         app.chat.ready = false;
-        assert!(iced_runtime::task::into_stream(app.update(Message::Send)).is_none());
+        assert_refused_send(&mut app).await;
         app.chat.ready = true;
         let file = attach_draft(&mut app);
-        assert!(iced_runtime::task::into_stream(app.update(Message::Send)).is_none());
+        assert_refused_send(&mut app).await;
         assert!(app.banner.as_ref().unwrap().text.contains("text only"));
         assert_eq!(app.composer.text().trim(), "/steer keep this");
         assert_eq!(app.draft_files.files, vec![file.clone()]);
@@ -245,7 +274,7 @@ fn steering_refuses_blank_idle_loading_and_attached_drafts_without_rewriting_the
         );
         app.draft_files.files.clear();
         app.draft_files.pending = 1;
-        assert!(iced_runtime::task::into_stream(app.update(Message::Send)).is_none());
+        assert_refused_send(&mut app).await;
         assert_eq!(app.draft_files.pending, 1);
         app.draft_files.pending = 0;
         app.draft_files.picking = Some(("steer-chat".into(), app.run_id));
@@ -275,10 +304,7 @@ fn a_rejected_correction_keeps_the_command_and_retries_its_identity_without_queu
             *reply.lock().unwrap() =
                 Some(json!({"error":{"code":4001,"message":reason,"data":{"reason":reason}}}));
             let task = app.update(Message::Send);
-            assert!(
-                iced_runtime::task::into_stream(app.update(Message::Send)).is_none(),
-                "a pending acknowledgement cannot double-send"
-            );
+            assert_refused_send(&mut app).await;
             let result = task_message(task).await;
             let request = received.recv().await.unwrap();
             assert_eq!(request["method"], "session.steer");
@@ -544,7 +570,7 @@ fn a_closed_or_unselected_connection_never_redirects_steering() {
                 "no-session" => app.chat.sid = None,
                 _ => unreachable!(),
             }
-            assert!(iced_runtime::task::into_stream(app.update(Message::Send)).is_none());
+            assert_refused_send(&mut app).await;
             assert_eq!(app.composer.text().trim(), "/steer keep correction");
             assert!(app.banner.as_ref().unwrap().text.contains("draft was kept"));
             assert!(
@@ -614,10 +640,7 @@ fn a_lost_steering_acknowledgement_keeps_the_draft_without_redial_or_admission()
         assert!(app.banner.as_ref().unwrap().error);
         assert_eq!(app.composer.text().trim(), "/steer uncertain correction");
         assert!(!connection.is_open());
-        assert!(
-            iced_runtime::task::into_stream(app.update(Message::Send)).is_none(),
-            "retrying on a closed connection must not redial"
-        );
+        assert_refused_send(&mut app).await;
         assert!(received.try_recv().is_err());
         assert!(app.chat.pending.is_none() && !app.chat.submitting);
         connection.close();
