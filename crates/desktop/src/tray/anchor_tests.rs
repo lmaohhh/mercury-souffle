@@ -38,13 +38,13 @@ fn production_bounds(
 fn scroll(
     ui: &mut iced_runtime::UserInterface<'_, Message, iced::Theme, iced::Renderer>,
     renderer: &iced::Renderer,
-    id: &str,
+    id: &'static str,
     y: f32,
 ) {
     ui.operate(
         renderer,
         &mut operation::scrollable::scroll_to(
-            Id::new(id.to_owned()),
+            Id::new(id),
             operation::scrollable::AbsoluteOffset {
                 x: None,
                 y: Some(y),
