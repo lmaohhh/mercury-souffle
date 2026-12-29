@@ -224,6 +224,14 @@ pub(super) async fn set(shared: &Shared, params: &Value) -> RpcResult {
     Ok(value(shared))
 }
 
+fn validate_endpoint_sessions(config: &Config, sessions: &HashMap<String, Arc<LiveSession>>) -> std::result::Result<(), Error> {
+    for session in sessions.values() {
+        let settings = lock(&session.settings);
+        if settings.model_endpoint.is_none() { config.validate_endpoint_options(&settings.generation_options).map_err(invalid)?; }
+    }
+    Ok(())
+}
+
 async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Error> {
     let candidate = endpoint_protocol::Candidate::parse(body)?;
     let sessions = shared.sessions.lock().await;
@@ -234,7 +242,7 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         return Err(Error::Busy(BUSY_MESSAGE.into()));
     }
 
-    endpoint_protocol::validate_sessions(&config, &sessions)?;
+    validate_endpoint_sessions(&config, &sessions)?;
     let vault = store(shared.library.root()).map_err(invalid)?;
     vault.save_with_route(ACTIVE, ACTIVE_NAME, &config, &route).map_err(invalid)?;
     let (old, _, catalog_changed) = shared.replace_provider(config.clone(), route.clone(), Source::Profile);

@@ -3,7 +3,7 @@ use crate::i18n::tr;
 use crate::appearance::text;
 use super::{Config, Mercury, Message, Preferences, Screen, Session, connections, remote, settings, ui};
 use mercury_engine::{
-    CLIPROXYAPI, OPENCODE_GO, ProviderKind,
+    CLIPROXYAPI, OPENCODE_GO, EndpointProtocol, ProviderKind,
     credentials::{EndpointProfile, EndpointStore, scope_for},
     models::{GenerationOptions, Model, provider_group_label},
     portal,
@@ -24,7 +24,7 @@ use std::{
 pub(super) mod cliproxyapi;
 pub(super) mod fallbacks;
 mod endpoint_protocol;
-use endpoint_protocol::ProviderPushRequest;
+use endpoint_protocol::{ProviderPushOwner, ProviderPushRequest};
 #[cfg(test)]
 mod endpoint_protocol_tests;
 
@@ -724,7 +724,7 @@ impl Mercury {
     /// endpoint to use, replaces what is held. Returns whether the message only moved the draft,
     /// so the chat's settings are not applied again for it.
     pub(super) fn settle_endpoint_draft(&mut self, draft: EndpointDraft) -> bool {
-        endpoint_protocol::settle(self, draft)
+        settle_endpoint_protocol_draft(self, draft)
     }
 
     /// The form's provider was saved or chosen for use: it is what leaving the form keeps.
@@ -868,12 +868,23 @@ impl Mercury {
             }
         };
         let body = remote_provider_payload(&self.config, &self.models.options);
-        let request = ProviderPushRequest::begin(self);
+        let request = self.begin_provider_push();
         Task::perform(
             async move { conn.request("provider.set", body).await },
             move |result| Message::Models(Action::ProviderPushed(request.clone(), result)),
         )
     }
+    fn provider_push_owner(&self) -> ProviderPushOwner {
+        ProviderPushOwner { owner:self.catalog_owner(), epoch:self.run_id, model:self.config.model.clone(),
+            options:serde_json::json!(self.models.options), mode:self.connections.config.mode, gateway:self.chat.route_key() }
+    }
+
+    fn begin_provider_push(&mut self) -> ProviderPushRequest {
+        let request = ProviderPushRequest::new(self.provider_push_owner());
+        self.models.provider_push = Some(request.clone());
+        request
+    }
+
     fn begin_usage(&mut self) -> UsageRequest {
         let request = UsageRequest {
             id: uuid::Uuid::new_v4(),
@@ -947,7 +958,7 @@ impl Mercury {
             self.models.usage_apply = None;
         }
         if !request.matches(self) { return Task::none(); }
-        let push = endpoint_protocol::complete(self, result);
+        let push = complete_provider_push(self, result);
         if refresh { Task::batch([push, self.refresh_opencode_usage()]) } else { push }
     }
 
@@ -1225,8 +1236,8 @@ impl Mercury {
                     return self.discover_models();
                 }
             }
-            Action::EndpointProtocol(protocol) => endpoint_protocol::edit(self, protocol),
-            Action::CancelEndpoint => return endpoint_protocol::cancel(self),
+            Action::EndpointProtocol(protocol) => edit_endpoint_protocol(self, protocol),
+            Action::CancelEndpoint => return cancel_endpoint_draft(self),
             Action::Name(value) => self.models.endpoint_name = value,
             Action::UseEndpoint(id) if !self.running => {
                 match self
@@ -1288,7 +1299,7 @@ impl Mercury {
                 }
             }
             Action::SaveEndpoint | Action::ApplyProvider(_) if !self.running => {
-                return endpoint_protocol::save(self, matches!(action, Action::ApplyProvider(true)));
+                return save_endpoint_provider(self, matches!(action, Action::ApplyProvider(true)));
             }
             Action::Disconnect if !self.running && !self.models.disconnecting => {
                 if let Some(cancel) = self.portal_cancel.take() {
@@ -1430,7 +1441,7 @@ impl Mercury {
             Action::RefreshUsage if !self.running => return self.refresh_opencode_usage(),
             Action::UsageApplied(request, result) => return self.usage_applied(request, result),
             Action::UsageLoaded(request, result) => self.usage_loaded(request, result),
-            Action::ProviderPushed(request, result) => return endpoint_protocol::provider_pushed(self, request, result),
+            Action::ProviderPushed(request, result) => return owned_provider_pushed(self, request, result),
             _ => {}
         }
         Task::none()
@@ -1466,6 +1477,82 @@ impl Mercury {
     }
 }
 
+fn edit_endpoint_protocol(app: &mut Mercury, protocol: Option<EndpointProtocol>) {
+    if app.running || app.chat.submitting || app.chat.held.applying || !app.drafting_endpoint()
+        || !app.config.endpoint_protocol_editable() || app.config.endpoint_protocol == protocol {
+        return;
+    }
+    app.config.endpoint_protocol = protocol;
+    app.models.invalidate();
+}
+
+fn save_endpoint_provider(app: &mut Mercury, close: bool) -> Task<Message> {
+    match app.persist_provider(close) {
+        Ok(()) => {
+            app.note(tr("Provider settings saved"));
+            let refresh = app.refresh_perception_runtime();
+            let push = app.apply_with_usage(false);
+            if !close { return Task::batch([app.discover_saved_models(), refresh, push]); }
+            Task::batch([refresh, push])
+        }
+        Err(error) => { app.models.error = Some(error); Task::none() }
+    }
+}
+
+fn cancel_endpoint_draft(app: &mut Mercury) -> Task<Message> {
+    if app.running || app.chat.submitting || app.chat.held.applying || !app.drafting_endpoint() {
+        return Task::none();
+    }
+    app.models.picker = false;
+    if app.screen == Screen::Profiles {
+        return crate::profiles::update(app, crate::profiles::Action::Settings(None));
+    }
+    app.screen = Screen::Chat;
+    Task::none()
+}
+
+fn restore_endpoint_draft(app: &mut Mercury, active: ActiveProvider) {
+    app.config = active.config;
+    app.models.selected_endpoint = active.selected_endpoint;
+    app.models.endpoint_name = active.endpoint_name;
+    app.models.cliproxyapi_group = Default::default();
+    app.models.invalidate();
+    app.models.restore_catalog(&app.config);
+    app.models.options = active.options;
+    app.models.show_options();
+}
+
+fn settle_endpoint_protocol_draft(app: &mut Mercury, draft: EndpointDraft) -> bool {
+    let context = app.endpoint_form_context();
+    let mut restored = false;
+    if draft.context.is_some() && context != draft.context {
+        // A different settings page discards the abandoned form. A preset opens its own new form.
+        let form = draft.opens_form.then(|| app.active_provider());
+        if let Some(active) = app.models.held.take() {
+            restore_endpoint_draft(app, active);
+            restored = true;
+        }
+        if context.is_some() { app.models.held = Some(app.active_provider()); }
+        if let Some(form) = form { restore_endpoint_draft(app, form); }
+    } else if context.is_some() && let Some(active) = draft.active {
+        app.models.held = Some(active);
+    }
+    restored || (context.is_some() && !draft.uses_saved)
+}
+
+fn owned_provider_pushed(app: &mut Mercury, request: ProviderPushRequest, result: Result<serde_json::Value, String>) -> Task<Message> {
+    if app.models.provider_push.as_ref() != Some(&request) || !request.matches(&app.provider_push_owner()) { return Task::none(); }
+    app.models.provider_push = None;
+    complete_provider_push(app, result)
+}
+
+/// Specialized usage completions retain their own existing request/owner fence before calling.
+fn complete_provider_push(app: &mut Mercury, result: Result<serde_json::Value, String>) -> Task<Message> {
+    match result {
+        Ok(_) => { app.note(tr("Provider applied to the remote gateway")); app.refresh_gateway_chat() }
+        Err(error) => { app.models.error = Some(error); Task::none() }
+    }
+}
 fn picker_title() -> iced::widget::Text<'static> {
     text(tr("Select a model")).size(16).font(ui::medium())
 }

@@ -104,18 +104,18 @@ fn generic_provider_completion_cannot_cross_owner_or_supersede_newer_save() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app,_)=Mercury::new();
         app.config=Config { base_url:"http://127.0.0.1:1/v1".into(),model:"fixture".into(),..Default::default() };
-        let first=ProviderPushRequest::begin(&mut app);
-        let second=ProviderPushRequest::begin(&mut app);
+        let first=app.begin_provider_push();
+        let second=app.begin_provider_push();
         let _=app.update(Message::Models(Action::ProviderPushed(first,Err("stale-save".into()))));
         assert!(app.models.error.is_none());
         app.config.endpoint_protocol=Some(EndpointProtocol::Responses);
         let _=app.update(Message::Models(Action::ProviderPushed(second,Err("stale-format".into()))));
         assert!(app.models.error.is_none());
-        let third=ProviderPushRequest::begin(&mut app);
+        let third=app.begin_provider_push();
         app.run_id=app.run_id.wrapping_add(1);
         let _=app.update(Message::Models(Action::ProviderPushed(third,Err("stale-session".into()))));
         assert!(app.models.error.is_none());
-        let current=ProviderPushRequest::begin(&mut app);
+        let current=app.begin_provider_push();
         let _=app.update(Message::Models(Action::ProviderPushed(current,Err("current-save-error".into()))));
         assert_eq!(app.models.error.as_deref(),Some("current-save-error"));
     });
