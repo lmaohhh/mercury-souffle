@@ -280,6 +280,16 @@ mod tests {
             let (mut app, _boot) = Mercury::new();
             let root = app.library.as_ref().unwrap().root().to_owned();
 
+            // A fresh Reading profile uses the requested clay default, not an implicit Blue.
+            assert!(app.reading && app.artwork.is_none());
+            let _ = app.update(Message::ColorPicker(Action::Open(Which::Accent)));
+            assert_eq!(app.color_picker.hex, "#d97757");
+            // Explicit choices still win, through the real persistence boundary.
+            let _ = app.update(Message::PortalAccent(shell_art::Accent::Blue));
+            let saved = shell_art::load_choices(&root);
+            assert_eq!(saved.accent, "blue");
+            assert!(saved.reading && !saved.classic && app.reading);
+
             // Opening the accent slot seeds it from the active accent and marks it open.
             let _ = app.update(Message::ColorPicker(Action::Open(Which::Accent)));
             assert!(app.color_picker.is_open(Which::Accent));
