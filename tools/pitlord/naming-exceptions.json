@@ -240,6 +240,8 @@
   {"path": "crates/engine/src/skill_catalog.rs", "literal": "hermes-agent", "count": 7, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "crates/engine/tests/channel_skill.rs", "literal": "hermes-agent", "count": 1, "reason": "Stock catalog, provider identifier or source provenance", "remove_when": "Referenced service or upstream pin changes"},
   {"path": "crates/engine/tests/turn.rs", "literal": "hermes", "count": 1, "reason": "Stock relay handle for the default profile", "remove_when": "Stock Bot Chat retires this alias"},
+  {"path": "crates/engine/tests/turn.rs", "literal": "hermes/memory.open", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
+  {"path": "crates/engine/tests/turn.rs", "literal": "hermes_home", "count": 1, "reason": "Stock tools, home discovery and interoperability fixtures", "remove_when": "Stock clients retire this interface"},
   {"path": "crates/engine/tests/warlock.rs", "literal": "\"hermes\"", "count": 1, "reason": "Stock MCP namespace and plugin SDK", "remove_when": "Stock Python plugins adopt a new protocol"},
   {"path": "crates/gateway/src/auth.rs", "literal": "__Secure-hermes_session_at_", "count": 1, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
   {"path": "crates/gateway/src/auth/workspace.html", "literal": "hermes-gateway-ticket.", "count": 2, "reason": "Published gateway and webhook protocol", "remove_when": "Supported clients retire this wire value"},
