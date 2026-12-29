@@ -23,7 +23,7 @@ fn production_bounds(
 ) -> Option<Rectangle> {
     let result = Arc::new(Mutex::new(None));
     let output = Arc::clone(&result);
-    let mut operation = operation::map(super::anchor::FindTrigger::default(), move |bounds| {
+    let mut operation = operation::map(super::anchor::FindTrigger::new(TRIGGER), move |bounds| {
         *output.lock().unwrap() = Some(bounds);
     });
     ui.operate(renderer, &mut operation);
@@ -76,7 +76,7 @@ impl Operation for SidebarGeometry {
         translation: iced::Vector,
         _: &mut dyn operation::Scrollable,
     ) {
-        if id == Some(&Id::new(super::anchor::SIDEBAR)) {
+        if id == Some(&Id::new(super::SIDEBAR)) {
             self.viewport = Some(bounds);
             self.translation = translation;
         }
@@ -97,7 +97,7 @@ fn reading_inbox_production_operation_measures_the_programmatically_scrolled_rea
             Default::default(),
             &mut renderer,
         );
-        scroll(&mut ui, &renderer, super::anchor::SIDEBAR, 16.0);
+        scroll(&mut ui, &renderer, super::SIDEBAR, 16.0);
         let mut geometry = SidebarGeometry::default();
         ui.operate(&renderer, &mut geometry);
         assert!(
@@ -236,7 +236,7 @@ fn reading_inbox_open_then_main_resize_invalidates_without_remeasuring_and_ignor
         // Reopen at the original size, then deliver the actual subscription's resized event.
         // Do not remeasure at the new width: the stale-anchor bug happened while already open.
         let revision = open_real_inbox(&mut app, &mut renderer);
-        let message = super::anchor::window_event(
+        let message = super::window_event(
             iced::Event::Window(iced::window::Event::Resized(Size::new(2560.0, 900.0))),
             iced::event::Status::Ignored,
             main,
@@ -266,7 +266,7 @@ fn reading_inbox_invalidates_on_sidebar_flip_scale_and_scroll_but_keeps_non_read
             assert_invalidated(&mut app, revision);
         }
         let revision = open_real_inbox(&mut app, &mut renderer);
-        let rescaled = super::anchor::window_event(
+        let rescaled = super::window_event(
             iced::Event::Window(iced::window::Event::Rescaled(1.5)),
             iced::event::Status::Captured,
             main,

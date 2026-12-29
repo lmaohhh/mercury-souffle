@@ -7,7 +7,6 @@
 //! The native tray shows updates, the introduction and an unanswered check-in.
 use crate::i18n::tr;
 mod anchor;
-pub(super) use anchor::{before_update, sidebar_scroll, subscription};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -17,8 +16,8 @@ use crate::appearance::text;
 use crate::portal_shell::roles;
 use crate::ui::{icon, medium};
 use iced::{
-    Alignment, Border, Color, Element, Fill, Padding, Shadow, Task, Vector,
-    widget::{Space, button, column, container, mouse_area, row, stack, tooltip},
+    Alignment, Border, Color, Element, Event, Fill, Padding, Shadow, Subscription, Task, Vector,
+    widget::{Scrollable, Space, button, column, container, mouse_area, row, scrollable, stack, tooltip},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::{BTreeMap, HashSet}, path::PathBuf};
@@ -75,6 +74,77 @@ impl State {
     }
 }
 
+const SIDEBAR: &str = "reading.sidebar";
+
+pub(crate) fn sidebar_scroll<'a>(
+    body: impl Into<Element<'a, Message>>,
+    reading: bool,
+) -> Scrollable<'a, Message> {
+    let body = scrollable(body).height(iced::Fill);
+    if reading {
+        body.id(SIDEBAR)
+            .on_scroll(|_| Message::Tray(Action::Relayout))
+    } else {
+        body
+    }
+}
+
+pub(crate) fn subscription(app: &Mercury) -> Subscription<Message> {
+    if app.reading && app.tray.open {
+        iced::event::listen_with(window_event)
+    } else {
+        Subscription::none()
+    }
+}
+
+pub(super) fn window_event(
+    event: Event,
+    _: iced::event::Status,
+    window: iced::window::Id,
+) -> Option<Message> {
+    match event {
+        Event::Window(iced::window::Event::Resized(_) | iced::window::Event::Rescaled(_)) => {
+            Some(Message::Tray(Action::WindowChanged(window)))
+        }
+        _ => None,
+    }
+}
+
+pub(crate) fn before_update(app: &mut Mercury, message: &Message) {
+    if !app.reading || !app.tray.open {
+        return;
+    }
+    let changed = match message {
+        Message::WindowFrame(crate::window_frame::Action::Resized(id))
+        | Message::Tray(Action::WindowChanged(id)) => Some(*id) == app.webview.window,
+        Message::Tray(Action::Relayout)
+        | Message::FlipPanes
+        | Message::ToggleSidebar
+        | Message::ToggleLayout
+        | Message::Reading(_)
+        | Message::Appearance(_)
+        | Message::PortalLayout { .. }
+        | Message::PortalArtwork(_)
+        | Message::Navigate(_)
+        | Message::Hud(_)
+        | Message::WindowId(_) => true,
+        _ => false,
+    };
+    if changed {
+        app.tray.close();
+    }
+}
+
+pub(super) fn close_on_toggle(app: &Mercury) -> bool {
+    app.tray.open || (app.reading && app.hud.on)
+}
+
+pub(super) fn apply(app: &mut Mercury, revision: u64, bounds: Option<Rectangle>) {
+    if app.reading && !app.hud.on && app.tray.open && revision == app.tray.revision {
+        app.tray.anchor = bounds;
+    }
+}
+
 /// Each item's news while it has any: a newer update is news again.
 fn news(app: &Mercury, item: Item) -> Option<String> {
     match item {
@@ -104,7 +174,7 @@ pub(super) const TRIGGER: &str = "notifications.trigger";
 
 pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
     match action {
-        Action::Toggle if anchor::close_on_toggle(app) => app.tray.close(),
+        Action::Toggle if close_on_toggle(app) => app.tray.close(),
         Action::Toggle => {
             app.tray.new_on_open = unseen(app);
             for (item, news) in listed(app) { app.tray.saved.seen.insert(item.id().into(), news); }
@@ -114,11 +184,11 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
             app.tray.revision = app.tray.revision.wrapping_add(1);
             if app.reading {
                 let revision = app.tray.revision;
-                return iced::advanced::widget::operate(anchor::FindTrigger::default())
+                return iced::advanced::widget::operate(anchor::FindTrigger::new(TRIGGER))
                     .map(move |bounds| Message::Tray(Action::Anchor(revision, bounds)));
             }
         }
-        Action::Anchor(revision, bounds) => anchor::apply(app, revision, bounds),
+        Action::Anchor(revision, bounds) => apply(app, revision, bounds),
         Action::Close => app.tray.close(),
         // The app-level pre-update hook invalidates these before dispatch.
         Action::Relayout | Action::WindowChanged(_) => {},
