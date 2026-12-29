@@ -628,6 +628,15 @@ enum Message {
 }
 
 impl Message {
+    fn turn_control_debug_label(&self) -> &'static str {
+        match self {
+            Self::ApprovalResult(_) => "ApprovalResult",
+            Self::Steered(_) => "Steered",
+            Self::Goal(_) => "Goal",
+            _ => unreachable!("turn_control_debug_label called for another message"),
+        }
+    }
+
     fn search_debug_label(&self) -> &'static str {
         match self {
             Self::Search(_) => "Search",
@@ -644,9 +653,7 @@ impl fmt::Debug for Message {
             Self::ApiKey(_) => "ApiKey([redacted])", Self::SyncTick => "SyncTick", #[cfg(feature = "ui-test")] Self::HudTestInput => "HudTestInput", Self::Edit(_) => "Edit", Self::Send => "Send", Self::Stop => "Stop",
             Self::GatewayListing(_) => "GatewayListing",
             Self::MachineChats(_) => "MachineChats",
-            Self::ApprovalResult(_) => "ApprovalResult",
-            Self::Steered(_) => "Steered",
-            Self::Goal(_) => "Goal",
+            Self::ApprovalResult(_) | Self::Steered(_) | Self::Goal(_) => self.turn_control_debug_label(),
             Self::Approve(..) => "Approve", Self::Gateway(..) => "Gateway", Self::GatewayPolicy(..) => "GatewayPolicy", Self::GatewayOffline(_) => "GatewayOffline", Self::Teams(_) => "Teams",
             Self::NewChat => "NewChat", Self::SelectChat(_) => "SelectChat", Self::Search(_) | Self::LocalSearchFinished(..) => return f.write_str(self.search_debug_label()), Self::GatewayScope(_) => "GatewayScope", Self::GatewayQueue(..) => "GatewayQueue",
             Self::Navigate(_) => "Navigate", Self::ChoosePortal(_) => "ChoosePortal", Self::BaseUrl(_) => "BaseUrl",
@@ -2086,6 +2093,15 @@ impl Mercury {
         Task::none()
     }
 
+    fn update_turn_control(&mut self, message: Message) -> Task<Message> {
+        match message {
+            Message::ApprovalResult(reply) => self.finish_approval(reply),
+            Message::Steered(reply) => self.finish_steering(reply),
+            Message::Goal(action) => self.update_goal(action),
+            _ => unreachable!("update_turn_control called for another message"),
+        }
+    }
+
     fn update_message(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Tab(action) => return self.tab_action(action),
@@ -2137,9 +2153,7 @@ impl Mercury {
             Message::Gateway(epoch, update) => { if epoch == self.run_id { return self.gateway_message(update); } }
             Message::GatewayListing(event) => return self.update_listing(event),
             Message::MachineChats(event) => return self.machine_event(event),
-            Message::ApprovalResult(reply) => return self.finish_approval(reply),
-            Message::Steered(reply) => return self.finish_steering(reply),
-            Message::Goal(action) => return self.update_goal(action),
+            message @ (Message::ApprovalResult(_) | Message::Steered(_) | Message::Goal(_)) => return self.update_turn_control(message),
             Message::GatewayPolicy(route, withdrawn) => {
                 teams::invalidate(self, &route);
                 let selected = route.view_key().is_some_and(|key| self.chat.route_key().as_deref()==Some(key.as_str()));

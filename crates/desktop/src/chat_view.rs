@@ -232,6 +232,17 @@ fn remove_client_fields(params: &mut Value) {
     object.remove("client_provider");
 }
 
+impl PendingSubmission {
+    /// A skill submission clears the composer only while its captured draft is still current;
+    /// a plain send compares the text directly.
+    pub(crate) fn matches_composer(&self, app: &Mercury) -> bool {
+        match &self.skill_draft {
+            Some(draft) => draft.current(app),
+            None => self.params["text"].as_str() == Some(app.composer.text().trim()),
+        }
+    }
+}
+
 enum SendOutcome {
     Finished(u64, String, Result<Value, String>),
     Cancelled(u64),

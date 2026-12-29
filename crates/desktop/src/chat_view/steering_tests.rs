@@ -34,6 +34,7 @@ async fn gateway_fixture() -> (
                         };
                         let mut reply = response.lock().unwrap().clone()
                             .unwrap_or_else(|| json!({"result":result}));
+                        if reply["disconnect"] == true { break; }
                         reply["jsonrpc"] = json!("2.0");
                         reply["id"] = request["id"].clone();
                         if socket.send(WsMessage::Text(reply.to_string().into())).await.is_err() { break; }
@@ -572,5 +573,32 @@ fn a_closed_or_stock_or_unselected_connection_never_redirects_steering() {
     });
 }
 
-#[path = "steering_tests/native.rs"]
+#[test]
+fn a_lost_steering_acknowledgement_keeps_the_draft_without_redial_or_admission() {
+    isolated_async(|| async {
+        let (base, mut received, reply, server) = gateway_fixture().await;
+        let (mut app, _) = Mercury::new();
+        let connection = remote_chat(&mut app, &base).await;
+        app.composer = text_editor::Content::with_text("/steer uncertain correction");
+        *reply.lock().unwrap() = Some(json!({"disconnect":true}));
+        let task = app.update(Message::Send);
+        let response = task_message(task).await;
+        let request = received.recv().await.unwrap();
+        assert_eq!(request["method"], "session.steer");
+        drop(app.update(response));
+        assert!(app.banner.as_ref().unwrap().error);
+        assert_eq!(app.composer.text().trim(), "/steer uncertain correction");
+        assert!(!connection.is_open());
+        assert!(
+            iced_runtime::task::into_stream(app.update(Message::Send)).is_none(),
+            "retrying on a closed connection must not redial"
+        );
+        assert!(received.try_recv().is_err());
+        assert!(app.chat.pending.is_none() && !app.chat.submitting);
+        connection.close();
+        server.abort();
+    });
+}
+
+#[path = "steering_tests/native_tests.rs"]
 mod native;

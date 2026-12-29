@@ -1,4 +1,5 @@
 //! Real native gateway acceptance/refusal, with a gated loopback inference provider.
+#![cfg(test)]
 use super::*;
 
 async fn provider_fixture() -> (
