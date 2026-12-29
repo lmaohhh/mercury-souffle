@@ -9,6 +9,8 @@ use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
 mod reading;
+#[cfg(test)]
+mod composer_menu_tests;
 
 mod remote_inbox {
     use super::{Element, Fill, button, column, container, row, scrollable, text, tr};

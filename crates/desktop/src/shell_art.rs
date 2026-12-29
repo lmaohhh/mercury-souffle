@@ -3,6 +3,8 @@
 //! One artwork is picked per launch, in ARTWORKS order after the previous
 //! launch's; its geometry is Figma's, in frame units, scaled to cover the window.
 use iced::{Color, Element, Length, widget::{Space, container, image, pin, responsive, stack, svg}};
+#[cfg(test)]
+mod preferences_tests;
 use std::{
     path::Path,
     sync::{Mutex, OnceLock},
