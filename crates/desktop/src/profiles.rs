@@ -169,6 +169,12 @@ pub(super) fn current_name() -> String {
         .unwrap_or_else(|_| "default".into())
 }
 
+/// This window's embedded Agents → Providers form shares its endpoint draft lifecycle.
+pub(super) fn current_provider_form(app: &Mercury) -> bool {
+    app.screen == super::Screen::Profiles && app.profiles.settings == Some(Section::Providers)
+        && app.profiles.selected.as_deref() == Some(app.profiles.current_name())
+}
+
 /// Whether this window's settings pages are drawing another agent's settings right now.
 pub(super) fn owner_active(app: &Mercury) -> bool {
     app.screen == super::Screen::Profiles && app.profiles.settings.is_some_and(Section::in_place)
@@ -329,6 +335,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Refresh => return reload(app),
         Action::Settings(section) => return open_section(app, section),
         Action::Prefs(action) => {
+            if !owner_active(app) { return Task::none(); }
             if let Some(prefs) = app.profiles.owner.as_mut().and_then(|owner| owner.prefs.as_mut()) { super::agent_prefs::update(prefs, action); }
             return Task::none();
         }

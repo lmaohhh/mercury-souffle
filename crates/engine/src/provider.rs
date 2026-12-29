@@ -1903,6 +1903,7 @@ impl Provider {
             None
         };
         options.validate()?;
+        config.validate_endpoint_options(&options)?;
         let (protocol, endpoint) = if config.kind.is_opencode_go() {
             config.opencode_go_native_endpoint(
                 options.api_protocol.as_deref(),
@@ -2141,7 +2142,7 @@ impl Provider {
     pub(crate) fn persistent_turn(&self, tools: &[Value]) -> bool {
         self.protocol == Protocol::Responses
             && self.config.kind == ProviderKind::Auto
-            && self.config.endpoint_protocol.is_none()
+            && (!self.config.endpoint_protocol_editable() || self.config.endpoint_protocol.is_none())
             && !tools.is_empty()
             && self.options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
             && responses_reasoning::persistent_model(&self.config.model)

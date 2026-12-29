@@ -23,6 +23,10 @@ use std::{
 
 pub(super) mod cliproxyapi;
 pub(super) mod fallbacks;
+mod endpoint_protocol;
+use endpoint_protocol::ProviderPushRequest;
+#[cfg(test)]
+mod endpoint_protocol_tests;
 
 #[cfg(test)]
 mod image_tests;
@@ -44,6 +48,8 @@ pub(super) enum Action {
     Preset(Preset),
     Name(String),
     SaveEndpoint,
+    EndpointProtocol(Option<mercury_engine::EndpointProtocol>),
+    CancelEndpoint,
     UseEndpoint(String),
     RemoveEndpoint(String),
     ApplyProvider(bool),
@@ -58,7 +64,7 @@ pub(super) enum Action {
     RefreshUsage,
     UsageApplied(UsageRequest, Result<serde_json::Value, String>),
     UsageLoaded(UsageRequest, Result<mercury_engine::models::GoUsage, String>),
-    ProviderPushed(Result<serde_json::Value, String>),
+    ProviderPushed(ProviderPushRequest, Result<serde_json::Value, String>),
 }
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -169,6 +175,7 @@ fn catalog_key(profile: Option<&Path>, endpoint: Option<&str>, config: &Config) 
     config.kind.as_str().hash(&mut hasher);
     config.base_url.hash(&mut hasher);
     config.api_key.hash(&mut hasher);
+    config.endpoint_protocol.hash(&mut hasher);
     endpoint.hash(&mut hasher);
     hasher.finish()
 }
@@ -203,6 +210,7 @@ pub(super) struct CatalogRequest {
 pub(super) struct State {
     usage_request: Option<UsageRequest>,
     usage_apply: Option<UsageRequest>,
+    provider_push: Option<ProviderPushRequest>,
     pub picker: bool,
     pub return_focus: Option<&'static str>,
     pub query: String,
@@ -247,6 +255,7 @@ impl Default for State {
     fn default() -> Self {
         Self {
             picker: false,
+            provider_push: None,
             return_focus: None,
             query: String::new(),
             catalog: Vec::new(),
@@ -298,6 +307,7 @@ fn remote_provider_payload(config: &Config, options: &GenerationOptions) -> serd
         "model": config.model.clone(),
         "api_key": config.api_key.clone(),
         "kind": config.kind,
+        "endpoint_protocol": config.endpoint_protocol,
     });
     if config.kind.uses_catalog_route() {
         let route = options.native_route();
@@ -347,6 +357,7 @@ fn restore_endpoint(vault: &EndpointStore, endpoints: &[EndpointProfile], config
         config.api_key = saved.api_key;
         config.cliproxyapi = saved.cliproxyapi;
     }
+    if let Some(profile) = &profile { config.endpoint_protocol = profile.endpoint_protocol; }
     Ok(profile)
 }
 
@@ -642,6 +653,8 @@ pub(super) struct EndpointDraft {
     active: Option<ActiveProvider>,
     /// The message chooses a saved endpoint to use, which is not a draft.
     uses_saved: bool,
+    context: Option<settings::View>,
+    opens_form: bool,
 }
 
 pub(super) fn image_endpoint(config: &Config) -> Option<String> {
@@ -674,7 +687,14 @@ impl Mercury {
     /// The Custom Endpoints form is open. What is typed, tested or picked there is a draft: the
     /// vault, the model in use and a remote gateway change when the user saves, and not before.
     pub(super) fn drafting_endpoint(&self) -> bool {
-        self.screen == Screen::Provider && self.settings_view == settings::View::CustomEndpoints
+        self.endpoint_form_context().is_some()
+    }
+
+    fn endpoint_form_context(&self) -> Option<settings::View> {
+        if self.screen == Screen::Provider && matches!(self.settings_view, settings::View::CustomEndpoints | settings::View::ApiKeys) {
+            return Some(self.settings_view);
+        }
+        crate::profiles::current_provider_form(self).then_some(settings::View::CustomEndpoints)
     }
 
     fn active_provider(&self) -> ActiveProvider {
@@ -690,6 +710,8 @@ impl Mercury {
         EndpointDraft {
             active: (!self.drafting_endpoint()).then(|| self.active_provider()),
             uses_saved: matches!(message, Message::Models(Action::UseEndpoint(_))),
+            context: self.endpoint_form_context(),
+            opens_form: matches!(message, Message::Models(Action::Preset(_))),
         }
     }
 
@@ -699,26 +721,7 @@ impl Mercury {
     /// endpoint to use, replaces what is held. Returns whether the message only moved the draft,
     /// so the chat's settings are not applied again for it.
     pub(super) fn settle_endpoint_draft(&mut self, draft: EndpointDraft) -> bool {
-        let drafting = self.drafting_endpoint();
-        let mut restored = false;
-        match (draft.active, drafting) {
-            (Some(active), true) => self.models.held = Some(active),
-            (None, false) => {
-                if let Some(active) = self.models.held.take() {
-                    restored = true;
-                    self.config = active.config;
-                    self.models.selected_endpoint = active.selected_endpoint;
-                    self.models.endpoint_name = active.endpoint_name;
-                    self.models.cliproxyapi_group = Default::default();
-                    self.models.invalidate();
-                    self.models.restore_catalog(&self.config);
-                    self.models.options = active.options;
-                    self.models.show_options();
-                }
-            }
-            _ => {}
-        }
-        restored || (drafting && !draft.uses_saved)
+        endpoint_protocol::settle(self, draft)
     }
 
     /// The form's provider was saved or chosen for use: it is what leaving the form keeps.
@@ -862,9 +865,10 @@ impl Mercury {
             }
         };
         let body = remote_provider_payload(&self.config, &self.models.options);
+        let request = ProviderPushRequest::begin(self);
         Task::perform(
             async move { conn.request("provider.set", body).await },
-            |result| Message::Models(Action::ProviderPushed(result)),
+            move |result| Message::Models(Action::ProviderPushed(request.clone(), result)),
         )
     }
     fn begin_usage(&mut self) -> UsageRequest {
@@ -921,7 +925,7 @@ impl Mercury {
             return push;
         }
         push.map(move |message| match message {
-            Message::Models(Action::ProviderPushed(result)) =>
+            Message::Models(Action::ProviderPushed(_, result)) =>
                 Message::Models(Action::UsageApplied(request.clone(), result)),
             other => other,
         })
@@ -940,7 +944,7 @@ impl Mercury {
             self.models.usage_apply = None;
         }
         if !request.matches(self) { return Task::none(); }
-        let push = self.models_update(Action::ProviderPushed(result));
+        let push = endpoint_protocol::complete(self, result);
         if refresh { Task::batch([push, self.refresh_opencode_usage()]) } else { push }
     }
 
@@ -1218,6 +1222,8 @@ impl Mercury {
                     return self.discover_models();
                 }
             }
+            Action::EndpointProtocol(protocol) => endpoint_protocol::edit(self, protocol),
+            Action::CancelEndpoint => return endpoint_protocol::cancel(self),
             Action::Name(value) => self.models.endpoint_name = value,
             Action::UseEndpoint(id) if !self.running => {
                 match self
@@ -1433,19 +1439,14 @@ impl Mercury {
             Action::RefreshUsage if !self.running => return self.refresh_opencode_usage(),
             Action::UsageApplied(request, result) => return self.usage_applied(request, result),
             Action::UsageLoaded(request, result) => self.usage_loaded(request, result),
-            Action::ProviderPushed(result) => match result {
-                Ok(_) => {
-                    self.note(tr("Provider applied to the remote gateway"));
-                    return self.refresh_gateway_chat();
-                }
-                Err(error) => self.models.error = Some(error),
-            },
+            Action::ProviderPushed(request, result) => return endpoint_protocol::provider_pushed(self, request, result),
             _ => {}
         }
         Task::none()
     }
     fn persist_provider(&mut self, close: bool) -> Result<(), String> {
         self.config.validate().map_err(|e| e.to_string())?;
+        self.config.validate_endpoint_options(&self.models.options).map_err(|e| e.to_string())?;
         if !self.is_portal() {
             let name = if self.models.endpoint_name.trim().is_empty() {
                 tr("Custom endpoint")
@@ -1457,17 +1458,14 @@ impl Mercury {
                 .vault
                 .as_ref()
                 .ok_or(tr("Private provider storage is unavailable"))?;
-            let saved = vault
-                .save(self.models.selected_endpoint.as_deref(), name, &self.config)
+            let route = self.config.kind.uses_catalog_route().then(|| self.models.options.native_route());
+            let saved = vault.save_endpoint(self.models.selected_endpoint.as_deref(), name, &self.config, route.as_ref())
                 .map_err(|e| e.to_string())?;
-            let route = self.config.kind.uses_catalog_route()
-                .then(|| self.models.options.native_route())
-                .unwrap_or_default();
-            vault.set_route(&saved.id, (!route.is_empty()).then_some(&route)).map_err(|e| e.to_string())?;
             self.models.selected_endpoint = Some(saved.id);
             self.models.reload_endpoints();
         }
         Preferences::save(&self.config, self.models.selected_endpoint.as_deref())?;
+        self.models.error = None;
         self.commit_endpoint_draft();
         if close {
             self.screen = Screen::Chat;

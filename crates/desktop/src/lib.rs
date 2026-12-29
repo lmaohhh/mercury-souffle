@@ -24,6 +24,7 @@ mod git;
 mod welcome;
 mod settings;
 mod models;
+mod endpoint_format;
 mod reasoning;
 mod voice;
 mod terminal;
@@ -1790,7 +1791,7 @@ impl Mercury {
         let edits_settings = matches!(&message,
             Message::ChoosePortal(_) | Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::Select(..) | models::Action::Preset(_) | models::Action::UseEndpoint(_)
-                | models::Action::CliproxyApi(_)
+                | models::Action::CliproxyApi(_) | models::Action::EndpointProtocol(_)
                 | models::Action::SaveEndpoint | models::Action::ApplyProvider(_) | models::Action::SaveOptions | models::Action::ResetOptions)
             | Message::Reasoning(reasoning::Action::Pick(_) | reasoning::Action::Fast | reasoning::Action::Toggle)
             | Message::Account(accounts::Action::Use(_)) | Message::SaveProvider);
@@ -1802,9 +1803,9 @@ impl Mercury {
             self.note(tr("Wait for the message to be acknowledged before changing chat settings."));
             return Task::none();
         }
-        let before = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
+        let before = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options), self.config.endpoint_protocol);
         let draft_edit = matches!(&message, Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
-            | Message::Models(models::Action::CliproxyApi(_)));
+            | Message::Models(models::Action::CliproxyApi(_) | models::Action::EndpointProtocol(_)));
         let endpoint_draft = self.endpoint_draft(&message);
         let commit = matches!(&message, Message::SaveProvider | Message::Models(models::Action::SaveEndpoint | models::Action::ApplyProvider(_)));
         let remote_form = match &message {
@@ -1818,7 +1819,7 @@ impl Mercury {
         let work = self.update_inner(message);
         let drafting = self.settle_endpoint_draft(endpoint_draft);
         accounts::sign_in::retain_local(self);
-        let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
+        let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options), self.config.endpoint_protocol);
         let changed = before != after;
         if changed { self.chat.settings_explicit = true; }
         let settings = if self.chat.is_remote() {
@@ -1837,7 +1838,7 @@ impl Mercury {
             } else {
                 Task::none()
             }
-        } else if (changed && !draft_edit && !drafting) || commit {
+        } else if (changed && !draft_edit && !drafting) || (commit && !self.running && self.models.error.is_none()) {
             if self.running { self.hold_local_settings() } else { self.sync_selected_settings(None) }
         } else {
             Task::none()
@@ -2440,6 +2441,7 @@ impl Mercury {
             Message::BaseUrl(value) if !self.running => {
                 if value != self.config.base_url {
                     self.config.api_key.clear();
+                    self.config.endpoint_protocol = None;
                     if let Some(settings) = &mut self.config.cliproxyapi {
                         std::sync::Arc::make_mut(settings).management_api_key.clear();
                     }

@@ -302,8 +302,13 @@ impl EndpointStore {
     /// Replace a provider and its native route in the same file commit.
     /// An empty route explicitly clears the previous model's protocol.
     pub fn save_with_route(&self, id: &str, name: &str, config: &Config, route: &NativeRoute) -> Result<EndpointProfile> {
-        route.validate()?;
-        self.save_inner(Some(id), name, config, Some(route))
+        self.save_endpoint(Some(id), name, config, Some(route))
+    }
+
+    /// Atomically save an endpoint and optional catalog route. None preserves opaque legacy metadata.
+    pub fn save_endpoint(&self, id: Option<&str>, name: &str, config: &Config, route: Option<&NativeRoute>) -> Result<EndpointProfile> {
+        if let Some(route) = route { route.validate()?; }
+        self.save_inner(id, name, config, route)
     }
 
     fn save_inner(&self, id: Option<&str>, name: &str, config: &Config, route: Option<&NativeRoute>) -> Result<EndpointProfile> {
