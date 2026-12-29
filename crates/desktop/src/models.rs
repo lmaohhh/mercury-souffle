@@ -1184,7 +1184,7 @@ impl Mercury {
                         Preset::CommandCode => ProviderKind::CommandCode,
                         _ => ProviderKind::Auto,
                     },
-                    commandcode_env_zdr: None,
+                    commandcode_env_zdr: None, endpoint_protocol: None,
                     cliproxyapi: None,
                     base_url: preset.base().into(),
                     model: if preset == Preset::Nous {
@@ -2315,6 +2315,7 @@ mod tests {
             model: String::new(),
             has_key: false,
             kind: ProviderKind::Auto,
+            endpoint_protocol: None,
             protocol: Some("messages".into()),
             native: None,
         };
@@ -2337,7 +2338,7 @@ mod tests {
             base_url: OPENCODE_GO.into(),
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let mut state = State {
@@ -2374,7 +2375,7 @@ mod tests {
                 base_url: OPENCODE_GO.into(),
                 model: "kimi-k3".into(),
                 api_key: "go-fixture-key".into(),
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             let saved = vault.save(None, "OpenCode Go", &config).unwrap();
@@ -2401,7 +2402,7 @@ mod tests {
             model: "fixture-model".into(),
             api_key: "custom-fixture-key".into(),
             kind: ProviderKind::Auto,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let custom = vault.save(Some("custom"), "Custom", &config).unwrap();
@@ -2421,7 +2422,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = EndpointStore::open(dir.path()).unwrap();
         let url = "https://api.example.com/v1";
-        let key = |api_key: &str| Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: url.into(), model: "m".into(), api_key: api_key.into() };
+        let key = |api_key: &str| Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: url.into(), model: "m".into(), api_key: api_key.into() };
         vault.save(None, "Personal", &key("personal-fixture-key")).unwrap();
         let work = vault.save(None, "Work", &key("work-fixture-key")).unwrap();
         let endpoints = vault.list().unwrap();
@@ -2438,9 +2439,9 @@ mod tests {
         }
         // A chosen account sign-in is not swapped for a saved key with the same URL.
         let account = mercury_engine::accounts::CATALOG.iter().find(|a| mercury_engine::accounts::for_base_url(a.base_url).is_some()).unwrap();
-        vault.save(None, "Shared", &Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: "shared-fixture-key".into() }).unwrap();
+        vault.save(None, "Shared", &Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: "shared-fixture-key".into() }).unwrap();
         let endpoints = vault.list().unwrap();
-        let mut config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
+        let mut config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
         assert!(restore_endpoint(&vault, &endpoints, &mut config, Some(&account_choice(account.id))).unwrap().is_none());
         assert!(config.api_key.is_empty(), "the account authenticates, not the saved key");
         // An explicit key is never replaced.
@@ -2472,7 +2473,7 @@ mod tests {
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
             kind: ProviderKind::OpenCodeGo,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         });
         assert_eq!(state.options.api_protocol.as_deref(), Some("responses"));
@@ -2513,7 +2514,7 @@ mod tests {
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
             kind: ProviderKind::OpenCodeGo,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let saved = vault.save(None, "OpenCode Go", &config).unwrap();
@@ -2546,7 +2547,7 @@ mod tests {
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
             kind: ProviderKind::OpenCodeGo,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let options = GenerationOptions {
@@ -2579,7 +2580,7 @@ mod tests {
             base_url: OPENCODE_GO.into(),
             model: model.into(),
             api_key: "go-fixture-key".into(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         }
     }
@@ -2592,6 +2593,7 @@ mod tests {
             model: String::new(),
             has_key: false,
             kind,
+            endpoint_protocol: None,
             protocol: None,
             native: None,
         }
@@ -2695,7 +2697,7 @@ mod tests {
     fn a_loaded_non_go_catalog_does_not_take_a_native_route() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Mercury::new();
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "kimi-k3".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "kimi-k3".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
             let request = CatalogRequest { generation: app.models.generation, scope: source.clone(), owner: app.catalog_owner() };
             let _ = app.update(Message::Models(Action::Loaded(
@@ -2741,7 +2743,7 @@ mod tests {
     fn selecting_a_model_outside_go_keeps_the_saved_route() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Mercury::new();
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             app.models.catalog = vec![route_model("kimi-k3", "responses", &[])];
             let _ = app.update(Message::Models(Action::Select("kimi-k3".into(), None)));
             assert_eq!(app.models.options.api_protocol, None);
@@ -2756,7 +2758,7 @@ mod tests {
                 let _ = app.update(Message::Models(Action::Select(id.into(), group.map(str::to_owned))));
                 app.config.model.clone()
             };
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             app.models.catalog = vec![route_model("kimi-k3", "responses", &[])];
             assert_eq!(pick(&mut app, "unlisted", None), "other");
             assert_eq!(pick(&mut app, "kimi-k3", Some("team")), "other", "the model is not in that group");
@@ -2794,7 +2796,7 @@ mod tests {
     fn a_preset_changes_nothing_while_a_turn_is_running() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Mercury::new();
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             let (config, screen, view) = (app.config.clone(), app.screen, app.settings_view);
             app.running = true;
             let _ = app.update(Message::Models(Action::Preset(Preset::Ollama)));
@@ -2864,7 +2866,7 @@ mod tests {
             app.models.vault = Some(vault.clone());
             let preferences = || std::fs::read(crate::Preferences::path().unwrap()).ok();
             // A working provider is in use before the form opens.
-            app.config = Config { kind: ProviderKind::Auto, base_url: "http://127.0.0.1:2/v1".into(), model: "active-before-form".into(), api_key: "active-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "http://127.0.0.1:2/v1".into(), model: "active-before-form".into(), api_key: "active-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             app.models.selected_endpoint = None;
             app.models.endpoint_name = "Working".into();
             app.models.options = GenerationOptions { max_output_tokens: Some(321), ..Default::default() };
@@ -3063,7 +3065,7 @@ mod tests {
             model: "claude-sonnet-5-5".into(),
             api_key: "cc-fixture-key".into(),
             kind: ProviderKind::CommandCode,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let options = GenerationOptions {
@@ -3119,7 +3121,7 @@ mod tests {
                 model: "claude-sonnet-5-5".into(),
                 api_key: "cc-fixture-key".into(),
                 kind: ProviderKind::CommandCode,
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             let saved = vault.save(None, "Command Code", &config).unwrap();
@@ -3162,7 +3164,7 @@ mod tests {
             let (mut app, _) = crate::Mercury::new();
             let directory = tempfile::tempdir().unwrap();
             let vault = EndpointStore::open(directory.path()).unwrap();
-            let config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "fixture-model".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            let config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "fixture-model".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             let saved = vault.save(None, "Custom", &config).unwrap();
             app.models.vault = Some(vault.clone());
             app.models.endpoints = vault.list().unwrap();
@@ -3184,7 +3186,7 @@ mod tests {
                 model: "claude-sonnet-5-5".into(),
                 api_key: "cc-fixture-key".into(),
                 kind: ProviderKind::CommandCode,
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             app.models.options.zdr = true;
@@ -3261,7 +3263,7 @@ mod tests {
                 base_url: "https://example.test/v1".into(),
                 model: "old-model".into(),
                 api_key: "fixture-key".into(),
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             app.models.options_readable = true;
@@ -3279,7 +3281,7 @@ mod tests {
                 base_url: mercury_engine::COMMANDCODE.into(),
                 model: "old-model".into(),
                 api_key: "cc-fixture-key".into(),
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             app.models.catalog = vec![Model { id: "claude-sonnet-5-5".into(), ..Default::default() }];
@@ -3297,7 +3299,7 @@ mod tests {
                 base_url: mercury_engine::CLIPROXYAPI.into(),
                 model: "old-model".into(),
                 api_key: "cpa-fixture-key".into(),
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             app.models.options_readable = true;
@@ -3453,7 +3455,7 @@ mod tests {
             let _ = app.update(Message::Models(Action::RefreshUsage));
             assert!(app.models.usage_loading);
 
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "m".into(), api_key: "k".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "m".into(), api_key: "k".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             app.models.usage = Some(Default::default());
             app.models.usage_loading = false;
             let _ = app.update(Message::Models(Action::RefreshUsage));
@@ -3558,7 +3560,7 @@ mod tests {
             base_url: "https://example.test/v1".into(),
             model: "chosen".into(),
             api_key: "fixture-key".into(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         }
     }

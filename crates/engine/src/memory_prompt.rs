@@ -134,7 +134,7 @@ mod tests {
         let mut store = MemoryStore::open(root.path()).unwrap();
         let cfg = Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: "http://localhost/v1".into(),
             model: "fixture".into(),

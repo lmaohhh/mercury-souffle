@@ -145,7 +145,7 @@ impl InferenceTarget {
             }
             Self::Account(id) => {
                 let (base_url, default_model) = account_endpoint(id)?;
-                ProviderRoute::new(Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+                ProviderRoute::new(Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None,
                     base_url: base_url.into(), model: default_model.into(), api_key: String::new() }, None)
             }
         };

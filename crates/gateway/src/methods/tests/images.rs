@@ -144,7 +144,7 @@ async fn image_attach_bytes_submit_consumes_and_detach_drops_and_path_needs_loca
         data
     };
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);

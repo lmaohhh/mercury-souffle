@@ -131,7 +131,7 @@ pub(super) fn update(state: &mut State, action: Action) {
         Action::FormKey(v) => state.form.key = v,
         Action::Add => {
             let form = std::mem::take(&mut state.form);
-            let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: form.base_url.trim().into(), model: form.model.trim().into(), api_key: form.key.trim().into() };
+            let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: form.base_url.trim().into(), model: form.model.trim().into(), api_key: form.key.trim().into() };
             let saved = state.store().and_then(|store| store.save(None, form.name.trim(), &config).map_err(|e| format!("{e:#}")));
             match saved {
                 Ok(endpoint) => { state.note = Some(crate::tr_format!("{} saved.", "已保存 {}。", "已儲存 {}。", endpoint.name)); state.error = None; state.reload_endpoints(); }

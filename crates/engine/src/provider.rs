@@ -35,6 +35,8 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const RESPONSES_FIRST_EVENT_GRACE: Duration = Duration::from_secs(2390);
 const TURN_LIMIT_MESSAGE: &str = "当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.";
 
+mod endpoint_protocol;
+pub use endpoint_protocol::{EndpointProtocol, EndpointRoutePreview};
 mod audio;
 mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
@@ -57,6 +59,8 @@ pub struct Config {
     pub model: String,
     pub api_key: String,
     pub kind: ProviderKind,
+    /// Explicit generic API wire. Absence keeps legacy automatic/managed routing.
+    pub endpoint_protocol: Option<EndpointProtocol>,
     pub cliproxyapi: Option<std::sync::Arc<cliproxyapi::CliproxyApiOptions>>,
     /// Headless Command Code retention choice captured with the environment provider.
     pub commandcode_env_zdr: Option<bool>,
@@ -178,6 +182,7 @@ impl Config {
             model: crate::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| default_model.into()),
             api_key: key.unwrap_or_default(),
             kind,
+            endpoint_protocol: None,
             commandcode_env_zdr: kind.is_commandcode().then(commandcode_zdr_env).flatten(),
             cliproxyapi: (kind == ProviderKind::CliProxyApi).then(cliproxyapi::CliproxyApiOptions::from_env)
                 .flatten().map(std::sync::Arc::new),
@@ -417,6 +422,9 @@ impl Config {
         if self.kind.is_commandcode() {
             // Native protocol routing is chosen per selected model in `Provider::build`.
             return self.commandcode_native_endpoint(None);
+        }
+        if let Some(route) = self.explicit_generic_endpoint(url.clone()) {
+            return Ok(route);
         }
         if is_codex_subscription_url(&url) {
             let path = if path.ends_with("/responses") { path } else { format!("{path}/responses") };
@@ -2126,12 +2134,14 @@ impl Provider {
 
     fn keeps_response_reasoning(&self) -> bool {
         self.protocol == Protocol::Responses
-            && (self.config.kind == ProviderKind::CliProxyApi || self.config.kind.is_commandcode())
+            && (self.config.kind == ProviderKind::CliProxyApi || self.config.kind.is_commandcode()
+                || (self.config.endpoint_protocol_editable() && self.config.endpoint_protocol == Some(EndpointProtocol::Responses)))
     }
 
     pub(crate) fn persistent_turn(&self, tools: &[Value]) -> bool {
         self.protocol == Protocol::Responses
             && self.config.kind == ProviderKind::Auto
+            && self.config.endpoint_protocol.is_none()
             && !tools.is_empty()
             && self.options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
             && responses_reasoning::persistent_model(&self.config.model)
@@ -2602,7 +2612,7 @@ impl Provider {
         let endpoint = self.catalog_url()?;
         // The subscription catalog gates models on CLI compatibility, independently of
         // this desktop's release. An empty catalog can try the legacy sentinel.
-        let versions: &[Option<&str>] = if self.config.kind.is_auto() && self.protocol == Protocol::Responses {
+        let versions: &[Option<&str>] = if self.config.is_codex_subscription() && self.protocol == Protocol::Responses {
             &[Some("99.0.0"), Some("0.0.0")]
         } else {
             &[None]
@@ -2704,7 +2714,7 @@ impl Provider {
                     }
                 }
             }
-            Protocol::Responses if self.config.kind.is_auto() => {
+            Protocol::Responses if self.config.is_codex_subscription() => {
                 request = request.bearer_auth(key).header("originator", "hermes-agent")
                     .header("User-Agent", concat!("HermesAgent/", env!("CARGO_PKG_VERSION")));
                 for (name, value) in codex_account_headers(key) { request = request.header(name, value); }

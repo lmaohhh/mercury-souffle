@@ -189,7 +189,7 @@ async fn exercise_warlock(executable: Option<std::path::PathBuf>) {
     };
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: url,
         api_key: String::new(),

@@ -977,7 +977,7 @@ fn fixture_config(base_url: String, settings: CliproxyApiOptions) -> Config {
         model: SHARED.into(),
         kind: ProviderKind::CliProxyApi,
         api_key: CLIENT_KEY.into(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: Some(Arc::new(settings)),
     }
 }
@@ -1256,7 +1256,7 @@ async fn cliproxyapi_groups_catalog_models_and_routes_each_model() {
         model: String::new(),
         api_key: "catalog-test-key".into(),
         kind: ProviderKind::CliProxyApi,
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
     };
     let models = models::discover(config.clone()).await.unwrap();

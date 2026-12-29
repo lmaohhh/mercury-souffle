@@ -131,7 +131,7 @@ async fn a_priority_replacement_keeps_its_controller_at_claim_and_interrupt() {
 #[tokio::test]
 async fn legacy_background_retry_after_restart_is_local_owner_only() {
     let dir = tempfile::tempdir().unwrap();
-    let config = || Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = || Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config())).await.unwrap();
     let chat = gateway.shared.library.create_session(None, None).unwrap();
     let session = gateway.shared.session(&chat.id).await.unwrap();
@@ -221,7 +221,7 @@ async fn selected_model_admission_is_fenced_and_retryable() {
     let directory = tempfile::tempdir().unwrap();
     let gateway = Gateway::start(GatewayConfig::new(directory.path(), Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("http://{address}/v1"), model: "first".into(), api_key: String::new(),
     })).await.unwrap();
@@ -348,7 +348,7 @@ async fn a_resumed_import_sends_the_remapped_workspace_and_original_attachment()
 #[tokio::test]
 async fn legacy_parked_group_expands_atomically_at_resume() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let library = Library::open(dir.path()).unwrap();
     let ada = library.create_bot("Ada", "", "", "").unwrap();
     let grace = library.create_bot("Grace", "", "", "").unwrap();
@@ -490,7 +490,7 @@ async fn revoked_group_admission_publishes_its_parked_queue_state() {
 #[tokio::test]
 async fn producer_result_is_committed_once_across_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let config = || Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = || Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config())).await.unwrap();
     let chat = gateway.shared.library.create_session(None, None).unwrap();
     let session = gateway.shared.session(&chat.id).await.unwrap();
@@ -513,7 +513,7 @@ async fn producer_result_is_committed_once_across_restart() {
 #[tokio::test]
 async fn publishing_a_routine_result_never_waits_for_settings_under_the_view() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let chat = gateway.shared.library.create_session(None, None).unwrap();
     let session = gateway.shared.session(&chat.id).await.unwrap();
@@ -1154,7 +1154,7 @@ async fn an_operators_own_coordinated_result_still_joins_its_prompt() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: "http://127.0.0.1:1/v1".into(),
         model: "fixture".into(),

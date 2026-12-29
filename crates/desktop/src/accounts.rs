@@ -77,7 +77,7 @@ pub(super) fn update(app: &mut Mercury, action: Action) -> Task<Message> {
         Action::Cancel => { if let Some(c) = state.cancel.take() { c.cancel(); } state.login = None; state.starting = None; state.run += 1; }
         Action::Use(id) if !app.running => {
             let Some(provider) = accounts::provider(id) else { return Task::none() };
-            app.config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: provider.base_url.into(), model: provider.default_model.into(), api_key: String::new() };
+            app.config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: provider.base_url.into(), model: provider.default_model.into(), api_key: String::new() };
             app.models.selected_endpoint = None; app.models.endpoint_name = provider.name.into();
             app.models.invalidate(); app.models.load_options(&app.config);
             // Remembered as the account, so a saved key sharing its URL is not used after a restart.

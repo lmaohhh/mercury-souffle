@@ -202,7 +202,7 @@ async fn mirrors_only_committed_changes_to_the_selected_provider() {
     let fixture = ModelFixture::default();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         model: "fixture-model".into(),
@@ -273,7 +273,7 @@ async fn provider_recalls_committed_context_and_switches_without_crossing_revisi
     let fixture = ModelFixture::default();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         model: "fixture-model".into(),
@@ -492,7 +492,7 @@ async fn restart_delivers_a_committed_pending_handoff_once() {
     let fixture = ModelFixture::default();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         model: "fixture-model".into(),

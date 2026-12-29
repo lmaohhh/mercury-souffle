@@ -160,7 +160,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert!(std::env::var_os("MERCURY_BASE_URL").is_none());
     assert!(std::env::var_os("MERCURY_API_KEY").is_none());
     assert!(std::env::var_os("MERCURY_MODEL").is_none());
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: mercury_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: mercury_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
     let vault = mercury_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap();
     vault.save(None, "Saved provider", &config).unwrap();
     Preferences::save(&config, None).unwrap();
@@ -258,7 +258,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     mercury_engine::settings::ProfileSettings::update(&root, &changes).unwrap();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("http://{addr}/v1"),
         model: "fixture-model".into(),
@@ -447,7 +447,7 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
     let _ = test_root();
     Preferences::save(&Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: portal::INFERENCE.into(),
         model: "qwen/qwen4-max:free".into(),
@@ -1270,7 +1270,7 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
             base_url: "http://127.0.0.1:8317/v1".into(),
             model: "initial-proxy-model".into(),
             kind: ProviderKind::CliProxyApi,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             api_key: "proxy-fixture-key".into(),
         }).unwrap();

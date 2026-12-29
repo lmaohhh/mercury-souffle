@@ -932,7 +932,7 @@ mod tests {
     #[tokio::test]
     async fn an_unsigned_delivery_is_refused_without_waiting_for_chat_creation() {
         let dir = tempfile::tempdir().unwrap();
-        let config = mercury_engine::Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = mercury_engine::Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let gateway = super::super::Gateway::start(super::super::GatewayConfig::new(dir.path(), config)).await.unwrap();
         let hook = gateway.shared.library.create_webhook(mercury_library::webhooks::Webhook { name: "deploys".into(), ..Default::default() }).unwrap();
         // A chat being created elsewhere holds the creation lock.

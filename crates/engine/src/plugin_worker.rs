@@ -456,7 +456,7 @@ mod tests {
             };
             axum::serve(listener, Router::new().route("/v1/chat/completions", post(endpoint))).await.unwrap();
         });
-        let config = |model: &str| Config {base_url:base_url.clone(),model:model.into(),api_key:String::new(),kind:Default::default(),commandcode_env_zdr: None, cliproxyapi:None};
+        let config = |model: &str| Config {base_url:base_url.clone(),model:model.into(),api_key:String::new(),kind:Default::default(),commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi:None};
         let (engine_input, plugin_input) = tokio::io::duplex(65536);
         let (mut plugin_output, engine_output) = tokio::io::duplex(65536);
         let (requests,inbox) = mpsc::channel(MAX_REQUESTS);

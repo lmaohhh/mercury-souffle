@@ -17,7 +17,7 @@ async fn model_fixture() -> (Config, Requests) {
     let app = Router::new().route("/v1/chat/completions", post(model)).with_state(requests.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
-        kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+        kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None,
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         model: "fixture".into(), api_key: String::new(),
     };

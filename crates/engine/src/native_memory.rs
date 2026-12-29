@@ -453,7 +453,7 @@ mod tests {
     fn query_accepts_only_bounded_text_without_references_or_provider_credentials() {
         let config = Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             model: String::new(),
             base_url: String::new(),

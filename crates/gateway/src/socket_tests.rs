@@ -550,7 +550,7 @@ async fn a_backed_up_subscription_gets_a_recoverable_gap_while_its_sibling_conti
         profile.path(),
         Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),
@@ -636,7 +636,7 @@ async fn prompt_background_admits_a_background_receipt() {
         profile.path(),
         Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),

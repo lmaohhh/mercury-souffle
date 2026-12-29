@@ -91,7 +91,7 @@ pub async fn generate_image(config: &Config, model: &str, prompt: &str, referenc
 
 /// Resolve the user's Nous Portal sign-in into a chat endpoint for image models.
 pub async fn portal_config() -> Result<Config> {
-    crate::portal::resolve(Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: crate::portal::INFERENCE.into(), model: DEFAULT_MODEL.into(), api_key: String::new() }).await
+    crate::portal::resolve(Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: crate::portal::INFERENCE.into(), model: DEFAULT_MODEL.into(), api_key: String::new() }).await
 }
 
 // ---------------------------------------------------------------- atlas

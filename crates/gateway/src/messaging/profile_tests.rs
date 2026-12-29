@@ -133,7 +133,7 @@ async fn open(root: &Path, factories: &[Fixture], policy: &AccessPolicy) -> Runn
         root,
         mercury_engine::Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture".into(),

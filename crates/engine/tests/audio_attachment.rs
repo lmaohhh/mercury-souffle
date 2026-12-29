@@ -48,7 +48,7 @@ async fn provider(seen: &Requests, hearing: &[&str], model_id: &str) -> (Config,
         .route("/v1/models", axum::routing::get(move || { let catalog = catalog.clone(); async move { Json(catalog) } }))
         .route("/v1/chat/completions", post(model)).with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, model: model_id.into(),
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, model: model_id.into(),
         api_key: String::new(), base_url: format!("http://{}/v1", listener.local_addr().unwrap()) };
     (config, tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); }))
 }

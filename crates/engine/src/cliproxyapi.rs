@@ -438,7 +438,7 @@ mod tests {
             model: "devin/sonnet".into(),
             api_key: "fixture-cpa-source".into(),
             kind: ProviderKind::CliProxyApi,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: Some(Arc::new(CliproxyApiOptions {
                 billing: Some(BillingGateway {
                     base_url: "http://[fd11::2]:8090/v1".into(),

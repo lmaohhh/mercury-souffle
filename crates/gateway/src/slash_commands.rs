@@ -778,7 +778,7 @@ mod tests {
         let home = TempDir::new().unwrap();
         let config = Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture-model".into(),
@@ -991,7 +991,7 @@ def register(host):
         let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let config = Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: format!("http://{model_address}/v1"),
             model: "fixture-model".into(),
@@ -1130,7 +1130,7 @@ def register(host):
         let home = TempDir::new().unwrap();
         let config = Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: "http://127.0.0.1:1/v1".into(),
             model: "fixture-model".into(),
@@ -1284,7 +1284,7 @@ def register(host):
         let model = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let config = Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: format!("http://{model_address}/v1"),
             model: "fixture-model".into(),

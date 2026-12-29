@@ -1066,7 +1066,7 @@ impl Mercury {
     }
     fn is_portal(&self) -> bool { self.config.kind.is_auto() && portal::is_portal(&self.config.base_url) }
     fn portal_config(&self) -> Config {
-        Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: portal::INFERENCE.into(), model: if self.is_portal() { self.config.model.clone() } else { mercury_engine::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| portal::AUTO_MODEL.into()) }, api_key: String::new() }
+        Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: portal::INFERENCE.into(), model: if self.is_portal() { self.config.model.clone() } else { mercury_engine::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| portal::AUTO_MODEL.into()) }, api_key: String::new() }
     }
     fn ready(&self) -> bool { self.config.validate().is_ok() && (!self.is_portal() || self.portal_connected) }
     fn workspace(&self) -> Option<PathBuf> {

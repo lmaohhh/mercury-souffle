@@ -92,7 +92,7 @@ fn opt_in(app: &mut Mercury) -> Task<Message> {
 fn souffle_privacy_boot_never_registers_a_guest() {
     if !crate::interaction_tests::in_profile_with(&[("MERCURY_TEST_CAPTURE", "1")]) { return; }
     FreeTier::local().unwrap().reserve().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None,
         base_url: portal::INFERENCE.into(), model: portal::AUTO_MODEL.into(), api_key: String::new() };
     let (state, task) = boot(&config);
     assert!(state.status.unwrap().enabled);

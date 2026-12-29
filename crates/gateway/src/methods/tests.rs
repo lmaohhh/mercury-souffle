@@ -528,7 +528,7 @@ async fn cron_manage_keeps_the_limit_and_zone_it_is_given_and_never_guesses_a_na
 #[tokio::test]
 async fn cron_manage_refuses_a_new_run_after_the_owner_starts_draining() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let job = gateway.shared.scheduler.create(cron::Draft {
         prompt: "report".into(), paused: true, ..Default::default()
@@ -854,7 +854,7 @@ async fn native_cron_recover_settles_stuck_runs_and_skips_uncertain_admissions()
 #[tokio::test]
 async fn a_chat_reopens_after_its_profile_folder_moves() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let (before, after) = (dir.path().join("work"), dir.path().join("office"));
     let gateway = Gateway::start(GatewayConfig::new(&before, config.clone())).await.unwrap();
     let local = peer(true);
@@ -899,7 +899,7 @@ async fn reopening_keeps_an_existing_workspace_with_a_matching_suffix() {
 #[tokio::test]
 async fn the_chat_list_says_which_chats_are_pinned() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let local = peer(true);
     let call = async |method: &str, params: Value| gateway.shared.dispatch(method, &params, &local).await.unwrap();
@@ -936,7 +936,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
     let folder = dir.path().join("Design");
     fs::create_dir(&folder).unwrap();
     fs::write(folder.join("notes.md"), "x").unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);
@@ -1250,7 +1250,7 @@ async fn every_advertised_method_answers_in_its_published_shape() {
 #[tokio::test]
 async fn events_stats_counts_replay_buffers() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path().join("data"), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);
@@ -1280,7 +1280,7 @@ async fn events_stats_counts_replay_buffers() {
 #[tokio::test]
 async fn session_detach_hands_back_without_closing() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     let viewer = peer(true);
@@ -1316,7 +1316,7 @@ async fn session_detach_hands_back_without_closing() {
 #[tokio::test]
 async fn session_detach_eviction_never_removes_a_concurrently_resumed_viewer() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     // Race the closing detach against a second peer's resume many
@@ -1360,7 +1360,7 @@ async fn session_detach_eviction_never_removes_a_concurrently_resumed_viewer() {
 #[tokio::test]
 async fn account_usage_answers_contract_shape_and_rejects_unknown_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);
@@ -1379,7 +1379,7 @@ async fn account_usage_answers_contract_shape_and_rejects_unknown_sessions() {
 #[tokio::test]
 async fn session_branch_forks_a_live_session() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let root = dir.path().join("data");
     // Seed a stored parent with two turns before the gateway opens it.
     let library = Library::open(&root).unwrap();
@@ -1458,7 +1458,7 @@ async fn an_unreadable_conversation_is_left_out_of_the_session_list() {
     let dir = tempfile::tempdir().unwrap();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: "http://127.0.0.1:1/v1".into(),
         model: "fixture".into(),
@@ -1564,7 +1564,7 @@ async fn moving_a_chat_between_projects_follows_the_destination_and_refuses_an_o
     let (site, docs) = (dir.path().join("site"), dir.path().join("docs"));
     fs::create_dir(&site).unwrap();
     fs::create_dir(&docs).unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path().join("profile"), config)).await.unwrap();
     let shared = gateway.shared.clone();
     let local = peer(true);
@@ -1626,7 +1626,7 @@ async fn a_failed_prompt_refresh_aborts_the_move_and_a_retry_repairs_it() {
     let (site, docs) = (dir.path().join("site"), dir.path().join("docs"));
     fs::create_dir(&site).unwrap();
     fs::create_dir(&docs).unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let root = dir.path().join("profile");
     let gateway = Gateway::start(GatewayConfig::new(&root, config)).await.unwrap();
     let shared = gateway.shared.clone();

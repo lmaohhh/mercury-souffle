@@ -360,7 +360,7 @@ mod tests {
         let claim = store.claim_now(&job.id, chrono::Utc::now()).unwrap();
         let cancel = CancellationToken::new();
         cancel.cancel();
-        let config = crate::Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+        let config = crate::Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
         let (events, _receiver) = async_channel::unbounded();
         let outcome = crate::cron::execute(store, claim, config, events, cancel).await.unwrap();
         assert!(matches!(outcome, Outcome::Cancelled { .. }));
