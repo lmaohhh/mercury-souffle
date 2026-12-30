@@ -146,7 +146,7 @@ initialization can suspend. Initialization's first `tools/list` and the gateway'
 second real refresh remain separate observations; there is no cross-session
 schema shortcut.
 
-A [pending-read reservation](../crates/gateway/src/cua/reliability.rs) removes
+The [gateway’s pending-read reservation](../crates/gateway/src/cua.rs) removes
 the old target and tokens from shared state. Only a successful pure listing on
 the same connection can restore them; failure, cancellation or dropping the
 read cannot publish a late capture. Input takes the session and invalidates

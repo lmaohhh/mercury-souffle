@@ -322,9 +322,13 @@ _RESULTS = {'run.json', 'events.jsonl', 'rows.jsonl', 'allocations.jsonl', 'cali
             'cleanup.jsonl', 'summary.json', 'console.jsonl', 'peer-evidence.json'}
 
 
-def _ordinary(st, directory=False):
+def _no_reparse(st):
     require(not getattr(st, 'st_file_attributes', 0) & 0x400 and not stat.S_ISLNK(st.st_mode),
             'output reparse point')
+
+
+def _ordinary(st, directory=False):
+    _no_reparse(st)
     if directory:
         require(stat.S_ISDIR(st.st_mode), 'output directory required')
     else:
@@ -364,6 +368,21 @@ def output_layout(output, complete=None):
     return complete
 
 
+_CARGO_TARGETS = {'baseline-time', 'baseline-alloc', 'candidate-time', 'candidate-alloc'}
+
+
+def _target_link(st, name):
+    # A candidate only. Do not open it until the entire group is accounted for.
+    _no_reparse(st)
+    require(stat.S_ISREG(st.st_mode) and type(st.st_nlink) is int and st.st_nlink > 1,
+            'invalid static file or link count')
+    require(all(type(n) is int and n > 0 for n in _identity(st)), 'unidentified static link')
+    parts = name.parts
+    require(len(parts) >= 3 and parts[0] == 'targets' and parts[1] in _CARGO_TARGETS,
+            'link outside Cargo target')
+    return parts[1]
+
+
 class OutputInventory:
     """Fresh exact file receipts at cold boundaries, sampled metadata during work."""
     def __init__(self, output, build, *, complete=None):
@@ -382,6 +401,7 @@ class OutputInventory:
         data = compact(build) + b'\n'
         require(receipt.st_size == len(data) <= 128*MIB and
                 file_hash(self.build_file) == digest(data), 'build.json binding drift')
+        self._links = None
         self.snapshot = self.scan(hashing=True)
         for key, item in [*build['executables'].items(), ('native-peer', build['peer'])]:
             name = 'inputs/'+key+'.exe'
@@ -406,6 +426,8 @@ class OutputInventory:
         # Enumerate actual names; never open a path taken from the manifest.
         # Cargo can leave empty target directories; only files have receipts.
         stamps = {}
+        singles = set()
+        groups = {}
         found = set()
         top = {k.partition('/')[0] for k in self.hashes}
         pending = [self.static]
@@ -420,17 +442,45 @@ class OutputInventory:
                     require(folder != self.static or key in top, 'unexpected static directory')
                     pending.append(path)
                     continue
-                _ordinary(st)
                 require(key in self.hashes and key not in found, 'unexpected static output file')
-                require(relative(key).as_posix() == key, 'static path mismatch')
+                name = relative(key)
+                require(name.as_posix() == key and path not in stamps, 'static path mismatch')
                 message = ('static executable hash or size drift' if key.startswith('inputs/')
                            else 'static build input drift')
                 require(st.st_size == integer(self.sizes[key]), message)
-                if hashing:
-                    require(file_hash(path) == sha(self.hashes[key]), message)
+                identity = _identity(st)
+                if st.st_nlink == 1:
+                    _ordinary(st)
+                    require(identity not in singles, 'duplicate single-link static file')
+                    singles.add(identity)
+                    if hashing:
+                        require(file_hash(path) == sha(self.hashes[key]), message)
+                else:
+                    target = _target_link(st, name)
+                    receipt = (target, st.st_nlink, st.st_size, sha(self.hashes[key]))
+                    expected, members = groups.setdefault(identity, (receipt, set()))
+                    require(receipt == expected, 'static link group mismatch')
+                    members.add(path)
                 stamps[path] = _stamp(st)
                 found.add(key)
         require(found == self.hashes.keys(), 'missing static inventory entry')
+
+        # st_nlink counts names outside the tree too. Only distinct, enumerated
+        # names with matching receipts in one build may exhaust that count.
+        links = {}
+        for identity, ((_, count, _, checksum), members) in groups.items():
+            require(identity not in singles and len(members) == count, 'incomplete static link group')
+            links[identity] = frozenset(members)
+            if hashing:
+                for path in members:
+                    self._check_path(path, stamps)
+                    require(file_hash(path) == checksum, 'static build input drift')
+            for path in members:
+                self._check_path(path, stamps)
+        if self._links is None:
+            self._links = links
+        else:
+            require(links == self._links, 'static link membership drift')
         return stamps
 
     def bind(self):
@@ -447,14 +497,21 @@ class OutputInventory:
         require(_stamp(_ordinary(self.static.lstat(), True)) == self.snapshot[self.static] and
                 {p.name for p in self.static.iterdir()} == self.children, 'static layout drift')
         path = next(self.samples)
-        parents = []
+        # Check the selected file's bound aliases, not the whole target tree.
+        for member in self._links.get(self.snapshot[path][0], (path,)):
+            self._check_path(member, self.snapshot)
+
+    def _check_path(self, path, stamps):
+        parents = [path]
         while path != self.static:
-            parents.append(path)
             path = path.parent
+            parents.append(path)
         for path in reversed(parents):
             st = path.lstat()
-            _ordinary(st, stat.S_ISDIR(st.st_mode))
-            require(_stamp(st) == self.snapshot[path], 'static metadata drift')
+            _no_reparse(st)
+            # The admitted stamp binds identity, file type, exact link count,
+            # size and timestamps. Never infer permission from the live count.
+            require(_stamp(st) == stamps[path], 'static metadata drift')
 
     def unchanged(self):
         self.sample()

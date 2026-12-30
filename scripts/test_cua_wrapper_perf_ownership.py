@@ -476,6 +476,186 @@ class Ownership(unittest.TestCase):
         self.assertLess(self.api.log.index(("assigned", 8)), self.api.log.index(("continue", (3, 8))))
         self.assert_resources()
 
+    def hosted(self, case):
+        """Run the five probes with in-memory files, real adoption/reap and a stepped timer."""
+        from io import BytesIO
+        from time import monotonic
+        import cua_wrapper_perf_common as common
+
+        class ProbePath(Image):
+            def mkdir(self, **kw): pass
+            def rmdir(self): pass
+            def is_file(self): return mode == "artifact" and self.name == "growth.bin"
+            def exists(self): return marker is not None
+
+            def lstat(self):
+                if marker is None:
+                    raise FileNotFoundError
+                return NS(st_mode=0o100600, st_nlink=1, st_size=len(marker))
+
+            def open(self, flags):
+                return BytesIO(marker)
+
+        def storage(path):
+            nonlocal mode, marker, turn
+            mode, marker, turn = path.name, None, 0
+            published = set()
+            return NS(root=path, published=published, failure_errors={}, peak=0,
+                      failure=lambda value, name="failure.json": published.add(name),
+                      check=lambda: None, _root=lambda: None, finish=lambda: None,
+                      clean_probe=lambda mode: self.assert_resources())
+
+        def boundary():
+            self.api = api = Boundary()
+            identity = api.identity
+            api.identity = lambda h: dict(identity(h), image=ROOT)  # Both are Python.
+            api.code = {"memory": 86, "normal": 0}.get(mode, 124)
+            w.os.fdopen, w.os.close = api.fdopen, api.close_fd
+            sys.modules["msvcrt"].open_osfhandle = api.open_osfhandle
+            return api
+
+        guard_type = w.Guard
+
+        def supervise(store, seconds):
+            nonlocal guard
+            self.assertEqual(seconds, 2 if mode == "tree" else 12)
+            with mock.patch.object(threading.Thread, "start", lambda _: None):
+                guard = guard_type(store, seconds, clock=lambda: 0)
+            guard.thread = guard.hard_thread = NS(join=lambda **kw: None, is_alive=lambda: False)
+            guard.tick()
+            return guard
+
+        def expire_in_members():
+            # The duplicate can kill without taking the observation lock.
+            del self.api.hook["members"]
+            guard.clock = lambda: guard.deadline
+            guard._hard_timer(0)
+            fired.append("sampling")
+
+        def step(delay):
+            nonlocal marker, turn
+            turn += 1
+            self.assertLessEqual(turn, 4, "probe stalled")
+            job, = guard.jobs
+            api = self.api
+            if turn == 1:
+                self.wait(3, 7)
+                if mode in ("normal", "memory"):
+                    api.finish(7)
+                    return
+                if mode == "artifact":
+                    guard.fail("artifact-cap")
+                    return
+                marker = b"8\n"
+                if mode == "tree" and case in ("unrelated", "ungated"):
+                    other = 99 if case == "unrelated" else 8
+                    api.groups[job.job].add(other)
+                    api.live.add(other)  # Outer membership, no debug adoption.
+                    return
+                api.peer()
+                self.wait(3, 8)
+                if mode == "tree":
+                    if case == "wrong-marker": marker = b"99\n"
+                    if case == "missing": marker = None
+                    if case == "first-expiry": api.hook["members"] = expire_in_members
+                    if case == "wrong-nested":
+                        job.observe()
+                        api.groups[job.processes[8]["peer_job"]].clear()
+                elif case == "partial":
+                    marker = b"8"  # Even a plausible PID prefix is not publication.
+                return
+            if mode == "monitor":
+                if case == "partial" and turn == 2:
+                    self.assertFalse(guard.store.armed, "partial marker armed monitor")
+                    marker = b"8\n"
+                    return
+                if case != "unrelated-fault":
+                    self.assertTrue(guard.store.armed)
+                    with self.assertRaisesRegex(RuntimeError, "authored monitor failure"):
+                        guard.store.check()
+                guard.fail("monitor-fault:RuntimeError")
+                return
+            if turn == 2 and case == "resample":
+                api.hook["members"] = expire_in_members
+                return
+            if turn == 2 and case == "reaped":
+                exited = job.exited
+
+                def after_reap(pid):
+                    guard.clock = lambda: guard.deadline
+                    guard.tick()
+                    self.assertTrue(job.closed)
+                    fired.append("reaped")
+                    return exited(pid)
+
+                job.exited = after_reap
+                return
+            if case in ("early-root", "early-peer"):
+                early = 7 if case == "early-root" else 8
+                api.finish(early)  # Before expiry but between samples.
+                snapshot = api.snapshot
+                handle = 59 if early == 7 else 68
+                api.snapshot = lambda h: dict(snapshot(h), exit_code=0) if h == handle else snapshot(h)
+            guard.clock = lambda: guard.deadline
+            guard.tick()
+
+        guard = mode = marker = turn = None
+        fired = []
+        w.os.environ = {}
+        with mock.patch.multiple(w, Path=ProbePath, WinAPI=boundary, Guard=supervise,
+                                 sys=NS(executable=ROOT), time=NS(sleep=step, monotonic=monotonic)), \
+                mock.patch.multiple(common, ArtifactStore=storage,
+                                    read_json=lambda _: {"attempt_bytes": 70 * w.MIB}):
+            result = w.hosted_preflight("/work/probes")
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(set(result["checks"]), {"normal", "tree", "memory", "artifact", "monitor"})
+        for name, row in result["checks"].items():
+            self.assertEqual(set(row), {"reason", "exit_code", "final_members", "monitor_ticks",
+                                        "observed_grandchild", "nested_observed", "attempt_bytes",
+                                        "evidence_sha256", "peak_bytes"})
+            self.assertEqual(row["final_members"], [])
+            self.assertIs(row["observed_grandchild"], name in ("tree", "monitor"))
+        return fired
+
+    def test_preflight_deadline_during_resample(self):
+        self.assertEqual(self.hosted("resample"), ["sampling"])
+
+    def test_preflight_reaped_between_loop_and_exit_sample(self):
+        self.assertEqual(self.hosted("reaped"), ["reaped"])
+
+    def test_preflight_no_credit_for_other_or_unadopted_members(self):
+        for case in ("wrong-marker", "unrelated", "ungated", "wrong-nested", "missing", "first-expiry"):
+            with self.subTest(case=case), self.assertRaises(w.Invalid):
+                self.hosted(case)
+
+    def test_preflight_both_exits_must_be_forced(self):
+        for case in ("early-root", "early-peer"):
+            with self.subTest(case=case), self.assertRaises(w.Invalid):
+                self.hosted(case)
+
+    def test_preflight_partial_marker_cannot_arm(self):
+        self.hosted("partial")
+
+    def test_preflight_unrelated_runtime_error_not_injection(self):
+        with self.assertRaises(w.Invalid):
+            self.hosted("unrelated-fault")
+
+    def test_preflight_marker_only_complete_with_terminator(self):
+        from io import BytesIO
+
+        sink = BytesIO()
+        path = mock.MagicMock()
+        path.__truediv__.return_value = path
+        path.open.return_value.__enter__.return_value = sink
+        spawn = mock.Mock(return_value=NS(pid=812))
+        with mock.patch.multiple(w, Path=lambda _: path, time=NS(sleep=lambda _: None),
+                                 subprocess=NS(Popen=spawn, DEVNULL=-3)):
+            self.assertEqual(w.preflight_child("tree", "/work/probes/tree"), 0)
+        spawn.assert_called_once()
+        path.__truediv__.assert_called_once_with("grandchild.pid")
+        path.open.assert_called_once_with("xb")
+        self.assertEqual(sink.getvalue(), b"812\n")
+
     def test_exact_receipt_and_retirement(self):
         calls = []
         job = self.registered(lambda j, p, i: calls.append(("enter", p)),
