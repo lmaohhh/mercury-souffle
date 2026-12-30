@@ -1525,7 +1525,10 @@ fn save_endpoint_provider(app: &mut Mercury, close: bool) -> Task<Message> {
         app.models.pending_endpoint_save = None;
         if app.models.error.is_some() { return push; }
         return match app.persist_provider(close) {
-            Ok(()) => app.refresh_perception_runtime(),
+            Ok(()) => {
+                let catalog = if close { Task::none() } else { app.discover_saved_models() };
+                Task::batch([catalog, app.refresh_perception_runtime()])
+            }
             Err(error) => { app.models.error = Some(error); Task::none() }
         };
     }
@@ -1598,13 +1601,15 @@ fn complete_provider_push(app: &mut Mercury, result: Result<serde_json::Value, S
     match result {
         Ok(_) => {
             app.models.apply_error = None;
+            let mut catalog = Task::none();
             if let Some(close) = app.models.pending_endpoint_save.take() {
                 if let Err(error) = app.persist_provider(close) {
                     app.models.error = Some(error); return Task::none();
                 }
+                if !close { catalog = app.discover_saved_models(); }
             }
             app.note(tr("Provider settings applied"));
-            Task::batch([app.refresh_gateway_chat(), app.refresh_perception_runtime()])
+            Task::batch([catalog, app.refresh_gateway_chat(), app.refresh_perception_runtime()])
         }
         Err(error) => {
             app.models.pending_endpoint_save = None;
