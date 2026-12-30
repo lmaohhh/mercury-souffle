@@ -10,6 +10,7 @@ pub(super) struct Peer {
     binary: PathBuf,
     pub(super) session: Option<TrustedStdioSession>,
     pub(super) image_hash: String,
+    case: &'static str,
 }
 
 fn new_file(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -80,14 +81,63 @@ fn bounded_read(path: &Path, cap: u64) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn check_native_argv(launch: &Value, expected: &Value) -> Result<()> {
+    ensure!(expected.is_array(), "missing reviewed native argv");
+    ensure!(launch["args"] == *expected, "unexpected native argv for compiled source");
+    Ok(())
+}
+
+fn check_native_inputs(case: &str, script: &[u8], reply: &[u8]) -> Result<()> {
+    ensure!(matches!(case, "T1" | "T2"), "unexpected native fixture case");
+    ensure!(reply.len() < 2 * 1024 * 1024, "transport fixture exceeds unchanged MCP line cap");
+    let receipts = json!({
+        "peer.script": {"sha256":fixture::hash_bytes(script),"bytes":script.len()},
+        "reply.template": {"sha256":fixture::hash_bytes(reply),"bytes":reply.len()}
+    });
+    ensure!(receipts == fixture::golden(case)["native_inputs"], "frozen native inputs differ");
+    Ok(())
+}
+
+fn read_input(path: &Path) -> Result<Vec<u8>> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(metadata.is_file(), "native input is not a regular file");
+    #[cfg(windows)] {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(metadata.file_attributes() & 0x400 == 0, "native input is a reparse point");
+    }
+    bounded_read(path, 2 * 1024 * 1024)
+}
+
 impl Peer {
+    fn check_input_files(&self) -> Result<()> {
+        let script = read_input(&self.home.join("peer.script"))?;
+        let reply = read_input(&self.home.join("reply.template"))?;
+        check_native_inputs(self.case, &script, &reply)
+    }
+
+    fn trace_names(&self) -> Result<(&str, &str)> {
+        let instance = self.home.file_name().and_then(|n| n.to_str()).context("missing peer instance")?;
+        let suffix = instance.strip_prefix("mercury-cua-perf-").context("invalid peer instance")?;
+        let id = uuid::Uuid::parse_str(suffix).context("invalid peer UUID")?;
+        ensure!(id.get_version_num() == 4 && suffix == id.to_string(), "noncanonical peer instance");
+        let name = self.binary.file_name().and_then(|n| n.to_str()).context("missing peer executable")?;
+        ensure!(self.binary.parent() == Some(self.home.as_path()) &&
+            name == format!("mercury-mcp-peer{}", std::env::consts::EXE_SUFFIX), "invalid peer executable");
+        Ok((instance, name))
+    }
+
     pub(super) async fn open(case: &str) -> Result<Self> {
+        let case = match case {
+            "T1" => "T1",
+            "T2" => "T2",
+            _ => bail!("unknown native case"),
+        };
         let source = PathBuf::from(std::env::var_os("MERCURY_MCP_NATIVE_PEER").context("missing hosted native peer")?);
         ensure!(source.is_absolute() && source.is_file(), "native peer must be an absolute existing executable");
         let home = std::env::temp_dir().join(format!("mercury-cua-perf-{}", uuid::Uuid::new_v4()));
         private_directory(&home)?; // Atomic create-new with owner-only inheritable DACL on Windows.
         let binary = home.join(format!("mercury-mcp-peer{}", std::env::consts::EXE_SUFFIX));
-        let mut peer = Self { home, binary, session:None, image_hash:String::new() };
+        let mut peer = Self { home, binary, session:None, image_hash:String::new(), case };
         let mut src = fs::File::open(&source)?;
         let mut dst = fs::OpenOptions::new().create_new(true).write(true).open(&peer.binary)?;
         std::io::copy(&mut src, &mut dst)?;
@@ -101,12 +151,21 @@ impl Peer {
         ensure!(super::super::sha256_file(&source)? == peer.image_hash, "native peer copy changed bytes");
         let catalog = json!({"tools":[{"name":"list_windows","inputSchema":{"type":"object","additionalProperties":false}}]});
         let hello = r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}"#;
-        let list2 = json!({"jsonrpc":"2.0","id":2,"result":catalog});
-        let list3 = json!({"jsonrpc":"2.0","id":3,"result":catalog});
-        new_file(&peer.home.join("peer.script"), format!("read\nline {hello}\nread\nread\nline {list2}\nread\nline {list3}\nserve 4\n").as_bytes())?;
+        let mut list2 = json!({"jsonrpc":"2.0","id":2,"result":catalog});
+        let mut list3 = json!({"jsonrpc":"2.0","id":3,"result":catalog});
+        // Match frozen compact key order even if another dependency enables preserve_order.
+        list2.sort_all_objects();
+        list3.sort_all_objects();
+        let script = format!("read\nline {hello}\nread\nread\nline {list2}\nread\nline {list3}\nserve 4\n");
         // @ID@ is the peer's published template placeholder. All fixture data are authored.
-        let reply = format!("{{\"jsonrpc\":\"2.0\",\"id\":@ID@,\"result\":{}}}", fixture::transport(case == "T2"));
-        ensure!(reply.len() < 2 * 1024 * 1024, "transport fixture exceeds unchanged MCP line cap");
+        let reply = {
+            let mut result = fixture::transport(case == "T2");
+            result.sort_all_objects();
+            format!("{{\"jsonrpc\":\"2.0\",\"id\":@ID@,\"result\":{}}}", result)
+        };
+        // Check both authored byte streams before creating either static input.
+        check_native_inputs(case,script.as_bytes(),reply.as_bytes())?;
+        new_file(&peer.home.join("peer.script"), script.as_bytes())?;
         new_file(&peer.home.join("reply.template"), reply.as_bytes())?;
         let mut session = TrustedStdioSession::connect(&peer.binary).await?;
         let specs = session.specs();
@@ -120,6 +179,7 @@ impl Peer {
 
     pub(super) fn dispose(mut self) -> Result<()> {
         ensure!(self.session.is_none(), "peer dispose attempted before exact-session close");
+        self.check_input_files()?;
         fs::remove_dir_all(&self.home)?;
         ensure!(!self.home.try_exists()?, "owned peer directory survived teardown");
         // Drop's fallback now sees an absent exact-owned directory.
@@ -127,14 +187,18 @@ impl Peer {
         Ok(())
     }
 
-    pub(super) async fn close_checked(&mut self, measured_calls: u32) -> Result<Value> {
+    pub(super) async fn close_checked(&mut self, measured_calls: u32, expected_argv: &Value) -> Result<Value> {
+        // Even a changed static input must not bypass the exact-session close.
+        let inputs_before_close = self.check_input_files();
         if let Some(mut session) = self.session.take() {
             session.close().await;
             ensure!(session.specs().is_empty(), "closed native session still advertises tools");
         } else { bail!("native session already retired"); }
+        inputs_before_close?;
+        let (peer_instance, peer_executable_name) = self.trace_names()?;
         ensure!(bounded_read(&self.home.join("eof.seen"), 3)? == b"EOF", "native peer did not observe EOF");
         let launch: Value = serde_json::from_slice(&bounded_read(&self.home.join("launch.json"), 16384)?)?;
-        ensure!(launch["args"] == json!(["mcp"]) || launch["args"] == json!(["mcp","--legacy-mcp"]), "unexpected native argv");
+        check_native_argv(&launch, expected_argv)?;
         ensure!(launch["environment_names"] == json!([]), "native environment was inherited");
         for (key, expected) in [("cwd", &self.home), ("executable", &self.binary)] {
             let got = Path::new(launch[key].as_str().context("native launch path missing")?).canonicalize()?;
@@ -162,6 +226,7 @@ impl Peer {
             "request_lines":wire.len(),"newline_frames":wire.len(),"expected_response_flushes":measured_calls+4,
             "responses_observed":measured_calls+4,"exact_compact_request_bytes":true,
             "wire_sha256":fixture::hash_bytes(&bytes),"launch_sha256":fixture::hash(&launch),
+            "peer_instance":peer_instance,"peer_executable_name":peer_executable_name,
             "peer_image_sha256":self.image_hash,"peer_cycles_scope":"supervisor-exact-job-members"}))
     }
 }
@@ -171,5 +236,48 @@ impl Drop for Peer {
         // Session kill_on_drop remains the failure fence; only this create-new directory is removed.
         drop(self.session.take());
         if !self.home.as_os_str().is_empty() { let _ = fs::remove_dir_all(&self.home); }
+    }
+}
+
+
+#[test]
+fn native_argv_rejects_the_opposite_source_model() {
+    for (expected,opposite) in [(json!(["mcp"]),json!(["mcp","--legacy-mcp"])),
+        (json!(["mcp","--legacy-mcp"]),json!(["mcp"]))] {
+        assert!(check_native_argv(&json!({"args":expected}),&expected).is_ok());
+        assert!(check_native_argv(&json!({"args":opposite}),&expected).is_err(),"opposite source argv admitted");
+        assert!(check_native_argv(&json!({"args":["mcp","unexpected"]}),&expected).is_err());
+        assert!(check_native_argv(&json!({}),&expected).is_err());
+    }
+}
+
+#[test]
+fn native_static_input_receipts_match_independently_authored_bytes() {
+    for case in ["T1","T2"] {
+        let catalog=json!({"tools":[{"name":"list_windows","inputSchema":{"type":"object","additionalProperties":false}}]});
+        let hello=r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}}"#;
+        let compact=|v:Value| String::from_utf8(fixture::bytes(&v)).unwrap();
+        let list2=compact(json!({"jsonrpc":"2.0","id":2,"result":catalog}));
+        let list3=compact(json!({"jsonrpc":"2.0","id":3,"result":catalog}));
+        let script=format!("read\nline {hello}\nread\nread\nline {list2}\nread\nline {list3}\nserve 4\n");
+        let template=format!("{{\"jsonrpc\":\"2.0\",\"id\":@ID@,\"result\":{}}}",compact(fixture::transport(case=="T2")));
+        let golden=fixture::golden(case);
+        let receipts=golden["native_inputs"].as_object().expect("frozen exact native receipts");
+        assert_eq!(receipts.len(),2);
+        for (name,bytes) in [("peer.script",script.as_bytes()),("reply.template",template.as_bytes())] {
+            assert_eq!(receipts[name],json!({"bytes":bytes.len(),"sha256":fixture::hash_bytes(bytes)}));
+        }
+
+        check_native_inputs(case,script.as_bytes(),template.as_bytes()).unwrap();
+        let mut altered=script.as_bytes().to_vec();
+        altered[0]^=1;
+        assert!(check_native_inputs(case,&altered,template.as_bytes()).is_err(),"changed script");
+        let mut altered=template.as_bytes().to_vec();
+        altered[0]^=1;
+        assert!(check_native_inputs(case,script.as_bytes(),&altered).is_err(),"changed template");
+        assert!(check_native_inputs(case,script.as_bytes(),&altered[1..]).is_err(),"short template");
+        let other=if case=="T1" {"T2"} else {"T1"};
+        assert!(check_native_inputs(other,script.as_bytes(),template.as_bytes()).is_err(),"wrong case");
+        assert!(check_native_inputs("W1",script.as_bytes(),template.as_bytes()).is_err(),"scripted case");
     }
 }

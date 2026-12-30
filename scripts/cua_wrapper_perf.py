@@ -6,7 +6,9 @@ Artifacts contain digests/metrics, never fixture bodies or target build director
 """
 from __future__ import annotations
 import argparse
-import base64
+import hashlib
+import stat
+import json
 import os
 from pathlib import Path
 import platform
@@ -17,7 +19,8 @@ import threading
 import time
 from cua_wrapper_perf_common import (ARMS,BASE,CASES,CALLS,LIMITS,MIB,PREFIX,SELECTOR,
     ArtifactStore,Invalid,calibration_iterations,compact,digest,file_hash,integer,
-    read_json,require,response,schedule,strict_json,host_windows)
+    read_json,require,response,schedule,strict_json,host_windows,wire_bytes,exact,
+    checked_traces,ping_cases,source_row,peer_instance,native_inputs,PEER_NAME)
 
 
 class LinePump:
@@ -28,7 +31,9 @@ class LinePump:
     def _emit(self,line):
         if self.kind=="stdout" and line.startswith(PREFIX):
             require(len(line)<=32768,"worker response line cap")
-            try:parsed=strict_json(line[len(PREFIX):])
+            try:
+                raw=line[len(PREFIX):];parsed=strict_json(raw)
+                require(wire_bytes(parsed)==raw,"non-compact response")
             except BaseException:
                 self.store.append("console.jsonl",dict(session=self.session,kind="marked-json-error-digest",
                     bytes=len(line),sha256=digest(line)))
@@ -88,8 +93,12 @@ class Worker:
         self.run=run;self.job=job;self.arm=arm;self.mode=mode;self.session=session
         executable=run.build["executables"][{"B0":"baseline","B1":"control","C":"candidate"}[arm]+"-"+mode]
         self.exe_hash=executable["sha256"];exe=run.output/executable["path"]
-        home=run.private/session.replace(":","-");home.mkdir(exist_ok=False)
-        run.home_sessions[home.resolve()]=session
+        home=run.private/session.replace(":","-")
+        with run.store.lock:
+            home.mkdir(exist_ok=False)
+            self.home=home.resolve();run.home_sessions[self.home]=session
+        self.completed=hashlib.sha256();self.calls=0;self.commands=0
+        self.model=source_row(run.build,arm)["expected"]
         env={k:v for k,v in os.environ.items() if not k.startswith("MERCURY_")}
         env.update(MERCURY_CUA_PERF_MODE="worker",MERCURY_MCP_NATIVE_PEER=str(run.peer),
             TMP=str(home),TEMP=str(home))
@@ -103,7 +112,9 @@ class Worker:
         request=dict(id=event_id,op=op,case=case,iterations=iterations)
         run.guard.context=dict(event_id=event_id,session=self.session,request=request,
             scheduled_row=dict(run.active_plan) if role=="timing" else None)
+        if op!="ping":require(iterations<=self.cases[case]["max_iterations"],"prepared pool bound")
         raw=compact(request)+b"\n";require(len(raw)<=4096,"request cap")
+        run.begin_command(self.job,self.home,request)
         before=self.job.peer_cycles()
         worker_before=self.job.exited(self.pid)["cycles"]
         wall_start=time.perf_counter_ns();started=time.monotonic()-run.guard.started
@@ -113,12 +124,21 @@ class Worker:
             result=self.out.get(run.guard)
             require(result is not None,"worker EOF before correlated response")
             response(request,result)
-            if op in ("oracle","warm","time","alloc"):
-                golden=run.build["goldens"][case]
-                require(all(result[key]==golden[key] for key in ("input_sha256","result_sha256")),
-                    "result/input does not match reviewed source-bound independent oracle")
+            diagnostics=result.get("diagnostics")
+            if op=="ping":
+                self.cases=ping_cases(diagnostics,run.build["goldens"],self.model,self.mode)
+                run.accept_ping(self.arm,self.mode,self.cases)
+            traces=checked_traces(request,result,self.cases,run.build)
+            self.commands+=1
+            if op=="close":
+                exact(diagnostics["lifecycle"],dict(commands=self.commands,tool_calls=self.calls,
+                    completed_trace_sha256=self.completed.hexdigest(),owned_sessions_remaining=0,
+                    all_native_counts_checked_after_close=True),"close lifecycle mismatch")
+            else:
+                self.completed.update(wire_bytes(result));self.calls+=result["tool_calls"]
             if self.err.error:raise self.err.error
             after=self.job.peer_cycles()
+            run.complete_command(self.job,self.session,traces,after-before)
             worker_after=self.job.exited(self.pid)["cycles"]
             wall_ns=time.perf_counter_ns()-wall_start
             require(result["worker_cycles"]<=worker_after-worker_before,"inner cycles exceed observed worker cycles")
@@ -165,40 +185,208 @@ class Measurement:
         from cua_wrapper_perf_win import OwnedJob,Guard,WinAPI
         self.args=args;self.output=Path(args.output);self.build=build
         self.store=ArtifactStore(self.output/"results")
+        self.store.public_names={"run.json","events.jsonl","rows.jsonl","allocations.jsonl","calibration.json",
+            "cleanup.jsonl","summary.json","console.jsonl","peer-evidence.json","failure.json",
+            "failure-event.json","failure-cleanup.json","hard-deadline.json"}
         self.private=self.output/"measure-private";self.private.mkdir(exist_ok=False)
+        self.private_stat(self.private);self.private=self.private.resolve()
         self.store.external_size=self.private_output_bytes
         self.peer=self.output/build["peer"]["path"]
+        self.inputs={};self.instances=set();self.active=None;self.home_sessions={};self.metadata={};self.frozen=False
         self.job_factory=job_factory or OwnedJob;self.guard_factory=guard_factory or Guard
         self.affinity=WinAPI().affinity()
         self.guard=self.guard_factory(self.store,seconds=115)
         self.event_id=0;self.events={};self.rows=[];self.allocations=[];self.calibration={};self.active_plan={}
-        self.phases={};self.failed_request=None;self.sessions=[];self.home_sessions={};self.cleanups=[]
+        self.phases={};self.failed_request=None;self.sessions=[];self.cleanups=[]
         self.peer_traces=[];self.private_inventory=[]
         # Create every public stream once, even on an early failure.
         for name in ("events.jsonl","rows.jsonl","allocations.jsonl","cleanup.jsonl","console.jsonl"):
             (self.store.root/name).touch(exist_ok=False)
-    def private_output_bytes(self):
-        # Body/template/executable inputs are inventoried separately, never exported.
-        # Mutable native traces, launch/EOF receipts and any unexpected outputs share
-        # the same 8MiB cap as public samples, including before EOF is observed.
-        total=0
-        for p in self.private.rglob("*"):
-            require(not p.is_symlink() and not (getattr(p.lstat(),"st_file_attributes",0)&0x400),
+    def accept_ping(self,arm,mode,cases):
+        previous=self.metadata.setdefault((arm,mode),cases)
+        exact(cases,previous,"ping changed across workers")
+        if self.calibration and mode=="time" and len(self.metadata)>=3 and self.frozen:
+            for key,value in self.calibration.items():
+                require(value["iterations"]<=cases[key]["max_iterations"],"frozen iteration exceeds ping cap")
+
+    def freeze(self):
+        # The first timing launch supplies all three pings, before any warm
+        # or sample. Only B0 elapsed is used; take the strictest input cap.
+        for case,value in self.calibration.items():
+            charge=max(self.metadata[arm,"time"][case]["pool_charge_bytes"] for arm in ARMS)
+            elapsed=self.events[value["event_id"]]["response"]["elapsed_ns"]
+            value["iterations"]=calibration_iterations(case,elapsed,charge)
+        self.frozen=True
+        self.store.put("calibration.json",self.calibration)
+
+    @staticmethod
+    def private_stat(path):
+        st=path.lstat()
+        require(not stat.S_ISLNK(st.st_mode) and not getattr(st,"st_file_attributes",0)&0x400,
                 "private monitor reparse point")
-            if not p.is_file():continue
-            size=p.stat().st_size
-            if p.name in ("peer.script","reply.template"):
-                require(size<=2*MIB,"private static input cap")
-            elif p.suffix.lower()==".exe":
-                require(size<=self.peer.stat().st_size,"private peer input size cap")
-            else:total+=size
+        require(stat.S_ISDIR(st.st_mode) or (stat.S_ISREG(st.st_mode) and st.st_nlink==1),
+                "private special file or hard link")
+        return st
+
+    def private_output_bytes(self):
+        # Never follow a reparse point. D deletes its own command-local tree;
+        # only its observed retirement may race the monitor's directory walk.
+        self.private_stat(self.private)
+        total=0
+        for home in self.private.iterdir():
+            require(stat.S_ISDIR(self.private_stat(home).st_mode) and home in self.home_sessions,
+                    "unexpected private worker home")
+            for root in home.iterdir():
+                active=self.active
+                require(active and home==active["home"] and active["request"]["case"] in ("T1","T2"),
+                        "unexpected private command directory")
+                require(root.name.startswith("mercury-cua-perf-"),"unexpected private path")
+                peer_instance(root.name)
+                active["observed"].add(root)
+                require(len(active["observed"])<=(2 if active["request"]["op"]=="alloc" else 1),
+                        "unexpected private directory count")
+                try:
+                    require(stat.S_ISDIR(self.private_stat(root).st_mode),"unexpected private instance")
+                    for file in root.iterdir():
+                        st=self.private_stat(file)
+                        require(stat.S_ISREG(st.st_mode),"unexpected private subtree")
+                        key=str(file)
+                        if key in self.inputs:
+                            self.check_input(file,self.inputs[key],st)
+                            continue
+                        # Pre-registration copies are dynamic even with correct
+                        # basenames. Preserve those peak observations.
+                        total+=st.st_size
+                        require(file.name in (PEER_NAME,"reply.template","peer.script","wire.jsonl",
+                                              "launch.json","eof.seen"),"unexpected private output")
+                except FileNotFoundError:
+                    require(any(p["root"]==root and p.get("exit") for p in active["peers"]),
+                            "unexpected private file disappearance")
         return total
+
+    def check_input(self,file,receipt,st=None):
+        st=st or self.private_stat(file)
+        require(stat.S_ISREG(st.st_mode) and st.st_size==receipt["bytes"] and
+                file_hash(file)==receipt["sha256"],"private static input drift")
+
+    def begin_command(self,job,home,request):
+        with self.store.lock:
+            require(self.active is None and not self.inputs and home in self.home_sessions,
+                    "overlapping or unowned command")
+            self.active=dict(job=job,home=home,request=request,peers=[],observed=set())
+
+    def register_peer(self,job,pid,identity):
+        # Invoked by the debug thread AFTER exact image, nested Job and
+        # hard-memory checks, BEFORE ContinueDebugEvent. No Guard/Job lock.
+        with self.store.lock:
+            a=self.active
+            require(a and a["job"] is job and a["request"]["case"] in ("T1","T2"),"unowned native command")
+            peers=a["peers"];image=Path(identity["image"]);root=image.parent
+            require(len(peers)<(2 if a["request"]["op"]=="alloc" else 1) and
+                    all(p.get("exit") and not p["root"].exists() for p in peers),"extra or overlapping native peer")
+            instance=peer_instance(root.name)
+            require(image.name==PEER_NAME and root.parent==a["home"] and image==image.resolve() and
+                    instance not in self.instances,"unowned or duplicate native image path")
+            for directory in (self.private,a["home"],root):
+                require(stat.S_ISDIR(self.private_stat(directory).st_mode),"private input parent")
+            case=a["request"]["case"]
+            inputs=dict(native_inputs(self.build["goldens"][case]))
+            key=Path(self.build["peer"]["path"]).relative_to("static").as_posix()
+            inputs[PEER_NAME]=dict(bytes=integer(self.build["static_sizes"][key],1),sha256=self.build["peer"]["sha256"])
+            require({p.name for p in root.iterdir()}==set(inputs),"private static input closure")
+            self.store.check()  # include every pre-registration byte
+            for name,receipt in inputs.items():self.check_input(root/name,receipt)
+            self.inputs.update({str(root/name):v for name,v in inputs.items()})
+            self.instances.add(instance)
+            peers.append(dict(pid=pid,root=root,inputs=inputs,identity=dict(created=identity["created"],
+                path_sha256=digest(identity["image"].encode("utf8")),image_sha256=inputs[PEER_NAME]["sha256"])))
+
+    def peer_exiting(self,job,pid):
+        with self.store.lock:
+            a=self.active
+            require(a and a["job"] is job and a["peers"],"unowned native exit")
+            peer=a["peers"][-1];root=peer["root"]
+            require(pid==peer["pid"] and "exit" not in peer,"duplicate or unrelated native exit")
+            self.store.check()
+            names=set(peer["inputs"])|{"eof.seen","launch.json","wire.jsonl"}
+            require({f.name for f in root.iterdir()}==names,"private native receipt closure")
+            for name,receipt in peer["inputs"].items():self.check_input(root/name,receipt)
+            peer["exit"]=self.read_transcript(root,a)
+            # D now owns disposal. No more open-for-hash handles may race
+            # Windows removal: revoke ALL exemptions before EXIT continues.
+            # Any surviving bytes count as dynamic until the path disappears.
+            for name in peer["inputs"]:del self.inputs[str(root/name)]
+
+    def read_transcript(self,root,active):
+        request=active["request"];n=request["iterations"]
+        def bounded(name,limit):
+            path=root/name
+            require(self.private_stat(path).st_size<=limit,"native evidence file cap")
+            with path.open("rb") as f:data=f.read(limit+1)
+            require(len(data)<=limit,"native evidence read cap")
+            return data
+        require(bounded("eof.seen",3)==b"EOF","native peer EOF missing")
+        launched=strict_json(bounded("launch.json",16384))
+        arm=self.home_sessions[active["home"]].split(":")[-1]
+        argv=source_row(self.build,arm)["expected"]["native_argv"]
+        require(set(launched)=={"args","cwd","executable","environment_names"} and
+                launched["args"]==argv and launched["environment_names"]==[] and
+                Path(launched["cwd"]).resolve()==root and
+                Path(launched["executable"]).resolve()==root/PEER_NAME,"native launch binding")
+        raw=bounded("wire.jsonl",8*MIB);lines=raw.split(b"\n")
+        require(lines.pop()==b"" and len(lines)==5+n,"native transcript framing")
+        methods=[];ids=[]
+        for i,line in enumerate(lines):
+            require(0<len(line)<=2*MIB,"native request cap")
+            obj=strict_json(line);require(wire_bytes(obj)==line,"native request not compact")
+            if i==0:
+                info=obj["params"]["clientInfo"]
+                require(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+",info["version"]),"native version")
+                params=dict(protocolVersion="2025-06-18",capabilities={},
+                            clientInfo=dict(name="mercury",version=info["version"]))
+                expected=dict(id=1,method="initialize",params=params)
+            elif i==1:expected=dict(method="notifications/initialized")
+            elif i<=3:expected=dict(id=i,method="tools/list",params={})
+            else:expected=dict(id=i,method="tools/call",params=dict(name="list_windows",arguments={}))
+            exact(obj,dict(expected,jsonrpc="2.0"),"native request order/identity")
+            methods.append(obj["method"])
+            if "id" in obj:ids.append(obj["id"])
+        canonical=json.dumps(launched,ensure_ascii=False,sort_keys=True,separators=(",",":")).encode()
+        return dict(wire_sha256=digest(raw),launch_sha256=digest(canonical),request_ids=ids,
+            ordered_methods_sha256=digest(compact(methods)),method_codes="INLL"+"C"*(len(methods)-4),
+            tools_list=methods.count("tools/list"),setup_tool_calls=1,all_tool_calls=methods.count("tools/call"),
+            eof=True,requests=len(methods))
+
+    def complete_command(self,job,session,traces,cycle_delta):
+        # D has disposed before returning success. Match captured, checked exit
+        # evidence by ordinal AND exact process/image/instance, never rescan it.
+        a=self.active
+        require(a["job"] is job and len(traces)==len(a["peers"]),"native lifetime count mismatch")
+        cycles=0
+        for (stage,trace),peer in zip(traces,a["peers"]):
+            root=peer["root"];identity=peer["identity"];pid=peer["pid"]
+            observed=job.retired_peer(pid,identity);cycles+=observed
+            require("exit" in peer and not root.exists() and root.name==trace["peer_instance"],
+                    "native peer missing exit/disposal")
+            receipt=peer["exit"]
+            require(all(receipt[k]==trace[k] for k in ("wire_sha256","launch_sha256","tools_list",
+                "setup_tool_calls","all_tool_calls","eof")),"native worker/debug evidence mismatch")
+            request=a["request"]
+            self.peer_traces.append(dict(receipt,session=session,event_id=request["id"],case=request["case"],
+                stage=stage,peer_instance=root.name,pid=pid,cycles=observed,identity_sha256=digest(compact(identity))))
+            self.private_inventory.append(dict(peer_instance=root.name,inputs=peer["inputs"]))
+        require(cycles==cycle_delta,"unattributed native cycles")
+        with self.store.lock:
+            require(a["observed"]=={p["root"] for p in a["peers"]},"unregistered private directory")
+            if traces:require(not any(a["home"].iterdir()),"unexpected private native leftovers")
+            self.active=None;self.inputs.clear()
+
     def group(self,order,mode,name):
         images={str(self.output/item["path"]):item["sha256"]
             for key,item in self.build["executables"].items() if key.endswith("-"+mode)}
         images[str(self.peer)]=self.build["peer"]["sha256"]
         job=self.job_factory(images,affinity=self.affinity,peer_root=self.private,
-            peer_sha256=self.build["peer"]["sha256"])
+            peer_sha256=self.build["peer"]["sha256"],on_create=self.register_peer,on_exit=self.peer_exiting)
         self.guard.add(job);workers={}
         for arm in order:
             session=name+":"+arm;workers[arm]=Worker(self,job,arm,mode,session);self.sessions.append(session)
@@ -209,24 +397,10 @@ class Measurement:
         receipt["sessions"]=[worker.session for worker in workers.values()]
         self.store.append("cleanup.jsonl",receipt);self.cleanups.append(receipt)
         require(not receipt["orphans"] and not receipt["forced"],"orphaned native child after complete close")
-        with self.store.lock:self.retain_closed_group(workers)
-    def retain_closed_group(self,workers):
-        group_evidence=self.native_evidence(require_traces=False)
-        self.peer_traces.extend(group_evidence["sessions"])
-        # Exact run-owned, zero-member homes only. Preserve digests and complete safe
-        # transcript/counter evidence first; never copy fixture bodies to artifacts.
-        for worker in workers.values():
-            home=next(p for p,session in self.home_sessions.items() if session==worker.session)
-            for p in sorted(home.rglob("*"),key=lambda p:len(p.parts),reverse=True):
-                require(not p.is_symlink() and not (getattr(p.lstat(),"st_file_attributes",0)&0x400),
-                    "private cleanup reparse point")
-                if p.is_file():
-                    if p.name in ("peer.script","reply.template") or p.suffix.lower()==".exe":
-                        self.private_inventory.append(dict(session=worker.session,name=p.name,
-                            bytes=p.stat().st_size,sha256=file_hash(p)))
-                    p.unlink()
-                elif p.is_dir():p.rmdir()
-            home.rmdir()
+        with self.store.lock:
+            for worker in workers.values():
+                require(worker.closed and not any(worker.home.iterdir()),"unexpected private worker leftovers")
+                worker.home.rmdir();del self.home_sessions[worker.home]
     def phase(self,name,seconds,fn):
         self.guard.phase_start(name,seconds);start=time.monotonic()
         fn();self.phases[name]=time.monotonic()-start
@@ -237,10 +411,8 @@ class Measurement:
             worker.call("oracle",case,role="calibration-oracle")
             worker.call("warm",case,role="calibration-warm")
             event=worker.call("time",case,role="calibration")
-            self.calibration[case]=dict(event_id=event["event_id"],
-                iterations=calibration_iterations(case,event["response"]["elapsed_ns"],
-                    self.build["goldens"][case]["prepared_input_bytes"]))
-        self.close_group(job,workers);self.store.put("calibration.json",self.calibration)
+            self.calibration[case]=dict(event_id=event["event_id"])
+        self.close_group(job,workers)
     def timing(self):
         current=None;job=None;workers=None;warmed=set()
         for planned in schedule():
@@ -248,6 +420,7 @@ class Measurement:
             if key!=current:
                 if job is not None:self.close_group(job,workers)
                 job,workers=self.group(planned["launch_order"],"time","timing:%d:%d"%key)
+                if not self.frozen:self.freeze()
                 current=key;warmed=set()
             case=planned["case"]
             if case not in warmed:
@@ -277,63 +450,13 @@ class Measurement:
         for case in CASES:
             for arm in ARMS:workers[arm].call("oracle",case,role="diagnostics")
         self.close_group(job,workers)
-    def native_evidence(self,require_traces=True):
-        traces=[];unexpected=[];all_eof=True
-        observed=[p for cleanup in self.cleanups for p in cleanup["final_processes"] if p["role"]=="peer"]
-        for wire in sorted(self.private.rglob("wire.jsonl")):
-            root=wire.parent;launch=root/"launch.json";eof=root/"eof.seen"
-            require(launch.is_file() and eof.is_file() and eof.read_bytes()==b"EOF","native peer EOF/launch missing")
-            raw=wire.read_bytes();require(len(raw)<=8*MIB and raw.endswith(b"\n"),"native trace framing/cap")
-            methods=[];ids=[];calls=0
-            for line in raw.splitlines():
-                require(len(line)<=2*MIB,"native request cap")
-                value=strict_json(line)
-                require(value.get("jsonrpc")=="2.0" and isinstance(value.get("method"),str),"native request envelope")
-                methods.append(value["method"])
-                if "id" in value:ids.append(integer(value["id"],1))
-                if value["method"]=="tools/call":
-                    require(value.get("params",{}).get("name")=="list_windows","unexpected native benchmark tool")
-                    calls+=1
-            require(methods[:4]==["initialize","notifications/initialized","tools/list","tools/list"],
-                    "native ordered handshake/second list changed")
-            require(len(ids)==len(set(ids)) and ids==sorted(ids),"native request IDs")
-            launched=read_json(launch)
-            exe=Path(launched["executable"]).resolve()
-            require(exe.is_relative_to(self.private.resolve()) and file_hash(exe)==self.build["peer"]["sha256"],
-                    "trace peer image identity")
-            matches=[p for p in observed if Path(p["identity"]["image"]).resolve()==exe]
-            require(len(matches)==1,"native trace lacks unique exact-owned process identity")
-            worker_home=self.private/wire.relative_to(self.private).parts[0]
-            session=self.home_sessions[worker_home.resolve()]
-            template=root/"reply.template"
-            require(template.is_file(),"native template absent")
-            case="T2" if template.stat().st_size>=MIB else "T1"
-            traces.append(dict(session=session,case=case,
-                identity_sha256=digest(compact(matches[0]["identity"])),
-                template_sha256=file_hash(template),template_bytes=template.stat().st_size,
-                wire_sha256=digest(raw),launch_sha256=file_hash(launch),
-                newline_framed=True,eof=True,initialize=methods.count("initialize"),
-                initialized=methods.count("notifications/initialized"),tools_list=methods.count("tools/list"),
-                tool_calls=calls,requests=len(methods),request_ids=ids,
-                method_codes="".join({"initialize":"I","notifications/initialized":"N",
-                    "tools/list":"L","tools/call":"C"}[method] for method in methods),
-                ordered_methods_sha256=digest(compact(methods))))
-        if require_traces:require(bool(traces),"no actual native peer traces")
-        # No body or target dirs are copied into results. Hash/count allowlist only.
-        allowed={"wire.jsonl","launch.json","eof.seen","peer.script","reply.template"}
-        for p in self.private.rglob("*"):
-            require(not p.is_symlink() and not (getattr(p.lstat(),"st_file_attributes",0)&0x400),"private reparse point")
-            if p.is_file() and p.name not in allowed and p.suffix.lower()!=".exe":unexpected.append(p.name)
-        require(not unexpected,"unexpected private fixture output")
-        return dict(peer_sha256=self.build["peer"]["sha256"],sessions=traces,
-            all_eof=all_eof,unexpected_files=unexpected)
     def execute(self):
         try:
             self.phase("calibration",5,self.calibrate)
             self.phase("timing",80,self.timing)
             self.phase("allocation",15,self.allocate)
             self.phase("diagnostics",10,self.diagnose)
-            require(bool(self.peer_traces),"no actual native peer traces")
+            require(len(self.peer_traces)==len(self.instances)==552,"native peer lifetime coverage")
             self.store.put("peer-evidence.json",dict(peer_sha256=self.build["peer"]["sha256"],
                 sessions=self.peer_traces,all_eof=True,unexpected_files=[],
                 private_input_inventory=self.private_inventory))

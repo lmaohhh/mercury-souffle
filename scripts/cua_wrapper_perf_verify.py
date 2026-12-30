@@ -4,10 +4,13 @@ No worker/native execution, rebuild, row repair, retries, discarded samples or w
 """
 from __future__ import annotations
 from collections import Counter,defaultdict
+import hashlib
 import itertools
+import stat
 from pathlib import Path
 import statistics
-from cua_wrapper_perf_common import (ARMS,BASE,CASES,LIMITS,MIB,CALLS,POOL_BYTES,
+from cua_wrapper_perf_common import (ARMS,BASE,CASES,LIMITS,MIB,CALLS,PEER_NAME,PEER_SOURCE,
+    checked_traces,exact,native_inputs,ping_cases,source_row,wire_bytes,MCP,
     allocation,calibration_iterations,compact,digest,distribution,file_hash,integer,
     read_json,require,response,sha,strict_json,confined,noop)
 
@@ -18,7 +21,9 @@ def jsonl(path,cap=8*MIB):
     with path.open("rb") as f:
         for line in f:
             require(line.endswith(b"\n") and len(line)<=65536,"unterminated/oversized artifact line")
-            values.append(strict_json(line))
+            value=strict_json(line)
+            if path.name=="events.jsonl":require(wire_bytes(value)+b"\n"==line,"non-compact event witness")
+            values.append(value)
     return values
 
 
@@ -30,7 +35,9 @@ def verify_build(args):
     from cua_wrapper_perf_build import load_overlay,inventory
     overlay=load_overlay(args.overlay_dir,args.overlay_manifest)
     require(overlay["manifest_sha256"]==build["overlay_sha256"],"overlay drift")
-    require(overlay["goldens"]==build["goldens"],"frozen golden manifest drift")
+    exact(build["overlay"],overlay["manifest"],"overlay manifest drift")
+    exact(build["goldens"],overlay["goldens"],"frozen golden manifest drift")
+    exact(build["source_contracts"],overlay["source_contracts"],"source model table drift")
     for name,h in build["runner_files"].items():
         p=confined(Path(__file__).parent,name)
         require(file_hash(p)==h,"runner changed after build")
@@ -51,6 +58,7 @@ def verify_build(args):
         require(("cua-perf-alloc" in baseline["features"])==(mode=="alloc"),"allocator feature mismatch")
     peer=confined(output,build["peer"]["path"])
     require(file_hash(peer)==sha(build["peer"]["sha256"]),"peer executable drift")
+    verify_sources(output,build)
     for source in build["sources"].values():
         require(set(source["changed"]) <= {"crates/gateway/src/cua.rs",
             "crates/gateway/core/Cargo.toml"}|{p["path"] for p in build["overlay"]["files"]},
@@ -72,6 +80,46 @@ def verify_build(args):
         if name=="monitor":require(r["reason"]=="monitor-fault:RuntimeError","monitor preflight")
         if name=="memory":require(r["exit_code"]==86 and r["attempt_bytes"]==70*MIB,"memory preflight")
     return build
+
+
+def verify_sources(output,build):
+    from cua_wrapper_perf_build import MODULE,PEER_SOURCE as peer_source
+    require(set(build["sources"])=={"baseline","candidate"},"archive coverage")
+    table=build["source_contracts"]
+    require(len(table["spans"])==4 and len(table["models"])==2,"source table shape")
+    for label,arm in (("baseline","B0"),("candidate","C")):
+        root=output/"static"/"sources"/label
+        record=build["sources"][label]
+        row=source_row(build,arm)
+        for name in (MCP,MODULE):
+            require(file_hash(confined(root,name))==record["overlaid"][name],"archive source drift")
+        text=confined(root,MODULE).read_bytes().replace(b"\r\n",b"\n")
+        seams=[]
+        for pair in table["spans"]:
+            start=pair["start"].encode();end=pair["end"].encode()
+            a=text.find(start);b=text.find(end,a+len(start))
+            require(0<=a<b,"source seam boundaries")
+            seams.append(digest(text[a:b]))
+        mcp=confined(root,MCP).read_bytes().replace(b"\r\n",b"\n")
+        require(seams==row["seam_sha256"] and digest(mcp)==row["expected"]["mcp_source_sha256"],
+                "production source model mismatch")
+        require(row["expected"]["native_argv"]==(["mcp"] if row["source_revision"]==BASE else ["mcp","--legacy-mcp"]),
+                "source-bound native argv")
+    source=confined(output/"static/sources/candidate",peer_source)
+    require(digest(source.read_bytes().replace(b"\r\n",b"\n"))==build["peer"]["source_sha256"]==PEER_SOURCE,
+            "candidate native source drift")
+    command=build["peer_build"]
+    require(command["returncode"]==0 and command["argv"]==["rustc","+stable","--edition=2024","-C",
+            "opt-level=3","-C","target-cpu=x86-64",str(source),"-o",str(output/build["peer"]["path"])],
+            "common peer build provenance")
+    require(set(build["static_inventory"])==set(build["static_sizes"]),"static inventory key mismatch")
+    for item in [build["peer"],*build["executables"].values()]:
+        key=Path(item["path"]).relative_to("static").as_posix()
+        require(build["static_inventory"][key]==item["sha256"] and integer(build["static_sizes"][key],1),
+                "static image inventory")
+    for label in ("baseline","candidate","control"):
+        require(build["executables"][label+"-time"]["sha256"]!=build["executables"][label+"-alloc"]["sha256"],
+                "allocation image reused for timing")
 
 
 def expected_rows():
@@ -176,11 +224,182 @@ def summarize(rows,events,allocations):
         decision="cell evidence only; retain/partial/reject requires control/no-op and CPU/peak interpretation")
 
 
+def command_plan(rows):
+    # Replay ALL roles, not just labelled timing samples. The allocation
+    # repetition index is implicit in this exact event order.
+    def control(prefix,arms,op="ping",mode="time"):
+        for arm in arms:
+            yield (prefix+":"+arm,arm,mode,"clock" if op=="ping" else "close",op,"W1")
+    yield from control("calibration",["B0"])
+    for case in CASES:
+        for op in ("oracle","warm","time"):
+            role="calibration" if op=="time" else "calibration-"+op
+            yield ("calibration:B0","B0","time",role,op,case)
+    yield from control("calibration",["B0"],"close")
+    for group,entries in itertools.groupby(rows,key=lambda r:(r["pass"],r["block"])):
+        prefix="timing:%d:%d"%group;block=list(entries);arms=block[0]["launch_order"]
+        yield from control(prefix,arms)
+        for case,samples in itertools.groupby(block,key=lambda r:r["case"]):
+            for arm in arms:yield (prefix+":"+arm,arm,"time","timing-warm","warm",case)
+            for sample in samples:
+                arm=sample["arm"];yield (prefix+":"+arm,arm,"time","timing","time",case)
+        yield from control(prefix,arms,"close")
+    yield from control("allocation",ARMS,mode="alloc")
+    for rep,case in itertools.product(range(3),CASES):
+        for position in range(3):
+            arm=ARMS[(rep+position)%3]
+            yield ("allocation:"+arm,arm,"alloc","allocation","alloc",case)
+    yield from control("allocation",ARMS,"close","alloc")
+    yield from control("diagnostics",reversed(ARMS))
+    for case,arm in itertools.product(CASES,ARMS):
+        yield ("diagnostics:"+arm,arm,"time","diagnostics","oracle",case)
+    yield from control("diagnostics",reversed(ARMS),"close")
+
+
+def transcript(events,build):
+    plan=list(command_plan(expected_rows()))
+    require(len(events)==len(plan),"command schedule coverage")
+    metadata={};sequences=defaultdict(list);native=[];last={}
+    for e,step in zip(events,plan):
+        req=e["request"];op=req["op"];session=e["session"];result=e["response"]
+        require((session,e["arm"],e["mode"],e["role"],op,req["case"])==step,"command schedule mismatch")
+        require(e["worker_process_cycles_before"]>=last.get(session,0),"worker process cycles regressed")
+        last[session]=e["worker_process_cycles_after"]
+        key=e["arm"],e["mode"]
+        if op=="ping":
+            model=source_row(build,e["arm"])["expected"]
+            cases=ping_cases(diagnostic_evidence(e),build["goldens"],model,e["mode"])
+            exact(metadata.setdefault(key,cases),cases,"ping changed between launches")
+        traces=checked_traces(req,result,metadata[key],build)
+        native.extend((e,stage,t) for stage,t in traces)
+        sequences[session].append(e)
+    require(len(sequences)==43 and len(native)==552,"native/worker lifecycle count")
+    return metadata,sequences,native
+
+
+def verify_lifecycles(sequences):
+    for seq in sequences.values():
+        # Independent from the runner's incremental accumulator, including
+        # the original order of compact object members preserved in JSONL.
+        completed=[e["response"] for e in seq[:-1]]
+        raw=b"".join(wire_bytes(result) for result in completed)
+        lifecycle=dict(commands=len(seq),tool_calls=sum(r["tool_calls"] for r in completed),
+            completed_trace_sha256=hashlib.sha256(raw).hexdigest(),owned_sessions_remaining=0,
+            all_native_counts_checked_after_close=True)
+        exact(diagnostic_evidence(seq[-1])["lifecycle"],lifecycle,"close lifecycle mismatch")
+
+
+def check_processes(cleanup,affinity):
+    before=cleanup["before"]
+    require(cleanup["final_members"]==[] and cleanup["closed"] is True and
+            cleanup["forced"] is False and cleanup["orphans"]==[] and not cleanup["errors"],"owned cleanup failure")
+    require(before["peer_creation_gating"]=="debug-event-before-execution" and before["debug_failure"] is None
+            and before["affinity"]==affinity,"pre-execution peer gating evidence")
+    integer(before["peak_job_bytes"],0,LIMITS["job_bytes"])
+    final=cleanup["final_processes"];gates=before["events"]
+    require(len(final)==len(gates)==len(before["processes"]),"gate identity coverage")
+    roots=[];peers=[];seen=set()
+    for p,gate,initial in zip(final,gates,before["processes"]):
+        pid=integer(p["pid"],1);ident=p["identity"];last=p["last"];role=p["role"]
+        require(pid not in seen and role in ("worker","peer"),"duplicate or unknown gate identity")
+        seen.add(pid);integer(ident["created"],1);sha(ident["image_sha256"]);sha(ident["path_sha256"])
+        require(p["identity"]==initial["identity"] and pid==initial["pid"] and role==initial["role"],"gate identity drift")
+        if role=="worker":
+            roots.append(p);cap=LIMITS["process_bytes"]
+            expected=dict(event="assigned-before-resume",pid=pid,role=role,**ident)
+        else:
+            peers.append(p);cap=LIMITS["peer_bytes"]
+            expected=dict(event="peer-gated-before-execution",pid=pid,**ident)
+        exact(gate,expected,"process gate identity")
+        require(last["exited"] is True and integer(last["exit_code"])==0,"process final exit code")
+        for key in ("peak_rss","peak_commit","rss","commit"):integer(last[key],0,cap)
+        integer(last["cycles"],1)
+    return roots,peers
+
+
+def verify_jobs(root,events,seq,build,affinity):
+    output=root.parent;groups=jsonl(root/"cleanup.jsonl")
+    expected=[list(g) for _,g in itertools.groupby(seq,key=lambda s:s.rsplit(":",1)[0])]
+    require(len(groups)==len(expected)==15,"owned Job block cleanup count")
+    owned=[];seen=set()
+    for group,sessions in zip(groups,expected):
+        require(group["sessions"]==sessions,"cleanup session order")
+        workers,peers=check_processes(group,affinity)
+        require(len(workers)==len(sessions),"root worker count")
+        for worker,session in zip(workers,sessions):
+            records=seq[session];first=records[0];identity=worker["identity"]
+            label={"B0":"baseline","B1":"control","C":"candidate"}[first["arm"]]
+            exe=output/build["executables"][label+"-"+first["mode"]]["path"]
+            require(identity["path_sha256"]==digest(str(exe.resolve()).encode()) and
+                    identity["image_sha256"]==first["exe_sha256"],"worker image identity")
+            require(all((e["worker_pid"],e["worker_created"])==(worker["pid"],identity["created"])
+                        for e in records),"worker session identity drift")
+            require(records[-1]["worker_process_cycles_after"]<=worker["last"]["cycles"],"worker cycle conservation")
+        for process in workers+peers:
+            key=process["pid"],process["identity"]["created"]
+            require(key not in seen,"repeated process identity");seen.add(key)
+        owned.extend((sessions,p) for p in peers)
+        # Workers within a Job are idle except for one serialized command.
+        # Every native child has exited before the next event.
+        accum=0
+        for e in events:
+            if e["session"] not in sessions:continue
+            require(integer(e["peer_cycles_before"])==accum,"native before cycles")
+            accum=integer(e["peer_cycles_after"],accum)
+        require(accum==sum(p["last"]["cycles"] for p in peers),"native Job cycle conservation")
+    return owned
+
+
+def verify_native(root,build,events,native,owned):
+    peer=read_json(root/"peer-evidence.json");traces=peer["sessions"];inventory=peer["private_input_inventory"]
+    require(peer["peer_sha256"]==build["peer"]["sha256"] and peer["all_eof"] is True and
+            peer["unexpected_files"]==[],"native trace/cleanup evidence")
+    require(len(owned)==len(traces)==len(inventory)==len(native)==552,"native lifetime coverage")
+    instances=set();ids=set();cycles=Counter();counts=Counter()
+    peer_key=Path(build["peer"]["path"]).relative_to("static").as_posix()
+    image=dict(bytes=integer(build["static_sizes"][peer_key],1),sha256=peer["peer_sha256"])
+    for (event,stage,trace),(sessions,p),observed,static in zip(native,owned,traces,inventory):
+        session=event["session"];req=event["request"];instance=trace["peer_instance"]
+        ident=p["identity"];identity=digest(compact(ident))
+        require(instance not in instances and identity not in ids and session in sessions,"unowned/duplicate native trace")
+        instances.add(instance);ids.add(identity)
+        # The directory is gone: bind only to the resolved owned parent and
+        # literal, validated D basenames. Never chase a deleted child path.
+        path=(root.parent/"measure-private").resolve()/session.replace(":","-")/instance/PEER_NAME
+        require(ident["path_sha256"]==digest(str(path).encode()) and ident["image_sha256"]==image["sha256"],
+                "native instance image identity")
+        inputs=dict(native_inputs(build["goldens"][req["case"]]));inputs[PEER_NAME]=image
+        exact(static,dict(peer_instance=instance,inputs=inputs),"static input inventory")
+        count=1 if stage=="allocation_warmup" else req["iterations"]
+        methods=["initialize","notifications/initialized","tools/list","tools/list"]+["tools/call"]*(1+count)
+        expected=dict(session=session,event_id=event["event_id"],case=req["case"],stage=stage,
+            peer_instance=instance,pid=p["pid"],cycles=p["last"]["cycles"],identity_sha256=identity,
+            wire_sha256=trace["wire_sha256"],launch_sha256=trace["launch_sha256"],
+            request_ids=list(range(1,5+count)),method_codes="INLL"+"C"*(count+1),
+            ordered_methods_sha256=digest(compact(methods)),tools_list=2,setup_tool_calls=1,
+            all_tool_calls=1+count,eof=True,requests=5+count)
+        exact(observed,expected,"native observed counters/ownership")
+        cycles[event["event_id"]]+=observed["cycles"]
+        counts[session.split(":")[0]]+=1
+        counts[stage]+=1
+    require(counts==dict(calibration=6,timing=504,allocation=36,diagnostics=6,allocation_warmup=18,trace=534),
+            "native stage coverage")
+    for e in events:
+        require(e["peer_cycles_after"]-e["peer_cycles_before"]==cycles[e["event_id"]],"native event cycle mismatch")
+
+
 def verify_results(root,build):
     root=Path(root)
     expected_files={"run.json","events.jsonl","rows.jsonl","allocations.jsonl","calibration.json",
         "cleanup.jsonl","summary.json","console.jsonl","peer-evidence.json"}
-    found={p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+    for path in (root,*root.iterdir()):
+        st=path.lstat()
+        require(not (getattr(st,"st_file_attributes",0)&0x400) and not stat.S_ISLNK(st.st_mode) and
+                (path==root or stat.S_ISREG(st.st_mode)),"result reparse or non-file")
+    private=root.parent/"measure-private"
+    require(private.is_dir() and not private.is_symlink() and not getattr(private.lstat(),"st_file_attributes",0)&0x400
+            and not any(private.iterdir()),"unexpected private fixture output")
+    found={p.name for p in root.iterdir()}
     require(found==expected_files,"incomplete/unexpected result files")
     total=sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
     require(total<=LIMITS["artifact_bytes"],"measurement artifact cap")
@@ -231,19 +450,25 @@ def verify_results(root,build):
         if request["op"]=="alloc":require(event["mode"]=="alloc","instrumentation mode mismatch")
         if request["op"]=="time":require(event["mode"]=="time","instrumented timing")
     require(set(frozen)==set(CASES),"missing case oracles")
+    metadata,sequences,native=transcript(event_list,build)
     cal=read_json(root/"calibration.json")
     require(set(cal)==set(CASES),"calibration cases")
     for case,value in cal.items():
         event=events[value["event_id"]]
         require(event["arm"]=="B0" and event["role"]=="calibration" and
             event["request"]==dict(id=value["event_id"],op="time",case=case,iterations=1),"baseline-only calibration")
-        prepared=build["goldens"][case]["prepared_input_bytes"]
-        require(value["iterations"]==calibration_iterations(case,event["response"]["elapsed_ns"],prepared),"calibration formula")
-        require(value["iterations"]*prepared<=LIMITS["pool_bytes"],"prepared pool bound")
+        elapsed=event["response"]["elapsed_ns"]
+        limit=min(metadata[arm,"time"][case]["max_iterations"] for arm in ARMS)
+        n=integer(value["iterations"],1,64)
+        require(n==min(limit,(5_000_000+elapsed-1)//elapsed),"common calibration formula")
+        for arm in ARMS:
+            require(n*metadata[arm,"time"][case]["pool_charge_bytes"]<=LIMITS["pool_bytes"],"prepared pool bound")
     rows=jsonl(root/"rows.jsonl");expected=expected_rows()
     require(len(rows)==len(expected)==1728,"incomplete timing rows")
     joint=Counter();used=set()
+    timing_ids=iter(e["event_id"] for e in event_list if e["role"]=="timing")
     for row,planned in zip(rows,expected):
+        require(integer(row["event_id"],1)==next(timing_ids),"timing event order")
         require(all(row.get(k)==v for k,v in planned.items()),"observed schedule mismatch")
         golden=build["goldens"][row["case"]]
         require(row["input_bytes"]==golden["input_bytes"] and row["result_bytes"]==golden["result_bytes"],
@@ -261,14 +486,19 @@ def verify_results(root,build):
     require(used=={i for i,e in events.items() if e["role"]=="timing"},"unretained timing samples")
     allocations=jsonl(root/"allocations.jsonl")
     require(len(allocations)==72,"three allocation reps/case/arm required")
-    keys=set()
-    for row in allocations:
+    keys=set();refs=set();alloc_events=[e["event_id"] for e in event_list if e["request"]["op"]=="alloc"]
+    require(len(alloc_events)==72,"allocation event coverage")
+    for index,row in enumerate(allocations):
+        ref=integer(row["event_id"],1,len(event_list));integer(row["rep"],0,2)
+        require(ref not in refs and ref==alloc_events[index] and row["rep"]==index//24,"allocation event reuse/order")
+        refs.add(ref)
         key=(row["rep"],row["case"],row["arm"]);require(key not in keys,"duplicate allocation row");keys.add(key)
         event=events[row["event_id"]]
         require(event["role"]=="allocation" and event["arm"]==row["arm"] and
             event["request"]["op"]=="alloc" and event["request"]["case"]==row["case"],"allocation correlation")
         allocation(event["response"]["alloc"])
     require(keys==set(itertools.product(range(3),CASES,ARMS)),"allocation coverage")
+    require(len(refs)==72 and refs==set(alloc_events),"allocation event coverage")
     signatures={}
     for case in CASES:
         for arm in ARMS:
@@ -285,10 +515,6 @@ def verify_results(root,build):
         seq=[e for e in event_list if e["session"]==session]
         require(seq[0]["request"]["op"]=="ping" and seq[-1]["request"]["op"]=="close","session lifecycle order")
         noop(diagnostic_evidence(seq[0]))
-        close=diagnostic_evidence(seq[-1])
-        require({"trace_sha256","lifecycle_sha256","counts_sha256"}<=close.keys(),
-            "close lifecycle/trace/count digests absent")
-        for key in ("trace_sha256","lifecycle_sha256","counts_sha256"):sha(close[key])
     # Every timed session is warmed for every case before its first retained row.
     for session in {e["session"] for e in events.values() if e["role"]=="timing"}:
         for case in CASES:
@@ -299,69 +525,14 @@ def verify_results(root,build):
     oracle_events=[e for e in event_list if e["role"]=="diagnostics"]
     require({(e["arm"],e["request"]["case"]) for e in oracle_events}==set(itertools.product(ARMS,CASES)),
             "diagnostic oracle coverage")
-    cleanups=jsonl(root/"cleanup.jsonl")
-    require(len(cleanups)==15,"owned Job block cleanup count")
-    seen_sessions=set();peer_identities=set()
-    for cleanup in cleanups:
-        require(cleanup["final_members"]==[] and cleanup["closed"] is True and
-                not cleanup["forced"] and not cleanup["orphans"],"owned cleanup failure")
-        require(cleanup["before"]["peak_job_bytes"]<=LIMITS["job_bytes"],"Job peak cap")
-        require(cleanup["before"]["peer_creation_gating"]=="debug-event-before-execution" and
-            cleanup["before"]["debug_failure"] is None,"pre-execution peer gating evidence")
-        require(not cleanup.get("errors"),"cleanup monitor errors")
-        roots=set()
-        for process in cleanup["final_processes"]:
-            last=process["last"];cap=LIMITS["peer_bytes"] if process["role"]=="peer" else LIMITS["process_bytes"]
-            require(last["exited"] is True and max(last["peak_rss"],last["peak_commit"])<=cap,
-                    "process final exit/memory evidence")
-            if process["role"]=="worker":
-                require(last["exit_code"]==0,"worker final exit code")
-                roots.add((process["pid"],process["identity"]["created"]))
-            else:peer_identities.add(digest(compact(process["identity"])))
-        require(len(roots)==len(cleanup["sessions"]),"root worker count")
-        actual_roots=set()
-        for session in cleanup["sessions"]:
-            identities={(e["worker_pid"],e["worker_created"]) for e in event_list if e["session"]==session}
-            require(len(identities)==1,"worker session identity drift")
-            actual_roots.update(identities)
-        require(actual_roots==roots,"events not bound to exact-owned worker handles")
-        require(not (seen_sessions & set(cleanup["sessions"])),"duplicate cleanup session")
-        seen_sessions.update(cleanup["sessions"])
-    require(seen_sessions==sessions,"cleanup session coverage")
-    peer=read_json(root/"peer-evidence.json")
-    require(peer["peer_sha256"]==build["peer"]["sha256"] and peer["sessions"] and
-            peer["all_eof"] is True and peer["unexpected_files"]==[],"native trace/cleanup evidence")
-    expected_native=Counter();observed_native=Counter();trace_identities=set()
-    for event in event_list:
-        if event["request"]["case"].startswith("T"):
-            expected_native[event["session"],event["request"]["case"]]+=event["response"]["tool_calls"]
-    for trace in peer["sessions"]:
-        identity=sha(trace["identity_sha256"])
-        require(identity in peer_identities and identity not in trace_identities,"unowned/duplicate native trace")
-        trace_identities.add(identity)
-        require(trace["session"] in sessions and trace["case"] in ("T1","T2"),"native trace session/case")
-        observed_native[trace["session"],trace["case"]]+=trace["tool_calls"]
-        require((trace["template_bytes"]>=MIB)==(trace["case"]=="T2"),"native payload size class")
-        sha(trace["template_sha256"]);sha(trace["wire_sha256"]);sha(trace["launch_sha256"])
-        codes=trace["method_codes"];ids=trace["request_ids"]
-        require(isinstance(codes,str) and codes[:4]=="INLL" and
-            codes[4:]=="C"*trace["tool_calls"] and len(codes)==trace["requests"],"independent native transcript")
-        require(len(ids)==len(codes)-1 and ids==sorted(set(ids)) and
-            all(type(i) is int and i>0 for i in ids),"native transcript IDs")
-        decoded=[{"I":"initialize","N":"notifications/initialized","L":"tools/list","C":"tools/call"}[code]
-            for code in codes]
-        require(digest(compact(decoded))==trace["ordered_methods_sha256"],"native ordered trace digest")
-        require(trace["initialize"]==codes.count("I") and trace["initialized"]==codes.count("N") and
-            trace["tools_list"]==codes.count("L") and trace["tool_calls"]==codes.count("C"),"native observed counters")
-        require(trace["initialize"]==1 and trace["initialized"]==1 and trace["tools_list"]==2,
-                "second real tools/list call count changed")
-        require(trace["newline_framed"] and trace["eof"] and trace["tool_calls"]>=1,"native transcript incomplete")
-    require(observed_native==expected_native and trace_identities==peer_identities,
-            "native observed calls/owned process coverage mismatch")
+    verify_lifecycles(sequences)
+    owned=verify_jobs(root,event_list,sequences,build,run["affinity"])
+    verify_native(root,build,event_list,native,owned)
     calculated=summarize(rows,events,allocations)
     require(read_json(root/"summary.json")==calculated,"summary recomputation mismatch")
     return dict(status="verified",timing_rows=len(rows),joint_cells=len(joint),allocation_rows=len(allocations),
-        events=len(events),sessions=len(sessions),artifact_bytes=total,summary_sha256=file_hash(root/"summary.json"),
+        events=len(events),sessions=len(sessions),native_lifetimes=len(owned),unique_allocation_events=len(refs),
+        artifact_bytes=total,summary_sha256=file_hash(root/"summary.json"),
         scope=calculated["scope"])
 
 

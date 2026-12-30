@@ -65,7 +65,17 @@
       "result_bytes": 73,
       "tool_calls": 1,
       "bindings_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-      "binding_count": 0
+      "binding_count": 0,
+      "native_inputs": {
+        "peer.script": {
+          "sha256": "c221c4582330dcb56373ff7cab3b4dfbab150da94fed5d0130da1814b2be3b83",
+          "bytes": 400
+        },
+        "reply.template": {
+          "sha256": "a24d246ec3df0650e83c2caf41f79a457ed8979c958d89a6bee0eec5e27d1a39",
+          "bytes": 110
+        }
+      }
     },
     "T2": {
       "input_sha256": "2b55912ccf167b4944e3473f160ee026c002c79140b9df5ddfa3b1b8daa439eb",
@@ -74,7 +84,17 @@
       "result_bytes": 1048698,
       "tool_calls": 1,
       "bindings_sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
-      "binding_count": 0
+      "binding_count": 0,
+      "native_inputs": {
+        "peer.script": {
+          "sha256": "c221c4582330dcb56373ff7cab3b4dfbab150da94fed5d0130da1814b2be3b83",
+          "bytes": 400
+        },
+        "reply.template": {
+          "sha256": "714d0b282b7be092067b0a3de9c8c11f19120d2865c9e61b1c148f5225564724",
+          "bytes": 1048735
+        }
+      }
     }
   },
   "approval_preview_sha256": "dbc6c967c147c083af7ffba63cbfcd53cd84603430fd324787cc684a9b4a1ee9"

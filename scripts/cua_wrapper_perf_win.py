@@ -379,8 +379,35 @@ class DebugBroker:
 
 
 class OwnedJob:
+    class ReceiptBroker(DebugBroker):
+        """Snapshot owned files on EXIT_PROCESS, before the wait can release D.
+
+        Never acquire the observation/reap or Guard lock on this thread. The
+        caller's independently duplicated Job termination path stays separate.
+        """
+        def _dispatch(self,event):
+            pid=event.dwProcessId
+            if event.dwDebugEventCode==5 and pid in self.owner.registered:
+                try:self.owner.on_exit(self.owner,pid)
+                except BaseException as exc:
+                    self.error=exc
+                    self.owner.debug_failure=dict(pid=pid,event=5,error_class=type(exc).__name__)
+                    try:self.api.terminate(self.owner.job)
+                    finally:super()._dispatch(event)
+                    return
+            if event.dwDebugEventCode==3:
+                # DebugBroker normally closes hFile after admission. Take it
+                # here so a rejected registration cannot leak a loader handle.
+                handle=event.u.CreateProcessInfo.hFile
+                if handle:
+                    event.u.CreateProcessInfo.hFile=None
+                    self.api.close(handle)
+            super()._dispatch(event)
+
     def __init__(self,images,affinity=None,api=None,process_bytes=None,peer_bytes=None,
-                 peer_root=None,peer_sha256=None):
+                 peer_root=None,peer_sha256=None,on_create=None,on_exit=None):
+        require((on_create is None)==(on_exit is None),"paired peer receipt callbacks required")
+        self.on_create=on_create;self.on_exit=on_exit;self.registered=set()
         self.api=api or WinAPI()
         require(getattr(self.api,"debug_tree",False),"pre-execution descendant gating is mandatory")
         self.affinity=affinity or self.api.affinity()
@@ -393,20 +420,27 @@ class OwnedJob:
         self.processes={};self.peer_jobs=[];self.events=[];self.lock=threading.RLock()
         self.peak=0;self.closed=False;self.pending_peers=queue.Queue();self.stopping=False
         self.debug_failure=None
-        self.debugger=DebugBroker(self)
+        self.debugger=self.ReceiptBroker(self) if on_create else DebugBroker(self)
+    def public_identity(self,ident,image_hash):
+        if self.on_create is None:return ident
+        return dict(created=ident["created"],image_sha256=image_hash,
+                    path_sha256=digest(ident["image"].encode("utf8")))
     def spawn(self,argv,env,cwd,role="worker"):
         with self.lock:
             h,pid,streams=self.debugger.spawn(argv,env,cwd)
             ident=self.api.identity(h)
             image=ident["image"].casefold()
             require(image in self.images and file_hash(ident["image"])==self.images[image],"root image binding")
+            ident=self.public_identity(ident,self.images[image])
             self.processes[pid]=dict(handle=h,role=role,identity=ident,peer_job=None)
             self.events.append(dict(event="assigned-before-resume",pid=pid,role=role,**ident))
             return pid,streams
     def gate_peer_before_execution(self,pid,debug_handle):
         # This callback does not acquire the observation/reap lock: a debug event
         # must remain drainable even while the controller is waiting for exit.
-        if self.stopping:return
+        if self.stopping:
+            require(self.on_create is None,"peer during Job teardown")
+            return
         owned=self.api.owned(self.job,pid)
         nested=None
         try:
@@ -420,6 +454,12 @@ class OwnedJob:
             snapshot=self.api.snapshot(owned)
             require(max(snapshot["peak_rss"],snapshot["peak_commit"])<=self.peer_bytes,
                 "pre-execution peer memory cap")
+            if self.on_create is not None:
+                require(copied and self.api.identity(debug_handle)==ident and pid not in self.registered,
+                        "native debug/owned handle identity mismatch")
+                self.on_create(self,pid,ident)
+                self.registered.add(pid)
+                ident=self.public_identity(ident,expected)
             self.pending_peers.put((pid,dict(handle=owned,role="peer",identity=ident,
                 peer_job=nested,last=snapshot)))
         except BaseException:
@@ -445,6 +485,9 @@ class OwnedJob:
             # before permitting user code; no post-start polling-only fallback.
             total=0;resident=0
             for pid,process in self.processes.items():
+                # A signalled process cannot execute further. Keep its exact
+                # handle through reap and re-read final counters there too.
+                if process.get("last",{}).get("exited"):continue
                 snap=self.api.snapshot(process["handle"]);process["last"]=snap
                 cap=self.peer_bytes if process["role"]=="peer" else self.process_bytes
                 require(max(snap["rss"],snap["peak_rss"],snap["commit"],snap["peak_commit"])<=cap,
@@ -454,8 +497,17 @@ class OwnedJob:
             require(self.peak<=LIMITS["job_bytes"],"owned Job memory cap")
             return ids
     def peer_cycles(self):
-        self.observe()
-        return sum(p["last"]["cycles"] for p in self.processes.values() if p["role"]=="peer")
+        with self.lock:
+            self.observe()
+            return sum(p["last"]["cycles"] for p in self.processes.values() if p["role"]=="peer")
+    def retired_peer(self,pid,identity):
+        with self.lock:
+            process=self.processes[pid]
+            require(process["role"]=="peer" and process["identity"]==identity,"unowned native process")
+            last=process["last"]
+            require(last["exited"] and last["exit_code"]==0 and last["cycles"]>0,
+                    "native peer exit/cycles absent")
+            return last["cycles"]
     def exited(self,pid):
         with self.lock:
             p=self.processes[pid]
@@ -518,41 +570,124 @@ class Guard:
         self.phase_deadline=self.deadline;self.phase="startup";self.jobs=[]
         self.reason=None;self.failure=None;self.reaps=[];self.context={};self.ticks=0;self.stop=threading.Event()
         self.lock=threading.RLock();self.deadline_handles=[];self.hard_fired=False
+        # This fence protects publication/transfer only. Never hold it across a
+        # Job call, clock callback, monitor lock, serialization or filesystem I/O.
+        self._fence = threading.Lock()
+        self.hard_receipt = self.hard_write_error = None
+        self._kill_complete = self._write_claimed = False
+        self._terminate_errors, self._close_errors = [], []
         self.thread=threading.Thread(target=self._watch,daemon=True)
-        self.hard_thread=threading.Thread(target=self._hard_watch,args=(seconds,),daemon=True)
+        self.hard_thread=threading.Thread(target=self._hard_timer,args=(seconds,),daemon=True)
         self.thread.start();self.hard_thread.start()
+
+    @property
+    def context(self):
+        return self._context
+
+    @context.setter
+    def context(self, value):
+        # Worker publishes safe request metadata by replacement. Freeze it here,
+        # never in the timer; oversized metadata leaves a bounded witness.
+        data = compact(value)
+        self._context = (json.loads(data) if len(data) <= 4096 else
+                         {"metadata_bytes": len(data), "metadata_sha256": digest(data)})
+
     def add(self,job):
-        with self.lock:
-            self.deadline_handles.append((job.api,job.api.duplicate(job.job)))
-            self.jobs.append(job)
-    def _hard_watch(self,seconds):
-        if self.stop.wait(seconds):return
-        self.hard_fired=True;self.reason="hard-deadline"
-        # No monitor, store or process lock: a blocked monitor cannot defeat 115s.
-        # Reserve space for this tiny independent receipt before exact-handle kill.
+        api = job.api
         try:
-            path=self.store.root/"hard-deadline.json"
-            with path.open("xb") as f:
-                f.write(compact(dict(status="incomplete",reason="hard-deadline",
-                    elapsed_s=self.clock()-self.started,owned_jobs=len(self.deadline_handles),
-                    active_request=dict(self.context)))+b"\n")
-        except BaseException:pass
-        for api,handle in tuple(self.deadline_handles):
-            try:api.terminate(handle)
-            except BaseException:pass
+            handle = api.duplicate(job.job)
+        except BaseException:
+            job.reap(forced=True)  # caller has not received this Job yet
+            raise
+        now = self.clock()
+        with self._fence:
+            if self.hard_fired or now >= self.deadline:
+                self.reason = self.reason or "hard-deadline"
+            elif now >= self.phase_deadline:
+                self.reason = self.reason or "phase-deadline"
+            if not self.reason and not self.stop.is_set():
+                self.deadline_handles.append((api, handle))
+                self.jobs.append(job)
+                return
+            reason = self.reason or "guard stopped"
+        # Expiry/abort/drain won publication. Never hand this Job to a worker.
+        try:
+            api.terminate(handle)
+        finally:
+            try:
+                api.close(handle)
+            finally:
+                job.reap(forced=True)
+        raise Invalid(reason)
+
+    def _close_duplicates(self, handles):
+        for api, handle in handles:
+            try:
+                api.close(handle)
+            except BaseException as exc:
+                self._close_errors.append(type(exc).__name__)
+
+    def _hard_timer(self, seconds):
+        # Charge thread startup to the original absolute deadline. The timer
+        # never visits the store, monitor, process locks or receipt writer.
+        if self.stop.wait(max(0, min(seconds, self.deadline - self.clock()))):
+            return
+        elapsed = self.clock() - self.started
+        with self._fence:
+            if self.hard_fired or self.stop.is_set():
+                return
+            handles, self.deadline_handles = self.deadline_handles, []
+            self.hard_receipt = dict(schema=1, status="incomplete", reason="hard-deadline",
+                phase=self.phase, elapsed_s=elapsed, owned_jobs=len(handles),
+                monitor_ticks=self.ticks, active_request=self._context)
+            self.hard_fired = True
+            self.reason = self.reason or "hard-deadline"
+        # Attempt every exact duplicate before even the first CloseHandle.
+        for api, handle in handles:
+            try:
+                api.terminate(handle)
+            except BaseException as exc:
+                self._terminate_errors.append(type(exc).__name__)
+        self._close_duplicates(handles)
+        with self._fence:
+            self._kill_complete = True
+
+    def _publish_hard(self):
+        # Monitor or drained controller only. No success claim on blocked I/O.
+        with self._fence:
+            if not self._kill_complete or self._write_claimed:
+                return
+            self._write_claimed = True
+        try:
+            receipt = dict(self.hard_receipt, terminate_errors=self._terminate_errors,
+                           close_errors=self._close_errors)
+            self.store.failure(receipt, name="hard-deadline.json")
+        except BaseException as exc:
+            self.hard_write_error = type(exc).__name__
+
+    def _hard_watch(self,seconds):
+        # Cooperative expiry: the monitor may reach the deadline first. Both
+        # contenders transfer the same handle list at most once.
+        self._hard_timer(seconds)
+        self._publish_hard()
+
     def _stop_threads(self):
         self.stop.set();self.thread.join(timeout=1);self.hard_thread.join(timeout=1)
+        with self._fence:
+            handles, self.deadline_handles = self.deadline_handles, []
+        self._close_duplicates(handles)
         require(not self.thread.is_alive() and not self.hard_thread.is_alive(),"watchdog did not stop")
-        for api,handle in self.deadline_handles:api.close(handle)
-        self.deadline_handles=[]
+        self._publish_hard()
+        require(not self._terminate_errors and not self._close_errors, "deadline handle failure")
     def phase_start(self,name,seconds):
         self.check()
         with self.lock:self.phase=name;self.phase_deadline=min(self.deadline,self.clock()+seconds)
     def fail(self,reason):
         with self.lock:
             if self.failure is not None:return
-            self.reason=self.reason or reason
-            reason=self.reason
+            with self._fence:
+                self.reason=self.reason or reason
+                reason=self.reason
             owned=[]
             for job in self.jobs:
                 if not job.closed:
@@ -570,7 +705,10 @@ class Guard:
             try:self.store.failure(dict(reason=reason,reaps=self.reaps),name="failure-cleanup.json")
             except BaseException as exc:self.failure["cleanup_evidence_error"]=type(exc).__name__
     def tick(self):
-        if self.clock()>=self.deadline:self.fail("hard-deadline");return
+        if self.hard_fired or self.clock()>=self.deadline:
+            self._hard_watch(0)
+            self.fail("hard-deadline")
+            return
         if self.clock()>=self.phase_deadline:self.fail("phase-deadline");return
         self.store.check()
         with self.lock:
@@ -592,12 +730,15 @@ class Guard:
             self.tick()
             if self.reason:raise Invalid(self.reason)
     def finish(self):
-        self.check();self._stop_threads()
+        self.check();self._stop_threads();self.check()
         require(self.ticks>0,"watchdog never observed progress")
         return dict(elapsed_s=self.clock()-self.started,monitor_ticks=self.ticks,
                     artifact_peak_bytes=self.store.peak,reason=self.reason)
     def abort(self,reason):
-        self.fail(reason);self._stop_threads()
+        try:
+            self.fail(reason)
+        finally:
+            self._stop_threads()
 
 
 def preflight_child(mode,root):

@@ -10,13 +10,32 @@ import subprocess
 import tarfile
 import tomllib
 from cua_wrapper_perf_common import (BASE, Invalid, MIB, compact, confined, digest,
-    file_hash, read_json, relative, require, sha, host_windows)
+    file_hash, relative, require, sha, host_windows, CASES, integer, strict_json)
 
 MODULE="crates/gateway/src/cua.rs"
 FEATURE_MANIFEST="crates/gateway/core/Cargo.toml"
 PEER_SOURCE="crates/engine/src/mcp/native_peer.rs"
+PEER_SOURCE_SHA256 = "16bc72860e4b6921f30206dbc054c322effc20b19c30535dc113784296ee7f00"
 ATTACHMENT="\n#[cfg(test)]\nmod perf_tests;\n"
 FEATURE="cua-perf-alloc"
+
+OVERLAY_MANIFEST = "scripts/cua_wrapper_perf_overlay.json"
+CUA_DIR = "crates/gateway/src/cua"
+GOLDENS = CUA_DIR + "/perf_goldens.json"
+CONTRACTS = CUA_DIR + "/perf_source_contracts.json"
+PAYLOAD = {GOLDENS, CONTRACTS} | {
+    f"{CUA_DIR}/perf_{name}.rs" for name in ("tests", "fixture", "alloc", "peer", "contract")
+}
+# SHA256 of compact, sorted JSON, not the raw payload hashes in the manifest.
+# Pin the reviewed schema-1 documents minus ONLY the authorized additions. This
+# catches a changed oracle even if a matching manifest was supplied with it.
+FROZEN_GOLDENS = "039243b20fac9321b1ba5cbf5e2a958de7811ec1983a02e842b5010daebdf473"
+FROZEN_CONTRACTS = "e06e78990352d87c36c215d10ebb8f789eead8e925dbe8aaef6e61528551873e"
+MCP_MODELS = {
+    "merged-pr54": ("bcb6d775ba6b9ef8124ca217cd67375ab109c1bebc9904d2c41c4996b71b3165", ["mcp"]),
+    "full-upgrade-correctness-P1-P3": (
+        "4973a8781050d385dbc162114c0fb31a6c5194e62a0f1b299afad6f39cb0ed3c", ["mcp", "--legacy-mcp"]),
+}
 
 
 def revision(value):
@@ -34,11 +53,82 @@ def inventory(root):
     return out
 
 
+def _read_payload(path, cap):
+    require(path.is_file() and path.stat().st_size <= cap, "overlay source cap")
+    with path.open("rb") as stream:
+        data = stream.read(cap + 1)
+    require(0 < len(data) <= cap, "overlay source cap")
+    return data
+
+
+def _document(data):
+    try:
+        value = strict_json(data.decode("utf8"))
+    except (ValueError, RecursionError) as error:
+        raise Invalid("invalid overlay JSON") from error
+    require(isinstance(value, dict) and type(value.get("schema")) is int and value["schema"] == 1,
+            "overlay JSON schema")
+    return value
+
+
+def _frozen(value, identity, reason):
+    try:
+        require(digest(compact(value)) == identity, reason)
+    except (ValueError, RecursionError) as error:
+        raise Invalid(reason) from error
+
+
+def _native_inputs(inputs):
+    require(isinstance(inputs, dict) and set(inputs) == {"peer.script", "reply.template"},
+            "native input inventory")
+    for receipt in inputs.values():
+        require(isinstance(receipt, dict) and set(receipt) == {"sha256", "bytes"},
+                "native input fields")
+        sha(receipt["sha256"])
+        integer(receipt["bytes"], 1, 2*MIB - 1)
+
+
+def _resources(files):
+    golden = _document(files[GOLDENS])
+    table = _document(files[CONTRACTS])
+    cases = golden.get("cases")
+    require(isinstance(cases, dict) and set(cases) == set(CASES) and
+            all(isinstance(row, dict) for row in cases.values()),
+            "eight reviewed source-bound goldens required")
+    # The reviewed pair or the complete additive pair; never a hybrid. Strip
+    # extensions on copies only. Keep the original rows for fixture hashing.
+    extended = "native_inputs" in cases["T1"]
+    original = cases.copy()
+    if extended:
+        for case in ("T1", "T2"):
+            original[case] = cases[case].copy()
+            _native_inputs(original[case].pop("native_inputs", None))
+    _frozen(dict(golden, cases=original), FROZEN_GOLDENS, "reviewed golden drift")
+
+    models = table.get("models")
+    require(isinstance(models, list) and len(models) == 2, "source model inventory")
+    reviewed = []
+    for model in models:
+        require(isinstance(model, dict) and isinstance(model.get("expected"), dict),
+                "source model fields")
+        expected = model["expected"].copy()
+        if extended:
+            name = model.get("name")
+            require(isinstance(name, str) and name in MCP_MODELS, "source model identity")
+            pair = (expected.pop("mcp_source_sha256", None), expected.pop("native_argv", None))
+            require(pair == MCP_MODELS[name], "source model MCP identity")
+        reviewed.append(dict(model, expected=expected))
+    _frozen(dict(table, models=reviewed), FROZEN_CONTRACTS, "reviewed source contract drift")
+    return cases, table
+
+
 def load_overlay(root, manifest):
-    root=Path(root).resolve(); manifest=Path(manifest).resolve()
-    require(root.is_dir() and manifest.is_file() and manifest.is_relative_to(root),
+    root = Path(root).absolute()
+    target = confined(root, OVERLAY_MANIFEST)
+    require(root.is_dir() and Path(manifest).absolute().as_posix() == target.as_posix(),
             "overlay manifest confinement")
-    value=read_json(manifest)
+    raw = _read_payload(target, 8*MIB)
+    value = _document(raw)
     required={"schema","files","feature_manifest","module_parent","feature"}
     require(required <= value.keys() and value.keys() <= required | {
         "module_attachment","attachment","cfg_attachment","feature_attachment"},
@@ -55,39 +145,25 @@ def load_overlay(root, manifest):
     if "feature_attachment" in value:
         require(value["feature_attachment"] in ('cua-perf-alloc = []\n',
                 'cua-perf-alloc=[]\n'),"nonempty allocator feature")
-    require(isinstance(value["files"],list) and 1<=len(value["files"])<=16,"overlay file count")
-    files={}
+    require(isinstance(value["files"], list) and len(value["files"]) == len(PAYLOAD),
+            "overlay file count")
+    files = {}
     for entry in value["files"]:
-        require(isinstance(entry,dict) and set(entry)=={"path","sha256"},"overlay file fields")
-        name=entry["path"]; relative(name); sha(entry["sha256"])
-        require(re.fullmatch(r"crates/gateway/src/cua/perf_[a-z0-9_]+\.rs",name),
-                "overlay namespace")
-        require(name.casefold() not in {n.casefold() for n in files},"duplicate overlay path")
-        p=confined(root,name);require(p.is_file() and p.stat().st_size<=2*MIB,"overlay source cap")
-        require(file_hash(p)==entry["sha256"],"overlay hash mismatch")
-        files[name]=p.read_bytes()
-    require("crates/gateway/src/cua/perf_tests.rs" in files,"worker missing")
-    namespace=confined(root,"crates/gateway/src/cua")
-    found={p.relative_to(root).as_posix() for p in namespace.glob("perf_*")}
-    require(found==set(files),"unexpected overlay namespace file")
-    # Reviewed literals live in declared, hash-bound Rust source; never harvest
-    # expected hashes from the baseline's measured output. No private bodies here.
-    goldens={};marker=b"// MERCURY_CUA_PERF_GOLDEN "
-    from cua_wrapper_perf_common import CASES,integer,strict_json
-    for raw in files.values():
-        for line in raw.splitlines():
-            if not line.startswith(marker):continue
-            golden=strict_json(line[len(marker):])
-            require(set(golden)=={"case","input_sha256","result_sha256","input_bytes",
-                "result_bytes","prepared_input_bytes"},"frozen golden fields")
-            case=golden["case"];require(case in CASES and case not in goldens,"golden case duplicate")
-            sha(golden["input_sha256"]);sha(golden["result_sha256"])
-            for key in ("input_bytes","result_bytes","prepared_input_bytes"):
-                integer(golden[key],1,16*MIB)
-            goldens[case]=golden
-    require(set(goldens)==set(CASES),"eight reviewed source-bound goldens required; never learn from timings")
-    return dict(manifest=value,manifest_sha256=file_hash(manifest),files=files,goldens=goldens,
-                attachment=attachment.encode("utf8"))
+        require(isinstance(entry, dict) and set(entry) == {"path", "sha256"}, "overlay file fields")
+        name = entry["path"]
+        relative(name)
+        require(name in PAYLOAD, "overlay namespace")
+        require(name not in files, "duplicate overlay path")
+        data = _read_payload(confined(root, name), 2*MIB)
+        require(digest(data) == sha(entry["sha256"]), "overlay hash mismatch")
+        files[name] = data
+    namespace = confined(root, CUA_DIR)
+    found = {p.relative_to(root).as_posix() for p in namespace.iterdir()
+             if p.name.casefold().startswith("perf_")}
+    require(found == set(files) == PAYLOAD, "unexpected overlay namespace file")
+    goldens, source_contracts = _resources(files)
+    return dict(manifest=value, manifest_sha256=digest(raw), files=files, goldens=goldens,
+                source_contracts=source_contracts, attachment=attachment.encode("utf8"))
 
 
 def apply_overlay(root, overlay):
@@ -99,10 +175,12 @@ def apply_overlay(root, overlay):
     module=confined(root,MODULE); old=module.read_bytes(); addition=overlay["attachment"]
     # Accept only the exact attachment, at most once, including an already-overlaid candidate.
     bare=addition.lstrip(b"\n")
+    declarations = re.findall(rb"\bmod\s+perf_tests\b", old)
     if bare in old:
-        require(old.count(bare)==1,"duplicate cfg attachment")
+        require(old.count(bare) == len(declarations) == 1, "duplicate cfg attachment")
+        require(old.startswith(bare) or b"\n" + bare in old, "different worker attachment")
     else:
-        require(b"mod perf_tests" not in old,"different worker attachment")
+        require(not declarations, "different worker attachment")
         module.write_bytes(old+addition)
     cargo=confined(root,FEATURE_MANIFEST); original=cargo.read_bytes()
     parsed=tomllib.loads(original.decode("utf8")); features=parsed.get("features",{})
@@ -112,6 +190,8 @@ def apply_overlay(root, overlay):
         eol=b"\r\n" if b"\r\n" in original else b"\n"
         cargo.write_bytes(original.replace(b"[features]"+eol,
             b"[features]"+eol+b"cua-perf-alloc = []"+eol,1))
+        require(tomllib.loads(cargo.read_text("utf8")).get("features", {}).get(FEATURE) == [],
+                "empty allocator feature not attached")
     after=inventory(root)
     allowed=set(overlay["files"])|{MODULE,FEATURE_MANIFEST}
     changed={p for p in set(before)|set(after) if before.get(p)!=after.get(p)}
@@ -207,6 +287,19 @@ def toolchain(env):
     return out
 
 
+def _candidate_peer(candidate, pristine):
+    # The standalone test peer did not exist at BASE. Never install it into
+    # the old tree or substitute a file from the checkout. Only normalize EOLs
+    # for the reviewed LF identity; the raw archive bytes must not change.
+    source = confined(candidate, PEER_SOURCE)
+    require(source.is_file() and source.stat().st_size <= 2*MIB, "candidate peer source missing or capped")
+    raw = source.read_bytes()
+    require(digest(raw) == pristine.get(PEER_SOURCE) and
+            digest(raw.replace(b"\r\n", b"\n")) == PEER_SOURCE_SHA256,
+            "candidate peer source mismatch")
+    return source
+
+
 def build(args):
     require(host_windows(),"build requires hosted Windows; no missing-env success")
     repo=Path(args.repo).resolve();output=Path(args.output)
@@ -222,6 +315,9 @@ def build(args):
     env=clean_environment();chain=toolchain(env)
     record=dict(schema=1,base=args.base,candidate=args.candidate,
         overlay_sha256=overlay["manifest_sha256"],overlay=overlay["manifest"],goldens=overlay["goldens"],
+        source_contracts=overlay["source_contracts"],
+        resources={name: dict(sha256=digest(overlay["files"][name]), bytes=len(overlay["files"][name]))
+                   for name in (GOLDENS, CONTRACTS)},
         toolchain=chain,environment={k:env[k] for k in env if k.startswith(("RUST","CARGO_PROFILE_"))},
         scope="synthetic-fixture ordinary locked release; not installer/PGO/driver latency",
         artifact_allowlist=["build.json","results/"],
@@ -244,7 +340,8 @@ def build(args):
             "codegen-units":1,"panic":"unwind"}).items()),"release profile drift")
     b=sources/"baseline"; c=sources/"candidate"
     require(file_hash(b/"Cargo.lock")==file_hash(c/"Cargo.lock"),"lock mismatch")
-    require(file_hash(b/PEER_SOURCE)==file_hash(c/PEER_SOURCE),"peer source mismatch")
+    pristine = record["sources"]["candidate"]["pristine"]
+    _candidate_peer(c, pristine)
     for label in ("baseline","candidate"):
         for mode in ("time","alloc"):
             key=label+"-"+mode; target=static/"targets"/key
@@ -269,11 +366,15 @@ def build(args):
         copy=inputs/("control-"+mode+".exe");shutil.copyfile(original,copy)
         require(file_hash(original)==file_hash(copy),"B0/B1 binary mismatch")
         record["executables"]["control-"+mode]=dict(path=copy.relative_to(output).as_posix(),sha256=file_hash(copy))
-    peer=inputs/"native-peer.exe"
+    source = _candidate_peer(c, pristine)  # Recheck after the four worker builds.
+    peer = confined(inputs, "native-peer.exe")
+    require(not peer.exists(), "common peer output exists")
     record["peer_build"]=run(["rustc","+stable","--edition=2024","-C","opt-level=3",
-        "-C","target-cpu=x86-64",str(b/PEER_SOURCE),"-o",str(peer)],b,env,logs/"peer")
+        "-C","target-cpu=x86-64",str(source),"-o",str(peer)],c,env,logs/"peer")
+    require(peer.is_file() and peer.stat().st_size > 0, "missing common peer image")
     record["peer"]=dict(path=peer.relative_to(output).as_posix(),sha256=file_hash(peer),
-        source_sha256=file_hash(b/PEER_SOURCE))
+        bytes=peer.stat().st_size, source_revision=args.candidate, source_path=PEER_SOURCE,
+        source_sha256=PEER_SOURCE_SHA256, archive_source_sha256=pristine[PEER_SOURCE])
     require(chain==toolchain(env),"toolchain changed during build")
     # Cargo --locked may not modify any archived source, including the lock.
     for label in ("baseline","candidate"):
@@ -282,6 +383,9 @@ def build(args):
     record["preflight"]=hosted_preflight(output/"preflight-private")
     record["static_inventory"]=inventory(static)
     record["static_sizes"]={name:confined(static,name).stat().st_size for name in record["static_inventory"]}
+    image = peer.relative_to(static).as_posix()
+    require(record["static_inventory"].get(image) == record["peer"]["sha256"] and
+            record["static_sizes"].get(image) == record["peer"]["bytes"], "common peer image drift")
     (output/"build.json").write_bytes(compact(record)+b"\n")
     return dict(status="built",build_sha256=file_hash(output/"build.json"),
                 native_measurement="NOT RUN",executables=len(record["executables"]))

@@ -23,10 +23,10 @@ class Contracts(unittest.TestCase):
         self.assertEqual(rows[864]["case"],"T2")
         self.assertEqual(rows[864]["launch_order"],list(reversed(rows[0]["launch_order"])))
     def test_pool_and_shared_calibration_bounds(self):
-        self.assertEqual(c.calibration_iterations("W3",1),4)
-        self.assertEqual(c.calibration_iterations("W1",10_000_000),1)
-        self.assertEqual(c.calibration_iterations("W1",100_000),50)
-        with self.assertRaises(c.Invalid):c.calibration_iterations("W1",0)
+        self.assertEqual(c.calibration_iterations("W3",1,4*c.MIB),4)
+        self.assertEqual(c.calibration_iterations("W1",10_000_000,32768),1)
+        self.assertEqual(c.calibration_iterations("W1",100_000,32768),50)
+        with self.assertRaises(c.Invalid):c.calibration_iterations("W1",0,32768)
     def test_strict_json_and_paths(self):
         for raw in ('{"a":1,"a":2}','{"x":NaN}'):
             with self.assertRaises(c.Invalid):c.strict_json(raw)
@@ -63,13 +63,17 @@ import cua_wrapper_perf_verify as v
 import cua_wrapper_perf as runner
 from test_helpers import cua_wrapper_perf_fake as fake
 
-# Every disposable fixture remains in this packet's owned namespace.
-_TEMP=Path(__file__).resolve().parents[2]/"tests"/"tmp"
-_TEMP.mkdir(parents=True,exist_ok=True)
-tempfile.tempdir=str(_TEMP)
-
-
 class BuildMechanisms(unittest.TestCase):
+    def test_fixture_preserves_frozen_worker_contracts(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td) / "overlay"
+            manifest = fake.overlay(root)
+            for name in (fake.MODELS, fake.GOLD):
+                with self.subTest(name=name):
+                    self.assertEqual(c.read_json(root / name), c.read_json(fake.REPO / name))
+            with self.subTest(name="all overlay bytes"):
+                self.assertEqual(c.read_json(manifest), c.read_json(fake.REPO / fake.MANIFEST))
+
     def test_overlay_exact_idempotent_and_production_hashes(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);manifest=fake.overlay(root/"overlay")
@@ -138,10 +142,12 @@ class BuildMechanisms(unittest.TestCase):
     def test_golden_literals_are_required_before_any_build(self):
         with tempfile.TemporaryDirectory() as td:
             root=Path(td);manifest=fake.overlay(root)
-            value=c.read_json(manifest);source=root/value["files"][0]["path"]
-            source.write_bytes(b"// intentionally missing reviewed golden literals\n")
-            value["files"][0]["sha256"]=c.file_hash(source);manifest.write_bytes(c.compact(value))
-            with self.assertRaisesRegex(c.Invalid,"eight reviewed source-bound goldens"):b.load_overlay(root,manifest)
+            value=c.read_json(manifest);source=root/fake.GOLD
+            resource=c.read_json(source);del resource["cases"]["W6"]
+            source.write_bytes(c.compact(resource))
+            next(i for i in value["files"] if i["path"]==fake.GOLD)["sha256"]=c.file_hash(source)
+            manifest.write_bytes(c.compact(value))
+            with self.assertRaisesRegex(c.Invalid,"golden|eight|cases|resource"):b.load_overlay(root,manifest)
 
 
 class ProtocolMechanisms(unittest.TestCase):
@@ -170,6 +176,115 @@ class ProtocolMechanisms(unittest.TestCase):
                           ("worker_cycles",0),("elapsed_ns",True),("extra",0)):
             bad=dict(result);bad[key]=value
             with self.assertRaises(c.Invalid):c.response(request,bad)
+
+
+    def test_oracle_measures_eight_not_zero(self):
+        request=dict(id=101,op="oracle",case="W6",iterations=1)
+        good=dict(request,ok=True,oracle=True,tool_calls=8,elapsed_ns=0,worker_cycles=0,
+            input_sha256="0"*64,result_sha256="1"*64)
+        c.response(request,good)
+        with self.assertRaisesRegex(c.Invalid,"observed tool calls"):
+            c.response(request,dict(good,tool_calls=0))
+
+    def test_compact_response_required_before_hashing(self):
+        with tempfile.TemporaryDirectory() as td:
+            raw=c.PREFIX+b'{"id": 1}\n'
+            pump=runner.LinePump(io.BytesIO(raw),"stdout","synthetic",c.ArtifactStore(Path(td)/"out"))
+            with self.assertRaisesRegex(c.Invalid,"compact response"):
+                pump.get(types.SimpleNamespace(check=lambda:None))
+
+    def test_unregistered_static_names_never_free(self):
+        for name in ("unexpected.exe","peer.script","reply.template"):
+            with self.subTest(name=name),tempfile.TemporaryDirectory() as td:
+                root=Path(td);m=object.__new__(runner.Measurement)
+                m.private=root/"private";m.private.mkdir();m.peer=root/"real.exe"
+                m.peer.write_bytes(b"x"*c.MIB);m.inputs={};m.active=None;m.home_sessions={}
+                m.store=c.ArtifactStore(root/"out");m.store.external_size=m.private_output_bytes
+                for i in range(9):
+                    d=m.private/str(i);d.mkdir();(d/name).write_bytes(b"x"*c.MIB)
+                with self.assertRaisesRegex(c.Invalid,"private|artifact cap"):
+                    m.store.check()
+
+
+    def test_canonical_response_order_and_digest_witness(self):
+        # Compact is not synonymous with sorted. The native serde feature
+        # set may preserve insertion order; the exact bytes must survive.
+        raw=b'{"op":"ping","id":1}'
+        with tempfile.TemporaryDirectory() as td:
+            store=c.ArtifactStore(Path(td)/"out");path=store.root/"events.jsonl"
+            pump=runner.LinePump(io.BytesIO(c.PREFIX+raw+b"\n"),"stdout","synthetic",store)
+            guard=types.SimpleNamespace(check=lambda:None);marked=pump.get(guard)
+            self.assertIsNone(pump.get(guard));pump.finish(guard)
+            store.append("events.jsonl",dict(response=marked))
+            self.assertEqual(path.read_bytes(),b'{"response":'+raw+b'}\n')
+            self.assertEqual(c.wire_bytes(v.jsonl(path)[0]["response"]),raw)
+            path.write_bytes(b'{"response":{"op": "ping","id":1}}\n')
+            with self.assertRaisesRegex(c.Invalid,"compact event"):v.jsonl(path)
+
+    def test_only_registered_result_names_in_live_public_tree(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);peer=root/"peer.exe";peer.write_bytes(b"synthetic-not-executable")
+            args=types.SimpleNamespace(output=td)
+            with mock.patch.object(w,"WinAPI",return_value=types.SimpleNamespace(affinity=lambda:3)):
+                m=runner.Measurement(args,dict(peer=dict(path=peer.name)),guard_factory=lambda *a,**k:None)
+            m.store.check()
+            (m.store.root/"unknown.json").write_bytes(b"unexpected")
+            with self.assertRaisesRegex(c.Invalid,"unexpected public"):m.store.check()
+
+    def test_authored_ping_without_builder(self):
+        gold,table=fake.resources();self.assertEqual(len(gold),8)
+        self.assertEqual(gold["W3"]["binding_count"],4096)
+        self.assertEqual(gold["T2"]["result_sha256"],"b59036f2cc1dab47d13efab95e5e119efabbad5d3d1747f4363ce5f2c552b03d")
+        self.assertEqual(gold["W6"]["tool_calls"],8)
+        for row in table["models"]:
+            model=row["expected"];cases={k:fake.metadata(gold,model,k) for k in gold}
+            ping=dict(fixture=cases["W1"],cases=cases,allocation_instrumented=False,
+                native_session_scope=fake.SCOPE,noop=dict(iterations=1,elapsed_ns=1,worker_cycles=1))
+            self.assertEqual(c.ping_cases(ping,gold,model,"time"),cases)
+            for key,val in (("max_iterations",64),("pool_charge_bytes",0),("pool_charge_bytes",16777217),
+                            ("fixture_sha256","1"*64),("input_bytes",7),("source_transition_model",{})):
+                tamper=copy.deepcopy(ping);tamper["cases"]["W3"][key]=val
+                with self.assertRaises(c.Invalid):c.ping_cases(tamper,gold,model,"time")
+            for key in ("T1","T2"):
+                tamper=copy.deepcopy(ping);del tamper["cases"][key]["native_inputs"]
+                with self.assertRaises(c.Invalid):c.ping_cases(tamper,gold,model,"time")
+            tamper=copy.deepcopy(ping);del tamper["cases"]["W5"]
+            with self.assertRaises(c.Invalid):c.ping_cases(tamper,gold,model,"time")
+
+    def test_static_registration_hash_full_path_and_precharge(self):
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td);m=object.__new__(runner.Measurement)
+            m.private=root/"private";home=m.private/"calibration-B0";home.mkdir(parents=True)
+            m.store=c.ArtifactStore(root/"results");m.store.external_size=m.private_output_bytes
+            m.peer=root/"real.exe";m.peer.write_bytes(b"synthetic input")
+            gold,_=fake.resources();m.build={"goldens":gold,"peer":dict(fake.receipt(m.peer.read_bytes()),
+                path="static/inputs/native-peer.exe"),"static_sizes":{"inputs/native-peer.exe":m.peer.stat().st_size}}
+            m.home_sessions={home.resolve():"calibration:B0"};m.instances=set();m.inputs={};m.active=None
+            root=home/"mercury-cua-perf-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";root.mkdir()
+            exe=root/"mercury-mcp-peer.exe";exe.write_bytes(m.peer.read_bytes())
+            for name,data in fake.static_inputs("T1").items():(root/name).write_bytes(data)
+            job=object();m.begin_command(job,home,dict(id=10,op="oracle",case="T1",iterations=1))
+            before=sum(p.stat().st_size for p in root.iterdir());self.assertEqual(m.store.size(),before)
+            m.register_peer(job,111,dict(image=str(exe),created=100))
+            self.assertEqual(m.store.size(),0);self.assertGreaterEqual(m.store.peak,before)
+            with self.assertRaises(c.Invalid):m.register_peer(job,111,dict(image=str(exe),created=100))
+            for target in (exe,root/"peer.script",root/"reply.template"):
+                saved=target.read_bytes();target.write_bytes(b"!"+saved[1:])
+                with self.assertRaisesRegex(c.Invalid,"static input"):m.store.size()
+                target.write_bytes(saved)
+            (home/"reply.template").write_bytes((root/"reply.template").read_bytes())
+            with self.assertRaisesRegex(c.Invalid,"private"):m.store.size()
+
+    def test_reparse_even_when_privately_named(self):
+        with tempfile.TemporaryDirectory() as td:
+            m=object.__new__(runner.Measurement);m.private=Path(td);m.home_sessions={};m.inputs={};m.active=None
+            home=m.private/"worker";home.mkdir();m.home_sessions[home.resolve()]="worker"
+            real=Path.lstat
+            def reparse(path):
+                if path==home:return types.SimpleNamespace(st_file_attributes=0x400,st_mode=0o040700)
+                return real(path)
+            with mock.patch.object(Path,"lstat",reparse):
+                with self.assertRaisesRegex(c.Invalid,"reparse"):m.private_output_bytes()
 
 
 class NoThread:
@@ -265,27 +380,34 @@ class SupervisorMechanisms(unittest.TestCase):
             guard.deadline_handles=[(api,123)]
             guard._hard_watch(0)
             self.assertEqual(calls,[123]);self.assertTrue(guard.hard_fired)
-            self.assertEqual(c.read_json(store.root/"hard-deadline.json")["reason"],"hard-deadline")
             guard._stop_threads()
+            self.assertEqual(c.read_json(store.root/"hard-deadline.json")["reason"],"hard-deadline")
 
 
 class SyntheticFullPipeline(unittest.TestCase):
     """Actual Python pipeline; fake subprocess + WinAPI ONLY. No performance evidence."""
     @classmethod
     def setUpClass(cls):
-        cls.temp=tempfile.TemporaryDirectory();cls.root=Path(cls.temp.name)
+        cls.temp=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.temp.cleanup);cls.root=Path(cls.temp.name)
         cls.repo=cls.root/"repo";cls.repo.mkdir()
         cls.manifest=fake.overlay(cls.root/"overlay")
         cls.args=argparse.Namespace(repo=str(cls.repo),base=c.BASE,candidate=fake.CANDIDATE,
             overlay_dir=str(cls.root/"overlay"),overlay_manifest=str(cls.manifest),output=str(cls.root/"run"))
         fake.fake_build(cls.args)
         cls.api=fake.FakeAPI()
-        with mock.patch.object(w,"WinAPI",return_value=cls.api),mock.patch.object(w,"verify_private_directory",return_value={}),mock.patch.object(runner,"host_windows",return_value=True),mock.patch.object(runner.platform,"system",return_value="Windows"):
+        # Isolate all host metadata. platform.release() alone can resolve a
+        # hostname and query the Windows registry in an otherwise fake run.
+        with (
+            mock.patch.object(w, "WinAPI", return_value=cls.api),
+            mock.patch.object(w, "verify_private_directory", return_value={}),
+            mock.patch.object(runner, "host_windows", return_value=True),
+            mock.patch.multiple(runner.platform, system=lambda: "Windows",
+                release=lambda: "synthetic", version=lambda: "synthetic",
+                machine=lambda: "AMD64", processor=lambda: "synthetic"),
+        ):
             cls.measured=runner.measure(cls.args)
         cls.build=c.read_json(Path(cls.args.output)/"build.json",128*c.MIB)
         cls.results=Path(cls.args.output)/"results"
-    @classmethod
-    def tearDownClass(cls):cls.temp.cleanup()
     def test_build_measure_verify_consumer_and_readonly(self):
         before=b.inventory(Path(self.args.output))
         result=v.verify(self.args)
@@ -320,6 +442,7 @@ class SyntheticFullPipeline(unittest.TestCase):
             e=next(e for e in events if e["role"]=="timing")
             for obj in (e["request"],e["response"]):obj["iterations"]=1
             e["response"]["tool_calls"]=c.CALLS[e["request"]["case"]]
+            e["response"]["diagnostics"]["trace"].update(scripted_tool_calls=1,owned_wrappers_closed=1)
         self.mutate_artifact("events.jsonl",wrong,"frozen iteration")
         self.mutate_artifact("rows.jsonl",lambda rows:rows[0].update(peer_cycles=999),"peer cycle mismatch")
         self.mutate_artifact("events.jsonl",lambda events:next(e for e in events if e["role"]=="timing").update(mode="alloc"))
@@ -350,7 +473,7 @@ class SyntheticFullPipeline(unittest.TestCase):
         self.mutate_artifact("allocations.jsonl",lambda rows:rows.pop(),"three allocation reps")
     def test_each_fake_peer_has_hard_limit_before_creation_continue(self):
         peers=[pid for pid,p in self.api.procs.items() if "root" in p]
-        self.assertEqual(len(peers),86)
+        self.assertEqual(len(peers),6+2*6*2*3*(1+6)+3*2*3*2+2*3)  # 552 command-local, not 86 persistent
         for pid in peers:
             continued=next(i for i,value in enumerate(self.api.order)
                 if value[:3]==("debug-continue",pid,3))
@@ -375,6 +498,123 @@ class SyntheticFullPipeline(unittest.TestCase):
             exe.write_bytes(b"tampered binary")
             with self.assertRaisesRegex(c.Invalid,"executable hash"):v.verify(self.args)
         finally:exe.write_bytes(old)
+
+
+    def test_72_labels_cannot_reuse_24_allocation_events(self):
+        def collapse(rows):
+            first={}
+            for row in rows:
+                row["event_id"]=first.setdefault((row["arm"],row["case"]),row["event_id"])
+            self.assertEqual(len(rows),72)
+            self.assertEqual(len({r["event_id"] for r in rows}),24)
+        self.mutate_artifact("allocations.jsonl",collapse,"allocation event")
+
+    def test_w6_oracle_zero_is_not_complete(self):
+        def zero(events):
+            item=next(e for e in events if e["request"]["op"]=="oracle" and e["request"]["case"]=="W6")
+            self.assertEqual(item["response"]["tool_calls"],8)
+            item["response"]["tool_calls"]=0
+        self.mutate_artifact("events.jsonl",zero,"observed tool calls")
+
+    def test_lifecycle_positive_exact_nonclose_bytes(self):
+        import hashlib
+        grouped={}
+        for e in v.jsonl(self.results/"events.jsonl"):
+            grouped.setdefault(e["session"],[]).append(e["response"])
+        self.assertEqual(len(grouped),43)
+        for seq in grouped.values():
+            self.assertEqual(seq[-1]["op"],"close")
+            raw=b"".join(json.dumps(r,ensure_ascii=False,separators=(",",":")).encode() for r in seq[:-1])
+            self.assertEqual(seq[-1]["diagnostics"].get("lifecycle"),dict(commands=len(seq),
+                tool_calls=sum(r["tool_calls"] for r in seq[:-1]),owned_sessions_remaining=0,
+                all_native_counts_checked_after_close=True,completed_trace_sha256=hashlib.sha256(raw).hexdigest()))
+
+    def test_replaced_close_digest_is_not_a_witness(self):
+        def replace(events):
+            close=next(e for e in events if e["request"]["op"]=="close")["response"]["diagnostics"]
+            for key in ("trace_sha256","lifecycle_sha256","counts_sha256"):
+                if key in close:close[key]="d"*64
+            if "lifecycle" in close:close["lifecycle"]["completed_trace_sha256"]="d"*64
+        self.mutate_artifact("events.jsonl",replace,"close lifecycle")
+
+    def test_actual_ping_and_per_command_disposal(self):
+        pings=[e for e in v.jsonl(self.results/"events.jsonl") if e["request"]["op"]=="ping"]
+        self.assertEqual(len(pings),43)
+        for ping in pings:
+            d=ping["response"]["diagnostics"]
+            self.assertEqual(set(d.get("cases",{})),set(c.CASES))
+            self.assertEqual(d["fixture"],d["cases"]["W1"])
+        self.assertEqual(len(c.read_json(self.results/"peer-evidence.json")["sessions"]),552)
+
+
+    def test_common_pool_across_arms_and_missing_base_peer(self):
+        self.assertNotIn(b.PEER_SOURCE,self.build["sources"]["baseline"]["pristine"])
+        self.assertEqual(self.build["sources"]["candidate"]["pristine"][b.PEER_SOURCE],
+            "16bc72860e4b6921f30206dbc054c322effc20b19c30535dc113784296ee7f00")
+        self.assertNotIn("prepared_input_bytes",self.build["goldens"]["W4"])
+        # Baseline W4 permits eight; synthetic candidate only five. Same for BOTH passes.
+        events=v.jsonl(self.results/"events.jsonl")
+        self.assertEqual({e["request"]["iterations"] for e in events if e["role"]=="timing" and e["request"]["case"]=="W4"},{5})
+        self.assertEqual({e["request"]["iterations"] for e in events if e["role"]=="timing" and e["request"]["case"]=="W3"},{1})
+        self.assertFalse(any((Path(self.args.output)/"measure-private").iterdir()))
+        print("SYNTHETIC ONLY",self.measured)
+
+    def test_native_command_primes_and_ownership(self):
+        peer=c.read_json(self.results/"peer-evidence.json");traces=peer["sessions"]
+        self.assertEqual(len({x["peer_instance"] for x in traces}),552)
+        self.assertEqual(sum(x["stage"]=="allocation_warmup" for x in traces),18)
+        self.assertEqual(sum(x["setup_tool_calls"] for x in traces),552)
+        self.assertTrue(all(x["cycles"]>0 and x["tools_list"]==2 and x["eof"] for x in traces))
+        self.assertFalse(any(p["root"].exists() for p in self.api.procs.values() if "root" in p))
+        def persistent(value):
+            old={}
+            for x in value["sessions"]:old.setdefault((x["session"],x["case"]),x)
+            self.assertEqual(len(old),86);value["sessions"]=list(old.values())
+        self.mutate_artifact("peer-evidence.json",persistent,"native")
+        for key in ("identity_sha256","peer_instance"):
+            def duplicate(value):value["sessions"][1][key]=value["sessions"][0][key]
+            self.mutate_artifact("peer-evidence.json",duplicate,"native")
+        for key,val in (("identity_sha256","a"*64),("cycles",0),("stage","allocation_warmup"),
+                        ("wire_sha256","a"*64),("launch_sha256","a"*64),("setup_tool_calls",0)):
+            def change(value):value["sessions"][0][key]=val
+            self.mutate_artifact("peer-evidence.json",change,"native")
+        def unowned(rows):
+            p=next(p for p in rows[0]["final_processes"] if p["role"]=="peer")
+            p["identity"]["created"]+=1
+        self.mutate_artifact("cleanup.jsonl",unowned,"identity|gate|native")
+        def bad_exit(rows):next(p for p in rows[0]["final_processes"] if p["role"]=="peer")["last"]["exit_code"]=7
+        self.mutate_artifact("cleanup.jsonl",bad_exit,"exit")
+
+    def test_tampered_trace_counts_or_private_fields(self):
+        for key,value in (("setup_tool_calls",0),("tools_list",1),("close",0),("eof",1),("responses_observed",99),
+                          ("peer_executable_name","other.exe"),("peer_instance","../unsafe"),("body","not-public")):
+            def mutate(events):
+                e=next(e for e in events if e["request"]["case"]=="T1" and e["role"]=="allocation")
+                e["response"]["diagnostics"]["allocation_warmup"][key]=value
+            self.mutate_artifact("events.jsonl",mutate,"native")
+        def w5(events):next(e for e in events if e["request"]["case"]=="W5")["response"]["diagnostics"]["trace"]["approvals"]=0
+        self.mutate_artifact("events.jsonl",w5,"scripted")
+
+    def test_close_counts_sessions_and_changed_response_bytes(self):
+        for key,value in (("commands",42),("tool_calls",0),("owned_sessions_remaining",1),
+                          ("all_native_counts_checked_after_close",False)):
+            def bad(events):next(e for e in events if e["role"]=="close")["response"]["diagnostics"]["lifecycle"][key]=value
+            self.mutate_artifact("events.jsonl",bad,"close lifecycle")
+        def changed(events):events[0]["response"]["diagnostics"]["noop"]["elapsed_ns"]+=1
+        self.mutate_artifact("events.jsonl",changed,"close lifecycle")
+
+    def test_cross_arm_source_swaps_and_orphan_events(self):
+        def swap(events):
+            pings=[e for e in events if e["role"]=="clock"]
+            other=next(e for e in pings if e["arm"]=="C")
+            pings[0]["response"]["diagnostics"]["cases"]["W2"]=other["response"]["diagnostics"]["cases"]["W2"]
+        self.mutate_artifact("events.jsonl",swap,"fixture|model")
+        def orphan(events):
+            e=copy.deepcopy(next(e for e in events if e["role"]=="allocation"));events.append(e)
+            e["event_id"]=e["request"]["id"]=e["response"]["id"]=len(events)
+        self.mutate_artifact("events.jsonl",orphan,"schedule|coverage|events")
+        def hidden(value):value["private_input_inventory"][0]["inputs"]["peer.script"]["sha256"]="a"*64
+        self.mutate_artifact("peer-evidence.json",hidden,"static input|inventory")
 
 
 if __name__=="__main__":unittest.main()
