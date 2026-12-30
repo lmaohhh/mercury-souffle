@@ -390,7 +390,7 @@ impl Mcp {
         self.next_id += 1;
         let id = self.next_id;
         let body = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
-        let msg: Value = if let Transport::Stdio { stdin, lines, .. } = &mut self.transport {
+        let mut msg: Value = if let Transport::Stdio { stdin, lines, .. } = &mut self.transport {
             stdin.write_all(format!("{body}\n").as_bytes()).await?; stdin.flush().await?;
             loop {
                 let line = lines.next_line().await?.context("MCP server exited")?;
@@ -428,7 +428,7 @@ impl Mcp {
             }
             bail!("MCP {method} failed (code {})", error["code"]);
         }
-        msg.get("result").cloned().context("Missing MCP result")
+        msg.get_mut("result").map(Value::take).context("Missing MCP result")
     }
 
     /// Offer only the tools `filter` allows, now and whenever the list is refreshed.
