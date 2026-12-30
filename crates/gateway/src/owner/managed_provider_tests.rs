@@ -1,6 +1,6 @@
 //! Real same-user native control requests, not a replacement provider validator.
 use super::*;
-use crate::{Gateway, GatewayConfig, client::ClientOptions};
+use crate::{Gateway, GatewayConfig, RunningGateway, client::ClientOptions};
 use mercury_engine::credentials::EndpointStore;
 
 fn managed() -> Config {
@@ -17,7 +17,7 @@ fn managed() -> Config {
     }
 }
 
-async fn fixture() -> (tempfile::TempDir, Gateway, OwnerConnection, GatewayClient) {
+async fn fixture() -> (tempfile::TempDir, RunningGateway, OwnerConnection, GatewayClient) {
     let directory = tempfile::tempdir().unwrap();
     let config = Config {
         base_url: "http://127.0.0.1:1/v1".into(), model: "generic-model".into(),
@@ -37,7 +37,7 @@ fn active_bytes(root: &Path) -> Vec<u8> {
     fs::read(root.join("providers/endpoints.json")).unwrap()
 }
 
-async fn assert_busy(root: &Path, gateway: &Gateway, original: &[u8]) {
+async fn assert_busy(root: &Path, gateway: &RunningGateway, original: &[u8]) {
     let error = apply_managed_provider(root, &managed()).await.unwrap_err();
     assert!(error.to_string().contains("provider_busy"), "must reach the native admission fence: {error}");
     assert_eq!(active_bytes(root), original);
