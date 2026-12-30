@@ -1,5 +1,5 @@
 use crate::{cliproxyapi, history::{Entry, History, Status, ToolCall}};
-use crate::{output_runtime::OutputSlot, loop_guard::{OutputChannel, output::is_loop}};
+use crate::{output_runtime::OutputSlot, loop_guard::OutputChannel};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use eventsource_stream::{EventStreamError, Eventsource};
 use futures_util::StreamExt;
@@ -2880,8 +2880,10 @@ impl Provider {
     }
 
     fn summary_failure(&self, error: anyhow::Error) -> anyhow::Error {
-        if is_loop(&error) { return error; }
-        let mut failure = Self::request_failure(error);
+        let mut failure = match Self::request_failure(error) {
+            Ok(failure) => failure,
+            Err(stopped) => return stopped,
+        };
         failure.message = self.error_message(&failure.message);
         failure.cooldown_route = Some(self.cooldown_identity());
         let error = failure.into();
@@ -3005,8 +3007,7 @@ impl Provider {
                 Ok(output) => return Ok((output, scope)),
                 Err(error) => error,
             };
-            if is_loop(&error) { return Err(error); }
-            let mut failure = Self::request_failure(error);
+            let mut failure = Self::request_failure(error)?;
             if let Some(attempt) = &compact {
                 // Only the turn has the budget and readable history needed for a retry.
                 attempt.check_rejection(&failure)?;
@@ -3071,14 +3072,6 @@ impl Provider {
             "The model request differs from its bound provider route"
         );
         Ok(())
-    }
-
-    /// Keep a provider failure intact; describe any other error as permanent.
-    fn request_failure(error: anyhow::Error) -> ProviderFailure {
-        match error.downcast::<ProviderFailure>() {
-            Ok(failure) => failure,
-            Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
-        }
     }
 
     /// Post the prepared wire and read the answer in the request's format.
@@ -3301,10 +3294,9 @@ impl Provider {
             Ok(()) => result,
         };
         result.map_err(|error: anyhow::Error| {
-            if is_loop(&error) { return error; }
-            let mut failure = match error.downcast::<ProviderFailure>() {
+            let mut failure = match Self::request_failure(error) {
                 Ok(failure) => failure,
-                Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
+                Err(stopped) => return stopped,
             };
             failure.committed |= committed;
             failure.set_retry_after(retry_after);

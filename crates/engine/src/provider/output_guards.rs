@@ -1,6 +1,44 @@
 //! Readable carrier extraction only; signatures, encrypted bytes and tool JSON are never watched.
 use super::*;
 
+impl Provider {
+    /// A typed output stop keeps its original receipt and physical bill. Native
+    /// provider failures retain retry/commit/cooldown evidence; only unclassified
+    /// transport/parser failures become ordinary permanent provider failures.
+    pub(super) fn request_failure(error: anyhow::Error) -> Result<ProviderFailure> {
+        if crate::loop_guard::output::is_loop(&error) { return Err(error); }
+        Ok(match error.downcast::<ProviderFailure>() {
+            Ok(failure) => failure,
+            Err(error) => ProviderFailure::new(FailureKind::Permanent,format!("{error:#}")),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn classification_preserves_typed_stops_and_native_failure_metadata() {
+        use crate::loop_guard::{GuardCode,GuardAction,GuardReceipt,output::OutputLoop};
+        let receipt=GuardReceipt::new(GuardCode::OutputRepetition,GuardAction::StopOutput,5,5);
+        let usage=crate::usage::Usage{input:17,output:5,cache_read:0,cache_write:0};
+        let original=OutputLoop{receipt:receipt.clone(),usage:Some(usage)};
+        let stopped=Provider::request_failure(anyhow::Error::new(original).context("physical summary stream")).unwrap_err();
+        let retained=stopped.downcast_ref::<OutputLoop>().unwrap();
+        assert_eq!(retained.receipt,receipt);assert_eq!(retained.usage,Some(usage));
+        assert!(format!("{stopped:#}").contains("physical summary stream"));
+        let until=Instant::now()+Duration::from_secs(31);
+        let native=ProviderFailure{message:"native retry classification".into(),kind:FailureKind::RateLimit,status:Some(reqwest::StatusCode::TOO_MANY_REQUESTS),retry_until:Some(until),cooldown_route:Some([7;32]),committed:true,turn_limit:true};
+        let failure=Provider::request_failure(native.into()).unwrap();
+        assert_eq!(failure.kind,FailureKind::RateLimit);assert_eq!(failure.status,Some(reqwest::StatusCode::TOO_MANY_REQUESTS));
+        assert_eq!(failure.retry_until,Some(until));assert_eq!(failure.cooldown_route,Some([7;32]));
+        assert!(failure.committed&&failure.turn_limit);assert_eq!(failure.message,"native retry classification");
+        let failure=Provider::request_failure(anyhow!("ordinary parser failure")).unwrap();
+        assert_eq!(failure.kind,FailureKind::Permanent);assert!(failure.message.contains("ordinary parser failure"));assert!(!failure.committed);
+    }
+}
+
+
 pub(super) fn watch_details(guard: &OutputSlot, details: Option<&Value>) -> Result<()> {
     for part in details.and_then(Value::as_array).into_iter().flatten() {
         let text = match part["type"].as_str() {

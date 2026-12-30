@@ -1,7 +1,7 @@
 //! Summary SSE has its own progress clock. Reuse the native turn decoders for
 //! sequencing and finality, but never retain a continuation or expose tool calls.
 use super::*;
-use crate::usage::Usage;
+use crate::{usage::Usage,loop_guard::output::is_loop};
 use tokio::time::Instant;
 
 const SUMMARY_BYTES: usize = 256 * 1024;
