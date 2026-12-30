@@ -358,6 +358,71 @@ class WindowsParserTests(unittest.TestCase):
 class WindowsApiBoundaryTests(unittest.TestCase):
     setUp = Fixture.setUp
 
+    def test_protected_file_opener_transfers_only_new_handles_and_cleans_up_on_error(self):
+        import ctypes
+        from types import SimpleNamespace
+        opener = getattr(peer, "_private_windows_opener", None)
+        self.assertTrue(callable(opener), "missing exclusive Win32 output constructor")
+        sid = WindowsParserTests.SID
+        target = str(self.home / "output.exe")
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        for mode in ("success", "exists", "descriptor", "transfer"):
+            with self.subTest(mode=mode):
+                events = []
+
+                def convert(sddl, revision, output, size):
+                    self.assertEqual((sddl, revision), (f"O:{sid}D:P(A;;FA;;;{sid})", 1))
+                    events.append("descriptor")
+                    if mode == "descriptor":
+                        return False
+                    output._obj.value = 57
+                    return True
+
+                def create(name, access, share, attrs, creation, attributes, template):
+                    self.assertEqual((name, access, share, creation, attributes, template),
+                                     (target, 0x40000000, 0, 1, 0x80, None))
+                    self.assertEqual(attrs._obj.descriptor, 57)
+                    self.assertEqual(attrs._obj.length, ctypes.sizeof(attrs._obj))
+                    self.assertFalse(attrs._obj.inherit)
+                    events.append("create")
+                    return ctypes.c_void_p(-1).value if mode == "exists" else 83
+
+                def transfer(handle, crt_flags):
+                    self.assertEqual(handle, 83)
+                    self.assertTrue(crt_flags & os.O_BINARY)
+                    self.assertTrue(crt_flags & os.O_NOINHERIT)
+                    events.append("transfer")
+                    if mode == "transfer":
+                        raise OSError("mock conversion failure")
+                    return 47
+
+                def check(result):
+                    if not result:
+                        raise OSError("mock creation failure")
+
+                kernel = SimpleNamespace(CreateFileW=create, LocalFree=lambda d: events.append(("free", d.value)),
+                                         CloseHandle=lambda h: events.append(("close", h)) or True)
+                security = SimpleNamespace(ConvertStringSecurityDescriptorToSecurityDescriptorW=convert)
+                with patch.object(peer, "windows_api", return_value=(kernel, security)), \
+                     patch.object(peer, "current_sid", return_value=sid), patch.object(peer, "wincheck", check), \
+                     patch.dict(sys.modules, msvcrt=SimpleNamespace(open_osfhandle=transfer)), \
+                     patch.object(os, "O_BINARY", 0x8000, create=True), patch.object(os, "O_NOINHERIT", 0x80, create=True):
+                    with self.assertRaises(ValueError):
+                        opener(target, flags & ~os.O_EXCL)
+                    if mode == "success":
+                        self.assertEqual(opener(target, flags), 47)
+                    else:
+                        with self.assertRaises(OSError):
+                            opener(target, flags)
+                expected = ["descriptor"]
+                if mode != "descriptor":
+                    expected.extend(["create", ("free", 57)])
+                if mode in ("success", "transfer"):
+                    expected.append("transfer")
+                if mode == "transfer":
+                    expected.append(("close", 83))
+                self.assertCountEqual(events, expected)
+
     def test_atomic_creation_passes_protected_descriptor_before_compiler_or_readback(self):
         from types import SimpleNamespace
         events = []
