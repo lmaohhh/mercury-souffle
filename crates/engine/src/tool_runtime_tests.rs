@@ -38,6 +38,28 @@ fn journal_reused_id_is_deduplicated_only_in_its_own_assistant_reply() {
     assert_eq!(turn.entries.len(),4,"settlement does not duplicate an acknowledged owning slot");
 }
 
+
+
+#[test]
+fn notices_keep_native_fields_and_call_ids_do_not_import_another_reply_warning() {
+    let notice = GuardReceipt::new(GuardCode::UnchangedRead,GuardAction::Warn,2,2);
+    let native = json!({"content":"fixture content","lines":1});
+    let annotated = annotate(native.clone(),vec![notice.clone()]);
+    assert_eq!(annotated["content"],native["content"]);
+    for native in [json!("scalar"),json!([1,2]),Value::Null] {
+        assert_eq!(annotate(native.clone(),vec![notice.clone()]),native);
+    }
+    let runtime = ToolRuntime::new(32);
+    let tool = call("reused");
+    let owners = BTreeMap::from([(tool.name.clone(),"stock".into())]);
+    runtime.freeze(0,std::slice::from_ref(&tool),&owners).unwrap();
+    let (events,_) = async_channel::unbounded();
+    runtime.refuse(notice,&tool,None,&events);
+    assert_eq!(runtime.notices(&tool).len(),1);
+    runtime.freeze(2,std::slice::from_ref(&tool),&owners).unwrap();
+    assert!(runtime.notices(&tool).is_empty(),"same ID in a new reply has a new owner");
+}
+
 #[test]
 fn native_process_observations_and_directory_listing_are_not_effects() {
     for action in ["poll","log","wait","list"] {

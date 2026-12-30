@@ -58,11 +58,7 @@ impl<'a> Batch<'a> {
     }
 
     pub(super) async fn run(
-        self,
-        servers: &mut [Mcp],
-        settings: &ProfileSettings,
-        profile: &Path,
-        events: &Sender<Event>,
+        self, servers: &mut [Mcp], settings: &ProfileSettings, profile: &Path, events: &Sender<Event>,
     ) -> Result<Vec<(bool, Value)>> {
         let guard = crate::tool_runtime::ToolRuntime::current();
         if let Some(guard) = &guard {
@@ -70,104 +66,121 @@ impl<'a> Batch<'a> {
             let admissions = calls.iter().map(|call|guard.claim(call)).collect();
             guard.1.lock().expect("tool journal poisoned").begin(&calls,admissions);
         }
-        let mut approved = Vec::new();
-        let mut results = vec![(false, unavailable_tool()); self.calls.len()];
-        for (index, (call, spec)) in self.calls.into_iter().enumerate() {
-            hosted_effects::check()?;
-            if !ProfileSettings::load(profile).is_ok_and(|current| {
-                current.tool_enabled(&call.name) && servers[self.server].current(profile, &current)
-            }) {
-                continue;
+        let mut results = vec![(false, unavailable_tool());self.calls.len()];
+        let server = self.server;
+        let approved = self.approve(servers,settings,profile,events,&guard,&mut results).await?;
+        dispatch(&mut servers[server],approved,profile,&guard,&mut results).await?;
+        if let Some(guard) = &guard {
+            {
+                let mut journal = guard.1.lock().expect("tool journal poisoned");
+                for (index,value) in results.iter().enumerate() {
+                    if matches!(journal.slots[index].phase,crate::tool_journal::Phase::NotStarted) {
+                        journal.complete(index,value.clone());
+                    }
+                }
             }
-            if let Some(message) = plugin_hooks::pre_tool_call(servers, call, None).await {
+            guard.observe_journal(events);
+        }
+        Ok(results)
+    }
+
+    async fn approve(
+        self, servers: &mut [Mcp], settings: &ProfileSettings, profile: &Path, events: &Sender<Event>,
+        guard: &Option<crate::tool_runtime::ToolRuntime>, results: &mut [(bool,Value)],
+    ) -> Result<Vec<Approved<'a>>> {
+        let mut approved = Vec::new();
+        for (index,(call,spec)) in self.calls.into_iter().enumerate() {
+            hosted_effects::check()?;
+            if !ProfileSettings::load(profile).is_ok_and(|current| current.tool_enabled(&call.name)
+                && servers[self.server].current(profile,&current)) { continue; }
+            if let Some(message) = plugin_hooks::pre_tool_call(servers,call,None).await {
                 results[index].1 = json!({"error":message});
-                journal_complete(&guard,index,&results[index]);
+                journal_complete(guard,index,&results[index]);
                 continue;
             }
             let Ok(args @ Value::Object(_)) = serde_json::from_str(&call.arguments) else {
                 results[index].1 = json!({"error":"Tool arguments must be a JSON object"});
-                journal_complete(&guard,index,&results[index]);
+                if let Some(guard) = guard { guard.1.lock().expect("tool journal poisoned").validation(index); }
+                journal_complete(guard,index,&results[index]);
                 continue;
             };
-            if let Some(guard) = &guard {
-                let refused = {
-                    let mut journal = guard.1.lock().expect("tool journal poisoned");
-                    if matches!(journal.slots[index].admission,Some(crate::loop_guard::tools::Admission::Refuse(_))) { journal.slots[index].admission.take() } else { None }
-                };
-                if let Some(crate::loop_guard::tools::Admission::Refuse(receipt)) = refused {
-                    results[index].1 = guard.refuse(receipt,call,None,events);
-                    journal_complete(&Some(guard.clone()),index,&results[index]);
-                    continue;
-                }
+            if let Some(refused) = refusal(guard,index,call,events) {
+                results[index].1 = refused;
+                journal_complete(guard,index,&results[index]);
+                continue;
             }
-            if settings.needs_approval(&call.name, false, true)
-                && !request_approval(call.clone(), events, settings.approval_timeout).await?
-            {
+            if settings.needs_approval(&call.name,false,true)
+                && !request_approval(call.clone(),events,settings.approval_timeout).await? {
                 results[index].1 = denial_result();
-                journal_complete(&guard,index,&results[index]);
+                journal_complete(guard,index,&results[index]);
                 continue;
             }
-            approved.push((index, call, spec, args));
+            approved.push((index,call,spec,args));
         }
-        let server = &mut servers[self.server];
-        if approved.is_empty()
-            || !ProfileSettings::load(profile)
-                .is_ok_and(|current| server.current(profile, &current))
-            || server.refresh_tools().await.is_err()
-        {
-            return Ok(results);
-        }
-        let Ok(current) = ProfileSettings::load(profile) else {
-            return Ok(results);
-        };
-        if !server.current(profile, &current) {
-            return Ok(results);
-        }
-        let parallel = server.supports_parallel(&current);
-        let mut ready = Vec::new();
-        for (index, call, spec, args) in approved {
-            if !server.matches_spec(&call.name, spec)
-                || !ProfileSettings::load(profile).is_ok_and(|current| {
-                    current.tool_enabled(&call.name) && server.current(profile, &current)
-                })
-            {
-                continue;
-            }
-            if parallel {
-                ready.push((index, server.prepare_parallel(&call.name, args)?));
-            } else {
-                let _effect = hosted_effects::enter()?;
-                if let Some(guard) = &guard { guard.1.lock().expect("tool journal poisoned").dispatched(index); }
-                results[index] = result(server.call(&call.name, &args).await.map(Some));
-                journal_complete(&guard,index,&results[index]);
-            }
-        }
-
-        let finished = stream::iter(
-            ready
-                .into_iter()
-                .map(|(index, call)| {
-                    let guard = guard.clone();
-                    async move {
-                        if let Some(guard) = &guard { guard.1.lock().expect("tool journal poisoned").dispatched(index); }
-                        let value = result(call.run().await);
-                        journal_complete(&guard,index,&value);
-                        (index,value)
-                    }
-                }),
-        )
-        .buffer_unordered(IN_FLIGHT_LIMIT);
-        futures_util::pin_mut!(finished);
-        while let Some((index, value)) = finished.next().await {
-            results[index] = value;
-        }
-        if let Some(guard) = &guard { guard.observe_journal(events); }
-        Ok(results)
+        Ok(approved)
     }
+}
+
+type Approved<'a> = (usize,&'a ToolCall,&'a Value,Value);
+
+fn refusal(guard: &Option<crate::tool_runtime::ToolRuntime>, index: usize, call: &ToolCall, events: &Sender<Event>) -> Option<Value> {
+    let guard = guard.as_ref()?;
+    let refused = {
+        let mut journal = guard.1.lock().expect("tool journal poisoned");
+        if matches!(journal.slots[index].admission,Some(crate::loop_guard::tools::Admission::Refuse(_))) {
+            journal.slots[index].admission.take()
+        } else { None }
+    };
+    match refused {
+        Some(crate::loop_guard::tools::Admission::Refuse(receipt)) => Some(guard.refuse(receipt,call,None,events)),
+        _ => None,
+    }
+}
+
+async fn dispatch(
+    server: &mut Mcp, approved: Vec<Approved<'_>>, profile: &Path,
+    guard: &Option<crate::tool_runtime::ToolRuntime>, results: &mut [(bool,Value)],
+) -> Result<()> {
+    if approved.is_empty() || !ProfileSettings::load(profile).is_ok_and(|current| server.current(profile,&current))
+        || server.refresh_tools().await.is_err() { return Ok(()); }
+    let Ok(current) = ProfileSettings::load(profile) else { return Ok(()); };
+    if !server.current(profile,&current) { return Ok(()); }
+    let parallel = server.supports_parallel(&current);
+    let mut ready = Vec::new();
+    for (index,call,spec,args) in approved {
+        if !server.matches_spec(&call.name,spec) || !ProfileSettings::load(profile)
+            .is_ok_and(|current| current.tool_enabled(&call.name) && server.current(profile,&current)) { continue; }
+        if parallel { ready.push((index,server.prepare_parallel(&call.name,args)?)); }
+        else {
+            let _effect = hosted_effects::enter()?;
+            if let Some(guard) = guard { guard.1.lock().expect("tool journal poisoned").dispatched(index); }
+            results[index] = complete_result(guard,index,server.call(&call.name,&args).await.map(Some));
+        }
+    }
+    let finished = stream::iter(ready.into_iter().map(|(index,call)| {
+        let guard = guard.clone();
+        async move {
+            if let Some(guard) = &guard { guard.1.lock().expect("tool journal poisoned").dispatched(index); }
+            let value = complete_result(&guard,index,call.run().await);
+            (index,value)
+        }
+    })).buffer_unordered(IN_FLIGHT_LIMIT);
+    futures_util::pin_mut!(finished);
+    while let Some((index,value)) = finished.next().await { results[index] = value; }
+    Ok(())
 }
 
 fn journal_complete(guard: &Option<crate::tool_runtime::ToolRuntime>,index: usize,value: &(bool,Value)) {
     if let Some(guard) = guard { guard.1.lock().expect("tool journal poisoned").complete(index,value.clone()); }
+}
+
+fn complete_result(guard: &Option<crate::tool_runtime::ToolRuntime>, index: usize, value: Result<Option<Value>>) -> (bool,Value) {
+    if let (Some(guard),Err(error)) = (guard,&value) {
+        guard.1.lock().expect("tool journal poisoned").slots[index].kind = crate::mcp::failure_kind(error);
+    }
+    let value = result(value);
+    journal_complete(guard,index,&value);
+    value
 }
 
 fn result(value: Result<Option<Value>>) -> (bool, Value) {

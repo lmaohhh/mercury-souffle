@@ -1530,7 +1530,9 @@ impl Session {
             self.publish(events, controls.defer_history())?;
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
             let tool_guard = tool_runtime::ToolRuntime::current().context("Missing turn tool guard")?;
-            tool_guard.freeze(self.history.turns[index].entries.len().saturating_sub(1), &calls, &snapshot.owners)?;
+            let tool_policies = mcp.iter().flat_map(|server| server.guard_policies()
+                .filter_map(move |(name,policy)| server.owner().map(|owner| ((owner.to_owned(),name),policy)))).collect();
+            tool_guard.freeze_policies(self.history.turns[index].entries.len().saturating_sub(1), &calls, &snapshot.owners, &tool_policies)?;
             let mut memory_called = false;
             let mut remaining = calls.as_slice();
             while let Some((call, next)) = remaining.split_first() {
@@ -1559,6 +1561,7 @@ impl Session {
                 hosted_effects::check()?;
                 let mut media_result = None;
                 let mut skill_read = None;
+                let mut outcome = loop_guard::tools::OutcomeKind::NotRun;
                 let owner = snapshot.owners.get(&call.name);
                 let spec = advertised.iter().find(|spec| spec["function"]["name"] == call.name);
                 let live_spec = live.tools.iter().find(|spec| spec["function"]["name"] == call.name);
@@ -1764,13 +1767,14 @@ impl Session {
                             mcp: &mut mcp,
                             media_result: &mut media_result,
                             skill_read: &mut skill_read,
+                            outcome: &mut outcome,
                             #[cfg(feature = "warlock")]
                             warlock: warlock.as_ref(),
                         },
                     ).await?
                 };
                 let raw = media_result.clone().unwrap_or_else(|| serde_json::from_str(&result).unwrap_or_else(|_| Value::String(result.clone())));
-                tool_guard.observe(admission,tool_runtime::disposition(approved),&raw,&call,None,events);
+                tool_guard.observe(admission,tool_runtime::resolve(outcome,approved),&raw,&call,None,events);
                 self.history.turns[index].guards = tool_guard.log();
                 self.finish_tool(index, call, (approved, result, media_result, skill_read), &mut mcp,
                     allowed_skills, events, controls.defer_history()).await?;
@@ -1851,6 +1855,7 @@ impl Session {
             mcp,
             media_result,
             skill_read,
+            outcome,
             #[cfg(feature = "warlock")]
             warlock,
         } = context;
@@ -1868,6 +1873,7 @@ impl Session {
                     plugin_request,
                     session_id,
                     skill_read,
+                    outcome,
                 };
                 let (approved, output) = handle_tool(
                     call,
@@ -2023,7 +2029,7 @@ impl Session {
         };
         if approved && let Some(hints) = self.tools.project_hints(&call.arguments) { result.push_str(&hints); }
         if let Some(guard) = tool_runtime::ToolRuntime::current() {
-            let notices: Vec<_> = guard.log().guard_receipts.into_iter().filter(|n| n.tool_call_id.as_deref() == Some(&call.id)).collect();
+            let notices = guard.notices(&call);
             for notice in notices { result.push_str(&format!("\n[Mercury guard: {}]",notice.message)); }
         }
         self.history.turns[index].entries.push(Entry::Tool { id: call.id, name: call.name, approved, result, content });
@@ -2084,6 +2090,7 @@ struct ToolDispatchContext<'a> {
     mcp: &'a mut Vec<mcp::Mcp>,
     media_result: &'a mut Option<Value>,
     skill_read: &'a mut Option<managed_skills::SkillUse>,
+    outcome: &'a mut loop_guard::tools::OutcomeKind,
     #[cfg(feature = "warlock")]
     warlock: Option<&'a native_warlock::Turn>,
 }
@@ -2096,6 +2103,7 @@ struct ToolContract<'a> {
     plugin_request: Option<&'a plugin_hooks::ToolRequest>,
     session_id: Option<String>,
     skill_read: &'a mut Option<managed_skills::SkillUse>,
+    outcome: &'a mut loop_guard::tools::OutcomeKind,
 }
 
 fn add_code_execution_specs(
@@ -2151,6 +2159,7 @@ async fn dispatch_code_rpc(
 ) -> Value {
     let name = rpc.name;
     let mut args = rpc.args;
+    let mut validation_error = None;
     if !code_execution::NESTED_TOOL_NAMES.contains(&name.as_str()) || !tool_enabled_now(profile, &name) {
         return unavailable_tool();
     }
@@ -2174,11 +2183,11 @@ async fn dispatch_code_rpc(
             }
         }
         "patch" => {
-            return json!({"error":"Mercury's approved patch API uses line-numbered hunks and does not accept old_string/new_string or V4A arguments; call the native patch tool directly."});
+            validation_error = Some("Mercury's approved patch API uses line-numbered hunks and does not accept old_string/new_string or V4A arguments; call the native patch tool directly.");
         }
         "terminal" => {
             if args.as_object().is_none_or(|fields| fields.keys().any(|key| !["command","timeout","workdir"].contains(&key.as_str()))) {
-                return json!({"error":"Nested terminal accepts command, timeout, and workdir only; background and PTY execution are unavailable."});
+                validation_error = Some("Nested terminal accepts command, timeout, and workdir only; background and PTY execution are unavailable.");
             }
         }
         _ => {}
@@ -2201,6 +2210,7 @@ async fn dispatch_code_rpc(
         None => None,
     };
     let mut skill_read = None;
+    let mut outcome = loop_guard::tools::OutcomeKind::NotRun;
     let contract = ToolContract {
         #[cfg(feature = "warlock")]
         warlock: None,
@@ -2209,17 +2219,22 @@ async fn dispatch_code_rpc(
         plugin_request: None,
         session_id,
         skill_read: &mut skill_read,
+        outcome: &mut outcome,
     };
-    let (approved,value) = match handle_tool(&call,index,events,context,processes,mcp,settings,profile,contract).await {
-        Ok(result) => result,
-        Err(error) => (true,json!({"error":format!("{error:#}")})),
+    let (approved,value) = if let Some(error) = validation_error {
+        tool_runtime::validation(contract.outcome,error)
+    } else {
+        match handle_tool(&call,index,events,context,processes,mcp,settings,profile,contract).await {
+            Ok(result) => result,
+            Err(error) => (true,json!({"error":format!("{error:#}")})),
+        }
     };
-    let notices = guard.as_ref().map(|guard| guard.observe(admission,tool_runtime::disposition(approved),&value,&call,Some((parent_call,ordinal)),events)).unwrap_or_default();
+    let notices = guard.as_ref().map(|guard| guard.observe(admission,tool_runtime::resolve(outcome,approved),&value,&call,Some((parent_call,ordinal)),events)).unwrap_or_default();
     let value = if approved {
         let transformed = plugin_hooks::after_tool_call(mcp,&call,value.to_string()).await;
         serde_json::from_str(&transformed).unwrap_or_else(|_| Value::String(transformed))
     } else { value };
-    if notices.is_empty() { value } else { json!({"result":value,"_mercury_guard":notices}) }
+    tool_runtime::annotate(value,notices)
 }
 
 fn tool_enabled_now(profile: &Path, name: &str) -> bool {
@@ -2304,7 +2319,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     if enabled_tool_settings(profile, &call.name).is_none() { return Ok((false, unavailable_tool())); }
     let args: Value = match serde_json::from_str(&call.arguments) {
         Ok(Value::Object(map)) => Value::Object(map),
-        _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}))),
+        _ => return Ok(tool_runtime::validation(contract.outcome,"Tool arguments must be a JSON object")),
     };
     // This is a native profile tool, never an MCP/plugin name. Its mutations
     // only create immutable pending reviews; activation remains an operator
@@ -2328,11 +2343,11 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     if matches!(call.name.as_str(),"terminal"|"process_manage") && let Some(registry) = processes {
         let mut request = match processes::Request::parse(&call.name,args.clone()) {
             Ok(request) => request,
-            Err(error) => return Ok((false,json!({"error":error.to_string()}))),
+            Err(error) => return Ok(tool_runtime::validation(contract.outcome,error)),
         };
         let checkpoint = match registry.prepare_checkpoint(&mut request, context) {
             Ok(checkpoint) => checkpoint,
-            Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
+            Err(error) => return Ok(tool_runtime::validation(contract.outcome,format!("{error:#}"))),
         };
         if settings.needs_approval(&call.name,request.mutates(),false) {
             let review = match &checkpoint {
@@ -2366,7 +2381,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     let mutates = if external.is_none() {
         match tools::validate(&call.name, &args, context) {
             Ok(approval) => approval.mutates_workspace,
-            Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
+            Err(error) => return Ok(tool_runtime::validation(contract.outcome,format!("{error:#}"))),
         }
     } else { false };
     let review = contract.plugin_request
@@ -2389,7 +2404,9 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
                 return Ok((false, unavailable_tool()));
             }
             let _effect = hosted_effects::enter()?;
-            mcp.call_with_task(&call.name, &args, contract.plugin_request.map(|request| request.id.as_str())).await
+            let reply = mcp.call_with_task(&call.name, &args, contract.plugin_request.map(|request| request.id.as_str())).await;
+            if let Err(error) = &reply { *contract.outcome = mcp::failure_kind(error); }
+            reply
         }
         None => {
             hosted_effects::check()?;

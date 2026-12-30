@@ -142,7 +142,7 @@ impl Provider {
             }
         };
         let guard = crate::tool_runtime::ToolRuntime::current().unwrap_or_else(|| crate::tool_runtime::ToolRuntime::new(tool.max_results));
-        let (guard_events, _guard_events_rx) = async_channel::unbounded();
+        let (guard_events, _guard_events_rx) = async_channel::bounded(64);
         let mut ids = std::collections::BTreeSet::new();
         let mut replay = None::<String>;
         for iteration in 0..=tool.max_results {
@@ -264,8 +264,11 @@ impl Provider {
                 crate::loop_guard::tools::Admission::Refuse(receipt) => guard.refuse(receipt,&call,None,&guard_events),
                 admission => {
                     let value = run(arguments)?;
-                    guard.observe(Some(admission),crate::loop_guard::tools::OutcomeKind::Executed,&value,&call,None,&guard_events);
-                    value
+                    let notices = guard.observe(Some(admission),crate::loop_guard::tools::OutcomeKind::Executed,&value,&call,None,&guard_events);
+                    let value = crate::tool_runtime::annotate(value,notices.clone());
+                    // Nonobject callback contracts remain intact; bounded advice travels in this
+                    // protocol-owned result envelope rather than changing the callback's API.
+                    if notices.is_empty() || value.is_object() { value } else { json!({"result":value,"_mercury_guard":notices}) }
                 }
             }.to_string();
             let (field, continuation) = match self.protocol {

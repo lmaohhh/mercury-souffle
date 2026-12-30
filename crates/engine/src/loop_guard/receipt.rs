@@ -50,7 +50,7 @@ impl GuardLog {
     pub fn record(&mut self, receipt: GuardReceipt) {
         if receipt.action == GuardAction::StopOutput {
             self.guard_output = Some(receipt);
-        } else if self.guard_receipts.len() < 128 {
+        } else if self.guard_receipts.len() < 64 {
             self.guard_receipts.push(receipt);
         } else { self.guard_receipts_truncated = true; }
     }

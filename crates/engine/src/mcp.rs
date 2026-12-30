@@ -33,6 +33,11 @@ impl std::fmt::Display for AcknowledgedError {
 
 impl std::error::Error for AcknowledgedError {}
 
+pub(crate) fn failure_kind(error: &anyhow::Error) -> crate::loop_guard::tools::OutcomeKind {
+    if error.downcast_ref::<AcknowledgedError>().is_some() { crate::loop_guard::tools::OutcomeKind::Executed }
+    else { crate::loop_guard::tools::OutcomeKind::UnknownEffect }
+}
+
 pub(crate) fn acknowledges_effect(message: &Value) -> bool {
     message["jsonrpc"] == "2.0"
         && message.get("method").is_none()
@@ -483,6 +488,16 @@ impl Mcp {
     }
     pub(crate) fn matches_spec(&self, name: &str, spec: &Value) -> bool {
         self.tools.get(name).is_some_and(|tool| Self::spec(name, tool) == *spec)
+    }
+    /// Policy comes from the owning live native MCP row, never model-supplied schemas/arguments.
+    pub(crate) fn guard_policies(&self) -> impl Iterator<Item = (String,crate::loop_guard::tools::ToolPolicy)> + '_ {
+        self.tools.iter().filter_map(|(name,tool)| {
+            use crate::loop_guard::tools::ToolPolicy;
+            let annotations = &tool["annotations"];
+            if name.ends_with("_get_result") || name.ends_with("_poll") { return Some((name.clone(),ToolPolicy::Poll)); }
+            (annotations["readOnlyHint"].as_bool() == Some(true) || annotations["idempotentHint"].as_bool() == Some(true))
+                .then(|| (name.clone(),ToolPolicy::Read))
+        })
     }
     pub fn contains(&self, name: &str) -> bool { self.tools.contains_key(name) }
     pub(crate) fn has_hook(&self, hook: &str) -> bool { self.hooks.iter().any(|h| h == hook) }

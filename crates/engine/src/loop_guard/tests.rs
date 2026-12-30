@@ -50,6 +50,20 @@ fn output_watch_is_chunk_independent_and_bounded() {
     assert!(guard.finish(true).is_err());
 }
 
+
+
+#[test]
+fn completed_output_attempt_cannot_be_reclassified_when_later_tools_are_cancelled() {
+    let mut guard = AttemptOutputGuard::default();
+    guard.begin().unwrap();
+    guard.push(OutputChannel::Visible, &"completed fixture sentence. ".repeat(40)).unwrap();
+    guard.finish(false).unwrap();
+    assert!(guard.finish(true).is_ok(), "a later cancellation owns no completed physical attempt");
+    guard.begin().unwrap();
+    guard.push(OutputChannel::Visible, &"interrupted fixture sentence. ".repeat(40)).unwrap();
+    assert!(guard.finish(true).is_err(), "a genuinely interrupted sub-floor loop still stops");
+}
+
 #[test]
 fn argument_and_result_identity_is_canonical_but_not_fuzzy() {
     let a = json!({"b":{"y":2,"x":"🧭"},"a":1});

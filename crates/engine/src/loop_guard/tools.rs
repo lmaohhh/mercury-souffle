@@ -1,19 +1,20 @@
 //! Exact digest evidence, frozen-reply admission and ordered leaf observations.
 use super::{fingerprint::{self as fp, Digest}, GuardAction, GuardCode, GuardReceipt};
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ToolPolicy { Read, Poll, Mutation, Effect, Diagnostic, Container }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum OutcomeKind { Executed, ValidationFailure, NotRun, GuardRefusal, UnknownEffect }
 
-pub(crate) struct Permit { signature: Digest, tool: Digest, policy: ToolPolicy, container: bool, credit: bool }
+pub(crate) struct Permit { signature: Digest, tool: Digest, policy: ToolPolicy, container: bool, credit: Option<u64> }
 pub(crate) enum Admission { Permit(Permit), Refuse(GuardReceipt) }
 #[derive(Default)]
 struct Record {
     failures: u32,
     retry_epoch: u64,
+    reserved_epoch: Option<u64>,
     read: Option<(Digest, u32, u64)>,
     distinct_scope: Option<(u64, u64)>,
     tool: Digest,
@@ -38,31 +39,42 @@ impl ToolLoopGuard {
     /// Candidate decisions use only the complete previous-reply evidence. Reservations
     /// apply solely to the one progress credit; observations cannot revoke siblings.
     pub fn admit_batch(&mut self, calls: &[(&str, &str, &Value, ToolPolicy)]) -> anyhow::Result<Vec<Admission>> {
-        let mut reserved = HashSet::new();
-        calls.iter().map(|(owner,name,args,policy)| {
-            let Some(signature) = fp::arguments(owner,name,args) else {
-                return Ok(Admission::Refuse(GuardReceipt::new(GuardCode::FingerprintUnavailable,GuardAction::RefuseAction,0,0)));
-            };
-            let tool = fp::arguments(owner,name,&Value::Null).expect("bounded native identity");
-            let record = self.records.get(&signature);
-            let credit = record.is_some_and(|r| r.failures >= 5 && self.epoch > r.retry_epoch) && reserved.insert(signature);
-            let blocked = record.and_then(|r| {
-                if r.failures >= 5 && !credit { Some(GuardCode::ExactFailure) }
-                else if *policy == ToolPolicy::Read && r.read.is_some_and(|(_,n,epoch)| n >= 5 && epoch == self.epoch) { Some(GuardCode::UnchangedRead) }
-                else { None }
-            }).or_else(|| self.effect.filter(|(key,_,n)| key == &signature && *n >= 5).map(|_| GuardCode::RepeatedEffect));
-            if let Some(code) = blocked { return Ok(Admission::Refuse(GuardReceipt::new(code,GuardAction::RefuseAction,5,5))); }
-            if !self.records.contains_key(&signature) {
-                anyhow::ensure!(self.records.len() < self.allowance,"Tool guard accounting exceeded the admitted native work envelope");
-                self.records.insert(signature, Record { tool, retry_epoch:self.epoch, ..Default::default() });
-            }
-            Ok(Admission::Permit(Permit { signature, tool, policy:*policy, container:*policy == ToolPolicy::Container, credit }))
-        }).collect()
+        calls.iter().map(|(owner,name,args,policy)| self.admit(owner,name,args,*policy)).collect()
+    }
+
+    fn admit(&mut self, owner: &str, name: &str, args: &Value, policy: ToolPolicy) -> anyhow::Result<Admission> {
+        let Some(signature) = fp::arguments(owner,name,args) else {
+            return Ok(Admission::Refuse(GuardReceipt::new(GuardCode::FingerprintUnavailable,GuardAction::RefuseAction,0,0)));
+        };
+        let tool = fp::arguments(owner,name,&Value::Null).expect("bounded native identity");
+        if !self.records.contains_key(&signature) {
+            anyhow::ensure!(self.records.len() < self.allowance,"Tool guard accounting exceeded the admitted native work envelope");
+            self.records.insert(signature, Record { tool, retry_epoch:self.epoch, ..Default::default() });
+        }
+        let record = self.records.get_mut(&signature).expect("admitted signature");
+        let credit = (record.failures >= 5 && self.epoch > record.retry_epoch
+            && record.reserved_epoch != Some(self.epoch)).then_some(self.epoch);
+        let blocked = if record.failures >= 5 && credit.is_none() {
+            Some((GuardCode::ExactFailure, record.failures))
+        } else if policy == ToolPolicy::Read {
+            record.read.filter(|(_,n,epoch)| *n >= 5 && *epoch == self.epoch).map(|(_,n,_)| (GuardCode::UnchangedRead,n))
+        } else { None };
+        let blocked = blocked.or_else(|| self.effect.filter(|(key,_,n)| key == &signature && *n >= 5)
+            .map(|(_,_,n)| (GuardCode::RepeatedEffect,n)));
+        if let Some((code,count)) = blocked {
+            return Ok(Admission::Refuse(GuardReceipt::new(code,GuardAction::RefuseAction,count,5)));
+        }
+        if let Some(epoch) = credit { record.reserved_epoch = Some(epoch); }
+        Ok(Admission::Permit(Permit { signature, tool, policy, container:policy == ToolPolicy::Container, credit }))
     }
 
     pub fn observe(&mut self, permit: Permit, kind: OutcomeKind, value: &Value) -> Vec<GuardReceipt> {
+        if let Some(epoch) = permit.credit {
+            let record = self.records.get_mut(&permit.signature).expect("admitted signature");
+            if record.reserved_epoch == Some(epoch) { record.reserved_epoch = None; }
+            if !matches!(kind, OutcomeKind::NotRun | OutcomeKind::GuardRefusal) { record.retry_epoch = record.retry_epoch.max(epoch); }
+        }
         if matches!(kind, OutcomeKind::NotRun | OutcomeKind::GuardRefusal) { return Vec::new(); }
-        if permit.credit { self.records.get_mut(&permit.signature).expect("admitted signature").retry_epoch = self.epoch; }
         if matches!(kind, OutcomeKind::ValidationFailure | OutcomeKind::UnknownEffect) || failed(value) {
             return self.failure(permit);
         }
