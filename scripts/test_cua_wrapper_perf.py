@@ -275,6 +275,54 @@ class ProtocolMechanisms(unittest.TestCase):
             (home/"reply.template").write_bytes((root/"reply.template").read_bytes())
             with self.assertRaisesRegex(c.Invalid,"private"):m.store.size()
 
+    def test_retired_fixture_disposal_waits_for_the_directory_sample(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as td:
+            base=Path(td).resolve();home=base/"worker";home.mkdir()
+            source=base/"synthetic.exe";source.write_bytes(b"synthetic")
+            store=c.ArtifactStore(base/"results");api=fake.FakeAPI();api.store=store
+            worker=api.new();job=api.job(1,1,1)
+            api.procs[worker]=dict(env={"TMP":str(home),"MERCURY_MCP_NATIVE_PEER":str(source)},
+                                   model=api.models[True],job=job,peers={})
+            original=api.debug_send;remove=fake.shutil.rmtree
+            ready=threading.Event();resume=threading.Event();attempt=threading.Event()
+            order=[];lock=store.lock
+            class Lock:
+                def __enter__(self):
+                    order.append("lock");attempt.set();lock.acquire()
+                def __exit__(self,*args):lock.release()
+            store.lock=Lock()
+            def send(pid,kind):
+                original(pid,kind)
+                if kind==3:api.continued[pid].set()
+                if kind==5:
+                    ready.set()
+                    if not resume.wait(3):raise AssertionError("monitor did not enumerate")
+                    api.retired[pid].set()
+            def delete(path):
+                order.append("remove");attempt.set();return remove(path)
+            def sample():
+                size=sum(f.lstat().st_size for root in home.iterdir() for f in root.iterdir())
+                order.append("charge")
+                return size
+            store.external_size=sample
+            with (mock.patch.object(api,"debug_send",send),
+                  mock.patch.object(fake.shutil,"rmtree",delete),
+                  ThreadPoolExecutor(max_workers=1) as pool):
+                with lock:
+                    result=pool.submit(api.peer,worker,"T1",1)
+                    self.assertTrue(ready.wait(2))
+                    root,=home.iterdir();entries=list(root.iterdir())
+                    resume.set();self.assertTrue(attempt.wait(2))
+                    self.assertEqual(order,["lock"],"removal raced the monitor's pending lstat")
+                    charge=sum(f.lstat().st_size for f in entries)
+                self.assertTrue(result.result(timeout=3)["eof"])
+            self.assertGreater(charge,0)
+            self.assertEqual(store.peak,store.reserve+charge)
+            self.assertLess(order.index("charge"),order.index("remove"))
+            self.assertEqual(list(home.iterdir()),[])
+
     def test_retired_peer_unlink_does_not_hide_surviving_charge(self):
         from concurrent.futures import ThreadPoolExecutor
 
@@ -328,6 +376,75 @@ class NoThread:
 
 
 class SupervisorMechanisms(unittest.TestCase):
+    def test_monitor_origin_survives_a_cross_thread_failure_without_private_text(self):
+        for error in (c.Invalid("private-marker"), PermissionError(13, "private-marker")):
+            with self.subTest(kind=type(error).__name__), tempfile.TemporaryDirectory() as td:
+                store=c.ArtifactStore(Path(td)/"results")
+                with mock.patch.object(w.threading,"Thread",NoThread):
+                    guard=w.Guard(store)
+                guard.phase_start("timing",80)
+                guard.context={"event_id":17,"request":{"op":"time","case":"T1"}}
+                guard.stop.wait=mock.Mock(side_effect=[False,True])
+                with mock.patch.object(store,"external_size",side_effect=error):
+                    guard._watch()
+                guard.abort("already-failed")
+                reason="monitor-fault:"+type(error).__name__
+                with self.assertRaises(c.Invalid) as raised:
+                    guard.check()
+                self.assertEqual(str(raised.exception),reason)
+                saved=c.read_json(store.root/"failure.json")
+                self.assertEqual(saved["reason"],reason)
+                origin=saved.get("monitor_origin",{})
+                self.assertEqual(origin.get("phase"),"timing")
+                self.assertEqual(origin["event_id"],17)
+                self.assertEqual(origin["errno"],getattr(error,"errno",None))
+                self.assertRegex(origin["site"],r"^common:[0-9]+$")
+                notes="".join(getattr(raised.exception,"__notes__",()))
+                self.assertIn(origin["site"],notes)
+                self.assertNotIn("private-marker",notes+str(saved))
+                self.assertNotIn(str(store.root),notes+str(saved))
+
+    def test_failed_ping_drains_footer_before_artifact_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            home=Path(td).resolve();exe=home/"baseline-time.exe";exe.write_bytes(b"synthetic")
+            build=dict(peer=dict(path=exe.name,sha256=c.file_hash(exe)),
+                       executables={"baseline-time":dict(path=exe.name,sha256=c.file_hash(exe))})
+            api=fake.FakeAPI();args=types.SimpleNamespace(output=str(home))
+            pending=threading.Event();release=threading.Event();finished=threading.Event()
+            emit=runner.LinePump._emit;join=threading.Thread.join
+            pumps=[]
+            def delay(pump,line):
+                if line==b"ok":
+                    pumps.append(pump.thread);pending.set()
+                    if not release.wait(3):raise AssertionError("missing release")
+                    emit(pump,line);finished.set();return
+                emit(pump,line)
+            def tracked_join(thread,*args,**kwargs):
+                if thread in pumps:release.set()
+                return join(thread,*args,**kwargs)
+            def fail_ping(worker,*args):
+                # Deliver EOF and stall the real stdout reader before its final append.
+                worker.streams[0].close()
+                self.assertTrue(pending.wait(2))
+                raise c.Invalid("failed handshake")
+            with (mock.patch.object(w,"WinAPI",return_value=api),
+                  mock.patch.object(runner,"source_row",return_value={"expected":{}}),
+                  mock.patch.object(runner.Worker,"call",fail_ping),
+                  mock.patch.object(runner.LinePump,"_emit",delay),
+                  mock.patch.object(threading.Thread,"join",tracked_join)):
+                run=runner.Measurement(args,build)
+                try:
+                    with self.assertRaisesRegex(c.Invalid,"failed handshake") as failed:
+                        run.group(("B0",),"time","calibration")
+                    run.abort(failed.exception)
+                    self.assertTrue(finished.is_set(),"abort returned before the footer write")
+                    self.assertFalse(pumps[0].is_alive())
+                    self.assertFalse(any(j["members"] for j in api.jobs.values()))
+                finally:
+                    release.set()
+                    for thread in pumps:join(thread,timeout=2)
+                    if not run.guard.stop.is_set():run.guard.abort("test cleanup")
+
     def test_publication_uses_remaining_global_time_not_completed_diagnostics(self):
         # Drive the real phase transition and deadline checks; stop at the
         # first publication rather than inventing a successful result set.
@@ -494,6 +611,7 @@ class SyntheticFullPipeline(unittest.TestCase):
         # hostname and query the Windows registry in an otherwise fake run.
         with (
             mock.patch.object(w, "WinAPI", return_value=cls.api),
+            mock.patch.object(runner, "ArtifactStore", cls.api.open_store),
             mock.patch.object(w, "verify_private_directory", return_value={}),
             mock.patch.object(runner, "host_windows", return_value=True),
             mock.patch.multiple(runner.platform, system=lambda: "Windows",

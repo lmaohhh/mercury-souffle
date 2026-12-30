@@ -199,6 +199,9 @@ class FakeAPI:
         self.debug_events=queue.Queue();self.continued={};self.retired={}
         self.gold,table=resources()
         self.models={row["source_revision"]==c.BASE:row["expected"] for row in table["models"]}
+    def open_store(self,root):
+        self.store=c.ArtifactStore(root)
+        return self.store
     def debug_kill_on_exit(self):self.order.append(("debug-kill-on-exit",))
     def debug_event(self,timeout_ms):
         try:return self.debug_events.get(timeout=timeout_ms/1000)
@@ -278,7 +281,13 @@ class FakeAPI:
             responses_observed=n+4,exact_compact_request_bytes=True,wire_sha256=hashlib.sha256(wire).hexdigest(),
             launch_sha256=hashlib.sha256(encoded(launch)).hexdigest(),peer_image_sha256=c.file_hash(exe),
             peer_cycles_scope="supervisor-exact-job-members",peer_instance=root.name,peer_executable_name=exe.name)
-        shutil.rmtree(root);del p["peers"][peer]
+        # Only the in-process fake can share the real monitor lock. The EXIT
+        # callback has already revoked all exemptions. Charge the whole tree
+        # before unlinking, never across debug continuation or a pipe wait.
+        with self.store.lock:
+            self.store.check()
+            shutil.rmtree(root)
+        del p["peers"][peer]
         assert not root.exists()
         return trace
 

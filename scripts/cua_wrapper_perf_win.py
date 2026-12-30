@@ -717,6 +717,7 @@ class Guard:
         self.store=store;self.clock=clock;self.started=clock();self.deadline=self.started+seconds
         self.phase_deadline=self.deadline;self.phase="startup";self.jobs=[]
         self.reason=None;self.failure=None;self.reaps=[];self.context={};self.ticks=0;self.stop=threading.Event()
+        self.monitor_origin=None
         self.lock=threading.RLock();self.deadline_handles=[];self.hard_fired=False
         # This fence protects publication/transfer only. Never hold it across a
         # Job call, clock callback, monitor lock, serialization or filesystem I/O.
@@ -875,6 +876,7 @@ class Guard:
             self.failure=dict(schema=1,status="incomplete",reason=reason,phase=self.phase,
                 elapsed_s=self.clock()-self.started,monitor_ticks=self.ticks,jobs=owned,
                 active_request=dict(self.context))
+            if self.monitor_origin is not None:self.failure["monitor_origin"]=self.monitor_origin
             try:self.store.failure(self.failure)
             except BaseException as exc:self.failure["evidence_write_error"]=type(exc).__name__
             # Finish every attempted reap before formatting its public summary.
@@ -911,6 +913,29 @@ class Guard:
             for job in self.jobs:
                 if not job.closed:job.observe()
             self.ticks+=1
+    def _origin(self,exc):
+        # Preserve the failing check, not its exception text, paths or locals.
+        modules={"cua_wrapper_perf_common":"common","cua_wrapper_perf_win":"win",
+                 "cua_wrapper_perf":"runner","__main__":"runner"}
+        site="unknown"
+        tb=exc.__traceback__
+        while tb is not None:
+            frame=tb.tb_frame
+            module=modules.get(frame.f_globals.get("__name__"))
+            if module and frame.f_code.co_name!="require":site=f"{module}:{tb.tb_lineno}"
+            tb=tb.tb_next
+        def number(value):
+            return value if type(value) is int and 0<=value<2**63 else None
+        phase=self.phase if self.phase in ("startup","calibration","timing","allocation","diagnostics","finalize") else "other"
+        return dict(site=site,phase=phase,event_id=number(self.context.get("event_id")),
+                    errno=number(getattr(exc,"errno",None)),winerror=number(getattr(exc,"winerror",None)))
+
+    def _raise_failure(self):
+        error=Invalid(self.reason)
+        if self.monitor_origin is not None:
+            error.add_note("monitor origin: "+compact(self.monitor_origin).decode("ascii"))
+        raise error
+
     def _watch(self):
         while not self.stop.wait(.005):
             try:self.tick()
@@ -919,12 +944,13 @@ class Guard:
                 reason=("artifact-cap" if message=="artifact cap" else
                         "memory-cap" if "memory cap" in message or "peer exceeded cap" in message else
                         "monitor-fault:"+type(exc).__name__)
+                if self.monitor_origin is None:self.monitor_origin=self._origin(exc)
                 self.fail(reason)
     def check(self):
-        if self.reason:raise Invalid(self.reason)
+        if self.reason:self._raise_failure()
         if self.clock()>=min(self.deadline,self.phase_deadline):
             self.tick()
-            if self.reason:raise Invalid(self.reason)
+            if self.reason:self._raise_failure()
     def finish(self):
         self.check();self._stop_threads();self.check()
         require(self.ticks>0,"watchdog never observed progress")
