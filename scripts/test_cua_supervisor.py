@@ -47,6 +47,7 @@ class FakeApi:
 
 
 class FakeProcess:
+    pid = 101
     def __init__(self, data=b"", *, pending=False):
         self.stdout, self.stderr = io.BytesIO(data), io.BytesIO()
         self.returncode, self.killed, self.waited = (None if pending else 0), False, False
@@ -252,6 +253,82 @@ class DrainAndInvocation(unittest.TestCase):
         self.assertIn('"synthetic_cli": true', output.getvalue())
 
 
+class InventoryHandshake(unittest.TestCase):
+    def setUp(self):
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="inventory-fake-")))
+        self.api = FakeApi()
+        self.job = supervisor.OwnedJob(FakeProcess(), api=self.api)
+        self.addCleanup(self.job.cleanup, force=True)
+        self.api.active = self.api.total = 2
+        self.observed = dict(artifact_bytes=0, monitor_samples=0, ready=False)
+        self.observe = supervisor.selftest_observer(self.directory, "fixture", "normal", self.observed)
+
+    def publish(self, root=101, reported=102, child=102):
+        supervisor.marker(self.directory, "root-ready.json", dict(nonce="fixture", pid=root, grandchild_pid=reported))
+        supervisor.marker(self.directory, "grandchild-ready.json", dict(nonce="fixture", pid=child))
+
+    def rejected(self, detail):
+        with self.assertRaises(OSError) as caught:
+            self.observe(self.job, dict(active_processes=2, total_processes=2))
+        self.assertFalse(self.observed["ready"])
+        self.assertFalse((self.directory / "release").is_file())
+        self.assertFalse(self.job.members)
+        self.assertFalse(any(event[0] == "open" for event in self.api.events))
+        self.assertEqual(str(caught.exception),
+                         "Synthetic child/grandchild private-job inventory mismatch stage=ready " + detail)
+
+    def test_fresh_snapshot_not_pre_marker_sample_controls_single_release(self):
+        self.publish()
+        for _ in range(2):
+            self.observe(self.job, dict(active_processes=1, total_processes=1))
+        self.assertTrue(self.observed["ready"])
+        self.assertEqual(supervisor.read_marker(self.directory, "release", "fixture"), {"nonce": "fixture"})
+        self.assertEqual(self.api.events.count("accounting"), 1)
+        self.assertEqual(self.api.events.count(("open", 102)), 1)
+        self.assertEqual(self.job.members, [30])
+
+    def test_root_must_be_owned_suspended_process(self):
+        self.publish(root=103)
+        self.rejected("reason=root-pid active=2 total=2")
+
+    def test_child_cannot_alias_owned_root(self):
+        self.publish(reported=101, child=101)
+        self.rejected("reason=aliased-pid active=2 total=2")
+
+    def test_no_coercion_of_reported_pid(self):
+        self.publish(reported=102.0)
+        self.rejected("reason=invalid-pid active=2 total=2")
+
+    def test_declared_and_self_reported_child_must_match(self):
+        self.publish(reported=103)
+        self.rejected("reason=grandchild-pid active=2 total=2")
+
+    def test_short_or_extra_active_snapshot_is_fatal(self):
+        self.publish()
+        for active, total in ((1, 2), (3, 3)):
+            self.api.active, self.api.total = active, total
+            self.rejected(f"reason=active active={active} total={total}")
+
+    def test_retired_extra_is_still_fatal(self):
+        self.publish()
+        self.api.total = 3
+        self.rejected("reason=total active=2 total=3")
+
+    def test_non_dword_diagnostics_are_fixed_not_interpolated(self):
+        self.publish()
+        self.api.active, self.api.total = "untrusted" * 100, 1 << 32
+        self.rejected("reason=active active=invalid total=invalid")
+
+    def test_count_match_does_not_admit_nonmember_or_dead_child(self):
+        self.publish()
+        for method, result in (("is_member", False), ("wait", True)):
+            with patch.object(self.api, method, return_value=result), self.assertRaisesRegex(OSError, "live member"):
+                self.observe(self.job, dict(active_processes=2, total_processes=2))
+            self.assertFalse(self.job.members)
+            self.assertFalse((self.directory / "release").is_file())
+        self.assertEqual(self.api.events.count(("close", 30)), 2)
+
+
 class SelftestDecisionOracles(unittest.TestCase):
     def fake_run(self, mutation=None):
         def run(argv, seconds, *, evidence, observer, **kwargs):
@@ -259,6 +336,7 @@ class SelftestDecisionOracles(unittest.TestCase):
             supervisor.marker(directory, "root-ready.json", dict(nonce=nonce, pid=101, grandchild_pid=102))
             supervisor.marker(directory, "grandchild-ready.json", dict(nonce=nonce, pid=102))
             class Job:
+                root_pid = 101
                 def sample(self): return dict(active_processes=2, total_processes=2)
                 def pin_member(self, pid):
                     if pid != 102: raise AssertionError("Wrong synthetic member")
@@ -310,6 +388,20 @@ class SelftestDecisionOracles(unittest.TestCase):
                     state["cleanup"][field] = 0 if field != "peak_job_bytes" else 1024 * 1024 * 1024 + 1
             with self.subTest(field=field), self.assertRaises((OSError, ValueError)):
                 self.exercise(self.fake_run(mutate))
+
+    def test_retired_extra_at_cleanup_cannot_pass_as_normal(self):
+        def late(mode, evidence):
+            evidence["cleanup"]["total_processes"] = 3
+        with self.assertRaisesRegex(supervisor.ProbeFailure, "stage=cleanup reason=total active=0 total=3"):
+            self.exercise(self.fake_run(late))
+
+    def test_missing_receipt_cannot_erase_original_failure(self):
+        def fail(argv, seconds, **kwargs):
+            raise supervisor.ProbeFailure("cleanup", [("private job cleanup", OSError("synthetic fault"))])
+        with self.assertRaises(supervisor.ProbeFailure) as caught:
+            self.exercise(fail)
+        self.assertIn("synthetic fault", str(caught.exception))
+        self.assertIn("Missing/invalid private-job memory accounting", str(caught.exception))
 
     def test_artifact_monitor_checks_real_nonempty_fixture_and_limit(self):
         with tempfile.TemporaryDirectory(prefix="artifact-fake-") as temporary:
