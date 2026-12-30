@@ -184,6 +184,21 @@ def checkout_from_log(data: bytes) -> str:
     return matches[0]
 
 
+def require_head_association(run, pr):
+    """An explicit head's parents do not identify the base of the PR event."""
+    links = run.get("pull_requests")
+    require(isinstance(links, list) and len(links) == 1, "Missing or ambiguous PR-head run association")
+    link = links[0]
+    require(isinstance(link, dict) and type(link.get("number")) is int and link["number"] == pr["number"],
+            "Wrong PR-head run association: number")
+    for side in ("head", "base"):
+        part = link.get(side)
+        require(isinstance(part, dict) and part.get("sha") == pr[side]["sha"]
+                and ("ref" not in part or part["ref"] == pr[side]["ref"])
+                and isinstance(part.get("repo"), dict) and type(part["repo"].get("id")) is int
+                and part["repo"]["id"] == REPOSITORY_ID, f"Wrong PR-head run association: {side}")
+
+
 def test_identity(api, row, run, pr, expected_tree, merge, job):
     workflow_ref = (f"refs/pull/{pr['number']}/merge" if run["event"] == "pull_request"
                     else f"refs/heads/{pr['head']['ref']}")
@@ -204,6 +219,7 @@ def test_identity(api, row, run, pr, expected_tree, merge, job):
                 and proof["run_attempt"] == run["run_attempt"] and proof["event_head"] == pr["head"]["sha"]
                 and proof["workflow_ref"] == f"{REPOSITORY}/{row['workflow']}@{workflow_ref}"
                 and proof["job"] == row["job"], "Test source/run/job proof mismatch")
+        claimed_base = proof.get("base")
     else:
         # Existing completed checks need not be re-run merely to add an artifact emitter.
         # Parse only the uniquely logged final checkout SHA from the exact successful check job.
@@ -211,19 +227,21 @@ def test_identity(api, row, run, pr, expected_tree, merge, job):
         actual = checkout_from_log(raw)
         require(actual == row["test_commit"], "Actual checkout log differs from reviewed test commit")
         tested = commit(api, actual)
-        proof = dict(commit=actual, tree=tested["tree"]["sha"], base=row["test_base"],
+        claimed_base = row.get("test_base")
+        proof = dict(commit=actual, tree=tested["tree"]["sha"],
                      parents=[p["sha"] for p in tested["parents"]])
     tested = commit(api, proof["commit"])
     require(proof["tree"] == tested["tree"]["sha"] == expected_tree, "Tests did not exercise exact integrated tree")
     parents = [p["sha"] for p in tested["parents"]]
     require(proof["parents"] == parents, "Tested commit parent proof mismatch")
     base = merge["parents"][0]["sha"]
-    require(proof["base"] == pr["base"]["sha"] == base, "Integration changed the tested base")
-    # Explicit head checkouts have their real parents, NOT synthetic PR-merge parents.
-    # Either identity must still have the exact integrated tree and unchanged tested base.
-    require(proof["commit"] == pr["head"]["sha"] or parents == [base, pr["head"]["sha"]],
-            "Wrong tested merge parents")
-    require(run["event"] != "workflow_dispatch" or proof["commit"] == pr["head"]["sha"],
+    require(claimed_base == pr["base"]["sha"] == base, "Integration changed the tested base")
+    # Classify the actual checkout (log or artifact), not the workflow name or a row hint.
+    is_head = proof["commit"] == pr["head"]["sha"]
+    if is_head and run["event"] == "pull_request":
+        require_head_association(run, pr)
+    require(is_head or parents == [base, pr["head"]["sha"]], "Wrong tested merge parents")
+    require(run["event"] != "workflow_dispatch" or is_head,
             "Manual check did not test the exact reviewed head")
 
 
