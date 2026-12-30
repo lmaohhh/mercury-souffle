@@ -712,7 +712,8 @@ class OwnedJob:
 
 class Guard:
     """Independent watchdog; it does not wait for blocked protocol operations."""
-    def __init__(self,store,seconds=115,clock=time.monotonic):
+    # Windows Python 3.12 monotonic() has coarse ticks. Match the QPC wall clock.
+    def __init__(self,store,seconds=115,clock=time.perf_counter):
         self.store=store;self.clock=clock;self.started=clock();self.deadline=self.started+seconds
         self.phase_deadline=self.deadline;self.phase="startup";self.jobs=[]
         self.reason=None;self.failure=None;self.reaps=[];self.context={};self.ticks=0;self.stop=threading.Event()
