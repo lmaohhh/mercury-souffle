@@ -116,12 +116,40 @@ fn assert_guard_identity(event: &Value, sid: &str, admission: &Value) {
     assert!(event["execution_generation"].as_u64().unwrap() > 0);
     assert!(event["seq"].as_u64().unwrap() > 0);
 }
-fn assert_refusal(events: &[Value], sid: &str, admission: &Value) {
+// Native history stores result text, including entry-owned guard notices. The
+// gateway parses only whole JSON documents; annotated bodies use its string arm.
+fn native_tool_result(event: &Value, receipts: &[Value], entry_index: usize) -> Value {
+    let payload = &event["payload"];
+    let text = payload["result_text"].as_str().expect("native tool result text");
+    let mut values = serde_json::Deserializer::from_str(text).into_iter::<Value>();
+    let body = values.next().expect("fixture JSON body").expect("valid fixture JSON body");
+    let notices: String = receipts.iter()
+        .filter(|receipt| receipt["entry_index"].as_u64() == Some(entry_index as u64)
+            && receipt["tool_call_id"] == payload["tool_id"])
+        .map(|receipt| format!("\n[Mercury guard: {}]", receipt["message"].as_str().expect("guard message")))
+        .collect();
+    assert_eq!(&text[values.byte_offset()..], notices, "only the owning entry's notices follow the JSON body");
+    if notices.is_empty() {
+        assert_eq!(payload["result"], body, "unannotated native JSON stays structured");
+    } else {
+        assert_eq!(payload["result"], text, "annotated results preserve the entire native string");
+    }
+    body
+}
+fn assert_refusal(events: &[Value], sid: &str, admission: &Value, terminal: &Value) {
     let refused = events.iter().find(|e| e["type"] == "tool.complete"
         && e["payload"]["tool_id"] == "guard-failure-5").expect("sixth advertised call gets a result");
     assert_guard_identity(refused, sid, admission);
     assert_eq!(refused["payload"]["approved"], false);
-    assert_eq!(refused["payload"]["result"]["code"], "tool_loop_refused");
+    let receipts = terminal["payload"]["guard_receipts"].as_array().unwrap();
+    let receipt = receipts.iter().find(|receipt| receipt["action"] == "refuse_action"
+        && receipt["tool_call_id"] == "guard-failure-5").expect("terminal refusal receipt");
+    let body = native_tool_result(refused, receipts, receipt["entry_index"].as_u64().unwrap() as usize);
+    assert_eq!(body["code"], "tool_loop_refused");
+    assert_eq!(body["status"], "refused");
+    assert_eq!(body["guardrail_refusal"], true);
+    assert_eq!(body["retryable"], false);
+    assert_eq!(&body["guard"], receipt);
     assert!(events.iter().any(|e| e["type"] == "message.warning"
         && e["payload"]["guard"]["code"] == "exact_failure"
         && e["payload"]["guard"]["observed"] == 2));
@@ -138,18 +166,41 @@ async fn reused_tool_ids_keep_each_reply_lifecycle_refusal_and_replay_once() {
     assert_eq!(terminal["payload"]["status"],"complete");
     let lifecycles:Vec<_>=client.events.iter().filter(|event|matches!(event["type"].as_str(),Some("tool.start"|"tool.complete"))&&event["payload"]["tool_id"]=="guard-reused").cloned().collect();
     assert_eq!(lifecycles.len(),12,"six reply-local calls each advertise and complete, despite identical wire IDs");
+    assert!(lifecycles.windows(2).all(|pair| pair[0]["seq"].as_u64().unwrap() < pair[1]["seq"].as_u64().unwrap()));
+    let history=client.ok("session.history",json!({"session_id":sid})).await;
+    let library=mercury_library::Library::open(root.path()).unwrap();
+    let raw=saved_json(&library.session_dir(&sid).unwrap());
+    assert_eq!(raw["turns"].as_array().unwrap().len(),1);
+    let turn=&raw["turns"][0];
+    assert_eq!(turn["guard_receipts"],terminal["payload"]["guard_receipts"]);
+    let receipts=terminal["payload"]["guard_receipts"].as_array().unwrap();
+    let entries=turn["entries"].as_array().unwrap();
+    let advertised:Vec<_>=entries.iter().enumerate().filter(|(_,entry)|entry["role"]=="assistant"
+        && entry["calls"][0]["id"]=="guard-reused").map(|(index,_)|index).collect();
+    let saved_results:Vec<_>=entries.iter().filter(|entry|entry["role"]=="tool"&&entry["id"]=="guard-reused").collect();
+    let rows:Vec<_>=history["messages"].as_array().unwrap().iter()
+        .filter(|row|row["role"]=="tool"&&row["tool_call_id"]=="guard-reused").collect();
+    assert_eq!(advertised.len(),6);assert_eq!(saved_results.len(),6);assert_eq!(rows.len(),6);
     for (slot,pair) in lifecycles.chunks_exact(2).enumerate() {
         assert_eq!(pair[0]["type"],"tool.start");assert_eq!(pair[1]["type"],"tool.complete");
         assert_guard_identity(&pair[0],&sid,&admission);assert_guard_identity(&pair[1],&sid,&admission);
         assert_eq!(pair[1]["payload"]["approved"],slot<5);
-        if slot==5 {assert_eq!(pair[1]["payload"]["result"]["code"],"tool_loop_refused");}
-        else {assert_eq!(pair[1]["payload"]["result"]["isError"],true);}
+        assert_eq!(entries[advertised[slot]]["calls"].as_array().unwrap().len(),1,"one slot in each authored reply");
+        assert_eq!(pair[1]["payload"]["result_text"],saved_results[slot]["result"]);
+        assert_eq!(pair[1]["payload"]["result_text"],rows[slot]["content"]);
+        assert_eq!(pair[1]["payload"]["approved"],saved_results[slot]["approved"]);
+        let body=native_tool_result(&pair[1],receipts,advertised[slot]);
+        if slot==5 {
+            assert_eq!(body["code"],"tool_loop_refused");
+            assert_eq!(body["retryable"],false);
+            assert_eq!(body["guard"]["entry_index"],advertised[slot]);
+            assert_eq!(body["guard"]["tool_call_id"],"guard-reused");
+        } else {assert_eq!(body["isError"],true);}
     }
     assert_eq!(peer.state.effects.load(Ordering::SeqCst),5);assert_eq!(peer.state.tool_requests.load(Ordering::SeqCst),8);
     let replay=client.ok("session.events.since",json!({"session_id":sid,"last_seen":0,"replay_epoch":terminal["replay_epoch"]})).await;
     let replayed:Vec<_>=replay["events"].as_array().unwrap().iter().filter(|event|matches!(event["type"].as_str(),Some("tool.start"|"tool.complete"))&&event["payload"]["tool_id"]=="guard-reused").cloned().collect();
     assert_eq!(replayed,lifecycles,"snapshot repetition cannot duplicate or discard a later same-ID result");
-    let history=client.ok("session.history",json!({"session_id":sid})).await;
     client.socket.close(None).await.unwrap();gateway.shutdown().await.unwrap();
     let gateway=peer.gateway(root.path()).await;let mut reopened=Client::native(&gateway).await;
     let restored=reopened.ok("session.resume",json!({"session_id":sid})).await;
@@ -173,7 +224,7 @@ async fn warning_refusal_and_output_error_reach_native_receipts() {
     assert_guard_identity(&complete, &sid, &admission);
     assert_eq!(complete["payload"]["status"], "complete");
     assert_eq!(peer.state.effects.load(Ordering::SeqCst), 5, "count physical MCP calls, not tool.start");
-    assert_refusal(&client.events, &sid, &admission);
+    assert_refusal(&client.events, &sid, &admission, &complete);
     assert!(complete["payload"]["guard_receipts"].as_array().unwrap().iter()
         .any(|r| r["action"] == "refuse_action" && r["tool_call_id"] == "guard-failure-5"));
     assert_eq!(std::fs::read_to_string(workspace.path().join("guard-progress.txt")).unwrap(), "landed after refusal");
@@ -204,6 +255,19 @@ async fn warning_refusal_and_output_error_reach_native_receipts() {
         .find(|e| e["role"] == "assistant").unwrap()["text"].as_str().unwrap();
     assert!(raw_text.len() > visible.len(), "rejected suffix remains in durable raw storage");
     assert_eq!(raw_turn["guard_output"], stopped["payload"]["guard_output"]);
+    let replay=client.ok("session.events.since",json!({"session_id":sid,"last_seen":0,
+        "replay_epoch":stopped["replay_epoch"]})).await;
+    let output_completions:Vec<_>=replay["events"].as_array().unwrap().iter()
+        .filter(|event|event["type"]=="message.complete"&&event["admission_id"]==output_admission["admission_id"]).collect();
+    assert_eq!(output_completions.len(),1,"one output-stop terminal event");
+    assert_eq!(*output_completions[0],stopped);
+    let retry=submit_guard(&mut client,&sid,"public-output","guard-output").await;
+    assert_eq!(retry["admission_id"],output_admission["admission_id"]);
+    assert_eq!(retry["status"],"terminal");
+    assert_eq!(peer.state.output_requests.load(Ordering::SeqCst),1,"a stopped output admission never resends");
+    assert_eq!(client.ok("session.history",json!({"session_id":sid})).await["messages"],after["messages"]);
+    let retried_raw=saved_json(&library.session_dir(&sid).unwrap());
+    assert_eq!(retried_raw["turns"],raw["turns"],"retry preserves raw history and its single output receipt");
     client.socket.close(None).await.unwrap();
     gateway.shutdown().await.unwrap();
 }
@@ -229,7 +293,7 @@ async fn guard_completion_replays_once_and_isolates_sessions() {
     let complete = resumed.event("message.complete").await;
     let mut observed = resumed.events.clone();
     observed.push(warning.clone());
-    assert_refusal(&observed, &sid, &admission);
+    assert_refusal(&observed, &sid, &admission, &complete);
     assert_eq!(peer.state.effects.load(Ordering::SeqCst), 5);
     let replay = resumed.ok("session.events.since", json!({"session_id":sid,"last_seen":0,
         "replay_epoch":warning["replay_epoch"]})).await;
