@@ -1,3 +1,4 @@
+#[path = "loop_guards/structured_oracles.rs"]
 mod structured_oracles;
 use crate::{Config,EndpointProtocol,provider::Provider};
 use serde_json::{Value,json};
