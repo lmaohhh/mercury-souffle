@@ -130,16 +130,25 @@ pub(crate) struct AttemptOutputGuard {
     pub entry: usize,
     pub visible_offset: usize,
     pub usage: Option<crate::usage::Usage>,
+    active: bool,
 }
 impl AttemptOutputGuard {
     pub fn begin(&mut self) -> Result<(), OutputLoop> {
         self.check()?;
         self.watches = Default::default();
         self.usage = None;
+        self.active = true;
         Ok(())
+    }
+    pub fn prepare(&mut self, entry: usize, visible_offset: usize) {
+        if self.detected.is_none() {
+            self.watches = Default::default(); self.usage = None; self.active = false;
+            self.entry = entry; self.visible_offset = visible_offset;
+        }
     }
     pub fn push(&mut self, channel: OutputChannel, text: &str) -> Result<(), OutputLoop> {
         self.check()?;
+        self.active = true;
         let index = channel as usize;
         for scalar in text.chars() {
             self.watches[index].append(scalar);
@@ -152,9 +161,12 @@ impl AttemptOutputGuard {
     }
     pub fn finish(&mut self, interrupted: bool) -> Result<(), OutputLoop> {
         self.check()?;
+        if !self.active { return Ok(()); }
         for channel in [OutputChannel::Visible, OutputChannel::Reasoning, OutputChannel::ReasoningDetails] {
             if let Some(keep) = self.watches[channel as usize].inspect(interrupted) { return self.stop(channel, keep); }
         }
+        self.active = false;
+        self.usage = None;
         Ok(())
     }
     fn check(&self) -> Result<(), OutputLoop> {

@@ -12,7 +12,8 @@ fn output_thresholds_count_unicode_scalars() {
     let mut guard = AttemptOutputGuard::default();
     guard.push(OutputChannel::Visible, &"🧭".repeat(15_999)).unwrap();
     guard.finish(false).unwrap();
-    assert!(guard.push(OutputChannel::Visible, "🧭").is_err());
+    let mut guard = AttemptOutputGuard::default();
+    assert!(guard.push(OutputChannel::Visible, &"🧭".repeat(16_000)).is_err());
 }
 
 #[test]
@@ -47,6 +48,10 @@ fn output_watch_is_chunk_independent_and_bounded() {
     guard.push(OutputChannel::Visible, &"a".repeat(9000)).unwrap();
     guard.push(OutputChannel::Reasoning, &"b".repeat(9000)).unwrap();
     guard.finish(false).unwrap();
+    assert!(guard.finish(true).is_ok(), "a completed attempt cannot be interrupted a second time");
+    guard.begin().unwrap();
+    guard.push(OutputChannel::Visible, &"a".repeat(9000)).unwrap();
+    guard.push(OutputChannel::Reasoning, &"b".repeat(9000)).unwrap();
     assert!(guard.finish(true).is_err());
 }
 

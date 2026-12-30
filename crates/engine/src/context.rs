@@ -732,6 +732,7 @@ impl Summarizer<'_> {
                             pending.start = index;
                             piece.clear();
                         }
+                        Err(error) if crate::loop_guard::output::is_loop(&error) => return Err(error),
                         Err(_) if self.use_fallback => {
                             return Ok(fallback::summary(&text, history, pending, self.redact));
                         }
@@ -744,6 +745,7 @@ impl Summarizer<'_> {
         }
         match self.request(session, &text, &piece).await {
             Ok(reply) => Ok(reply),
+            Err(error) if crate::loop_guard::output::is_loop(&error) => Err(error),
             Err(_) if self.use_fallback => Ok(fallback::summary(&text, history, pending, self.redact)),
             Err(error) => Err(error),
         }

@@ -833,7 +833,10 @@ impl Session {
             result = context::compress_for_turn_limit(
                 &mut candidate, index, provider, budget, self.settings.redact_secrets,
                 &self.directory, summary_dispatch_budget,
-            ) => result.unwrap_or(false),
+            ) => match result {
+                Err(error) if loop_guard::output::is_loop(&error) => return Err(error),
+                result => result.unwrap_or(false),
+            },
         };
         if !recovered || cancel.is_cancelled() { return Ok(false); }
         let mut earlier = provider::conversation_messages(&candidate, &self.directory, continuation_route)?;

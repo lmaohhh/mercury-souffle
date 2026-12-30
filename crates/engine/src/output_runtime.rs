@@ -12,7 +12,7 @@ impl OutputSlot {
     pub async fn scope<F: std::future::Future>(&self, future: F) -> F::Output { CURRENT.scope(self.clone(), future).await }
     pub fn bind(&self, entry: usize, visible_offset: usize) {
         let mut slot = self.0.lock().expect("output guard poisoned");
-        if slot.detected.is_none() { slot.entry = entry; slot.visible_offset = visible_offset; }
+        slot.prepare(entry,visible_offset);
     }
     pub fn begin(&self) -> Result<(), OutputLoop> { self.0.lock().expect("output guard poisoned").begin() }
     pub fn push(&self, channel: OutputChannel, text: &str) -> Result<(), OutputLoop> { self.0.lock().expect("output guard poisoned").push(channel, text) }

@@ -552,9 +552,18 @@ impl SummaryPreparation {
         if !authorized(&provider.turn_config(), false) || !job.current() {
             return Ok(false);
         }
-        let (text, output) = tokio::select! { biased;
+        let result = tokio::select! { biased;
             _=cancel.cancelled()=>return Ok(false),
-            result=provider.summarize_on_route(&request.messages,request.cap)=>result?,
+            result=provider.summarize_on_route(&request.messages,request.cap)=>result,
+        };
+        let (text,output) = match result {
+            Ok(output) => output,
+            Err(mut error) => {
+                if let Some(stopped) = error.downcast_mut::<crate::loop_guard::output::OutputLoop>() {
+                    job.account(stopped.usage.take(),request.cap)?;
+                }
+                return Err(error);
+            }
         };
         if !job.account(output.usage, request.cap)?
             || cancel.is_cancelled()
