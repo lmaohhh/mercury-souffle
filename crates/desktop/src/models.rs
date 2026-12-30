@@ -212,7 +212,8 @@ pub(super) struct State {
     usage_apply: Option<UsageRequest>,
     provider_push: Option<ProviderPushRequest>,
     pending_endpoint_save: Option<bool>,
-    apply_error: Option<String>,
+    apply_error: Option<(ProviderPushOwner, String)>,
+    committed_provider_revision: u64,
     pub picker: bool,
     pub return_focus: Option<&'static str>,
     pub query: String,
@@ -260,6 +261,7 @@ impl Default for State {
             provider_push: None,
             pending_endpoint_save: None,
             apply_error: None,
+            committed_provider_revision: 0,
             return_focus: None,
             query: String::new(),
             catalog: Vec::new(),
@@ -303,8 +305,10 @@ impl Default for State {
 pub(super) fn account_choice(id: &str) -> String { format!("account:{id}") }
 
 /// Only successful endpoint saves may commit the draft to the connected session.
-pub(super) fn provider_save_applied(app: &Mercury, commit: bool) -> bool {
-    commit && !app.running && app.models.error.is_none()
+pub(super) fn provider_save_revision(app: &Mercury) -> u64 { app.models.committed_provider_revision }
+
+pub(super) fn provider_save_applied(app: &Mercury, previous: u64) -> bool {
+    previous != app.models.committed_provider_revision && !app.running && app.models.error.is_none()
 }
 
 /// Endpoint policy is separate from the complete vendor catalog route sent with a remote save.
@@ -511,6 +515,7 @@ impl State {
         self.catalog_apply_route = None;
         self.catalog_draft = false;
         self.error = None;
+        self.apply_error = None;
     }
     pub fn load_options(&mut self, config: &Config) {
         let endpoint = self.option_endpoint(config);
@@ -803,7 +808,7 @@ impl Mercury {
         self.models.loading = true;
         self.models.catalog_apply_route = if refresh { self.catalog_gateway() } else { None };
         self.models.catalog_draft = self.drafting_endpoint();
-        self.models.error.clone_from(&self.models.apply_error);
+        self.models.error = self.provider_apply_error();
         let request = CatalogRequest {
             generation: self.models.generation,
             scope: key,
@@ -873,6 +878,13 @@ impl Mercury {
                 return Task::none();
             }
         };
+        if self.connections.config.mode == connections::Mode::Local && self.config.kind == ProviderKind::CliProxyApi {
+            let selection = conn.select_settings();
+            let config = self.config.clone();
+            let request = self.begin_provider_push();
+            return Task::perform(async move { conn.configure_local_provider(&config, selection).await },
+                move |result| Message::Models(Action::ProviderPushed(request.clone(), result)));
+        }
         let body = remote_provider_payload(&self.config, &self.models.options);
         let request = self.begin_provider_push();
         Task::perform(
@@ -882,7 +894,13 @@ impl Mercury {
     }
     fn provider_push_owner(&self) -> ProviderPushOwner {
         ProviderPushOwner { owner:self.catalog_owner(), epoch:self.run_id, model:self.config.model.clone(),
-            options:serde_json::json!(self.models.options), mode:self.connections.config.mode, gateway:self.chat.route_key() }
+            options:serde_json::json!(self.models.options), mode:self.connections.config.mode, gateway:self.chat.route_key(),
+            endpoint_name:self.models.endpoint_name.clone() }
+    }
+
+    fn provider_apply_error(&self) -> Option<String> {
+        self.models.apply_error.as_ref().filter(|(owner, _)| owner == &self.provider_push_owner())
+            .map(|(_, message)| message.clone())
     }
 
     fn begin_provider_push(&mut self) -> ProviderPushRequest {
@@ -1136,7 +1154,7 @@ impl Mercury {
                         self.models.catalog_endpoint = scope_for(&endpoint, self.config.kind).ok();
                         self.models.catalog_at = Some(Instant::now());
                         self.models.catalog_retry_at = None;
-                        self.models.error.clone_from(&self.models.apply_error);
+                        self.models.error = self.provider_apply_error();
                         self.portal_connected = portal::is_available();
                         if apply_route && self.config.kind.uses_catalog_route() {
                             let mut route_changed = false;
@@ -1473,6 +1491,7 @@ impl Mercury {
             self.models.reload_endpoints();
         }
         Preferences::save(&self.config, self.models.selected_endpoint.as_deref())?;
+        self.models.committed_provider_revision = self.models.committed_provider_revision.wrapping_add(1);
         self.models.error = None;
         self.commit_endpoint_draft();
         if close {
@@ -1495,6 +1514,10 @@ fn edit_endpoint_protocol(app: &mut Mercury, protocol: Option<EndpointProtocol>)
 fn save_endpoint_provider(app: &mut Mercury, close: bool) -> Task<Message> {
     let valid = app.config.validate().and_then(|()| app.config.validate_endpoint_options(&app.models.options));
     if let Err(error) = valid { app.models.error = Some(error.to_string()); return Task::none(); }
+    if !app.is_portal() && app.models.vault.is_none() {
+        app.models.error = Some(tr("Private provider storage is unavailable").into());
+        return Task::none();
+    }
     app.models.pending_endpoint_save = Some(close);
     app.models.apply_error = None;
     let push = app.apply_with_usage(false);
@@ -1532,12 +1555,24 @@ fn restore_endpoint_draft(app: &mut Mercury, active: ActiveProvider) {
     app.models.show_options();
 }
 
+fn retire_endpoint_save(app: &mut Mercury) {
+    if app.models.pending_endpoint_save.is_some() && let Some(connection) = app.chat.connection.as_ref() {
+        connection.select_settings();
+    }
+    app.models.pending_endpoint_save = None;
+    app.models.provider_push = None;
+    app.models.usage_apply = None;
+    app.models.apply_error = None;
+}
+
 fn settle_endpoint_protocol_draft(app: &mut Mercury, draft: EndpointDraft) -> bool {
+    if app.models.provider_push.as_ref().is_some_and(|request| !request.matches(&app.provider_push_owner())) {
+        retire_endpoint_save(app);
+    }
     let context = app.endpoint_form_context();
     let mut restored = false;
     if draft.context.is_some() && context != draft.context {
-        app.models.pending_endpoint_save = None;
-        app.models.provider_push = None;
+        retire_endpoint_save(app);
         // A different settings page discards the abandoned form. A preset opens its own new form.
         let form = draft.opens_form.then(|| app.active_provider());
         if let Some(active) = app.models.held.take() {
@@ -1573,7 +1608,7 @@ fn complete_provider_push(app: &mut Mercury, result: Result<serde_json::Value, S
         }
         Err(error) => {
             app.models.pending_endpoint_save = None;
-            app.models.apply_error = Some(error.clone());
+            app.models.apply_error = Some((app.provider_push_owner(), error.clone()));
             app.models.error = Some(error);
             Task::none()
         }
@@ -2253,7 +2288,7 @@ mod tests {
             assert!(app.config == active);
             let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
             let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
-            let _ = app.update(Message::Models(Action::SaveEndpoint));
+            save_tests::commit_save(&mut app);
             assert!(app.models.error.is_none(), "{:?}", app.models.error);
             let id = app.models.selected_endpoint.clone().unwrap();
             assert_eq!(vault.config(&id).unwrap().endpoint_protocol,Some(EndpointProtocol::Responses));
@@ -2353,7 +2388,7 @@ mod tests {
             app.models.selected_endpoint=Some("auto".into());
             app.models.endpoint_name="Automatic".into();
             let _=app.update(Message::SettingsView(settings::View::CustomEndpoints));
-            let _=app.update(Message::Models(Action::SaveEndpoint));
+            save_tests::commit_save(&mut app);
             assert!(app.models.error.is_none(),"{:?}",app.models.error);
             assert!(store.config("auto").unwrap().endpoint_protocol.is_none());
             assert_eq!(store.native_route("auto").unwrap(),Some(opaque));
@@ -3156,7 +3191,7 @@ mod tests {
 
             // Save stores the endpoint, once, and it stays in use after leaving.
             test_and_choose(&mut app);
-            let _ = app.update(Message::Models(Action::SaveEndpoint));
+            save_tests::commit_save(&mut app);
             assert!(app.models.error.is_none(), "{:?}", app.models.error);
             let stored = vault.list().unwrap();
             assert_eq!(stored.len(), 1);
@@ -3189,7 +3224,7 @@ mod tests {
                 let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
                 let _ = app.update(Message::ApiKey("removed-key".into()));
                 let _ = app.update(Message::Model("qwen3".into()));
-                let _ = app.update(Message::Models(Action::SaveEndpoint));
+                save_tests::commit_save(&mut app);
                 assert!(app.models.error.is_none(), "{:?}", app.models.error);
                 app.models.selected_endpoint.clone().expect("saving selects the endpoint")
             };
@@ -3281,6 +3316,10 @@ mod tests {
             let task = app.models_update(Action::SaveEndpoint);
             assert!(app.models.error.is_none(), "{:?}", app.models.error);
             assert!(iced_runtime::task::into_stream(task).is_some(), "saving reaches the gateway");
+            assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k3", "pending Save is not a commit");
+            // Authored unit acknowledgement; save_tests also drives the actual native Save task.
+            let owner = app.models.provider_push.clone().unwrap();
+            let _ = app.models_update(Action::ProviderPushed(owner, Ok(serde_json::json!({}))));
             assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k4");
             assert_eq!(route(&vault).protocol.as_deref(), Some("responses"));
             let request = app.catalog_request();

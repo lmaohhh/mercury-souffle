@@ -1807,7 +1807,7 @@ impl Mercury {
         let draft_edit = matches!(&message, Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::CliproxyApi(_) | models::Action::EndpointProtocol(_)));
         let endpoint_draft = self.endpoint_draft(&message);
-        let commit = matches!(&message, Message::SaveProvider | Message::Models(models::Action::SaveEndpoint | models::Action::ApplyProvider(_)));
+        let provider_revision = models::provider_save_revision(self);
         let remote_form = match &message {
             Message::Models(models::Action::SaveOptions) => Some(false),
             Message::Models(models::Action::ResetOptions) => Some(true),
@@ -1821,7 +1821,7 @@ impl Mercury {
         accounts::sign_in::retain_local(self);
         let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options), self.config.endpoint_protocol);
         let changed = before != after;
-        if (changed && !drafting) || models::provider_save_applied(self, commit) { self.chat.settings_explicit = true; }
+        if (changed && !drafting) || models::provider_save_applied(self, provider_revision) { self.chat.settings_explicit = true; }
         let settings = if self.chat.is_remote() {
             if let Some(reset) = remote_form && !self.running && self.models.error.is_none() {
                 // The form edits user preferences. The remote model owns its provider group and
@@ -1838,7 +1838,7 @@ impl Mercury {
             } else {
                 Task::none()
             }
-        } else if (changed && !draft_edit && !drafting) || models::provider_save_applied(self, commit) {
+        } else if (changed && !draft_edit && !drafting) || models::provider_save_applied(self, provider_revision) {
             if self.running { self.hold_local_settings() } else { self.sync_selected_settings(None) }
         } else {
             Task::none()

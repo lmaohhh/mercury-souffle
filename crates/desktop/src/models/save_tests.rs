@@ -2,6 +2,46 @@
 use super::*;
 use iced::futures::StreamExt;
 
+pub(super) fn commit_save(app: &mut Mercury) {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+        let host = local_owner(app).await;
+        let before = app.models.committed_provider_revision;
+        let message = provider_reply(app.update(Message::Models(Action::SaveEndpoint))).await;
+        assert!(matches!(&message, Message::Models(Action::ProviderPushed(_,Ok(_)))));
+        let _ = app.update(message);
+        assert!(app.models.committed_provider_revision != before, "a no-op test must still reach its commit boundary");
+        app.chat.connection.as_ref().unwrap().close();
+        host.shutdown().await.unwrap();
+    });
+}
+
+#[test]
+fn endpoint_protocol_local_managed_proxy_save_and_selection_use_its_typed_owner() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
+            let (mut app, _directory, store) = app_with_store();
+            app.config.kind = ProviderKind::CliProxyApi;
+            app.config.cliproxyapi = Some(Box::new(mercury_engine::cliproxyapi::CliproxyApiOptions::default()));
+            app.config.validate().unwrap();
+            let original = app.config.cliproxyapi.clone();
+            let host = local_owner(&mut app).await;
+            let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
+            let message = provider_reply(app.update(Message::Models(Action::SaveEndpoint))).await;
+            assert!(matches!(&message, Message::Models(Action::ProviderPushed(_,Ok(_)))), "managed save must not hit generic provider.set rejection");
+            let _ = app.update(message);
+            let id = app.models.selected_endpoint.clone().unwrap();
+            assert_eq!(store.config(&id).unwrap().kind, ProviderKind::CliProxyApi);
+            assert!(store.config(&id).unwrap().cliproxyapi == original);
+            let selected = provider_reply(app.update(Message::Models(Action::UseEndpoint(id)))).await;
+            assert!(matches!(&selected, Message::Models(Action::ProviderPushed(_,Ok(_)))), "saved-row selection keeps the same specialized control");
+            let _ = app.update(selected);
+            assert!(app.config.cliproxyapi == original);
+            app.chat.connection.as_ref().unwrap().close();
+            host.shutdown().await.unwrap();
+        });
+    });
+}
+
 async fn provider_reply(task: Task<Message>) -> Message {
     let mut stream = iced_runtime::task::into_stream(task).expect("Save starts real asynchronous work");
     tokio::time::timeout(Duration::from_secs(30), async {

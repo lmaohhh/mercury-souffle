@@ -9,6 +9,7 @@ pub(super) struct ProviderPushOwner {
     pub options: serde_json::Value,
     pub mode: Mode,
     pub gateway: Option<String>,
+    pub endpoint_name: String,
 }
 
 #[derive(Clone, PartialEq, Eq)]
