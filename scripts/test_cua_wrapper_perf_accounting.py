@@ -189,6 +189,13 @@ class Accounting(unittest.TestCase):
         (self.root/'measure-private').mkdir()
         for name in FILES:
             (self.results/name).write_bytes(b'{"schema":0}\n')
+        # The closed schema must reject an incomplete file before reading its status.
+        with self.assertRaisesRegex(c.Invalid, 'run fields'):
+            v.verify_results(self.results, self.build)
+        incomplete = dict(schema=1, status='incomplete', limits=c.LIMITS, phases={},
+                          build_sha256='0' * 64, overlay_sha256='1' * 64, affinity=[],
+                          monitor={}, claims={}, supervision='', platform={})
+        (self.results/'run.json').write_bytes(c.compact(incomplete) + b'\n')
         with self.assertRaisesRegex(c.Invalid, 'run status'):
             v.verify_results(self.results, self.build)
 
