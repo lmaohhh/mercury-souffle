@@ -321,6 +321,105 @@ class WindowsApiBoundaryTests(unittest.TestCase):
             verify.assert_not_called()
         self.assertEqual(events, ["freed"])
 
+    def _alias_readback(self, *, directory=True, owner_matches=True, trustee_matches=True,
+                         count=1, ace_type=0, mask=0x1f01ff, acl_present=True, acl_valid=True,
+                         flags=None, control=None, size=None, conversion_ok=True):
+        import ctypes
+        import struct
+        from types import SimpleNamespace
+
+        # LA is a synthetic display spelling, not evidence of the runner's identity.
+        sid = "S-1-5-21-101-202-303-500"
+        other = "S-1-5-21-101-202-303-501"
+        flags = ("OICI" if directory else "ID") if flags is None else flags
+        control = ("P" if directory else "AI") if control is None else control
+        rendered = f"O:LAD:{control}(A;{flags};FA;;;LA)"
+        encoded = ctypes.create_unicode_buffer(rendered)
+        sid_data = struct.pack("<BB6s5I", 1, 5, (5).to_bytes(6, "big"), 21, 101, 202, 303, 500 if trustee_matches else 501)
+        header = struct.pack("<BBHI", ace_type, 3 if directory else 16, size if size is not None else 8 + len(sid_data), mask)
+        ace = ctypes.create_string_buffer(header + sid_data)
+        strings = {1001: ctypes.create_unicode_buffer(sid if owner_matches else other),
+                   ctypes.addressof(ace) + 8: ctypes.create_unicode_buffer(sid if trustee_matches else other)}
+        allocated, freed, queried = [], [], []
+
+        def get_security(path, kind, fields, owner, group, dacl, sacl, output):
+            self.assertEqual((kind, fields), (1, 5))
+            if owner is not None:
+                owner._obj.value = 1001
+            if dacl is not None and acl_present:
+                dacl._obj.value = 1002
+            output._obj.value = 1003
+            allocated.append(1003)
+            return 0
+
+        def convert(descriptor, revision, fields, output, length):
+            self.assertEqual((descriptor.value, revision, fields), (1003, 1, 5))
+            output._obj.value = ctypes.addressof(encoded)
+            allocated.append(output._obj.value)
+            return True
+
+        def info(acl, output, length, mode):
+            self.assertEqual((acl.value, length, mode), (1002, 12, 2))
+            output._obj[0] = count
+            output._obj[1] = 8 + len(header) + len(sid_data)
+            return True
+
+        def get_ace(acl, index, output):
+            self.assertEqual((acl.value, index), (1002, 0))
+            output._obj.value = ctypes.addressof(ace)
+            return True
+
+        def numeric(pointer, output):
+            queried.append(pointer.value)
+            if not conversion_ok:
+                return False
+            output._obj.value = ctypes.addressof(strings[pointer.value])
+            allocated.append(output._obj.value)
+            return True
+
+        def check(ok):
+            if not ok:
+                raise OSError("synthetic Win32 refusal")
+
+        kernel = SimpleNamespace(LocalFree=lambda p: freed.append(p.value))
+        security = SimpleNamespace(
+            GetNamedSecurityInfoW=get_security, ConvertSecurityDescriptorToStringSecurityDescriptorW=convert,
+            IsValidAcl=lambda p: acl_valid and p.value == 1002, GetAclInformation=info, GetAce=get_ace,
+            IsValidSid=lambda p: p.value in strings, GetLengthSid=lambda p: len(sid_data),
+            ConvertSidToStringSidW=numeric)
+        try:
+            with patch.object(peer.os, "name", "nt"), patch.object(peer, "windows_api", return_value=(kernel, security)), \
+                 patch.object(peer, "current_sid", return_value=sid), patch.object(peer, "wincheck", check):
+                result = peer.verify_private(self.envfile, directory=directory, protected=directory)
+            self.assertCountEqual(queried, list(strings))
+            self.assertEqual(result, rendered)
+        finally:
+            self.assertCountEqual(freed, allocated)
+
+    def test_alias_readback_checks_both_real_sids_for_private_directory_and_file(self):
+        for directory in (True, False):
+            with self.subTest(directory=directory):
+                try:
+                    self._alias_readback(directory=directory)
+                except ValueError as error:
+                    self.fail(f"Sole current-user grant was rejected: {error}")
+
+    def test_display_alias_cannot_establish_owner_or_trustee_identity(self):
+        for change in ({"owner_matches": False}, {"trustee_matches": False}, {"count": 2},
+                       {"count": 0}, {"ace_type": 1}, {"mask": 0x120089}, {"size": 8},
+                       {"acl_present": False}, {"acl_valid": False}, {"control": ""},
+                       {"flags": "OICIIO"}, {"flags": ""}):
+            with self.subTest(change=change), self.assertRaises(ValueError) as caught:
+                self._alias_readback(**change)
+            self.assertNotIn("S-1-", str(caught.exception))
+
+    def test_alias_readback_does_not_fall_back_on_conversion_error(self):
+        with self.assertRaises(OSError):
+            try:
+                self._alias_readback(conversion_ok=False)
+            except ValueError as error:
+                self.fail(f"Readback never reached binary identity validation: {error}")
+
     def test_acl_readback_uses_actual_returned_descriptor_and_rejects_extra_principal(self):
         import ctypes
         from types import SimpleNamespace
