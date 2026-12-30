@@ -224,17 +224,25 @@ class FakeAPI:
     def close(self,h):self.order.append(("close",h))
     def resolve(self,h):return self.aliases.get(h,h)
     def members(self,h):return sorted(self.jobs[self.resolve(h)]["members"])
-    def assign(self,job,h):self.jobs[job]["members"].add(h);self.order.append(("assigned",h))
+    def assign(self,job,h):self.jobs[self.resolve(job)]["members"].add(h);self.order.append(("assigned",h))
     def owned(self,job,pid):
-        assert pid in self.jobs[job]["members"];return pid
-    def spawn_suspended(self,argv,env,cwd,job,debug=False):
+        assert pid in self.jobs[self.resolve(job)]["members"];return pid
+    def spawn_suspended(self,argv,env,cwd,job,*,debug,check,prepare):
+        check()
         pid=self.new();out=Stream();err=Stream();err.send(b"")
         self.procs[pid]=dict(image=str(Path(argv[0]).resolve()),created=pid,
             exited=False,cycles=0,env=env,job=job,out=out,err=err,peers={})
         self.procs[pid].update(lifecycle=hashlib.sha256(),commands=0,calls=0,
             alloc=Path(argv[0]).stem.endswith("-alloc"),
             model=self.models[not Path(argv[0]).stem.startswith("candidate-")])
-        self.order.append(("suspended",pid));self.assign(job,pid);self.order.append(("resumed",pid))
+        self.order.append(("suspended",pid));self.assign(job,pid)
+        try:
+            check();prepare(pid,pid);check()
+        except BaseException:
+            self.procs[pid]["exited"]=True;self.jobs[self.resolve(job)]["members"].discard(pid)
+            out.close();err.close();self.close(pid)
+            raise
+        self.order.append(("resumed",pid))
         if debug:self.debug_send(pid,3)
         out.send(b"\nrunning 1 test\ntest cua::perf_tests::matched_worker ... \n")
         return pid,pid,[Input(self,pid),out,err]

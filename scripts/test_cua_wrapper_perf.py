@@ -295,6 +295,68 @@ class NoThread:
 
 
 class SupervisorMechanisms(unittest.TestCase):
+    def test_publication_uses_remaining_global_time_not_completed_diagnostics(self):
+        # Drive the real phase transition and deadline checks; stop at the
+        # first publication rather than inventing a successful result set.
+        class Published(Exception):
+            pass
+        for publication, expected in ((10.01, None), (115.01, "hard-deadline")):
+            with self.subTest(publication=publication):
+                now = [0.0]
+                store = mock.Mock()
+                with mock.patch.object(w.threading, "Thread", NoThread):
+                    guard = w.Guard(store, clock=lambda: now[0])
+                run = object.__new__(runner.Measurement)
+                run.guard, run.store, run.inventory = guard, store, object()
+                run.phases = {}
+                run.calibrate = run.timing = run.allocate = lambda: None
+                run.diagnose = lambda: now.__setitem__(0, 9.99)
+                run.peer_traces = run.instances = range(552)
+                run.private_inventory = []
+                run.build = {"peer": {"sha256": "1" * 64}}
+                run.abort = mock.Mock()
+                def write(name, value):
+                    self.assertEqual(name, "peer-evidence.json")
+                    now[0] = publication
+                    guard.check()
+                    raise Published()
+                store.put.side_effect = write
+                try:
+                    run.execute()
+                except Published:
+                    failure = None
+                except c.Invalid as exc:
+                    failure = str(exc)
+                else:
+                    self.fail("publication never exercised")
+                self.assertEqual(failure, expected)
+                self.assertEqual(guard.reason, expected)
+                self.assertEqual(guard.deadline, 115)
+                self.assertEqual(guard.phase, "finalize")
+                self.assertEqual(run.phases["diagnostics"], 9.99)
+                store.put.assert_called_once()
+
+    def test_phase_uses_the_watchdog_clock_even_when_system_ticks_stand_still(self):
+        # On Windows Python 3.12 the system tick can outlast a whole request.
+        now = [10.0]
+        measurement = object.__new__(runner.Measurement)
+        measurement.phases = {}
+        measurement.guard = types.SimpleNamespace(
+            clock=lambda: now[0], phase_start=mock.Mock(), check=mock.Mock())
+        def advance():
+            now[0] += 0.000125
+        with mock.patch.object(runner, "time", types.SimpleNamespace(monotonic=lambda: 4.0)):
+            measurement.phase("timing", 80, advance)
+        self.assertAlmostEqual(measurement.phases["timing"], 0.000125, places=10)
+        measurement.guard.phase_start.assert_called_once_with("timing", 80)
+        measurement.guard.check.assert_called_once_with()
+
+    def test_default_watchdog_uses_the_high_resolution_monotonic_counter(self):
+        with mock.patch.object(w.threading, "Thread", NoThread):
+            guard = w.Guard(mock.Mock())
+        self.assertIs(guard.clock, time.perf_counter)
+        self.assertEqual(guard.deadline - guard.started, 115)
+
     def test_debug_creation_gate_precedes_continue_and_preserves_exceptions(self):
         order=[]
         api=types.SimpleNamespace(close=lambda h:order.append(("close",h)),
@@ -550,7 +612,7 @@ class SyntheticFullPipeline(unittest.TestCase):
     def test_common_pool_across_arms_and_missing_base_peer(self):
         self.assertNotIn(b.PEER_SOURCE,self.build["sources"]["baseline"]["pristine"])
         self.assertEqual(self.build["sources"]["candidate"]["pristine"][b.PEER_SOURCE],
-            "16bc72860e4b6921f30206dbc054c322effc20b19c30535dc113784296ee7f00")
+            "8240577bfb5754d9511e29838cdc58b7d806601f4af59dbd2478da3009cc33f6")
         self.assertNotIn("prepared_input_bytes",self.build["goldens"]["W4"])
         # Baseline W4 permits eight; synthetic candidate only five. Same for BOTH passes.
         events=v.jsonl(self.results/"events.jsonl")

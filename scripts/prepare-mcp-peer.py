@@ -235,8 +235,10 @@ def prepare(plan):
     require(sha256(source) == plan["source_sha256"], "Standalone source changed after planning")
     acl = create_private_directory(root)
     temporary = root / "test-tmp"
-    temporary.mkdir(mode=0o700)
-    verify_private(temporary, directory=True)
+    # Python 3.13 mkdir(0o700) on Windows admits Administrators too. Apply
+    # the same atomic, protected, current-user-only policy as the root.
+    create_private_directory(temporary)
+    verify_private(temporary, directory=True, protected=True)
     copied = root / "native_peer.rs"
     shutil.copyfile(source, copied)
     require(sha256(copied) == plan["source_sha256"], "Standalone source copy differs")

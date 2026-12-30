@@ -74,6 +74,12 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Matched deadline mechanism tests failed' }
           & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf.py
           if ($LASTEXITCODE -ne 0) { throw 'Matched supervisor mechanism tests failed' }
+          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_accounting.py
+          if ($LASTEXITCODE -ne 0) { throw 'Matched accounting regression tests failed' }
+          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_evidence.py
+          if ($LASTEXITCODE -ne 0) { throw 'Matched evidence regression tests failed' }
+          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_ownership.py
+          if ($LASTEXITCODE -ne 0) { throw 'Matched ownership regression tests failed' }
       - name: Verify complete MCP and CUA selector inventories and run ordinary tests
         run: |
           $mcp = & cargo +stable test --locked -p mercury-engine --lib mcp:: -- --list --format=terse

@@ -185,7 +185,7 @@ def noop(d):
     return {"elapsed_ns":ns,"worker_cycles":cycles}
 
 PEER_NAME="mercury-mcp-peer.exe"
-PEER_SOURCE="16bc72860e4b6921f30206dbc054c322effc20b19c30535dc113784296ee7f00"
+PEER_SOURCE="8240577bfb5754d9511e29838cdc58b7d806601f4af59dbd2478da3009cc33f6"
 MCP="crates/engine/src/mcp.rs"
 NATIVE_SCOPE="start/refresh/warm outside operation timers; close/count-check before response"
 ALLOCATION_SCOPE=("requested Rust bytes: owned input/setup through one operation return; counters/peak "
@@ -315,57 +315,324 @@ def synchronized(fn):
         with self.lock:return fn(self,*args,**kwargs)
     return call
 
+# The builder leaves only these two entries; preflight-private is transient.
+_BUILD = {'build.json', 'static'}
+_COMPLETE = _BUILD | {'results', 'measure-private'}
+_RESULTS = {'run.json', 'events.jsonl', 'rows.jsonl', 'allocations.jsonl', 'calibration.json',
+            'cleanup.jsonl', 'summary.json', 'console.jsonl', 'peer-evidence.json'}
+
+
+def _ordinary(st, directory=False):
+    require(not getattr(st, 'st_file_attributes', 0) & 0x400 and not stat.S_ISLNK(st.st_mode),
+            'output reparse point')
+    if directory:
+        require(stat.S_ISDIR(st.st_mode), 'output directory required')
+    else:
+        require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, 'output special file or link')
+    return st
+
+
+def _identity(st):
+    require(st.st_ino, 'unidentified output object')
+    return st.st_dev, st.st_ino
+
+
+def _stamp(st):
+    return (_identity(st), st.st_mode, st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _directory(path):
+    return _identity(_ordinary(path.lstat(), True))
+
+
+def _parents(path):
+    # Check from the outside in, before any resolve/open/descent.
+    return tuple(_directory(p) for p in (*reversed(path.parents), path))
+
+
+def output_layout(output, complete=None):
+    _parents(output)
+    entries = {p.name for p in output.iterdir()}
+    if complete is None:
+        complete = entries == _COMPLETE
+    require(entries == (_COMPLETE if complete else _BUILD), 'unexpected output layout')
+    _ordinary((output/'build.json').lstat())
+    _directory(output/'static')
+    if complete:
+        _directory(output/'results')
+        _directory(output/'measure-private')
+    return complete
+
+
+class OutputInventory:
+    """Fresh exact file receipts at cold boundaries, sampled metadata during work."""
+    def __init__(self, output, build, *, complete=None):
+        complete = output_layout(output, complete)
+        self.output = output
+        self.owner = _directory(output)
+        self.static = output/'static'
+        self.build_file = output/'build.json'
+        self.sizes = dict(build['static_sizes'])
+        self.hashes = dict(build['static_inventory'])
+        require(self.hashes and self.hashes.keys() == self.sizes.keys(), 'static inventory keys')
+        if complete:
+            self.check_results(output/'results')
+        receipt = _ordinary(self.build_file.lstat())
+        self.build_stamp = _stamp(receipt)
+        data = compact(build) + b'\n'
+        require(receipt.st_size == len(data) <= 128*MIB and
+                file_hash(self.build_file) == digest(data), 'build.json binding drift')
+        self.snapshot = self.scan(hashing=True)
+        for key, item in [*build['executables'].items(), ('native-peer', build['peer'])]:
+            name = 'inputs/'+key+'.exe'
+            require(item['path'] == 'static/'+name and self.hashes.get(name) == item['sha256'],
+                    'static executable hash/path drift')
+        require(self.sizes['inputs/native-peer.exe'] == integer(build['peer']['bytes'], 1),
+                'static peer size drift')
+        self.children = {p.name for p in self.snapshot if p.parent == self.static}
+        self.samples = itertools.cycle(self.snapshot)
+        self.dynamic = None
+
+    @staticmethod
+    def check_results(root):
+        require(root.name == 'results', 'output result path')
+        require(not any((root.parent/'measure-private').iterdir()), 'unexpected private fixture output')
+        paths = list(root.iterdir())
+        require({p.name for p in paths} == _RESULTS, 'incomplete/unexpected result files')
+        total = sum(_ordinary(p.lstat()).st_size for p in paths)
+        require(total <= LIMITS['artifact_bytes'] - ArtifactStore.reserve, 'measurement artifact cap')
+
+    def scan(self, *, hashing):
+        # Enumerate actual names; never open a path taken from the manifest.
+        # Cargo can leave empty target directories; only files have receipts.
+        stamps = {}
+        found = set()
+        top = {k.partition('/')[0] for k in self.hashes}
+        pending = [self.static]
+        while pending:
+            folder = pending.pop()
+            stamps[folder] = _stamp(_ordinary(folder.lstat(), True))
+            for path in folder.iterdir():
+                st = path.lstat()
+                key = path.relative_to(self.static).as_posix()
+                if stat.S_ISDIR(st.st_mode):
+                    _ordinary(st, True)
+                    require(folder != self.static or key in top, 'unexpected static directory')
+                    pending.append(path)
+                    continue
+                _ordinary(st)
+                require(key in self.hashes and key not in found, 'unexpected static output file')
+                require(relative(key).as_posix() == key, 'static path mismatch')
+                message = ('static executable hash or size drift' if key.startswith('inputs/')
+                           else 'static build input drift')
+                require(st.st_size == integer(self.sizes[key]), message)
+                if hashing:
+                    require(file_hash(path) == sha(self.hashes[key]), message)
+                stamps[path] = _stamp(st)
+                found.add(key)
+        require(found == self.hashes.keys(), 'missing static inventory entry')
+        return stamps
+
+    def bind(self):
+        self.dynamic = {p: _directory(self.output/p) for p in ('results', 'measure-private')}
+        self.sample()
+
+    def sample(self):
+        # No second hash of a large target or build.json on the hot path.
+        require(_directory(self.output) == self.owner and
+                {p.name for p in self.output.iterdir()} == _COMPLETE, 'unexpected output entry')
+        for name, identity in self.dynamic.items():
+            require(_directory(self.output/name) == identity, 'output root replaced')
+        require(_stamp(_ordinary(self.build_file.lstat())) == self.build_stamp, 'build.json drift')
+        require(_stamp(_ordinary(self.static.lstat(), True)) == self.snapshot[self.static] and
+                {p.name for p in self.static.iterdir()} == self.children, 'static layout drift')
+        path = next(self.samples)
+        parents = []
+        while path != self.static:
+            parents.append(path)
+            path = path.parent
+        for path in reversed(parents):
+            st = path.lstat()
+            _ordinary(st, stat.S_ISDIR(st.st_mode))
+            require(_stamp(st) == self.snapshot[path], 'static metadata drift')
+
+    def unchanged(self):
+        self.sample()
+        require(self.scan(hashing=False) == self.snapshot, 'static metadata drift')
+
+
+def verify_output(root, build):
+    require(root.name == 'results', 'unexpected output result path')
+    OutputInventory(root.parent, build, complete=True)
+
+
 class ArtifactStore:
-    """One owned dynamic root; static inputs are deliberately elsewhere."""
+    """Ordinary usage excludes a single, physically precharged emergency reserve."""
+    reserve = 65536
+    capacity = {'failure.json': 32768, 'failure-cleanup.json': 16384,
+                'hard-deadline.json': 8192, 'failure-event.json': 8192}
+
     def __init__(self, root, cap=8*MIB):
-        self.root=Path(root); self.cap=cap
+        self.root = Path(root)
+        self.cap = cap
+        require(sum(self.capacity.values()) == self.reserve <= cap and
+                max(self.capacity.values()) <= self.reserve//2, 'failure reserve')
         self.root.mkdir(parents=True, exist_ok=False)
-        self.peak=0
-        self.external_size=lambda:0
-        self.public_names=None
-        self.lock=threading.RLock()
-        self.reserve=65536  # failure evidence must survive a cap fault
+        self.owner = _parents(self.root)
+        self.peak = self.reserve
+        self.external_size = lambda: 0
+        self.public_names = None
+        self.lock = threading.RLock()
+        self.slots = {}
+        self.published = set()
+        self.released = set()
+        self.failure_errors = {}
+        for name, length in self.capacity.items():
+            path = self.root/(name+'.slot')  # not an upload extension
+            with path.open('xb') as f:
+                require(f.write(b' '*length) == length, 'short emergency reservation')
+                f.flush()
+                self.slots[name] = _identity(_ordinary(os.fstat(f.fileno())))
+            self._owned(path, name)
+
+    def _owned(self, path, name):
+        st = _ordinary(path.lstat())
+        require(_identity(st) == self.slots[name] and st.st_size == self.capacity[name],
+                'emergency slot drift')
+
+    def _root(self):
+        require(_parents(self.root) == self.owner, 'artifact root replaced')
+
     @synchronized
     def size(self):
-        total=0
-        pending=[self.root]
+        self._root()
+        reserved = {(name if name in self.published else name+'.slot'): name
+                    for name in self.slots if name not in self.released}
+        total = 0
+        pending = [self.root]
         while pending:
-            root=pending.pop();directory=root.lstat()
-            require(stat.S_ISDIR(directory.st_mode) and not (getattr(directory,"st_file_attributes",0)&0x400),
-                    "artifact reparse point")
+            root = pending.pop()
+            _directory(root)
             for p in root.iterdir():
-                st=p.lstat()
-                require(not stat.S_ISLNK(st.st_mode) and not (getattr(st,"st_file_attributes",0)&0x400),
-                        "artifact reparse point")
+                if root == self.root and p.name in reserved:
+                    self._owned(p, reserved.pop(p.name))
+                    continue
+                st = p.lstat()
                 if self.public_names is not None:
-                    require(p.name in self.public_names and stat.S_ISREG(st.st_mode),"unexpected public path")
-                if stat.S_ISDIR(st.st_mode):pending.append(p)
+                    require(p.name in self.public_names and stat.S_ISREG(st.st_mode), 'unexpected public path')
+                if stat.S_ISDIR(st.st_mode):
+                    _ordinary(st, True)
+                    pending.append(p)
                 else:
-                    require(stat.S_ISREG(st.st_mode) and st.st_nlink==1,"artifact special file or link")
-                    total+=st.st_size
-        total+=self.external_size()
-        self.peak=max(total,self.peak)
+                    total += _ordinary(st).st_size
+        require(not reserved, 'missing emergency slot')
+        total += self.external_size()
+        self.peak = max(total+self.reserve, self.peak)
         return total
+
     @synchronized
     def check(self):
-        require(self.size() <= self.cap-self.reserve, "artifact cap")
+        require(self.size() <= self.cap-self.reserve, 'artifact cap')
+
+    def _target(self, name, data):
+        require(name not in self.capacity and not name.endswith('.slot') and
+                (self.public_names is None or name in self.public_names), 'unexpected public path')
+        require(self.size()+len(data) <= self.cap-self.reserve, 'artifact cap')
+        return confined(self.root, name)
+
     @synchronized
     def put(self, name, value):
-        data=compact(value)+b"\n"; target=confined(self.root,name)
-        require(not target.exists(), "artifact overwrite")
-        require(self.size()+len(data)<=self.cap-self.reserve, "artifact cap")
-        target.parent.mkdir(parents=True,exist_ok=True)
-        with target.open("xb") as f: f.write(data)
+        data = compact(value)+b'\n'
+        target = self._target(name, data)
+        require(not target.exists(), 'artifact overwrite')
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open('xb') as f:
+            require(f.write(data) == len(data), 'short artifact write')
+
     @synchronized
     def append(self, name, value):
-        data=(wire_bytes(value) if name=="events.jsonl" else compact(value))+b"\n"
-        target=confined(self.root,name)
-        require(self.size()+len(data)<=self.cap-self.reserve,"artifact cap")
-        with target.open("ab") as f: f.write(data)
+        data = (wire_bytes(value) if name == 'events.jsonl' else compact(value))+b'\n'
+        with self._target(name, data).open('ab') as f:
+            require(f.write(data) == len(data), 'short artifact append')
+
     @synchronized
-    def failure(self, value, name="failure.json"):
-        # Only bounded public metadata/digests; no exception body/fixture dump.
-        data=compact(value)+b"\n"
-        require(len(data)<=self.reserve//2 and self.size()+len(data)<=self.cap,
-                "failure evidence cap")
-        with confined(self.root,name).open("xb") as f: f.write(data)
+    def failure(self, value, name='failure.json'):
+        # The faulty tree/monitor is not an authority for an already charged
+        # slot. Check just the owner chain and the one file, never size().
+        require(name in self.slots and name not in self.published, 'unexpected failure receipt')
+        try:
+            data = compact(value)
+            length = self.capacity[name]
+            require(len(data)+1 <= length, 'failure evidence cap')
+            self._root()
+            path = self.root/(name+'.slot')
+            target = self.root/name
+            try:
+                target.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                raise Invalid('failure receipt exists')
+            # A read-only verifier can still reject after successful physical
+            # retirement. Its logical reserve has never been returned to use.
+            late = name in self.released
+            if not late:
+                self._owned(path, name)
+            with path.open('x+b' if late else 'r+b') as f:
+                identity = _identity(_ordinary(os.fstat(f.fileno())))
+                if late:
+                    self.slots[name] = identity
+                    self.released.remove(name)
+                require(identity == self.slots[name], 'emergency slot replaced')
+                payload = data.ljust(length-1)+b'\n'
+                require(f.write(payload) == length, 'short failure receipt')
+                f.flush()
+                f.seek(0)
+                require(f.read(length+1) == payload, 'failure receipt readback')
+            self._root()
+            self._owned(path, name)
+            path.rename(target)  # Windows: no replacement of an existing destination
+            self._owned(target, name)
+            self.published.add(name)
+        except BaseException as exc:
+            self.failure_errors[name] = type(exc).__name__
+            raise
+
+    @synchronized
+    def finish(self):
+        require(not self.published and not self.failure_errors, 'incomplete artifact store')
+        self.check()
+        for name in self.slots:
+            self._root()
+            path = self.root/(name+'.slot')
+            self._owned(path, name)
+            require(path.read_bytes() == b' '*self.capacity[name], 'changed emergency slot')
+            self._owned(path, name)
+            path.unlink()
+            self.released.add(name)
+
+    def clean_probe(self, mode):
+        # Only the authored preflight layout, after watchdog and Job drain.
+        self._root()
+        expected = {'tree': 'grandchild.pid', 'monitor': 'grandchild.pid',
+                    'memory': 'memory-attempt.json', 'artifact': 'nested/growth.bin'}
+        body = expected.get(mode)
+        slots = {(name if name in self.published else name+'.slot'):name
+                 for name in self.slots if name not in self.released}
+        names = set(slots) | ({body.split('/')[0]} if body else set())
+        require({p.name for p in self.root.iterdir()} == names, 'unexpected preflight output')
+        for path, name in slots.items():
+            self._owned(self.root/path, name)
+        if body:
+            path = self.root/body
+            if path.parent != self.root:
+                _directory(path.parent)
+                require(list(path.parent.iterdir()) == [path], 'unexpected nested probe output')
+            _ordinary(path.lstat())
+            path.unlink()
+            if path.parent != self.root:
+                path.parent.rmdir()
+        for path, name in slots.items():
+            self._owned(self.root/path, name)
+            (self.root/path).unlink()
+        self.root.rmdir()

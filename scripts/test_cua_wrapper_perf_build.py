@@ -32,7 +32,7 @@ BASE = "aefd73e97b35ac14609ce793649243578d1956ba"
 CANDIDATE = "da2f8b4af6aec7a8f2b664006c1e33eb80adc98f"
 PEER = "crates/engine/src/mcp/native_peer.rs"
 PEER_FILE = ROOT / PEER
-PEER_HASH = "16bc72860e4b6921f30206dbc054c322effc20b19c30535dc113784296ee7f00"
+PEER_HASH = "8240577bfb5754d9511e29838cdc58b7d806601f4af59dbd2478da3009cc33f6"
 MCP = {
     "merged-pr54": ("bcb6d775ba6b9ef8124ca217cd67375ab109c1bebc9904d2c41c4996b71b3165", ["mcp"]),
     "full-upgrade-correctness-P1-P3": (

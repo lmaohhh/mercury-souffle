@@ -32,6 +32,8 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
+          # git show --format=%P must see both tested merge parents.
+          fetch-depth: 2
       - name: Set runner-local Cargo paths
         shell: pwsh
         run: |

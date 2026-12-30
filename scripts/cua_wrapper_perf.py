@@ -117,7 +117,7 @@ class Worker:
         run.begin_command(self.job,self.home,request)
         before=self.job.peer_cycles()
         worker_before=self.job.exited(self.pid)["cycles"]
-        wall_start=time.perf_counter_ns();started=time.monotonic()-run.guard.started
+        wall_start=time.perf_counter_ns();started=run.guard.clock()-run.guard.started
         result=None
         try:
             self.streams[0].write(raw);self.streams[0].flush()
@@ -149,7 +149,7 @@ class Worker:
                 worker_pid=self.pid,worker_created=self.job.processes[self.pid]["identity"]["created"],
                 worker_process_cycles_before=worker_before,worker_process_cycles_after=worker_after,
                 request_wall_ns=wall_ns,
-                start_s=started,end_s=time.monotonic()-run.guard.started)
+                start_s=started,end_s=run.guard.clock()-run.guard.started)
             run.store.append("events.jsonl",event);run.events[event_id]=event
             return event
         except BaseException as exc:
@@ -181,15 +181,19 @@ class Worker:
 
 
 class Measurement:
-    def __init__(self,args,build,job_factory=None,guard_factory=None):
+    def __init__(self,args,build,job_factory=None,guard_factory=None,*,inventory=None):
         from cua_wrapper_perf_win import OwnedJob,Guard,WinAPI
+        from cua_wrapper_perf_common import OutputInventory
         self.args=args;self.output=Path(args.output);self.build=build
+        if inventory is None and "static_inventory" in build:
+            inventory=OutputInventory(self.output,build,complete=False)
+        self.inventory=inventory
         self.store=ArtifactStore(self.output/"results")
         self.store.public_names={"run.json","events.jsonl","rows.jsonl","allocations.jsonl","calibration.json",
-            "cleanup.jsonl","summary.json","console.jsonl","peer-evidence.json","failure.json",
-            "failure-event.json","failure-cleanup.json","hard-deadline.json"}
+            "cleanup.jsonl","summary.json","console.jsonl","peer-evidence.json"}
         self.private=self.output/"measure-private";self.private.mkdir(exist_ok=False)
         self.private_stat(self.private);self.private=self.private.resolve()
+        if self.inventory is not None:self.inventory.bind()
         self.store.external_size=self.private_output_bytes
         self.peer=self.output/build["peer"]["path"]
         self.inputs={};self.instances=set();self.active=None;self.home_sessions={};self.metadata={};self.frozen=False
@@ -199,9 +203,23 @@ class Measurement:
         self.event_id=0;self.events={};self.rows=[];self.allocations=[];self.calibration={};self.active_plan={}
         self.phases={};self.failed_request=None;self.sessions=[];self.cleanups=[]
         self.peer_traces=[];self.private_inventory=[]
-        # Create every public stream once, even on an early failure.
-        for name in ("events.jsonl","rows.jsonl","allocations.jsonl","cleanup.jsonl","console.jsonl"):
-            (self.store.root/name).touch(exist_ok=False)
+        # Stream setup still counts against the original watchdog deadline.
+        try:
+            for name in ("events.jsonl","rows.jsonl","allocations.jsonl","cleanup.jsonl","console.jsonl"):
+                (self.store.root/name).touch(exist_ok=False)
+        except BaseException as exc:
+            self.abort(exc)
+            raise
+
+    def abort(self,exc):
+        self.guard.abort("measurement-incomplete:"+type(exc).__name__)
+        errors=dict(self.store.failure_errors)
+        if self.guard.failure:
+            for key in ("reap_error","evidence_write_error","cleanup_evidence_error"):
+                if key in self.guard.failure:errors[key]=self.guard.failure[key]
+        if errors:
+            # Keep native exception bodies private and preserve the original cause.
+            raise Invalid("measurement cleanup/evidence fault: "+compact(errors).decode("ascii")) from exc
     def accept_ping(self,arm,mode,cases):
         previous=self.metadata.setdefault((arm,mode),cases)
         exact(cases,previous,"ping changed across workers")
@@ -229,6 +247,8 @@ class Measurement:
         return st
 
     def private_output_bytes(self):
+        inventory=getattr(self,"inventory",None)
+        if inventory is not None:inventory.sample()
         # Never follow a reparse point. D deletes its own command-local tree;
         # only its observed retirement may race the monitor's directory walk.
         self.private_stat(self.private)
@@ -402,8 +422,8 @@ class Measurement:
                 require(worker.closed and not any(worker.home.iterdir()),"unexpected private worker leftovers")
                 worker.home.rmdir();del self.home_sessions[worker.home]
     def phase(self,name,seconds,fn):
-        self.guard.phase_start(name,seconds);start=time.monotonic()
-        fn();self.phases[name]=time.monotonic()-start
+        self.guard.phase_start(name,seconds);start=self.guard.clock()
+        fn();self.phases[name]=self.guard.clock()-start
         self.guard.check();require(self.phases[name]<=seconds,"phase exceeded internal budget")
     def calibrate(self):
         job,workers=self.group(("B0",),"time","calibration");worker=workers["B0"]
@@ -452,10 +472,14 @@ class Measurement:
         self.close_group(job,workers)
     def execute(self):
         try:
+            require(self.inventory is not None,"missing static inventory")
+            self.store.check()
             self.phase("calibration",5,self.calibrate)
             self.phase("timing",80,self.timing)
             self.phase("allocation",15,self.allocate)
             self.phase("diagnostics",10,self.diagnose)
+            # Publication uses only the remainder of the original absolute deadline.
+            self.guard.phase_start("finalize",max(.001,self.guard.deadline-self.guard.clock()))
             require(len(self.peer_traces)==len(self.instances)==552,"native peer lifetime coverage")
             self.store.put("peer-evidence.json",dict(peer_sha256=self.build["peer"]["sha256"],
                 sessions=self.peer_traces,all_eof=True,unexpected_files=[],
@@ -463,7 +487,6 @@ class Measurement:
             require(not any(self.private.iterdir()),"unreaped private fixture directory")
             from cua_wrapper_perf_verify import summarize
             self.store.put("summary.json",summarize(self.rows,self.events,self.allocations))
-            self.guard.phase_start("finalize",max(.001,self.guard.deadline-time.monotonic()))
             monitor=self.guard.finish()
             run=dict(schema=1,status="complete",limits=LIMITS,phases=self.phases,
                 build_sha256=file_hash(self.output/"build.json"),overlay_sha256=self.build["overlay_sha256"],
@@ -475,21 +498,25 @@ class Measurement:
                     cpu_identifier=os.environ.get("PROCESSOR_IDENTIFIER","unavailable"),
                     logical_cpus=os.cpu_count(),cpu_flags="not queried",power_state="not queried"))
             self.store.put("run.json",run)
-            require(time.monotonic()<=self.guard.deadline,"final artifact deadline")
+            require(self.guard.clock()<=self.guard.deadline,"final artifact deadline")
+            self.store.finish()
+            require(self.guard.clock()<=self.guard.deadline,"final artifact deadline")
+            # Cold inventory verification only after all workers and watchdogs stop.
+            self.inventory.unchanged()
             from cua_wrapper_perf_verify import verify_results
             return verify_results(self.store.root,self.build)
         except BaseException as exc:
-            self.guard.abort("measurement-incomplete:"+type(exc).__name__)
+            self.abort(exc)
             raise
 
 
 def measure(args):
     require(host_windows(),"measurement requires real hosted Windows; no synthetic fallback")
     from cua_wrapper_perf_verify import verify_build
-    build=verify_build(args) # static integrity hashing is outside measured execution
+    build,inventory=verify_build(args,measuring=True) # cold integrity pass before execution
     from cua_wrapper_perf_win import verify_private_directory
     verify_private_directory(args.output)
-    return Measurement(args,build).execute()
+    return Measurement(args,build,inventory=inventory).execute()
 
 
 def parser():

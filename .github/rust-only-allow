@@ -30,4 +30,7 @@ scripts/prepare-mcp-peer.py # hosted standalone edition-2024 native fixture comp
 scripts/test_prepare_mcp_peer.py # stdlib setup parser/plan and mocked native boundary regressions
 scripts/test_cua_wrapper_perf_build.py # offline matched overlay and common native fixture source tests
 scripts/test_cua_wrapper_perf_deadline.py # synthetic private Job deadline and cleanup regression tests
+scripts/test_cua_wrapper_perf_accounting.py # offline matched accounting regression tests
+scripts/test_cua_wrapper_perf_evidence.py # offline matched evidence regression tests
+scripts/test_cua_wrapper_perf_ownership.py # offline matched ownership regression tests
 .github/workflows/cua-wrapper-perf.yml # read-only matched Windows wrapper/transport performance checks
