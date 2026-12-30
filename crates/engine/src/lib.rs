@@ -776,6 +776,12 @@ impl Session {
         tools.settle_journal(&mut self.history.turns[index],events);
         self.history.turns[index].guards = tools.log();
         if matches!(result,Ok(None) | Err(_)) { let _ = output.finish(true); }
+        if let Some((entry, delta)) = output.take_rejected_visible() {
+            let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.get_mut(entry) else {
+                bail!("Stopped output lost its bound raw assistant entry");
+            };
+            text.push_str(&delta);
+        }
         let stopped = output.take().or_else(|| result.as_ref().ok()?.as_ref()?.as_ref().err()?
             .downcast_ref::<loop_guard::output::OutputLoop>().cloned());
         if let Some(error) = stopped {

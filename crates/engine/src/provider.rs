@@ -3214,7 +3214,8 @@ impl Provider {
         let guard = OutputSlot::current();
         guard.begin()?;
         let mut watched_emit = |text: &str| -> Result<()> {
-            guard.push(OutputChannel::Visible, text)?;
+            if cache_refresh { guard.push(OutputChannel::Visible, text)?; }
+            else { guard.push_visible(text)?; }
             emit(text)
         };
         let emit = &mut watched_emit;
