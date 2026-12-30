@@ -147,6 +147,13 @@ those checks ran, not that the wrapper got faster. For the comparison, inspect
 both passes and the identical-binary control. Receipt publication uses only
 the time left on the original 115-second clock, not another diagnostics window.
 
+If the monitor stops a run, start with `monitor origin` in the traceback.
+Its source label and line identify the check that failed, rather than the
+worker that noticed it. The phase, event number and numeric OS error help
+separate a directory walk from a Job failure without exposing paths or
+payloads. On abort the supervisor reaps the Job and drains the console readers
+before cleanup, even if the first worker handshake failed.
+
 Matched hosted measurements for PR55 are pending. Compare the exact PR54 baseline
 `aefd73e97b35ac14609ce793649243578d1956ba` and exact candidate using one identical,
 hash-bound test-only worker overlay. The baseline, one byte-identical control
