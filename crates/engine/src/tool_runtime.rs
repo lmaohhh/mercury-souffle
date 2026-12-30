@@ -1,4 +1,7 @@
 //! Engine-owned turn/job guard state. No mutex guard crosses an await.
+#[cfg(test)]
+#[path = "tool_runtime_tests.rs"]
+mod tests;
 use crate::{Event, ToolCall, loop_guard::{GuardLog, GuardReceipt, tools::{Admission, OutcomeKind, ToolLoopGuard, ToolPolicy}}};
 use anyhow::Result;
 use async_channel::Sender;
