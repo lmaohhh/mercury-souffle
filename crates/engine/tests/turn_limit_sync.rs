@@ -324,10 +324,11 @@ impl Harness {
         Session::open_for_profile(&self.chat, Some(self.profile.path()), self.profile.path()).unwrap()
     }
     async fn run(&self, session: &mut Session, prompt: String) -> Vec<Event> {
+    // Keep the large Session future out of the nested seed, retained-turn and timeout futures.
         let (events, receiver) = async_channel::unbounded();
-        bounded("public Session turn", session.turn_with_options(
+        bounded("public Session turn", Box::pin(session.turn_with_options(
             self.config.clone(), self.options.clone(), prompt, vec![], events, CancellationToken::new(),
-        )).await.unwrap();
+        ))).await.unwrap();
         drain(&receiver)
     }
     async fn seeded(&self) -> (Session, Turn) {
@@ -655,9 +656,9 @@ async fn turn_limit_sync_delivered_current_text_blocks_later_rejection_recovery(
         seen
     };
     let (result, mut seen) = tokio::join!(
-        bounded("partial-output public turn", session.turn_with_options(
+        bounded("partial-output public turn", Box::pin(session.turn_with_options(
             harness.config.clone(), harness.options.clone(), CURRENT.into(), vec![], events, CancellationToken::new(),
-        )), observe,
+        ))), observe,
     );
     result.unwrap();
     seen.extend(drain(&receiver));
@@ -700,9 +701,9 @@ async fn check_gated_summary(scenario: Scenario) {
         (seen, before)
     };
     let (result, (mut seen, before)) = tokio::join!(
-        bounded("gated-summary public turn", session.turn_with_options(
+        bounded("gated-summary public turn", Box::pin(session.turn_with_options(
             harness.config.clone(), harness.options.clone(), CURRENT.into(), vec![], events, cancel.clone(),
-        )), observe,
+        ))), observe,
     );
     result.unwrap();
     seen.extend(drain(&receiver));
@@ -945,9 +946,9 @@ async fn check_delivered(case: Overlap) {
         before
     };
     let (result, mut seen) = tokio::join!(
-        bounded("delivery then refusal", session.turn_with_options(
+        bounded("delivery then refusal", Box::pin(session.turn_with_options(
             harness.config.clone(), harness.options.clone(), CURRENT.into(), vec![], events, CancellationToken::new(),
-        )), observe,
+        ))), observe,
     );
     result.unwrap();
     seen.extend(drain(&receiver));
