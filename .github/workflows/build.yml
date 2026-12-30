@@ -245,6 +245,14 @@ jobs:
       - name: Check the workspace in the dev profile
         run: cargo check --locked --workspace --features mercury-cliproxyapi-launcher/gateway
         shell: bash
+      - name: Build native gateway owner fixture host
+        shell: bash
+        run: |
+          cargo +stable build --locked -p mercury-desktop --bin mercury
+          executable="$GITHUB_WORKSPACE/target/debug/mercury"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then executable="$executable.exe"; fi
+          test -f "$executable"
+          printf 'MERCURY_TEST_DESKTOP_EXE=%s\n' "$executable" >> "$GITHUB_ENV"
       # Every failing test is reported, not only the first crate's.
       - run: cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast
         shell: bash

@@ -114,6 +114,14 @@ jobs:
           "$PYO3_PYTHON" -B scripts/ci_timed.py --name python-host-build
           --report "$RUNNER_TEMP/workspace-phases.jsonl" --
           cargo +stable build --locked -p mercury-python-host
+      - name: Build native gateway owner fixture host
+        shell: bash
+        run: |
+          cargo +stable build --locked -p mercury-desktop --bin mercury
+          executable="$GITHUB_WORKSPACE/target/debug/mercury"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then executable="$executable.exe"; fi
+          test -f "$executable"
+          printf 'MERCURY_TEST_DESKTOP_EXE=%s\n' "$executable" >> "$GITHUB_ENV"
       - name: Compile the complete workspace test inventory once
         id: build-tests
         env:

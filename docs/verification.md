@@ -44,6 +44,8 @@ The authored fixture suites cover the [saved endpoint setting](configuration-ref
 - `cargo test --locked -p mercury-gateway --test provider endpoint_protocol` selects save/restart followed by an actual loopback Responses turn.
 - `cargo test --locked -p mercury-desktop --lib endpoint_protocol` selects draft/Save/Cancel, current-agent embedded Providers and stale generic completions. Also select `agent_prefs::tests` for other-agent root isolation; `endpoint_protocol_native_buttons_bind_three_values_and_respect_managed_busy` checks the native three-button bindings. `a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved` retains connected-session settings revision assertions.
 
+The cold local-owner fixture also requires a real native host. Build it first with `cargo build --locked -p mercury-desktop --bin mercury`, then set `MERCURY_TEST_DESKTOP_EXE` to the absolute `target/debug/mercury` path (`mercury.exe` on Windows). Run `cargo test --locked -p mercury-gateway-core --lib owner::endpoint_protocol_tests` for the spawned cold owner, `cargo test --locked -p mercury-desktop --lib endpoint_protocol_save_task` for delayed ACK/Cancel/catalog ownership, and `cargo test --locked -p mercury-engine --lib endpoint_protocol_tests` for fresh and resumed child protocol selection. These fixtures use isolated profiles and loopback providers; no configured account is contacted.
+
 These selectors describe regression coverage, not an assertion that checks ran on a particular revision. Runtime compilation/execution and platform UI captures must be reported separately by the accepting check run.
 
 ## Repetition-guard regression selectors
@@ -51,7 +53,8 @@ These selectors describe regression coverage, not an assertion that checks ran o
 The [user-facing notices](first-chat.md#when-mercury-stops-repetitive-work) and [engine ownership](architecture.md#send-run-and-save) have independent layers of regression fixtures:
 
 - `cargo test --locked -p mercury-engine --lib loop_guard` selects bounded canonical identity, Unicode output and pure tool-policy cases.
-- `cargo test --locked -p mercury-engine --lib provider::tests::loop_guards` selects authored native HTTP/SSE fixtures rather than detector-only mocks.
+- `cargo test --locked -p mercury-engine --lib provider::tests::loop_guards` selects authored native HTTP/SSE fixtures, including foreground summaries, rather than detector-only mocks.
+- `cargo test --locked -p mercury-engine --lib inference::tests::loop_guards` selects structured inference callback order, sixth refusal and reachable-fallback exclusion at the owning coordinator layer. The original provider P04 selector remains; these stricter execution subcases live above protocol code.
 - `cargo test --locked -p mercury-engine --test loop_guards` selects real Session, direct tools, MCP and authenticated nested-helper fixtures, including durable accepted/raw history and cancellation.
 - `cargo test --locked -p mercury-engine --lib mcp_batch::tests::batch_admission_and_observation_ignore_completion_schedule` selects the private batch admission owner as well as native sequential/parallel effect counts.
 - `cargo test --locked -p mercury-gateway --test websocket loop_guards` selects native warning/refusal/terminal payloads, physical MCP call counts, partial/raw transcript projection, reconnect/restart receipts and fresh session/profile isolation.
