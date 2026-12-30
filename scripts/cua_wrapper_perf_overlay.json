@@ -1,0 +1,37 @@
+{
+  "schema": 1,
+  "files": [
+    {
+      "path": "crates/gateway/src/cua/perf_tests.rs",
+      "sha256": "8b61ec41d3546e2736cd6f7f6b324fcf01911183c59214dae20d56131b330eb1"
+    },
+    {
+      "path": "crates/gateway/src/cua/perf_fixture.rs",
+      "sha256": "97f7a3248d0cac579a0d6c84cfb20bfa7ea6b5f5e470e3e2e7406397f76340a0"
+    },
+    {
+      "path": "crates/gateway/src/cua/perf_peer.rs",
+      "sha256": "a8d2cdf466a4c3bc5e80d716ae28eacd7b94d2ffd8afaa9d24a9f01ead5ad605"
+    },
+    {
+      "path": "crates/gateway/src/cua/perf_alloc.rs",
+      "sha256": "74af84dc926e39ec5b936c9269aca6cf20f4ab1efa5022fa7bc2a5a80eb99161"
+    },
+    {
+      "path": "crates/gateway/src/cua/perf_contract.rs",
+      "sha256": "42c1151805da443e0e22a3eabaf3e95f26ebe0eb8ca4578790a5f880da1e83d2"
+    },
+    {
+      "path": "crates/gateway/src/cua/perf_goldens.json",
+      "sha256": "1b7208f3a3e00481c3c25414ad5704c0d1dcd795a84d13d2f1155a8f5cb69fca"
+    },
+    {
+      "path": "crates/gateway/src/cua/perf_source_contracts.json",
+      "sha256": "30ed199fee898fbc19b4b6dcf669b44434a143a47db546aff27efdfb830b6c4a"
+    }
+  ],
+  "feature_manifest": "crates/gateway/core/Cargo.toml",
+  "module_parent": "crates/gateway/src/cua.rs",
+  "feature": "cua-perf-alloc",
+  "cfg_attachment": "\n#[cfg(test)]\nmod perf_tests;\n"
+}

@@ -2405,3 +2405,6 @@ mod receipt_tests;
 #[cfg(test)]
 #[path = "cua/owned_tests.rs"]
 mod owned_tests;
+
+#[cfg(test)]
+mod perf_tests;

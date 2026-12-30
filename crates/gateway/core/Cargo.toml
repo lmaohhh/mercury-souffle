@@ -8,6 +8,7 @@ publish = false
 path = "../src/lib.rs"
 
 [features]
+cua-perf-alloc = []
 warlock = ["mercury-engine/warlock"]
 default = []
 test-support = []
