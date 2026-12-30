@@ -128,6 +128,11 @@ def windows_api():
         (security, "ConvertSidToStringSidW", [pointer, ctypes.POINTER(pointer)], wintypes.BOOL),
         (security, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(pointer), pointer], wintypes.BOOL),
         (security, "GetNamedSecurityInfoW", [wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, pointer, pointer, pointer, pointer, ctypes.POINTER(pointer)], wintypes.DWORD),
+        (security, "IsValidSid", [pointer], wintypes.BOOL),
+        (security, "GetLengthSid", [pointer], wintypes.DWORD),
+        (security, "IsValidAcl", [pointer], wintypes.BOOL),
+        (security, "GetAclInformation", [pointer, pointer, wintypes.DWORD, ctypes.c_int], wintypes.BOOL),
+        (security, "GetAce", [pointer, wintypes.DWORD, ctypes.POINTER(pointer)], wintypes.BOOL),
         (security, "ConvertSecurityDescriptorToStringSecurityDescriptorW", [pointer, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(pointer), pointer], wintypes.BOOL),
     ]
     for library, name, args, result in specifications:
@@ -141,6 +146,54 @@ def wincheck(result):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+def _numeric_sid(kernel, security, pointer):
+    require(pointer and security.IsValidSid(pointer), "Invalid fixture SID")
+    encoded = ctypes.c_void_p()
+    wincheck(security.ConvertSidToStringSidW(pointer, ctypes.byref(encoded)))
+    try:
+        require(encoded, "Missing numeric fixture SID")
+        return ctypes.wstring_at(encoded)
+    finally:
+        if encoded:
+            kernel.LocalFree(encoded)
+
+
+def _verify_alias_sids(kernel, security, owner, dacl, sid, flags):
+    # GetNamedSecurityInfoW owns both pointers through the same returned descriptor.
+    # Neither a well-known name nor a matching pair of aliases establishes identity.
+    require(dacl and security.IsValidAcl(dacl), "Invalid fixture DACL")
+    require(_numeric_sid(kernel, security, owner) == sid, "Fixture owner is not the current user")
+    # ACL_SIZE_INFORMATION: AceCount, AclBytesInUse, AclBytesFree.
+    info = (ctypes.c_uint32 * 3)()
+    wincheck(security.GetAclInformation(dacl, ctypes.byref(info), ctypes.sizeof(info), 2))
+    require(info[0] == 1 and info[1] >= 24, "Expected one fixture ACE")
+    ace = ctypes.c_void_p()
+    wincheck(security.GetAce(dacl, 0, ctypes.byref(ace)))
+    require(ace, "Missing fixture ACE")
+    # ACCESS_ALLOWED_ACE: four-byte ACE_HEADER, ACCESS_MASK, then inline SID.
+    header = ctypes.string_at(ace, 8)
+    size = int.from_bytes(header[2:4], "little")
+    require(header[0] == 0 and 16 <= size <= info[1] - 8, "Invalid fixture allow ACE")
+    require(int.from_bytes(header[4:], "little") == 0x1f01ff, "Expected full file control")
+    require(header[1] == {"": 0, "ID": 16, "OICI": 3, "OICIID": 19}.get(flags), "Unexpected fixture ACE flags")
+    trustee = ctypes.c_void_p(ace.value + 8)
+    require(_numeric_sid(kernel, security, trustee) == sid, "Fixture trustee is not the current user")
+    require(8 + security.GetLengthSid(trustee) == size, "Incorrect fixture ACE extent")
+
+
+def _check_readback(kernel, security, owner, dacl, sddl, sid, *, directory, protected):
+    # Windows may abbreviate either principal in the display form. Keep the strict
+    # numeric parser; fill only those two slots after independently checking both.
+    rendered = re.fullmatch(r"O:([A-Z]{2}|S-1-[0-9-]+)D:([A-Z]*)\(A;([A-Z]*);FA;;;([A-Z]{2}|S-1-[0-9-]+)\)", sddl)
+    checked = sddl
+    if rendered and (len(rendered[1]) == 2 or len(rendered[4]) == 2):
+        _verify_alias_sids(kernel, security, owner, dacl, sid, rendered[3])
+        require(all(len(p) == 2 or p == sid for p in (rendered[1], rendered[4])), "Inconsistent numeric fixture SID")
+        checked = f"O:{sid}D:{rendered[2]}(A;{rendered[3]};FA;;;{sid})"
+    validate_acl_sddl(checked, sid, directory=directory, protected=protected)
+    return sddl
+
+
 def current_sid(kernel, security):
     token = wintypes.HANDLE()
     wincheck(security.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)))
@@ -152,12 +205,7 @@ def current_sid(kernel, security):
         wincheck(security.GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)))
         # TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first field is PSID.
         sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
-        encoded = ctypes.c_void_p()
-        wincheck(security.ConvertSidToStringSidW(sid, ctypes.byref(encoded)))
-        try:
-            return ctypes.wstring_at(encoded)
-        finally:
-            kernel.LocalFree(encoded)
+        return _numeric_sid(kernel, security, ctypes.c_void_p(sid))
     finally:
         kernel.CloseHandle(token)
 
@@ -171,12 +219,15 @@ def verify_private(path, *, directory=False, protected=False):
     kernel, security = windows_api()
     sid = current_sid(kernel, security)
     descriptor, encoded = ctypes.c_void_p(), ctypes.c_void_p()
-    status = security.GetNamedSecurityInfoW(str(path), 1, 5, None, None, None, None, ctypes.byref(descriptor))
+    owner, dacl = ctypes.c_void_p(), ctypes.c_void_p()
+    status = security.GetNamedSecurityInfoW(str(path), 1, 5, ctypes.byref(owner), None,
+                                            ctypes.byref(dacl), None, ctypes.byref(descriptor))
     if status:
         raise ctypes.WinError(status)
     try:
         wincheck(security.ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, 5, ctypes.byref(encoded), None))
-        return validate_acl_sddl(ctypes.wstring_at(encoded), sid, directory=directory, protected=protected)
+        return _check_readback(kernel, security, owner, dacl, ctypes.wstring_at(encoded), sid,
+                               directory=directory, protected=protected)
     finally:
         if encoded:
             kernel.LocalFree(encoded)
