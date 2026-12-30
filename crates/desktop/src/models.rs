@@ -28,6 +28,8 @@ use endpoint_protocol::{ProviderPushOwner, ProviderPushRequest};
 
 #[cfg(test)]
 mod image_tests;
+#[cfg(test)]
+mod save_tests;
 
 #[derive(Clone)]
 pub(super) enum Action {
