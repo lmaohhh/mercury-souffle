@@ -82,3 +82,51 @@ async fn a_reply_after_revocation_is_discarded() {
     });
     assert!(client.exchange("tools/list", json!({})).await.is_err());
 }
+
+#[tokio::test]
+async fn client_results_are_not_reinterpreted_as_json_rpc_envelopes() {
+    for expected in [Value::Null, json!(false), json!([1,null]), json!({
+        "jsonrpc":"not-a-wire-envelope","id":"opaque","error":{"code":-1},"result":null
+    })] {
+        let active = Arc::new(AtomicBool::new(true));
+        let mut client = fixture(&active);
+        let mut server = client.connect(Path::new("profile")).await.unwrap();
+        let value = expected.clone();
+        client.send = Arc::new(move |_, _| {
+            let value = value.clone();
+            Box::pin(async move { Ok(value) })
+        });
+        server.transport = Transport::Client(client);
+        assert_eq!(server.call("client_docs__read", &json!({})).await.unwrap(), expected);
+    }
+}
+
+#[derive(Debug)]
+struct OwnedClientFailure(String);
+
+impl std::fmt::Display for OwnedClientFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OwnedClientFailure {}
+
+#[tokio::test]
+async fn a_client_non_copy_error_keeps_its_identity() {
+    let active = Arc::new(AtomicBool::new(true));
+    let mut client = fixture(&active);
+    let mut server = client.connect(Path::new("profile")).await.unwrap();
+    let error = OwnedClientFailure("one owned failure".into());
+    let allocation = error.0.as_ptr() as usize;
+    let pending = std::sync::Mutex::new(Some(error));
+    client.send = Arc::new(move |_, _| {
+        let error = pending.lock().unwrap().take().expect("one physical dispatch");
+        Box::pin(async move { Err(anyhow::Error::new(error)) })
+    });
+    server.transport = Transport::Client(client);
+    let error = server.call("client_docs__read", &json!({})).await.unwrap_err();
+    let owned = error.downcast::<OwnedClientFailure>().unwrap();
+    assert_eq!(owned.0, "one owned failure");
+    assert_eq!(owned.0.as_ptr() as usize, allocation);
+}

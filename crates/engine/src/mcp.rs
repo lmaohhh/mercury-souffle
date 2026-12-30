@@ -11,6 +11,10 @@ const MAX_TOOLS: usize = 128;
 
 #[cfg(test)]
 mod client_tests;
+#[cfg(test)]
+mod response_tests;
+#[cfg(test)]
+mod trusted_tests;
 mod http;
 mod utilities;
 pub(crate) use utilities::is_tool_method;
