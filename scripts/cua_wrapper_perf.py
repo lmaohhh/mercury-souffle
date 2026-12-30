@@ -313,8 +313,15 @@ class Measurement:
                         # Pre-registration copies are dynamic even with correct
                         # basenames. Preserve those peak observations.
                         total+=st.st_size
+                        if "exit_charge" in active:
+                            active["exit_charge"].discard(file)
                 except FileNotFoundError:
                     require(retired,"unexpected private file disappearance")
+                    # An interrupted listing is not a complete scan unless the
+                    # retired root itself really disappeared.
+                    try:self.private_stat(root)
+                    except FileNotFoundError:continue
+                    raise Invalid("incomplete retired listing")
         return total
 
     def check_input(self,file,receipt,st=None):
@@ -364,11 +371,18 @@ class Measurement:
             names=set(peer["inputs"])|{"eof.seen","launch.json","wire.jsonl"}
             require({f.name for f in root.iterdir()}==names,"private native receipt closure")
             for name,receipt in peer["inputs"].items():self.check_input(root/name,receipt)
-            peer["exit"]=self.read_transcript(root,a)
-            # D now owns disposal. No more open-for-hash handles may race
-            # Windows removal: revoke ALL exemptions before EXIT continues.
-            # Any surviving bytes count as dynamic until the path disappears.
+            receipt=self.read_transcript(root,a)
+            # Rust can dispose immediately after ContinueDebugEvent, without
+            # taking this lock. Charge all six files together before releasing
+            # EXIT; an optional monitor tick cannot witness this transition.
             for name in peer["inputs"]:del self.inputs[str(root/name)]
+            a["exit_charge"]={root/name for name in names}
+            try:
+                self.store.check()
+                require(not a["exit_charge"],"incomplete private exit charge")
+            finally:
+                del a["exit_charge"]
+            peer["exit"]=receipt
 
     def read_transcript(self,root,active):
         request=active["request"];n=request["iterations"]
