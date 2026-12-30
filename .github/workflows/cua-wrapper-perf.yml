@@ -31,6 +31,10 @@ jobs:
       RUSTFLAGS: -C target-cpu=x86-64
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
       CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      # Keep checkout and both git archives byte-identical to their source blobs.
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:

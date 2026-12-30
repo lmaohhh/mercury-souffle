@@ -112,6 +112,16 @@ class WorkflowContract(unittest.TestCase):
                     for step in consumers:
                         self.assertIn("\n        env:\n          PERF_OUTPUT: ${{ runner.temp }}/cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}\n", step)
 
+    def test_matched_checkout_and_archives_preserve_overlay_bytes(self):
+        source = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        job, steps = source.split("\n    steps:\n", 1)
+        # The manifest binds the original bytes. Do not adjust a hash after CRLF conversion.
+        settings = [line.strip() for line in job.splitlines() if line.startswith("      GIT_CONFIG_")]
+        self.assertEqual(settings, ["GIT_CONFIG_COUNT: '1'", "GIT_CONFIG_KEY_0: core.autocrlf",
+                                    "GIT_CONFIG_VALUE_0: 'false'"])
+        self.assertNotIn("GIT_CONFIG_", steps, "checkout and both archives need the same Git settings")
+        self.assertNotIn("git config --global", steps)
+
     def test_windows_notices_remain_advisory(self):
         package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
         self.assertIn('"$root/Mercury.exe" --no-verify', package)

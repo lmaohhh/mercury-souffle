@@ -141,6 +141,9 @@ hash-bound test-only worker overlay. The baseline, one byte-identical control
 and the candidate use matched locked ordinary-release builds and portable CPU flags;
 the allocation diagnostic uses separate instrumented binaries. Wrapper fixtures
 and native-peer payloads are synthetic, not captured user data or driver timing.
+The benchmark job disables Git line-ending conversion for checkout and both
+archives. A CRLF rewrite changes the files the overlay hashes; fix the checkout,
+not the expected hashes.
 
 The measurement contract retains both passes, all launch/measurement orders and
 all 1728 timing rows, checks independent output/call-count oracles, and reports
