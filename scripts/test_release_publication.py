@@ -44,7 +44,8 @@ class FakeGithub:
                 row["assets"] = copy.deepcopy(self.assets)
             rows = [] if row is None else [row]
             if self.unexpected_feed:
-                rows.append(dict(id=999, tag_name="v0.5.6-main.99", draft=False))
+                rows.append(dict(id=999, tag_name="v0.5.6-main.99", draft=False,
+                    html_url="https://github.com/lmaohhh/mercury-souffle/releases/tag/v0.5.6-main.99"))
             return rows
         if self.release and path == f"{gate.API_ROOT}/releases/{self.release['id']}":
             return copy.deepcopy(self.release)
@@ -347,6 +348,57 @@ class SixFilePublication(unittest.TestCase):
         self.assertIsNone(self.api.release, "Updater ordering conflict is caught BEFORE any publication write")
         self.assertEqual(self.api.writes, [])
         self.assertGreater(PUBLISH["updater_version"]("v0.5.6-main.99"), PUBLISH["updater_version"]("v0.5.6"))
+
+    def test_competing_equal_updater_version_refuses_before_any_write(self):
+        # Independent updater examples: same numeric key, different visible tags.
+        for tag in ("souffle-test-0.5.6", "v0.5.6+build.7", "0.5.6"):
+            with self.subTest(tag=tag):
+                self.api = FakeGithub()
+                self.api.objects[f"{gate.API_ROOT}/git/commits/{R}"] = dict(sha=R, tree={"sha":T}, parents=[])
+                original_get = self.api.get
+                def competing_feed(path, *args, **kwargs):
+                    rows = original_get(path, *args, **kwargs)
+                    if path == "/repositories/1503297397/releases?per_page=30":
+                        rows.append(dict(id=999, tag_name=tag, draft=False, assets=[],
+                            html_url=f"https://github.com/lmaohhh/mercury-souffle/releases/tag/{tag}"))
+                    return rows
+                self.api.get = competing_feed
+                with self.assertRaisesRegex(ValueError, "competing equal"):
+                    self.publish()
+                self.assertIsNone(self.api.release)
+                self.assertIsNone(self.api.tags)
+                self.assertEqual(self.api.writes, [])
+
+    def test_updater_version_matches_native_prefix_ascii_and_u64_rules(self):
+        examples = {
+            "v0.5.6": (0, 5, 6, 0),
+            "souffle-test-0.5.6-main.9+build.7": (0, 5, 6, 9),
+            "000.05.006": (0, 5, 6, 0),
+            "souffle-test-v0.5.6": None,
+            "v0.5.6+private/metadata": None,
+            "v0.5.6+日本語": None,
+            "v18446744073709551616.5.6": None,
+            "v0.5.6-main.18446744073709551616": None,
+            "v18446744073709551615.5.6": (18446744073709551615, 5, 6, 0),
+        }
+        for tag, expected in examples.items():
+            with self.subTest(tag=tag):
+                self.assertEqual(PUBLISH["updater_version"](tag), expected)
+
+    def test_updater_last_equal_and_exact_trusted_page_match_native_selector(self):
+        def release(identity, tag, *, draft=False, page=None):
+            return dict(id=identity, tag_name=tag, draft=draft,
+                html_url=page or f"https://github.com/lmaohhh/mercury-souffle/releases/tag/{tag}")
+        first = release(1, "v0.5.6")
+        last = release(2, "souffle-test-0.5.6+build.7")
+        ignored = [release(3, "v9.0.0", draft=True),
+                   release(4, "v9.0.0", page="https://unrelated.example/releases/tag/v9.0.0"),
+                   release(5, "v0.5.6+日本語")]
+        self.assertEqual(PUBLISH["updater_newest"]([first, last] + ignored)["id"], 2)
+        self.assertEqual(PUBLISH["updater_newest"]([last, first] + ignored)["id"], 1)
+        self.assertIsNone(PUBLISH["updater_newest"](ignored))
+
+
 
 
 if __name__ == "__main__":

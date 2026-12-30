@@ -120,17 +120,49 @@ def verify_assets(api, release, directory, records, *, allow_missing):
 
 
 def updater_version(tag):
-    text = tag.removeprefix("souffle-test-").removeprefix("v").split("+", 1)[0]
-    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-main\.([0-9]+))?", text)
-    return tuple(int(x or "0") for x in match.groups()) if match else None
+    # Match desktop updates.rs: validate the WHOLE tag, strip one prefix, parse u64.
+    if not isinstance(tag, str) or re.fullmatch(r"[A-Za-z0-9.+-]+", tag) is None:
+        return None
+    text = tag[len("souffle-test-"):] if tag.startswith("souffle-test-") else tag.removeprefix("v")
+    match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:-main\.([0-9]+))?", text.split("+", 1)[0])
+    if match is None:
+        return None
+    values = tuple(int(x or "0") for x in match.groups())
+    return values if all(value <= (1 << 64) - 1 for value in values) else None
+
+
+def updater_candidates(feed):
+    require(isinstance(feed, list), "Actual updater feed is not a release list")
+    for release in feed:
+        require(isinstance(release, dict) and isinstance(release.get("tag_name"), str)
+                and isinstance(release.get("html_url"), str) and type(release.get("draft", False)) is bool,
+                "Actual updater feed contains a malformed release")
+        tag = release["tag_name"]
+        if (not release.get("draft", False) and updater_version(tag) is not None
+                and release["html_url"] == f"https://github.com/{REPOSITORY}/releases/tag/{tag}"):
+            yield release
+
+
+def updater_newest(feed):
+    # Rust Iterator::max_by_key selects the LAST equal maximum, not Python's first.
+    newest, greatest = None, None
+    for release in updater_candidates(feed):
+        version = updater_version(release["tag_name"])
+        if greatest is None or version >= greatest:
+            newest, greatest = release, version
+    return newest
 
 
 def updater_preflight(api):
-    feed = api.get("/repositories/1503297397/releases?per_page=30")
-    for release in feed:
+    visible = list(updater_candidates(api.get("/repositories/1503297397/releases?per_page=30")))
+    for release in visible:
         version = updater_version(release["tag_name"])
-        require(release["draft"] or version is None or version <= (0, 5, 6, 0),
+        require(version <= updater_version(TAG),
                 "Actual updater feed already has a newer version; refuse public promotion")
+        require(version != updater_version(TAG) or release["tag_name"] == TAG,
+                "Actual updater feed has a competing equal version; refuse any publication write")
+    require(sum(release["tag_name"] == TAG for release in visible) <= 1,
+            "Actual updater feed has duplicate target releases; reconcile before publication")
 
 
 def published_readback(api, release_id, body, source, tree, directory, records):
@@ -146,9 +178,8 @@ def published_readback(api, release_id, body, source, tree, directory, records):
     latest = api.get(f"{API_ROOT}/releases/latest")
     require(latest["id"] == release_id, "Stable release is not explicit latest")
     feed = api.get("/repositories/1503297397/releases?per_page=30")
-    visible = [r for r in feed if not r["draft"] and updater_version(r["tag_name"]) is not None]
-    require(bool(visible), "Updater feed has no visible release")
-    newest = max(visible, key=lambda r: updater_version(r["tag_name"]))
+    newest = updater_newest(feed)
+    require(newest is not None, "Updater feed has no visible release")
     require(newest["id"] == release_id, "Actual updater ordering selects another visible version")
     aliases = (STAGE["INSTALLER"], STAGE["LEGACY_INSTALLER"])
     for name in aliases:
