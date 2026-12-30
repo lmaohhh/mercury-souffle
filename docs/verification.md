@@ -10,6 +10,20 @@ Find the current documentation and the check protecting a change's intended beha
 
 The [maintainer map](maintainer-map.md) routes everyday changes. This map records where to update a durable contract or the evidence that protects it.
 
+## Read the evidence at its actual scope
+
+A selector is a way to ask a question, not a passing result. Tie every result to the exact source revision, operating system, command, selected identities and exit status.
+
+| Evidence | What it establishes | What it cannot replace |
+| --- | --- | --- |
+| Ordinary workspace run | [Cargo compiler artifacts, the complete nextest inventory and matching JUnit identities](development.md#full-test-execution-and-timing-evidence), reconciled independently on Ubuntu and Windows. | Explicitly ignored cases, doctests, platform UI checks or a release payload. An ordinary failure remains a failure even if a later exact diagnostic rerun passes. |
+| Doctests | The separate workspace `cargo test --doc --no-fail-fast` phase in [PR checks and tests](../.github/workflows/pr-check-tests.yml). | Ordinary test execution: nextest does not run doctests, and JUnit reconciliation does not certify this phase. |
+| Focused runtime fixture | The named native boundary under its authored local peer/profile/process conditions. | The complete workspace inventory, live-provider behavior or production performance. Report an empty selection or a fixture timeout, not just a green command beside other failures. |
+| Synthetic release-file test | [Manifest, filename, staging and hash behavior](../scripts/test_windows_release.py) using never-executed sample payloads. | An actual installer, tuned-CPU smoke, signature, updater end-to-end check or published Release. |
+| Source, syntax or metadata inspection | The text, syntax or declared contract actually inspected. | Rust compilation, executable behavior, native RED/GREEN results or elapsed-time improvements. |
+
+The [inventory guard](../scripts/ci_inventory.py) rejects missing compiler binaries, filtered ordinary tests and missing, duplicate, skipped, failed or retried JUnit cases. Ignored tests are counted separately, not passed by omission. The two assertion-bearing custom harnesses must expose their ordinary cases; special ignored fixtures retain their explicit focused steps. Preserve those obligations when changing CI scheduling. See [development](development.md#what-ci-runs) for triggers and artifact names rather than inferring coverage from a workflow title.
+
 ## Implementation coverage
 
 | Surface | Current owner | Verification |
@@ -37,7 +51,7 @@ The [maintainer map](maintainer-map.md) routes everyday changes. This map record
 
 ## Endpoint API-format regression selectors
 
-The authored fixture suites cover the [saved endpoint setting](configuration-reference.md#endpoint-api-format):
+The authored fixture suites cover [endpoint-owned wire policy](architecture.md#provider-format-belongs-to-the-endpoint). Use them at the boundary being changed, not just at the enum parser:
 
 - `cargo test --locked -p mercury-engine --lib endpoint_protocol` selects public Config normalization, real loopback native streaming/structured/catalog requests, encrypted tool continuation, sealed records, opaque legacy metadata and credential-only pool isolation.
 - `cargo test --locked -p mercury-gateway-core --lib provider::endpoint_protocol` selects missing/null/invalid RPC semantics, restart, busy/nonwrite behavior, saved controls and admission ownership.
@@ -51,7 +65,7 @@ These selectors describe regression coverage, not an assertion that checks ran o
 
 ## Repetition-guard regression selectors
 
-The [user-facing notices](first-chat.md#when-mercury-stops-repetitive-work) and [engine ownership](architecture.md#send-run-and-save) have independent layers of regression fixtures:
+The [guard and settlement owners](architecture.md#repetition-guards-and-turn-settlement) have independent layers of regression fixtures:
 
 - `cargo test --locked -p mercury-engine --lib loop_guard` selects bounded canonical identity, Unicode output and pure tool-policy cases.
 - `cargo test --locked -p mercury-engine --lib provider::tests::loop_guards` selects authored native HTTP/SSE fixtures, including foreground summaries, rather than detector-only mocks.
@@ -64,7 +78,16 @@ The [user-facing notices](first-chat.md#when-mercury-stops-repetitive-work) and 
 - `cargo test --locked -p mercury-engine --lib mcp_batch::tests::batch_admission_and_observation_ignore_completion_schedule` selects the private batch admission owner as well as native sequential/parallel effect counts.
 - `cargo test --locked -p mercury-gateway --test websocket loop_guards` selects native warning/refusal/terminal payloads, physical MCP call counts, partial/raw transcript projection, reconnect/restart receipts and fresh session/profile isolation.
 
-These are synthetic deterministic local fixtures and executable selectors, not production-provider or performance measurements. Selector presence and static inspection are not evidence of an observed native RED/GREEN run. Rustfmt parsing does not establish compilation or runtime success. Acceptance must report the exact source revision, compiled test inventory and actual hosted results while retaining the ordinary workspace, ignored/custom-harness and doctest obligations.
+For a settlement change, retain the assertions as well as the selectors: exact raw bytes after reopen; the accepted prefix and stop notice in the next request; no rejected live `Text`; original assistant-entry index through redirect; no duplicate retention at EOF/cancel; unchanged older turns and landed tool effects; and a fresh next turn without retry or fallback. The [output fixtures](../crates/engine/tests/loop_guards/output.rs) also compare emitted usage with the durable ledger. They expect no charge when the usage-bearing event was never consumed, rather than estimating a bill.
+
+The [foreground-summary lifecycle fixtures](../crates/engine/tests/loop_guards/lifecycle.rs) separately check a stop before initial chat inference and while fitting a smaller fallback. The physical summary route/model must own the single emitted and durable bill, with one terminal guard receipt across reopen:
+
+```sh
+cargo test --locked -p mercury-engine --test loop_guards lifecycle::preflight_summary_loop_records_its_route_bill_and_terminal_receipt_once -- --exact
+cargo test --locked -p mercury-engine --test loop_guards lifecycle::fallback_preflight_summary_loop_bills_the_physical_secondary_route_once -- --exact
+```
+
+These deterministic local fixtures are executable regression contracts, not production-provider or performance measurements. Keep their results separate from the [ordinary inventory and other evidence levels](#read-the-evidence-at-its-actual-scope).
 
 ## Durable behavior
 
@@ -89,7 +112,6 @@ For Chinese release testing, start with an empty library in each script. Select 
 | An owner can create an Inbox prompt once, recover a lost reply and read the same result across two browsers. | With `MERCURY_TEST_CHROME` pointing to Chromium, run `cargo test -p mercury-gateway --test browser_inbox -- --ignored`. The [loopback fixture](../crates/gateway/tests/browser_inbox.rs) covers the root, a URL prefix, paging, delayed reads and both chat links. Run `cargo test -p mercury-gateway-core --lib -- desktop_handoff_redeems_once browser_inbox_routine` for the owner session, restricted request fields and a deterministic scheduler run. Run `cargo test -p mercury-engine --lib -- cron::store::drafts` for retry, deletion and restart. |
 | An activated imported routine survives a lost delivery receipt. A verified replay reuses the same operation and a destination without a deduplication guarantee requires confirmation. | [Imported routine delivery tests](../crates/gateway/src/messaging/effects_conformance.rs) exercise both transports, owner restart and an identical `cron.trigger` request. |
 | The Desktop status bar shows the assigned project and working directory separately. A secondary or nested folder matches by component, even across Unicode normalization forms. | [Workspace labels](../crates/desktop/src/chat_view/listing/workspace_label.rs) and [workspace recovery](../crates/desktop/src/chat_view/listing/recovery_tests.rs) |
-| A Responses reasoning deadline ends the current request, including when the provider wraps it in a final event with pending calls. | `persistent_reasoning_expiry_never_restarts_a_turn` and `reasoning_expiry_precedes_final_text_calls_and_replay` in [provider tests](../crates/engine/src/provider/tests.rs) |
 | Persistent reasoning replays required timing items and the original absolute deadline through tool continuations, retries, reconnects and compaction. A rejected encrypted item or checkpoint keeps the same deadline on that route. Custom provider routes translate Persistent to a supported fixed effort. An expired continuation ends with the terminal reasoning deadline error, and effort, model, account or session changes drop incompatible timing state. | `persistent_turn_replays_required_timing_ids_and_original_deadline`, `an_expired_continuation_stops_through_the_722_error_without_sending`, `switching_effort_model_account_or_session_drops_timing_state` `persistent_encrypted_item_rejection_preserves_timing_and_checks_the_retry_cutoff`, `persistent_checkpoint_refit_preserves_the_deadline_only_on_the_same_route`, `persistent_effort_on_custom_routes_uses_the_supported_fixed_effort` and `persistent_clock_calls_are_not_tool_calls_and_normal_tool_limits_remain` in [persistent provider tests](../crates/engine/src/provider/tests/persistent.rs), and `checkpoint_replay_carries_timing_items_after_the_checkpoint` in [checkpoint tests](../crates/engine/src/provider/checkpoints/tests.rs) |
 | OpenCode Go usage follows the current provider selection and latest refresh. A delayed success cannot erase a newer quota warning. | `usage_follows_only_the_current_account_and_latest_refresh` and `usage_waits_for_a_successful_current_provider_change` in [Desktop models](../crates/desktop/src/models.rs) |
 | A missing workspace can be repaired from its owning machine. A failed settings write leaves the project, saved cwd, main engine and member roots unchanged on reopen. Imported chats reopen in the selected folder even when it is secondary. A changed project or saved folder during open requires a retry. | [Gateway failures and races](../crates/gateway/src/methods/tests/workspace_move.rs), [catalog rollback](../crates/library/src/lifecycle.rs) and [Desktop ownership](../crates/desktop/src/chat_view/listing/recovery_tests.rs) |
@@ -233,6 +255,7 @@ For Chinese release testing, start with an empty library in each script. Select 
 | A worker write whose receipt cannot be published keeps its catalog effect fenced: the sequence's intent is durable before the effect, so a conflicting payload is refused and only the same payload may settle it on retry, immediately or after an owner restart. A settled receipt replays its stored result without running the effect again, and a sequence whose intent could not be saved runs no effect at all. | `registry_persist_fences_an_unpublished_receipt_and_replays_the_same_payload`, `registry_persist_runs_no_effect_when_the_registry_cannot_be_saved`, `registry_persist_title_fences_and_replays_against_the_real_catalog` and `a_pending_intent_cannot_revive_a_finished_or_dead_worker` in [worker tests](../crates/gateway/src/worker_executions/worker_tests.rs) |
 | The opt-in Kanban plugin preserves board and lane ownership, limits retries to known outcomes, and holds dependent cards until their checks pass. Two headless clients can reconcile one native admission after a restart. | [Board and claim tests](../crates/plugins/kanban/src/tests.rs), [check evidence fixtures](../crates/plugins/kanban/src/github.rs) and [private gateway workers](../crates/gateway/tests/kanban.rs) |
 | The Artifacts page reads or opens a file the model named, as a `MEDIA:` tag, a link or a tool result, only after resolving `~`, `file:` URLs, `..` and links to an existing regular file. It refuses `.env` and other secret env files, SSH and GPG key material, AWS credentials, key and certificate files, `.npmrc`, `.netrc` and `.pypirc`, credential and configuration folders in the home folder, system folders such as `/etc`, the stock home's credential stores and transcripts, Mercury's gateway token and saved secrets in each profile, and Windows device and network paths. A refused file shows the same open-failed notice with the reason. When the home folder or data root cannot be resolved, or a home's profiles cannot be listed, every file is refused; a home without a profiles folder is the ordinary case. | [Path policy tests](../crates/desktop/src/artifacts/model/policy/tests.rs), `a_sensitive_file_is_neither_opened_decoded_nor_downloaded_but_an_ordinary_one_is` and `an_unresolved_data_root_blocks_open_thumbnails_download_and_preview_alike` in [Library page tests](../crates/desktop/src/artifacts/portal/tests.rs) and `the_preview_refuses_a_sensitive_file_before_reading_it` in [Artifacts tests](../crates/desktop/src/artifacts/tests.rs) |
+| A profile distribution installs only its authored paths into a new profile, keeps the operator's configuration, skills and cron run records on update, refuses a payload the profile cannot take before writing anything, and reports the paths it wrote, kept and excluded without carrying a shipped value. | `an_install_copies_the_authored_paths_and_leaves_the_installers_data_alone`, `an_update_replaces_authored_files_and_keeps_the_operators_own_work` and `an_update_refuses_a_payload_the_profile_cannot_take_before_writing_anything` in [distribution tests](../crates/library/src/distribution/tests.rs), and `install_then_update_report_what_landed_and_what_was_left_alone` in [profile command tests](../crates/gateway/src/owner/cli/profile.rs) |
 
 ## Related docs
 
@@ -246,4 +269,3 @@ The Mobile hidden-chat WebSocket regression checks visibility, active selection,
 For [#321](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/321), run `cargo test --locked -p mercury-library --lib messaging_` and `cargo test --locked -p mercury-desktop --lib platforms::tests`. These tests use local fixtures. A live claim also needs the [per-platform conversation, replay, delivery and revocation checks](../crates/gateway/ADAPTER_CONTRACT.md#package-migration-and-labs).
 
 Check the applicable scope when interpreting results. A focused in-process test and a fresh gateway restart exercise different stages of the same workflow.
-| A profile distribution installs only its authored paths into a new profile, keeps the operator's configuration, skills and cron run records on update, refuses a payload the profile cannot take before writing anything, and reports the paths it wrote, kept and excluded without carrying a shipped value. | `an_install_copies_the_authored_paths_and_leaves_the_installers_data_alone`, `an_update_replaces_authored_files_and_keeps_the_operators_own_work` and `an_update_refuses_a_payload_the_profile_cannot_take_before_writing_anything` in [distribution tests](../crates/library/src/distribution/tests.rs), and `install_then_update_report_what_landed_and_what_was_left_alone` in [profile command tests](../crates/gateway/src/owner/cli/profile.rs) |

@@ -14,7 +14,7 @@ Start with [first chat](first-chat.md) or [switch from Hermes](migrate-to-mercur
 
 Mercury’s updater is in **Settings › About**. When enabled, automatic checks run at startup and every six hours, including scheduled prereleases if selected. The app checks the downloaded package’s SHA-256 before opening it; you finish installation. See [upgrade and recovery](local-runtime.md#upgrade-an-existing-installation).
 
-Every build comes from [the CI workflow](../.github/workflows/build.yml), which runs the test suite on all three platforms, then starts each packaged app and requires its window. Windows and macOS signing depend on the release credentials available to CI. macOS notarization also requires a notary key. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
+The tag-triggered [Build workflow](../.github/workflows/build.yml) currently packages Windows. Separate [PR checks and focused workflows](development.md#what-ci-runs) supply their own platform-specific evidence; a successful workflow title does not establish that every platform or packaged window was tested. Windows and macOS signing depend on the release credentials available to CI. macOS notarization also requires a notary key. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
 Soufflé does not collect or upload activity counters or frame timings. Token and cost totals stay in the local usage ledger. The Teams access-control library remains covered by the [governance notice](../RELIQUARY-NOTICE); the native memory engine and its stores are not part of Soufflé.
 
@@ -76,15 +76,48 @@ Desktop can connect to multiple gateways. Each gateway accepts its enrolled owne
 
 ## Endpoint API format
 
-In **Settings → Providers → Custom Endpoints** or **API keys**, choose **Chat Completions**, **Responses** or **Messages** for an ordinary custom/API-key endpoint. **Automatic (unchanged)** means no explicit setting was saved: existing URL-based defaults still apply. **Reset to automatic** clears the override; opening the form or saving it unchanged does not force Chat Completions. Official OpenAI and Anthropic API keys use the same setting.
+Choose the API your endpoint actually serves. A model name is not an API contract. Ordinary custom endpoints and API-key providers, including official OpenAI and Anthropic keys, expose **API format** under **Settings → Providers → Custom Endpoints** or **API keys**.
 
-The preview shows the effective format and request path, never a credential. An explicit choice replaces only a terminal `/chat/completions`, `/responses` or `/messages` suffix, preserving custom prefixes and the saved base URL/key scope. A host-only address gets `/v1`; an explicit root `/responses` stays at the root. Generic Responses sends ordinary optional Bearer authentication and discovers sibling `/models`, not the Codex subscription catalog.
+### Choose a format and check the path
 
-Buttons, model picks and **Test connection** change only the form until **Save**. Test connection discovers the model catalog; it does not test inference. You can still type a model ID and save when discovery is empty or unavailable. **Cancel**, leaving the form or changing settings pages discards unsaved edits. Choosing an existing saved endpoint intentionally puts it in use. Unsupported saved generation controls produce validation errors instead of being erased.
+| API format | Request suffix | What the choice means |
+| --- | --- | --- |
+| **Chat Completions** | `/chat/completions` | Use the endpoint's Chat Completions wire. |
+| **Responses** | `/responses` | Use the generic Responses wire, not a Codex subscription. |
+| **Messages** | `/messages` | Use the Anthropic Messages wire. |
+| **Automatic (unchanged)** | Existing URL-based default | Keep the previous routing rules; no explicit override is stored. |
 
-OAuth/subscriptions, OpenCode Go, Command Code and CLIProxyAPI keep their own routing/authentication and specialized controls. Their format is read-only; an unresolved proxy format is labeled as model/group-managed until the catalog resolves it. **Agents → Providers** in the current window uses the same draft lifecycle. Another agent's form saves only to that agent's store with **Add endpoint**; Cancel/reopen discards its draft.
+**Reset to automatic** clears an explicit choice. Opening the form or saving it unchanged does not force Chat Completions. The preview shows the effective format and `POST` path, never a credential. An explicit choice replaces only a terminal `/chat/completions`, `/responses` or `/messages` suffix; it preserves custom prefixes and does not rewrite the saved base URL or key scope.
 
-The engine stores one optional typed `endpoint_protocol` beside each sealed endpoint record, separately from catalog `NativeRoute` metadata and model generation options. Old records without the field retain Auto and opaque native metadata. Key rotation, reopen and gateway restart retain a saved choice. Saves use existing idle/admission fences: running or queued work is not silently moved to another wire, and a changed explicitly selected endpoint can require reselection.
+For example, with **Responses** selected:
+
+| Saved base URL | Previewed request path |
+| --- | --- |
+| `https://example.test` | `/v1/responses` |
+| `https://example.test/custom/v9/messages` | `/custom/v9/responses` |
+| `https://example.test/responses` | `/responses` |
+
+A host-only address gets `/v1`; an explicit root path stays at the root. Generic Responses uses optional Bearer authentication and discovers sibling `/models`, not the Codex subscription catalog. See the [route implementation](../crates/engine/src/provider/endpoint_protocol.rs) and [format regression cases](../crates/engine/src/provider/tests/endpoint_protocol.rs).
+
+### Test, save, or leave the form
+
+1. Enter the endpoint URL, key and model ID. A loopback server may accept an empty key.
+2. Choose the format and inspect the path preview. **Test connection** on Custom Endpoints, or **Discover models** on API keys, reads the model catalog; neither tests inference. **Choose model** fills the draft. If discovery is empty or unavailable, type the model ID yourself.
+3. Choose **Save**. Format buttons, model picks and connection tests alone do not save or switch the endpoint. Choosing an existing saved endpoint is different: it intentionally puts that endpoint in use.
+
+When Save applies settings to a gateway, Desktop commits the saved record and preferences only after the matching successful acknowledgement. A connection-test result is not that acknowledgement. A refused apply leaves the previous saved record intact; another catalog refresh does not make the failed Save succeed. If the gateway is busy, let running and queued work finish before saving again. Work already admitted is not silently moved to another wire, and a changed explicitly selected endpoint can require reselection.
+
+**Cancel**, leaving the form or changing settings pages discards unsaved edits and retires late Save acknowledgements. It cannot undo a gateway write that already landed. If you cancelled a Save already in flight, check the provider in use before sending; do not treat Cancel as a remote rollback. The [Save/Cancel tests](../crates/desktop/src/models/save_tests.rs) and [busy-save cases](../crates/desktop/src/models/save_task_tests.rs) cover these boundaries.
+
+If Save reports an unsupported generation control, change the named control before retrying. Mercury reports the conflict rather than erasing saved settings to make the new format fit.
+
+### Managed formats and saved choices
+
+OAuth/subscriptions, OpenCode Go, Command Code and CLIProxyAPI keep their own routing, authentication and specialized controls. Their generic format buttons are read-only. An unresolved CLIProxyAPI format is labeled as model/group-managed until its catalog resolves it; use [proxy groups and overrides](#cliproxyapi), not a generic format override.
+
+**Agents → Providers** for the current window uses the same draft lifecycle. Another agent's form writes only that agent's store with **Add endpoint**; Cancel/reopen discards its draft without changing this window's provider.
+
+A saved explicit choice belongs to the endpoint and survives key rotation, reopening and gateway restart. Its optional typed `endpoint_protocol` field is separate from catalog `NativeRoute` metadata and model generation options. Old records without the field retain Automatic and opaque native metadata; there is no need to resave them to preserve their route.
 
 ## CLIProxyAPI
 

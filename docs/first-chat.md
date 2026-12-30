@@ -48,12 +48,18 @@ In **Settings → Appearance**, turn on **Chat Backdrop** and select **Choose im
 
 ## Connect a provider and send a message
 
-To request the optional trial on an eligible installation, choose **Settings → Providers → Accounts → Create Nous guest account**. Launching Soufflé does not sign you up. You can use your own provider instead. **Settings → Memory & Context** defaults to Markdown notes; choose **Off** for no persistent memory.
+To request the optional trial on an eligible installation, choose **Settings → Providers → Accounts → Create Nous guest account**. Launching Soufflé does not sign you up. You can use your own provider instead. **Settings → Memory & Context** defaults to Markdown notes; choose **Off** for no persistent memory. Off does not delete existing notes or chat history. See [profile memory](configuration-reference.md#profile-memory) for the independent agent/user notes and optional providers.
 
 1. Download the package for your platform from [Mercury downloads](../README.md#downloads), or follow [Build from source](../README.md#build-from-source). Open Mercury. On the welcome screen choose **Make it yours** to continue.
 2. Use the settings gear to open **Providers**. Choose **Accounts** to connect a supported account, **API keys** to save a key for a provider, or **Custom Endpoints** to supply an endpoint URL, model, and its key. Save changes before sending a chat.
 
-   On **Custom Endpoints**, start from **Empty form** or a local server preset (Ollama, LM Studio, llama.cpp or vLLM). Enter the base URL, model ID and key; loopback servers may accept an empty key. Under **API format**, choose **Chat Completions**, **Responses** or **Messages** as documented by your endpoint, or leave **Automatic (unchanged)**. The path preview shows what will be used. **Test connection** discovers models, not inference; **Choose model** fills the model ID, and you can type it manually if discovery fails. Format buttons, testing and model picking change only the draft until **Save**. **Cancel** or leaving the form restores the provider in use. Choosing an existing saved row intentionally puts that endpoint in use; **Remove** disconnects it. Managed account/vendor/proxy formats remain read-only with their own controls. See [endpoint API format](configuration-reference.md#endpoint-api-format) for persistence and routing details.
+   For a custom endpoint:
+
+   - Start from **Empty form** or a local server preset (Ollama, LM Studio, llama.cpp or vLLM). Enter the base URL, model ID and key; loopback servers may accept an empty key.
+   - Under **API format**, choose **Chat Completions**, **Responses** or **Messages** as documented by the endpoint, or leave **Automatic (unchanged)** to retain the existing defaults. Check the path preview. Managed account/vendor/proxy formats remain read-only; use their specialized controls.
+   - Choose **Test connection** to discover models, not to test a reply. **Choose model** fills the model ID; type it manually if discovery fails. These actions change only the draft. Choose **Save** and wait for any gateway apply to succeed before chatting.
+
+   **Cancel** or leaving the form discards unsaved edits and late Save acknowledgements, but cannot undo a gateway write that already landed. Choosing an existing saved row intentionally puts that endpoint in use; **Remove** disconnects it. See [endpoint API format](configuration-reference.md#endpoint-api-format) for Save, cancellation and routing details.
 3. Choose **New session** in the sidebar, select the connected model from the model picker, and send a simple prompt such as **Say hello in one sentence**. A successful send shows your message followed by a streamed reply.
 4. Open the chat again from the sidebar. A stock gateway can return the unfinished reply alongside its saved transcript. While a turn is running, the chat shows its saved tool rounds and continues the live reply after the latest correction.
 
@@ -69,7 +75,11 @@ The model picker keeps the list it last showed. Opening it draws that list immed
 
 ![An example prompt and reply above the desktop composer](../assets/docs/first-chat.png)
 
-If there is no usable model, check the connected provider under **Settings → Providers** and select one of its models in the chat picker. If the UI cannot attach to a local profile or a reply was interrupted, see [local runtime and recovery](local-runtime.md#recover-a-chat-without-resending). For an isolated test of a code change, the [contributor guide](../CONTRIBUTING.md#run-your-first-test) has a local test that uses a temporary catalog.
+If there is no usable model, check the connected provider under **Settings → Providers** and select one of its models in the chat picker. An empty discovery list is not an inference test: return to the endpoint form, check the URL and format, and enter the model ID your server serves.
+
+**Recover before retrying an interrupted reply.** Reconnect to the same machine and profile, then reopen the existing chat. Read its saved reply, tool results and pending approvals before sending again. A disconnected screen does not prove an action failed; check any uncertain external effect at its destination before repeating it. If the UI cannot attach to the profile or the outcome remains unclear, follow [local runtime and recovery](local-runtime.md#recover-a-chat-without-resending).
+
+For an isolated test of a code change, the [contributor guide](../CONTRIBUTING.md#run-your-first-test) has a local test that uses a temporary catalog.
 
 If Mercury confirms the selected local model accepts only text, an image stays in your draft and the app asks you to choose an image-capable model or remove the image. Local profiles with configured fallback providers can still attempt the turn.
 
@@ -79,7 +89,7 @@ In the Chats sidebar, expand **Cron jobs** and choose a routine to see its five 
 
 From the floating HUD, opening **Keyboard Shortcuts** or another settings page brings the main window forward. The chat model picker opens inside the HUD.
 
-A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link. When another window changes the usage-sharing choice for this profile, returning to this window refreshes the consent prompt and Settings.
+A link to `mercury://launch` opens Mercury or brings its main window forward. It preserves the current chat and draft and ignores any path or query on the link.
 
 ## Steer a running reply or queue a follow-up
 
