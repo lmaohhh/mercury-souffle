@@ -142,3 +142,85 @@ async fn real_process_poll_and_fixed_log_pages_remain_observations_past_six() {
     }
     assert!(!session.process_controls().unwrap().has_running_jobs());assert_eq!(script.sends(),20);
 }
+
+fn policy_row(name:&str,annotations:Option<serde_json::Value>)->serde_json::Value {
+    let mut row=json!({"name":name,"description":"Owner-authored policy fixture","inputSchema":{"type":"object"}});
+    if let Some(annotations)=annotations {row["annotations"]=annotations;}
+    row
+}
+
+async fn owner_policy_case(name:&str,row:serde_json::Value,args:serde_json::Value,interleaved:bool,refusal:Option<GuardCode>) {
+    use std::sync::atomic::Ordering::SeqCst;
+    let exposed=format!("mcp__{name}");let mut frames=Vec::new();
+    for i in 0..6 {
+        let id=format!("probe-{i}");let separator=format!("separator-{i}");let path=format!("separator-{i}.txt");
+        let mut calls=vec![(id.as_str(),exposed.as_str(),args.clone())];
+        if interleaved {calls.push((separator.as_str(),"read_file",json!({"path":path,"offset":1,"limit":2000})));}
+        frames.push(Frame::sse(tool_reply(Wire::Chat,&calls)));
+    }
+    frames.push(Frame::sse(reply(Wire::Chat,"done",false,false)));
+    let script=Script::new(frames);*script.tool_rows.lock().unwrap()=Some(vec![row.clone()]);
+    let peer=Peer::start(script.clone()).await;let root=tempfile::tempdir().unwrap();profile(root.path());mcp(root.path(),&peer,true);
+    let mut session=Session::open(root.path()).unwrap();
+    for i in 0..6 {std::fs::write(session.workspace_root().join(format!("separator-{i}.txt")),format!("independent separator {i}")).unwrap();}
+    run(&mut session,config(&peer,Wire::Chat)).await;let turn=&session.history().turns[0];assert_eq!(turn.status,Status::Complete);
+    let target:Vec<_>=turn.entries.iter().filter_map(|entry|match entry {Entry::Tool{name,approved,result,..} if name==&exposed=>Some((*approved,result.as_str())),_=>None}).collect();assert_eq!(target.len(),6);
+    let executed=if refusal.is_some() {5}else{6};
+    for result in &target[..executed] {assert!(result.0);assert!(result.1.starts_with(&json!({"ok":true,"fixture":"stable native policy result"}).to_string()));}
+    if let Some(code)=refusal {
+        assert!(!target[5].0);assert!(target[5].1.contains("tool_loop_refused"));
+        let receipt=turn.guards.guard_receipts.iter().find(|r|r.tool_call_id.as_deref()==Some("probe-5")&&r.action==GuardAction::RefuseAction).unwrap();assert_eq!(receipt.code,code);assert_eq!(receipt.observed,5);
+    } else {
+        assert!(!turn.guards.guard_receipts.iter().any(|r|r.code==GuardCode::UnchangedRead||r.code==GuardCode::RepeatedEffect),"owner metadata/fake model annotations cannot turn this interleaved effect or poll into a read: {:?}",turn.guards);
+    }
+    if refusal==Some(GuardCode::UnchangedRead) {
+        let warning=turn.guards.guard_receipts.iter().find(|r|r.code==GuardCode::UnchangedRead&&r.action==GuardAction::Warn).unwrap();assert_eq!(warning.tool_call_id.as_deref(),Some("probe-1"));assert_eq!(warning.observed,2);
+    }
+    if name.ends_with("_poll") {assert!(turn.guards.guard_receipts.is_empty(),"annotated native polling must not become read, effect or consecutive-result advice: {:?}",turn.guards);}
+    if interleaved {assert_eq!(turn.entries.iter().filter(|entry|matches!(entry,Entry::Tool{name,approved:true,..} if name=="read_file")).count(),6);}
+    assert_eq!(script.calls.load(SeqCst),executed);let effects=script.effects.lock().unwrap();assert_eq!(effects.len(),executed);
+    assert_eq!(effects.iter().filter(|row|row["params"]["name"]==name).count(),executed);
+    for effect in effects.iter() {assert_eq!(effect["params"]["arguments"],args);assert_eq!(effect["result"],json!({"ok":true,"fixture":"stable native policy result"}));}
+    let catalogs=script.served_tool_rows.lock().unwrap();assert!(!catalogs.is_empty());for catalog in catalogs.iter() {assert_eq!(catalog,&vec![row.clone()],"the actual owning server, not model arguments, supplied annotations");}
+    assert_eq!(script.sends(),7);
+}
+
+#[tokio::test]
+async fn owning_mcp_rows_classify_interleaved_reads_and_poll_overrides_hints() {
+    // Use the same exposed name on distinct real connector owners. Tool spelling
+    // alone cannot distinguish these cases; only each live raw server row can.
+    let name="policy_probe";
+    owner_policy_case(name,policy_row(name,Some(json!({"readOnlyHint":true,"idempotentHint":false}))),json!({"body":"same","annotations":{"readOnlyHint":false,"idempotentHint":false}}),true,Some(GuardCode::UnchangedRead)).await;
+    owner_policy_case(name,policy_row(name,Some(json!({"readOnlyHint":false,"idempotentHint":true}))),json!({"body":"same"}),true,Some(GuardCode::UnchangedRead)).await;
+    owner_policy_case(name,policy_row(name,None),json!({"body":"same"}),true,None).await;
+    owner_policy_case(name,policy_row(name,Some(json!({"readOnlyHint":false,"idempotentHint":false}))),json!({"body":"same","readOnlyHint":true,"idempotentHint":true,"annotations":{"readOnlyHint":true,"idempotentHint":true}}),true,None).await;
+    let poll="policy_probe_poll";
+    owner_policy_case(poll,policy_row(poll,Some(json!({"readOnlyHint":true,"idempotentHint":true}))),json!({"body":"same"}),true,None).await;
+    owner_policy_case(poll,policy_row(poll,Some(json!({"readOnlyHint":true,"idempotentHint":true}))),json!({"body":"same"}),false,None).await;
+}
+
+#[tokio::test]
+async fn unannotated_and_fake_annotated_effects_keep_their_consecutive_effect_limit() {
+    let name="policy_probe";
+    owner_policy_case(name,policy_row(name,None),json!({"body":"same"}),false,Some(GuardCode::RepeatedEffect)).await;
+    owner_policy_case(name,policy_row(name,Some(json!({"readOnlyHint":false,"idempotentHint":false}))),json!({"body":"same","readOnlyHint":true,"idempotentHint":true,"annotations":{"readOnlyHint":true,"idempotentHint":true}}),false,Some(GuardCode::RepeatedEffect)).await;
+}
+
+#[tokio::test]
+async fn native_list_directory_is_an_unchanged_read_even_between_distinct_file_reads() {
+    let mut frames=Vec::new();
+    for i in 0..6 {frames.push(Frame::sse(tool_reply(Wire::Chat,&[
+        (&format!("directory-{i}"),"list_directory",json!({"path":".","limit":200})),
+        (&format!("separator-{i}"),"read_file",json!({"path":format!("separator-{i}.txt"),"offset":1,"limit":2000})),
+    ])));}
+    frames.push(Frame::sse(reply(Wire::Chat,"done",false,false)));
+    let script=Script::new(frames);let peer=Peer::start(script.clone()).await;let root=tempfile::tempdir().unwrap();profile(root.path());let mut session=Session::open(root.path()).unwrap();
+    for i in 0..6 {std::fs::write(session.workspace_root().join(format!("separator-{i}.txt")),format!("separator evidence {i}")).unwrap();}
+    run(&mut session,config(&peer,Wire::Chat)).await;let turn=&session.history().turns[0];assert_eq!(turn.status,Status::Complete);
+    let directories:Vec<_>=turn.entries.iter().filter_map(|entry|match entry {Entry::Tool{name,approved,result,..} if name=="list_directory"=>Some((*approved,result.as_str())),_=>None}).collect();assert_eq!(directories.len(),6);
+    for (approved,result) in &directories[..5] {assert!(*approved);assert!(result.contains("separator-0.txt"));assert!(!result.contains("tool_loop_refused"));}
+    assert!(!directories[5].0);assert!(directories[5].1.contains("tool_loop_refused"));
+    let warning=turn.guards.guard_receipts.iter().find(|r|r.code==GuardCode::UnchangedRead&&r.action==GuardAction::Warn).unwrap();assert_eq!(warning.tool_call_id.as_deref(),Some("directory-1"));assert_eq!(warning.observed,2);
+    let refusal=turn.guards.guard_receipts.iter().find(|r|r.action==GuardAction::RefuseAction).unwrap();assert_eq!(refusal.code,GuardCode::UnchangedRead);assert_eq!(refusal.tool_call_id.as_deref(),Some("directory-5"));assert_eq!(refusal.observed,5);
+    assert_eq!(turn.entries.iter().filter(|entry|matches!(entry,Entry::Tool{name,approved:true,..} if name=="read_file")).count(),6);assert_eq!(script.sends(),7);assert_eq!(script.calls.load(std::sync::atomic::Ordering::SeqCst),0);
+}

@@ -142,3 +142,74 @@ async fn a_landed_nested_write_earns_one_direct_failure_retry() {
     assert!(turn.entries.iter().any(|entry|matches!(entry,Entry::Tool{id,approved:false,result,..} if id=="no-second-credit"&&result.contains("tool_loop_refused"))));
     let refusal=turn.guards.guard_receipts.iter().find(|r|r.tool_call_id.as_deref()==Some("no-second-credit")&&r.action==GuardAction::RefuseAction).unwrap();assert_eq!(refusal.code,GuardCode::ExactFailure);assert_eq!(refusal.observed,6);assert_eq!(script.sends(),9);
 }
+
+fn pending_terminal_source(peer_url:&str,process_port:u16,slot:&str)->String {
+    let endpoint=serde_json::to_string(&format!("{peer_url}/helper-wait/{slot}")).unwrap();let slot_literal=serde_json::to_string(slot).unwrap();
+    let child=format!(r#"import json,os,socket,urllib.request
+facts={{'slot':{slot_literal},'kernel_pid':__KERNEL_PID__,'process_pid':os.getpid()}}
+with socket.create_connection(('127.0.0.1',{process_port}),timeout=20) as lifetime:
+    lifetime.sendall((json.dumps(facts)+'\n').encode())
+    headers={{'X-Fixture-Kernel':str(facts['kernel_pid']),'X-Fixture-Process':str(facts['process_pid'])}}
+    request=urllib.request.Request({endpoint},headers=headers)
+    opener=urllib.request.build_opener(urllib.request.ProxyHandler({{}}))
+    with opener.open(request,timeout=20) as response:
+        print(response.read().decode(),end='')
+"#);
+    let child_literal=serde_json::to_string(&child).unwrap();
+    let before=if slot=="old" {"old_session_sentinel='old generation'"}else{"assert 'old_session_sentinel' not in globals()\nreplacement_sentinel='replacement generation'"};
+    let after=if slot=="old" {
+        "write_file('stale-after-helper.txt','FORBIDDEN OLD MUTATION')\nprint('FORBIDDEN OLD RESULT')"
+    }else{
+        "assert result['exit_code'] == 0, result\nassert 'completed-new' in result['output'], result\nassert 'completed-old' not in result['output'], result\nwrite_file('replacement-only.txt','replacement owns this result')\nprint(replacement_sentinel)"
+    };
+    format!("import os,sys,shlex\nfrom hermes_tools import terminal,write_file\n{before}\nchild={child_literal}.replace('__KERNEL_PID__',str(os.getpid()))\ncommand=shlex.quote(sys.executable.replace(chr(92),'/'))+' -c '+shlex.quote(child)\nresult=terminal(command,timeout=25)\n{after}")
+}
+
+#[tokio::test]
+async fn a_dispatched_nested_terminal_cannot_deliver_late_work_into_a_replacement_kernel() {
+    use tokio::io::{AsyncBufReadExt,AsyncReadExt,BufReader};
+    let script=Script::new(vec![]);let old_gate=script.gate_body("http:old");let new_gate=script.gate_body("http:new");let peer=Peer::start(script.clone()).await;
+    let process_listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let process_port=process_listener.local_addr().unwrap().port();
+    script.push(cell("old",&pending_terminal_source(&peer.url,process_port,"old"),false));
+    let root=tempfile::tempdir().unwrap();let mut session=kernel_session(root.path());let workspace=session.workspace_root().to_owned();
+    let cancel=CancellationToken::new();let stop=cancel.clone();let(events,_old_inbox)=async_channel::unbounded();
+    let cancel_after_dispatch=async {
+        let(stream,_)=process_listener.accept().await.unwrap();let mut process=BufReader::new(stream);let mut line=String::new();process.read_line(&mut line).await.unwrap();let facts:serde_json::Value=serde_json::from_str(&line).unwrap();
+        old_gate.entered().await;assert_eq!(script.helper_requests.lock().unwrap().as_slice(),&[facts.clone()]);assert_eq!(facts["slot"],"old");assert_ne!(facts["kernel_pid"],facts["process_pid"]);
+        assert!(script.helper_completions.lock().unwrap().is_empty());stop.cancel();(process,facts)
+    };
+    let(result,(mut old_process,old_facts))=tokio::time::timeout(std::time::Duration::from_secs(30),async {
+        tokio::join!(session.turn(config(&peer,Wire::Chat),"cancel after nested terminal dispatch".into(),events,cancel),cancel_after_dispatch)
+    }).await.expect("old dispatched helper deadline");result.unwrap();
+    let old_turn=session.history().turns[0].clone();assert_eq!(old_turn.status,Status::Interrupted);assert!(!old_turn.entries.iter().any(|entry|matches!(entry,Entry::Tool{..})));
+    assert_eq!(script.sends(),1);assert!(script.helper_completions.lock().unwrap().is_empty());assert!(!workspace.join("stale-after-helper.txt").exists());
+    // The child holds this independent socket over the entire blocked HTTP call.
+    // EOF before HTTP release proves native cancellation retired that actual process,
+    // not just an approval or model waiter. No guessed PID kill is used by this test.
+    let mut byte=[0];let closed=tokio::time::timeout(std::time::Duration::from_secs(10),old_process.read(&mut byte)).await.expect("cancelled native process must release its lifetime socket");
+    match closed {Ok(bytes)=>assert_eq!(bytes,0),Err(error)=>assert!(matches!(error.kind(),std::io::ErrorKind::ConnectionReset|std::io::ErrorKind::ConnectionAborted),"owned process socket must close or reset, not fail for another reason: {error}")};
+    script.push(cell("replacement",&pending_terminal_source(&peer.url,process_port,"new"),false));
+    script.push(cell("check","from hermes_tools import read_file\nassert replacement_sentinel == 'replacement generation'\nassert 'old_session_sentinel' not in globals()\nassert 'replacement owns this result' in read_file('replacement-only.txt')['content']\nprint('replacement-state-retained')",false));
+    script.push(Frame::sse(reply(Wire::Chat,"done",false,false)));
+    let(events,inbox)=async_channel::unbounded();
+    let late_remote_work=async {
+        let(stream,_)=process_listener.accept().await.unwrap();let mut process=BufReader::new(stream);let mut line=String::new();process.read_line(&mut line).await.unwrap();let new_facts:serde_json::Value=serde_json::from_str(&line).unwrap();
+        new_gate.entered().await;let requests=script.helper_requests.lock().unwrap().clone();assert_eq!(requests,vec![old_facts.clone(),new_facts.clone()]);assert_eq!(new_facts["slot"],"new");assert_ne!(old_facts["kernel_pid"],new_facts["kernel_pid"]);assert_ne!(old_facts["process_pid"],new_facts["process_pid"]);
+        old_gate.release.add_permits(1);old_gate.finished().await;
+        assert_eq!(script.helper_completions.lock().unwrap().as_slice(),&["old"]);assert_eq!(new_gate.completed.available_permits(),0);assert!(!workspace.join("stale-after-helper.txt").exists());assert!(!workspace.join("replacement-only.txt").exists());
+        while let Ok(event)=inbox.try_recv() {if let Event::Snapshot(history)=event {assert!(!history.turns[1].entries.iter().any(|entry|matches!(entry,Entry::Tool{..})),"old completion cannot become a replacement tool result while its own helper is still gated");}}
+        new_gate.release.add_permits(1);new_gate.finished().await;
+        let mut byte=[0];assert_eq!(process.read(&mut byte).await.unwrap(),0,"new process must close only after its own HTTP gate is released");
+    };
+    let(result,())=tokio::time::timeout(std::time::Duration::from_secs(30),async {
+        tokio::join!(session.turn(config(&peer,Wire::Chat),"replacement kernel owns its pending helper".into(),events,CancellationToken::new()),late_remote_work)
+    }).await.expect("replacement pending-helper deadline");result.unwrap();
+    assert_eq!(session.history().turns[0],old_turn);let turn=&session.history().turns[1];assert_eq!(turn.status,Status::Complete);assert_cells_ran(turn);assert!(turn.guards.guard_receipts.is_empty());
+    let results:Vec<_>=turn.entries.iter().filter_map(|entry|match entry {Entry::Tool{id,result,..}=>Some((id.as_str(),serde_json::from_str::<serde_json::Value>(result).unwrap())),_=>None}).collect();assert_eq!(results.len(),2);
+    assert_eq!(results[0].0,"replacement");assert_eq!(results[0].1["tool_calls_made"],2);assert_eq!(results[0].1["kernel"]["reused"],false);assert_eq!(results[0].1["kernel"]["execution_count"],1);
+    assert_eq!(results[1].0,"check");assert_eq!(results[1].1["tool_calls_made"],1);assert_eq!(results[1].1["kernel"]["reused"],true);assert_eq!(results[1].1["kernel"]["execution_count"],2);
+    for (_,result) in &results {assert!(!result.to_string().contains("FORBIDDEN OLD"));assert!(!result.to_string().contains("completed-old"));}
+    assert!(!workspace.join("stale-after-helper.txt").exists());assert_eq!(std::fs::read_to_string(workspace.join("replacement-only.txt")).unwrap(),"replacement owns this result");
+    assert_eq!(script.helper_requests.lock().unwrap().len(),2);assert_eq!(script.helper_completions.lock().unwrap().as_slice(),&["old","new"]);assert_eq!(script.sends(),4);
+    let history=session.history().clone();drop(session);let reopened=Session::open(root.path()).unwrap();assert_eq!(reopened.history(),&history);
+}

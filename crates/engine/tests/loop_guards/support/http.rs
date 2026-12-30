@@ -1,4 +1,4 @@
-use axum::{Json,Router,body::{Body,Bytes},extract::{State,OriginalUri},http::StatusCode,response::{IntoResponse,Response},routing::post};
+use axum::{Json,Router,body::{Body,Bytes},extract::{State,OriginalUri,Path},http::{HeaderMap,StatusCode},response::{IntoResponse,Response},routing::{get,post}};
 use serde_json::{Value,json};
 use std::{collections::{BTreeMap,VecDeque},convert::Infallible,sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering::SeqCst}}};
 use tokio::sync::{Notify,Semaphore};
@@ -44,6 +44,10 @@ pub struct Script {
     pub frames: Mutex<VecDeque<Frame>>,
     pub requests: Mutex<Vec<Value>>,
     pub effects: Mutex<Vec<Value>>,
+    pub tool_rows: Mutex<Option<Vec<Value>>>,
+    pub served_tool_rows: Mutex<Vec<Vec<Value>>>,
+    pub helper_requests: Mutex<Vec<Value>>,
+    pub helper_completions: Mutex<Vec<String>>,
     pub call_gates: Mutex<BTreeMap<usize,Arc<CallGate>>>,
     pub body_gates: Mutex<BTreeMap<String,Arc<CallGate>>>,
     pub completion_order: Mutex<Vec<usize>>,
@@ -55,7 +59,7 @@ pub struct Script {
     pub release: Semaphore,
 }
 impl Default for Script {
-    fn default() -> Self {Self {frames:Mutex::default(),requests:Mutex::default(),effects:Mutex::default(),call_gates:Mutex::default(),body_gates:Mutex::default(),completion_order:Mutex::default(),workers:Mutex::default(),calls:AtomicUsize::new(0),closed:AtomicUsize::new(0),started:Notify::new(),effect_completed:Notify::new(),release:Semaphore::new(0)}}
+    fn default() -> Self {Self {frames:Mutex::default(),requests:Mutex::default(),effects:Mutex::default(),tool_rows:Mutex::default(),served_tool_rows:Mutex::default(),helper_requests:Mutex::default(),helper_completions:Mutex::default(),call_gates:Mutex::default(),body_gates:Mutex::default(),completion_order:Mutex::default(),workers:Mutex::default(),calls:AtomicUsize::new(0),closed:AtomicUsize::new(0),started:Notify::new(),effect_completed:Notify::new(),release:Semaphore::new(0)}}
 }
 impl Script {
     pub fn new(frames: Vec<Frame>) -> Arc<Self> { Arc::new(Self { frames:Mutex::new(frames.into()),release:Semaphore::new(0),..Default::default() }) }
@@ -81,7 +85,7 @@ impl Peer {
     pub async fn start(script: Arc<Script>) -> Self {
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url=format!("http://{}",listener.local_addr().unwrap());
-        let app=Router::new().route("/mcp",post(mcp).delete(||async{StatusCode::NO_CONTENT})).fallback(post(model)).with_state(script.clone());
+        let app=Router::new().route("/mcp",post(mcp).delete(||async{StatusCode::NO_CONTENT})).route("/helper-wait/{slot}",get(helper_wait)).fallback(post(model)).with_state(script.clone());
         let task=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
         Self {url,script,task}
     }
@@ -120,7 +124,15 @@ async fn mcp(State(script):State<Arc<Script>>,Json(request):Json<Value>) -> Resp
     let result=match request["method"].as_str().unwrap_or_default() {
         "initialize"=>json!({"protocolVersion":"2025-06-18","capabilities":{"tools":{}}}),
         "notifications/initialized"=>return StatusCode::ACCEPTED.into_response(),
-        "tools/list"=>json!({"tools":[{"name":"effect","inputSchema":{"type":"object"}},{"name":"failure","inputSchema":{"type":"object"}},{"name":"blocked","inputSchema":{"type":"object"}}]}),
+        "tools/list"=>{
+            let rows=script.tool_rows.lock().unwrap().clone().unwrap_or_else(||vec![
+                json!({"name":"effect","inputSchema":{"type":"object"}}),
+                json!({"name":"failure","inputSchema":{"type":"object"}}),
+                json!({"name":"blocked","inputSchema":{"type":"object"}}),
+            ]);
+            script.served_tool_rows.lock().unwrap().push(rows.clone());
+            json!({"tools":rows})
+        },
         "tools/call"=>{
             let index=script.calls.fetch_add(1,SeqCst);
             let body=request["params"]["arguments"]["body"].as_str().unwrap_or_default();
@@ -146,11 +158,29 @@ async fn mcp_effect(script:Arc<Script>,request:Value,index:usize,gate:Option<Arc
     } else if name == "blocked" {
         script.started.notify_one();script.release.acquire().await.unwrap().forget();
     }
-    let mut value=if name == "failure" {json!({"isError":true,"error":"fixture failure"})} else {json!({"ok":true,"comment_id":index,"created_at":index})};
+    let mut value=if name == "failure" {json!({"isError":true,"error":"fixture failure"})}
+        else if name.as_str().is_some_and(|name|name.starts_with("policy_")) {json!({"ok":true,"fixture":"stable native policy result"})}
+        else {json!({"ok":true,"comment_id":index,"created_at":index})};
     if name == "failure" && gate.is_some() {value["fixture_request_id"]=request["id"].clone();}
     script.effects.lock().unwrap().push(json!({"params":request["params"],"result":value}));
     script.completion_order.lock().unwrap().push(index);
     script.effect_completed.notify_one();
     if let Some(gate)=gate {gate.completed.add_permits(1);}
     value
+}
+
+async fn helper_wait(State(script):State<Arc<Script>>,Path(slot):Path<String>,headers:HeaderMap)->Response {
+    let gate=script.body_gates.lock().unwrap().get(&format!("http:{slot}")).cloned().expect("owned helper HTTP gate");
+    let kernel=headers.get("x-fixture-kernel").unwrap().to_str().unwrap().parse::<u32>().unwrap();
+    let process=headers.get("x-fixture-process").unwrap().to_str().unwrap().parse::<u32>().unwrap();
+    script.helper_requests.lock().unwrap().push(json!({"slot":slot,"kernel_pid":kernel,"process_pid":process}));
+    // This worker owns accepted remote work independently of a killed terminal
+    // process/disconnected HTTP waiter. Peer::drop aborts the exact owned worker.
+    let state=script.clone();let worker=tokio::spawn(async move {
+        gate.started.add_permits(1);gate.release.acquire().await.unwrap().forget();
+        state.helper_completions.lock().unwrap().push(slot.clone());gate.completed.add_permits(1);
+        format!("completed-{slot}\n")
+    });
+    script.workers.lock().unwrap().push(worker.abort_handle());
+    worker.await.expect("owned helper HTTP completion").into_response()
 }
