@@ -7,6 +7,7 @@ read-only; it does not compile, create directories, or emit environment values.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -71,7 +72,7 @@ def make_plan(repo, output_root, github_env, *, system=None, machine=None):
     binary = root / ("mercury-mcp-native-peer.exe" if system == "win32" else "mercury-mcp-native-peer")
     cpu = "x86-64" if machine in ("amd64", "x86_64") else "generic"
     command = ["rustc", "+stable", "--edition=2024", "--crate-type=bin", "--crate-name=mercury_mcp_native_peer",
-               "-C", "opt-level=2", "-C", f"target-cpu={cpu}", str(root / "native_peer.rs"), "-o", str(binary)]
+               "-C", "opt-level=2", "-C", f"target-cpu={cpu}", str(root / "native_peer.rs"), "-o", "-" if system == "win32" else str(binary)]
     return dict(schema=1, system=system, machine=machine, repo=str(repo), source=str(source),
                 source_sha256=sha256(source), output_root=str(root), executable=str(binary),
                 github_env=str(envfile), command=command, compiler_environment="vcvars64" if system == "win32" else "inherited",
@@ -123,11 +124,18 @@ def windows_api():
         (kernel, "CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
         (kernel, "LocalFree", [pointer], pointer),
         (kernel, "CreateDirectoryW", [wintypes.LPCWSTR, pointer], wintypes.BOOL),
+        (kernel, "CreateFileW", [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, pointer,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE], wintypes.HANDLE),
         (security, "OpenProcessToken", [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)], wintypes.BOOL),
         (security, "GetTokenInformation", [wintypes.HANDLE, ctypes.c_int, pointer, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
         (security, "ConvertSidToStringSidW", [pointer, ctypes.POINTER(pointer)], wintypes.BOOL),
         (security, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(pointer), pointer], wintypes.BOOL),
         (security, "GetNamedSecurityInfoW", [wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, pointer, pointer, pointer, pointer, ctypes.POINTER(pointer)], wintypes.DWORD),
+        (security, "IsValidSid", [pointer], wintypes.BOOL),
+        (security, "GetLengthSid", [pointer], wintypes.DWORD),
+        (security, "IsValidAcl", [pointer], wintypes.BOOL),
+        (security, "GetAclInformation", [pointer, pointer, wintypes.DWORD, ctypes.c_int], wintypes.BOOL),
+        (security, "GetAce", [pointer, wintypes.DWORD, ctypes.POINTER(pointer)], wintypes.BOOL),
         (security, "ConvertSecurityDescriptorToStringSecurityDescriptorW", [pointer, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(pointer), pointer], wintypes.BOOL),
     ]
     for library, name, args, result in specifications:
@@ -141,6 +149,54 @@ def wincheck(result):
         raise ctypes.WinError(ctypes.get_last_error())
 
 
+def _numeric_sid(kernel, security, pointer):
+    require(pointer and security.IsValidSid(pointer), "Invalid fixture SID")
+    encoded = ctypes.c_void_p()
+    wincheck(security.ConvertSidToStringSidW(pointer, ctypes.byref(encoded)))
+    try:
+        require(encoded, "Missing numeric fixture SID")
+        return ctypes.wstring_at(encoded)
+    finally:
+        if encoded:
+            kernel.LocalFree(encoded)
+
+
+def _verify_alias_sids(kernel, security, owner, dacl, sid, flags):
+    # GetNamedSecurityInfoW owns both pointers through the same returned descriptor.
+    # Neither a well-known name nor a matching pair of aliases establishes identity.
+    require(dacl and security.IsValidAcl(dacl), "Invalid fixture DACL")
+    require(_numeric_sid(kernel, security, owner) == sid, "Fixture owner is not the current user")
+    # ACL_SIZE_INFORMATION: AceCount, AclBytesInUse, AclBytesFree.
+    info = (ctypes.c_uint32 * 3)()
+    wincheck(security.GetAclInformation(dacl, ctypes.byref(info), ctypes.sizeof(info), 2))
+    require(info[0] == 1 and info[1] >= 24, "Expected one fixture ACE")
+    ace = ctypes.c_void_p()
+    wincheck(security.GetAce(dacl, 0, ctypes.byref(ace)))
+    require(ace, "Missing fixture ACE")
+    # ACCESS_ALLOWED_ACE: four-byte ACE_HEADER, ACCESS_MASK, then inline SID.
+    header = ctypes.string_at(ace, 8)
+    size = int.from_bytes(header[2:4], "little")
+    require(header[0] == 0 and 16 <= size <= info[1] - 8, "Invalid fixture allow ACE")
+    require(int.from_bytes(header[4:], "little") == 0x1f01ff, "Expected full file control")
+    require(header[1] == {"": 0, "ID": 16, "OICI": 3, "OICIID": 19}.get(flags), "Unexpected fixture ACE flags")
+    trustee = ctypes.c_void_p(ace.value + 8)
+    require(_numeric_sid(kernel, security, trustee) == sid, "Fixture trustee is not the current user")
+    require(8 + security.GetLengthSid(trustee) == size, "Incorrect fixture ACE extent")
+
+
+def _check_readback(kernel, security, owner, dacl, sddl, sid, *, directory, protected):
+    # Windows may abbreviate either principal in the display form. Keep the strict
+    # numeric parser; fill only those two slots after independently checking both.
+    rendered = re.fullmatch(r"O:([A-Z]{2}|S-1-[0-9-]+)D:([A-Z]*)\(A;([A-Z]*);FA;;;([A-Z]{2}|S-1-[0-9-]+)\)", sddl)
+    checked = sddl
+    if rendered and (len(rendered[1]) == 2 or len(rendered[4]) == 2):
+        _verify_alias_sids(kernel, security, owner, dacl, sid, rendered[3])
+        require(all(len(p) == 2 or p == sid for p in (rendered[1], rendered[4])), "Inconsistent numeric fixture SID")
+        checked = f"O:{sid}D:{rendered[2]}(A;{rendered[3]};FA;;;{sid})"
+    validate_acl_sddl(checked, sid, directory=directory, protected=protected)
+    return sddl
+
+
 def current_sid(kernel, security):
     token = wintypes.HANDLE()
     wincheck(security.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)))
@@ -152,12 +208,7 @@ def current_sid(kernel, security):
         wincheck(security.GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)))
         # TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first field is PSID.
         sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
-        encoded = ctypes.c_void_p()
-        wincheck(security.ConvertSidToStringSidW(sid, ctypes.byref(encoded)))
-        try:
-            return ctypes.wstring_at(encoded)
-        finally:
-            kernel.LocalFree(encoded)
+        return _numeric_sid(kernel, security, ctypes.c_void_p(sid))
     finally:
         kernel.CloseHandle(token)
 
@@ -171,15 +222,33 @@ def verify_private(path, *, directory=False, protected=False):
     kernel, security = windows_api()
     sid = current_sid(kernel, security)
     descriptor, encoded = ctypes.c_void_p(), ctypes.c_void_p()
-    status = security.GetNamedSecurityInfoW(str(path), 1, 5, None, None, None, None, ctypes.byref(descriptor))
+    owner, dacl = ctypes.c_void_p(), ctypes.c_void_p()
+    status = security.GetNamedSecurityInfoW(str(path), 1, 5, ctypes.byref(owner), None,
+                                            ctypes.byref(dacl), None, ctypes.byref(descriptor))
     if status:
         raise ctypes.WinError(status)
     try:
         wincheck(security.ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, 5, ctypes.byref(encoded), None))
-        return validate_acl_sddl(ctypes.wstring_at(encoded), sid, directory=directory, protected=protected)
+        return _check_readback(kernel, security, owner, dacl, ctypes.wstring_at(encoded), sid,
+                               directory=directory, protected=protected)
     finally:
         if encoded:
             kernel.LocalFree(encoded)
+        kernel.LocalFree(descriptor)
+
+
+@contextmanager
+def _private_attributes(kernel, security, *, directory):
+    sid = current_sid(kernel, security)
+    descriptor = ctypes.c_void_p()
+    flags = "OICI" if directory else ""
+    wincheck(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f"O:{sid}D:P(A;{flags};FA;;;{sid})", 1, ctypes.byref(descriptor), None))
+    try:
+        class Attributes(ctypes.Structure):
+            _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
+        yield Attributes(ctypes.sizeof(Attributes), descriptor, False)
+    finally:
         kernel.LocalFree(descriptor)
 
 
@@ -189,20 +258,28 @@ def create_private_directory(path):
         path.mkdir(mode=0o700)
     else:
         kernel, security = windows_api()
-        sid = current_sid(kernel, security)
-        descriptor = ctypes.c_void_p()
-        wincheck(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            f"O:{sid}D:P(A;OICI;FA;;;{sid})", 1, ctypes.byref(descriptor), None))
-        class Attributes(ctypes.Structure):
-            _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
-        attributes = Attributes(ctypes.sizeof(Attributes), descriptor, False)
-        try:
-            # Atomic creation with the private protected DACL, before any compiler
-            # output exists. ERROR_ALREADY_EXISTS is fatal, including race winners.
+        with _private_attributes(kernel, security, directory=True) as attributes:
+            # Atomic, protected creation. Never change an existing object's ACL.
             wincheck(kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)))
-        finally:
-            kernel.LocalFree(descriptor)
     return verify_private(path, directory=True, protected=True)
+
+
+def _private_windows_opener(name, flags):
+    import msvcrt
+
+    required = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    require(flags & required == required, "Exclusive fixture output required")
+    kernel, security = windows_api()
+    with _private_attributes(kernel, security, directory=False) as attributes:
+        # GENERIC_WRITE, no sharing, CREATE_NEW, FILE_ATTRIBUTE_NORMAL.
+        handle = kernel.CreateFileW(name, 0x40000000, 0, ctypes.byref(attributes), 1, 0x80, None)
+        wincheck(handle and handle != ctypes.c_void_p(-1).value)
+    try:
+        # The CRT descriptor now owns the handle; open() closes it on all paths.
+        return msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_NOINHERIT | os.O_WRONLY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
 
 
 def parse_msvc_environment(output):
@@ -273,16 +350,21 @@ def prepare(plan):
     shutil.copyfile(source, copied)
     require(sha256(copied) == plan["source_sha256"], "Standalone source copy differs")
     environment, command = os.environ.copy(), list(plan["command"])
-    if os.name == "nt":
+    windows = plan["system"] == "win32"
+    # rustc does not consume Cargo RUSTFLAGS. Keep the explicit default ISA.
+    if windows:
         environment, linker = msvc_environment()
         command.extend(["-C", "linker=" + linker])
-    # rustc does not consume Cargo RUSTFLAGS. Explicit default-ISA flags here are
-    # independent of surrounding installer/target tuning, PGO and Cargo profiles.
-    subprocess.run(command, check=True, cwd=root, env=environment, timeout=120)
+        # A compiler-created file inherits directory ACEs, not the directory's
+        # owner. Send the linked bytes to a new file owned by TokenUser instead.
+        with open(executable, "xb", opener=_private_windows_opener) as output:
+            subprocess.run(command, check=True, cwd=root, env=environment, timeout=120, stdout=output)
+    else:
+        subprocess.run(command, check=True, cwd=root, env=environment, timeout=120)
     require(executable.is_file() and executable.stat().st_size > 0, "rustc produced no native fixture")
-    if os.name != "nt":
+    if not windows:
         executable.chmod(0o700)
-    executable_acl = _private_step("executable", verify_private, executable)
+    executable_acl = _private_step("executable", verify_private, executable, protected=windows)
     require(sha256(source) == sha256(copied) == plan["source_sha256"], "Source changed during compilation")
     receipt = {**plan, "command": command, "executable_sha256": sha256(executable), "executable_bytes": executable.stat().st_size,
                "directory_acl": acl, "executable_acl": executable_acl, "native_compilation": "completed", "peer_execution": "not performed"}

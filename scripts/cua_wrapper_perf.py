@@ -265,10 +265,18 @@ class Measurement:
                 active["observed"].add(root)
                 require(len(active["observed"])<=(2 if active["request"]["op"]=="alloc" else 1),
                         "unexpected private directory count")
+                retired=any(p["root"]==root and p.get("exit") for p in active["peers"])
                 try:
                     require(stat.S_ISDIR(self.private_stat(root).st_mode),"unexpected private instance")
                     for file in root.iterdir():
-                        st=self.private_stat(file)
+                        require(file.name in (PEER_NAME,"reply.template","peer.script","wire.jsonl",
+                                              "launch.json","eof.seen"),"unexpected private output")
+                        try:
+                            st=self.private_stat(file)
+                        except FileNotFoundError:
+                            # One unlinked child says nothing about its siblings.
+                            if retired:continue
+                            raise
                         require(stat.S_ISREG(st.st_mode),"unexpected private subtree")
                         key=str(file)
                         if key in self.inputs:
@@ -277,11 +285,8 @@ class Measurement:
                         # Pre-registration copies are dynamic even with correct
                         # basenames. Preserve those peak observations.
                         total+=st.st_size
-                        require(file.name in (PEER_NAME,"reply.template","peer.script","wire.jsonl",
-                                              "launch.json","eof.seen"),"unexpected private output")
                 except FileNotFoundError:
-                    require(any(p["root"]==root and p.get("exit") for p in active["peers"]),
-                            "unexpected private file disappearance")
+                    require(retired,"unexpected private file disappearance")
         return total
 
     def check_input(self,file,receipt,st=None):
