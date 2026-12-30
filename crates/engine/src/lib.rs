@@ -771,7 +771,7 @@ impl Session {
 
     fn settle_turn_guards(
         &mut self, index: usize, tools: &tool_runtime::ToolRuntime, output: &output_runtime::OutputSlot,
-        result: &Result<Option<Result<()>>>, events: &Sender<Event>,
+        result: &std::result::Result<Option<Result<()>>, HostedEffectUnconfirmed>, events: &Sender<Event>,
     ) -> Result<()> {
         tools.settle_journal(&mut self.history.turns[index],events);
         self.history.turns[index].guards = tools.log();
