@@ -103,8 +103,10 @@ class Worker:
         env.update(MERCURY_CUA_PERF_MODE="worker",MERCURY_MCP_NATIVE_PEER=str(run.peer),
             TMP=str(home),TEMP=str(home))
         self.pid,self.streams=job.spawn([str(exe),SELECTOR,"--exact","--nocapture","--test-threads=1"],env,home)
-        self.out=LinePump(self.streams[1],"stdout",session,run.store)
-        self.err=LinePump(self.streams[2],"stderr",session,run.store)
+        # A failed constructor never reaches the caller's worker map. Register
+        # each reader as it starts, before starting its sibling or sending ping.
+        self.out=run.start_reader(self.streams[1],"stdout",session)
+        self.err=run.start_reader(self.streams[2],"stderr",session)
         self.closed=False
         self.call("ping","W1",1,"clock")
     def call(self,op,case,iterations=1,role="diagnostics"):
@@ -174,6 +176,7 @@ class Worker:
         # EOF, ordinary libtest footer and exact process exit must all agree.
         require(self.out.get(self.run.guard) is None,"unmatched extra marked response")
         self.out.finish(self.run.guard);self.err.finish(self.run.guard)
+        self.run.readers.difference_update((self.out,self.err))
         require(self.out.footer,"missing exact libtest success footer")
         for stream in self.streams:
             if not stream.closed:stream.close()
@@ -199,6 +202,7 @@ class Measurement:
         self.inputs={};self.instances=set();self.active=None;self.home_sessions={};self.metadata={};self.frozen=False
         self.job_factory=job_factory or OwnedJob;self.guard_factory=guard_factory or Guard
         self.affinity=WinAPI().affinity()
+        self.readers=set()
         self.guard=self.guard_factory(self.store,seconds=115)
         self.event_id=0;self.events={};self.rows=[];self.allocations=[];self.calibration={};self.active_plan={}
         self.phases={};self.failed_request=None;self.sessions=[];self.cleanups=[]
@@ -211,8 +215,21 @@ class Measurement:
             self.abort(exc)
             raise
 
+    def start_reader(self,stream,kind,session):
+        reader=LinePump(stream,kind,session,self.store)
+        self.readers.add(reader)
+        return reader
+
     def abort(self,exc):
-        self.guard.abort("measurement-incomplete:"+type(exc).__name__)
+        try:
+            self.guard.abort("measurement-incomplete:"+type(exc).__name__)
+        finally:
+            # Reap first: only then are both pipe writers gone. A failed Guard
+            # must not short-circuit joining the other reader. No store lock.
+            for reader in self.readers:reader.thread.join(timeout=.1)
+            if any(reader.thread.is_alive() for reader in self.readers):
+                raise Invalid("console not drained after abort") from exc
+            self.readers.clear()
         errors=dict(self.store.failure_errors)
         if self.guard.failure:
             for key in ("reap_error","evidence_write_error","cleanup_evidence_error"):
