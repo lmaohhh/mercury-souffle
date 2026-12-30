@@ -40,6 +40,12 @@ impl ToolRuntime {
         Ok(())
     }
     pub fn claim(&self, call: &ToolCall) -> Option<Admission> { self.0.lock().expect("tool guard poisoned").reply.remove(&call.id) }
+    pub fn claim_available(&self, call: &ToolCall, available: bool, events: &Sender<Event>) -> (Option<Admission>,Option<String>) {
+        match self.claim(call) {
+            Some(Admission::Refuse(receipt)) if available => (None,Some(self.refuse(receipt,call,None,events).to_string())),
+            admission => (admission,None),
+        }
+    }
     pub fn nested(&self, owner: &str, name: &str, args: &Value) -> Result<Admission> {
         Ok(self.0.lock().expect("tool guard poisoned").guard.admit_batch(&[(owner,name,args,policy(name,args,owner))])?.pop().expect("one leaf"))
     }

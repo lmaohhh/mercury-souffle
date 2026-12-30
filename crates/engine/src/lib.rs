@@ -705,17 +705,7 @@ impl Session {
             ));
             tool_guard.scope(plugin_worker::scope_route(route, model_turn)).await
         }).await;
-        tool_guard.settle_journal(&mut self.history.turns[index],&events);
-        self.history.turns[index].guards = tool_guard.log();
-        if matches!(&result, Ok(None) | Err(_)) { let _ = output_guard.finish(true); }
-        let loop_error = output_guard.take().or_else(|| result.as_ref().ok()?.as_ref()?.as_ref().err()?.downcast_ref::<loop_guard::output::OutputLoop>().cloned());
-        if let Some(error) = loop_error {
-            if let Some(usage) = error.usage {
-                record_reply_usage(&self.directory, self.effective_route.as_ref(), index, (usage, None), &events)?;
-            }
-            self.history.turns[index].guards.record(error.receipt.clone());
-            let _ = events.try_send(Event::LoopGuard(error.receipt));
-        }
+        self.settle_turn_guards(index,&tool_guard,&output_guard,&result,&events)?;
         let result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -757,6 +747,25 @@ impl Session {
             }
         }
         if save_terminal { self.publish(&events, controls.defer_history())?; }
+        Ok(())
+    }
+
+    fn settle_turn_guards(
+        &mut self, index: usize, tools: &tool_runtime::ToolRuntime, output: &output_runtime::OutputSlot,
+        result: &Result<Option<Result<()>>>, events: &Sender<Event>,
+    ) -> Result<()> {
+        tools.settle_journal(&mut self.history.turns[index],events);
+        self.history.turns[index].guards = tools.log();
+        if matches!(result,Ok(None) | Err(_)) { let _ = output.finish(true); }
+        let stopped = output.take().or_else(|| result.as_ref().ok()?.as_ref()?.as_ref().err()?
+            .downcast_ref::<loop_guard::output::OutputLoop>().cloned());
+        if let Some(error) = stopped {
+            if let Some(usage) = error.usage {
+                record_reply_usage(&self.directory,self.effective_route.as_ref(),index,(usage,None),events)?;
+            }
+            self.history.turns[index].guards.record(error.receipt.clone());
+            let _ = events.try_send(Event::LoopGuard(error.receipt));
+        }
         Ok(())
     }
 
@@ -1606,14 +1615,7 @@ impl Session {
                     #[cfg(feature = "warlock")]
                     warlock: warlock.as_ref(),
                 });
-                let admission = tool_guard.claim(&call);
-                let mut admission = admission;
-                let refusal = if available {
-                    if matches!(admission, Some(loop_guard::tools::Admission::Refuse(_))) {
-                        let Some(loop_guard::tools::Admission::Refuse(receipt)) = admission.take() else { unreachable!() };
-                        Some(tool_guard.refuse(receipt,&call,None,events).to_string())
-                    } else { None }
-                } else { None };
+                let (admission,refusal) = tool_guard.claim_available(&call,available,events);
                 let (approved, result) = if let Some(refusal) = refusal {
                     (false,refusal)
                 } else if !available {

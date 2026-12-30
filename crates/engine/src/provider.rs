@@ -3260,15 +3260,8 @@ impl Provider {
                     Protocol::Anthropic => anthropic.accept(&event.data, emit),
                     Protocol::Responses => responses.accept(&event.data, emit),
                 };
-                committed |= match self.protocol {
-                    Protocol::OpenAi => openai.content_bytes > 0 || !openai.calls.is_empty()
-                        || openai.reasoning_content.as_ref().is_some_and(|text| !text.is_empty()),
-                    Protocol::Anthropic => !anthropic.blocks.is_empty(),
-                    Protocol::Responses => responses.has_output || responses.content_bytes > 0 || !responses.calls.is_empty(),
-                };
-                guard.usage(match self.protocol {
-                    Protocol::OpenAi => openai.usage, Protocol::Anthropic => anthropic.usage, Protocol::Responses => responses.usage,
-                });
+                committed |= stream_committed(self.protocol,&openai,&anthropic,&responses);
+                guard.usage(stream_usage(self.protocol,&openai,&anthropic,&responses));
                 if done? {
                     break;
                 }
@@ -3317,6 +3310,19 @@ impl Provider {
             failure.set_retry_after(retry_after);
             failure.into()
         })
+    }
+}
+
+fn stream_usage(protocol: Protocol, chat: &OpenAiStream, messages: &AnthropicStream, responses: &ResponsesStream) -> Option<crate::usage::Usage> {
+    match protocol { Protocol::OpenAi => chat.usage, Protocol::Anthropic => messages.usage, Protocol::Responses => responses.usage }
+}
+
+fn stream_committed(protocol: Protocol, chat: &OpenAiStream, messages: &AnthropicStream, responses: &ResponsesStream) -> bool {
+    match protocol {
+        Protocol::OpenAi => chat.content_bytes > 0 || !chat.calls.is_empty()
+            || chat.reasoning_content.as_ref().is_some_and(|text| !text.is_empty()),
+        Protocol::Anthropic => !messages.blocks.is_empty(),
+        Protocol::Responses => responses.has_output || responses.content_bytes > 0 || !responses.calls.is_empty(),
     }
 }
 
@@ -3542,6 +3548,25 @@ impl ResponsesStream {
         Ok(())
     }
 
+    fn complete_output(&mut self, event: &Value, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+        if let Some(items) = completed_output(event) {
+            let mut final_ids = HashSet::new();
+            for (index, item) in items.iter().enumerate() {
+                match item["type"].as_str() {
+                    Some("message") => self.complete_message(index as u64, item, emit)?,
+                    Some("reasoning") => self.complete_reasoning(index as u64, item)?,
+                    Some("function_call") => {
+                        let id = item["call_id"].as_str().unwrap_or_default();
+                        ensure!(final_ids.insert(id), "Duplicate tool-call ID in final output");
+                        if !self.calls.iter().any(|call| call.id == id) { self.record_call(item)?; }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn accept(&mut self, data: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         let event: Value = serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
         let kind = event["type"].as_str().unwrap_or_default();
@@ -3597,21 +3622,7 @@ impl ResponsesStream {
                     self.usage = Some(usage);
                     self.guard.usage(self.usage);
                 }
-                if let Some(items) = completed_output(&event) {
-                    let mut final_ids = HashSet::new();
-                    for (index, item) in items.iter().enumerate() {
-                        match item["type"].as_str() {
-                            Some("message") => self.complete_message(index as u64, item, emit)?,
-                            Some("reasoning") => self.complete_reasoning(index as u64, item)?,
-                            Some("function_call") => {
-                                let id = item["call_id"].as_str().unwrap_or_default();
-                                ensure!(final_ids.insert(id), "Duplicate tool-call ID in final output");
-                                if !self.calls.iter().any(|call| call.id == id) { self.record_call(item)?; }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                self.complete_output(&event,emit)?;
                 self.done = true;
                 return Ok(true);
             }
