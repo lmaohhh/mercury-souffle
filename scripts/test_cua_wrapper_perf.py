@@ -275,6 +275,54 @@ class ProtocolMechanisms(unittest.TestCase):
             (home/"reply.template").write_bytes((root/"reply.template").read_bytes())
             with self.assertRaisesRegex(c.Invalid,"private"):m.store.size()
 
+    def test_retired_fixture_disposal_waits_for_the_directory_sample(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        with tempfile.TemporaryDirectory() as td:
+            base=Path(td).resolve();home=base/"worker";home.mkdir()
+            source=base/"synthetic.exe";source.write_bytes(b"synthetic")
+            store=c.ArtifactStore(base/"results");api=fake.FakeAPI();api.store=store
+            worker=api.new();job=api.job(1,1,1)
+            api.procs[worker]=dict(env={"TMP":str(home),"MERCURY_MCP_NATIVE_PEER":str(source)},
+                                   model=api.models[True],job=job,peers={})
+            original=api.debug_send;remove=fake.shutil.rmtree
+            ready=threading.Event();resume=threading.Event();attempt=threading.Event()
+            order=[];lock=store.lock
+            class Lock:
+                def __enter__(self):
+                    order.append("lock");attempt.set();lock.acquire()
+                def __exit__(self,*args):lock.release()
+            store.lock=Lock()
+            def send(pid,kind):
+                original(pid,kind)
+                if kind==3:api.continued[pid].set()
+                if kind==5:
+                    ready.set()
+                    if not resume.wait(3):raise AssertionError("monitor did not enumerate")
+                    api.retired[pid].set()
+            def delete(path):
+                order.append("remove");attempt.set();return remove(path)
+            def sample():
+                size=sum(f.lstat().st_size for root in home.iterdir() for f in root.iterdir())
+                order.append("charge")
+                return size
+            store.external_size=sample
+            with (mock.patch.object(api,"debug_send",send),
+                  mock.patch.object(fake.shutil,"rmtree",delete),
+                  ThreadPoolExecutor(max_workers=1) as pool):
+                with lock:
+                    result=pool.submit(api.peer,worker,"T1",1)
+                    self.assertTrue(ready.wait(2))
+                    root,=home.iterdir();entries=list(root.iterdir())
+                    resume.set();self.assertTrue(attempt.wait(2))
+                    self.assertEqual(order,["lock"],"removal raced the monitor's pending lstat")
+                    charge=sum(f.lstat().st_size for f in entries)
+                self.assertTrue(result.result(timeout=3)["eof"])
+            self.assertGreater(charge,0)
+            self.assertEqual(store.peak,store.reserve+charge)
+            self.assertLess(order.index("charge"),order.index("remove"))
+            self.assertEqual(list(home.iterdir()),[])
+
     def test_retired_peer_unlink_does_not_hide_surviving_charge(self):
         from concurrent.futures import ThreadPoolExecutor
 
