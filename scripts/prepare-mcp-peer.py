@@ -7,6 +7,7 @@ read-only; it does not compile, create directories, or emit environment values.
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
@@ -71,7 +72,7 @@ def make_plan(repo, output_root, github_env, *, system=None, machine=None):
     binary = root / ("mercury-mcp-native-peer.exe" if system == "win32" else "mercury-mcp-native-peer")
     cpu = "x86-64" if machine in ("amd64", "x86_64") else "generic"
     command = ["rustc", "+stable", "--edition=2024", "--crate-type=bin", "--crate-name=mercury_mcp_native_peer",
-               "-C", "opt-level=2", "-C", f"target-cpu={cpu}", str(root / "native_peer.rs"), "-o", str(binary)]
+               "-C", "opt-level=2", "-C", f"target-cpu={cpu}", str(root / "native_peer.rs"), "-o", "-" if system == "win32" else str(binary)]
     return dict(schema=1, system=system, machine=machine, repo=str(repo), source=str(source),
                 source_sha256=sha256(source), output_root=str(root), executable=str(binary),
                 github_env=str(envfile), command=command, compiler_environment="vcvars64" if system == "win32" else "inherited",
@@ -123,6 +124,8 @@ def windows_api():
         (kernel, "CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
         (kernel, "LocalFree", [pointer], pointer),
         (kernel, "CreateDirectoryW", [wintypes.LPCWSTR, pointer], wintypes.BOOL),
+        (kernel, "CreateFileW", [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, pointer,
+                                wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE], wintypes.HANDLE),
         (security, "OpenProcessToken", [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)], wintypes.BOOL),
         (security, "GetTokenInformation", [wintypes.HANDLE, ctypes.c_int, pointer, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
         (security, "ConvertSidToStringSidW", [pointer, ctypes.POINTER(pointer)], wintypes.BOOL),
@@ -234,26 +237,49 @@ def verify_private(path, *, directory=False, protected=False):
         kernel.LocalFree(descriptor)
 
 
+@contextmanager
+def _private_attributes(kernel, security, *, directory):
+    sid = current_sid(kernel, security)
+    descriptor = ctypes.c_void_p()
+    flags = "OICI" if directory else ""
+    wincheck(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        f"O:{sid}D:P(A;{flags};FA;;;{sid})", 1, ctypes.byref(descriptor), None))
+    try:
+        class Attributes(ctypes.Structure):
+            _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
+        yield Attributes(ctypes.sizeof(Attributes), descriptor, False)
+    finally:
+        kernel.LocalFree(descriptor)
+
+
 def create_private_directory(path):
     require(not os.path.lexists(path), "Refusing existing fixture directory; no ACL edits")
     if os.name != "nt":
         path.mkdir(mode=0o700)
     else:
         kernel, security = windows_api()
-        sid = current_sid(kernel, security)
-        descriptor = ctypes.c_void_p()
-        wincheck(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
-            f"O:{sid}D:P(A;OICI;FA;;;{sid})", 1, ctypes.byref(descriptor), None))
-        class Attributes(ctypes.Structure):
-            _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
-        attributes = Attributes(ctypes.sizeof(Attributes), descriptor, False)
-        try:
-            # Atomic creation with the private protected DACL, before any compiler
-            # output exists. ERROR_ALREADY_EXISTS is fatal, including race winners.
+        with _private_attributes(kernel, security, directory=True) as attributes:
+            # Atomic, protected creation. Never change an existing object's ACL.
             wincheck(kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)))
-        finally:
-            kernel.LocalFree(descriptor)
     return verify_private(path, directory=True, protected=True)
+
+
+def _private_windows_opener(name, flags):
+    import msvcrt
+
+    required = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    require(flags & required == required, "Exclusive fixture output required")
+    kernel, security = windows_api()
+    with _private_attributes(kernel, security, directory=False) as attributes:
+        # GENERIC_WRITE, no sharing, CREATE_NEW, FILE_ATTRIBUTE_NORMAL.
+        handle = kernel.CreateFileW(name, 0x40000000, 0, ctypes.byref(attributes), 1, 0x80, None)
+        wincheck(handle and handle != ctypes.c_void_p(-1).value)
+    try:
+        # The CRT descriptor now owns the handle; open() closes it on all paths.
+        return msvcrt.open_osfhandle(handle, os.O_BINARY | os.O_NOINHERIT | os.O_WRONLY)
+    except BaseException:
+        kernel.CloseHandle(handle)
+        raise
 
 
 def parse_msvc_environment(output):
@@ -324,16 +350,21 @@ def prepare(plan):
     shutil.copyfile(source, copied)
     require(sha256(copied) == plan["source_sha256"], "Standalone source copy differs")
     environment, command = os.environ.copy(), list(plan["command"])
-    if os.name == "nt":
+    windows = plan["system"] == "win32"
+    # rustc does not consume Cargo RUSTFLAGS. Keep the explicit default ISA.
+    if windows:
         environment, linker = msvc_environment()
         command.extend(["-C", "linker=" + linker])
-    # rustc does not consume Cargo RUSTFLAGS. Explicit default-ISA flags here are
-    # independent of surrounding installer/target tuning, PGO and Cargo profiles.
-    subprocess.run(command, check=True, cwd=root, env=environment, timeout=120)
+        # A compiler-created file inherits directory ACEs, not the directory's
+        # owner. Send the linked bytes to a new file owned by TokenUser instead.
+        with open(executable, "xb", opener=_private_windows_opener) as output:
+            subprocess.run(command, check=True, cwd=root, env=environment, timeout=120, stdout=output)
+    else:
+        subprocess.run(command, check=True, cwd=root, env=environment, timeout=120)
     require(executable.is_file() and executable.stat().st_size > 0, "rustc produced no native fixture")
-    if os.name != "nt":
+    if not windows:
         executable.chmod(0o700)
-    executable_acl = _private_step("executable", verify_private, executable)
+    executable_acl = _private_step("executable", verify_private, executable, protected=windows)
     require(sha256(source) == sha256(copied) == plan["source_sha256"], "Source changed during compilation")
     receipt = {**plan, "command": command, "executable_sha256": sha256(executable), "executable_bytes": executable.stat().st_size,
                "directory_acl": acl, "executable_acl": executable_acl, "native_compilation": "completed", "peer_execution": "not performed"}
