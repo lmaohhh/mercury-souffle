@@ -91,9 +91,18 @@ async fn wait_terminal(connection: &remote::Connection, sid: &str, receipt: &Val
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             let result = connection.request("prompt.receipt", json!({"session_id":sid,
-                "ref":receipt["ref"], "admission_id":receipt["admission_id"]})).await.unwrap();
+                "ref":receipt["ref"], "admission_id":receipt["admission_id"], "include_result":true})).await.unwrap();
             if result["status"] == "terminal" {
-                assert_eq!(result["outcome"], "published");
+                // Ordinary prompt execution commits a complete receipt; `published`
+                // is reserved for an already-completed producer-result publication.
+                assert_eq!(result["outcome"], "complete");
+                assert_eq!(result["admission_id"], receipt["admission_id"]);
+                assert_eq!(result["ref"], receipt["ref"]);
+                assert!(result["execution_generation"].as_u64().is_some_and(|generation| generation > 0));
+                assert_eq!(result["result"]["status"], "complete");
+                assert_eq!(result["result"]["text"], "finished");
+                assert_eq!(result["result"]["partial"], false);
+                assert!(result["result"]["error"].is_null());
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -169,6 +178,12 @@ async fn busy_save_and_route_owned_replies() {
 
     peer.state.release.notify_one();
     wait_terminal(&connection, &sid, &receipt).await;
+    let history = mercury_engine::read_history(&app.current.as_ref().unwrap().directory).unwrap();
+    assert_eq!(history.turns.len(), 1);
+    let last = history.turns.last().unwrap();
+    assert_eq!(last.status, mercury_engine::Status::Complete);
+    assert!(last.entries.iter().any(|entry| matches!(entry,
+        mercury_engine::Entry::Assistant { text, .. } if text == "finished")));
     assert_eq!(peer.state.sends.load(Ordering::SeqCst), 1, "catalogs, refusals and stale replies never start a candidate turn");
     let _ = app.update(Message::Models(Action::CancelEndpoint));
     assert!(app.config == active);

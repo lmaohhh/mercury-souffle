@@ -102,19 +102,33 @@ async fn native_turn(owner: &OwnerConnection, root: &Path) {
     let id = client.request("session.create", json!({"source":"gui"})).await.unwrap()["session_id"]
         .as_str().unwrap().to_owned();
     let receipt = client.request("prompt.submit", json!({"session_id":id,"submission_id":"cold-wire","text":"hello"})).await.unwrap();
-    timeout(Duration::from_secs(15), async {
+    let completed = timeout(Duration::from_secs(15), async {
         loop {
             let ClientMessage::Event(event) = events.recv().await.unwrap() else { continue; };
             let event = event.get("params").unwrap_or(&event);
-            if event["type"] == "message.complete" { break; }
+            if event["type"] == "message.complete" { break event.clone(); }
         }
     }).await.unwrap();
+    assert_eq!(completed["session_id"], id);
+    assert_eq!(completed["admission_id"], receipt["admission_id"]);
+    assert_eq!(completed["payload"]["status"], "complete");
+    assert_eq!(completed["payload"]["text"], "wire-ok");
+    assert_eq!(completed["payload"]["partial"], false);
+    assert!(completed["payload"]["error"].is_null());
     timeout(Duration::from_secs(15), async {
         loop {
             let terminal = client.request("prompt.receipt", json!({"session_id":id,
-                "admission_id":receipt["admission_id"],"ref":receipt["ref"]})).await.unwrap();
+                "admission_id":receipt["admission_id"],"ref":receipt["ref"],"include_result":true})).await.unwrap();
             if terminal["status"] == "terminal" {
-                assert_eq!(terminal["outcome"], "published");
+                // Normal prompt receipts use the native turn status, unlike
+                // producer-result receipts whose outcome is `published`.
+                assert_eq!(terminal["outcome"], "complete");
+                assert_eq!(terminal["admission_id"], receipt["admission_id"]);
+                assert_eq!(terminal["ref"], receipt["ref"]);
+                assert!(terminal["execution_generation"].as_u64().is_some_and(|generation| generation > 0));
+                assert_eq!(terminal["execution_generation"], completed["execution_generation"]);
+                assert_eq!(terminal["authority_epoch"], completed["authority_epoch"]);
+                assert_eq!(terminal["result"], completed["payload"], "the terminal event must witness the committed result");
                 break;
             }
             sleep(Duration::from_millis(10)).await;

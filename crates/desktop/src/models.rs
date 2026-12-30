@@ -3313,19 +3313,63 @@ mod tests {
 
             // Save stores the pick with the route its catalog entry recommends and sends the
             // gateway that provider. The list it then asks for saves the model's options.
+            let before_save = app.catalog_request();
             let task = app.models_update(Action::SaveEndpoint);
             assert!(app.models.error.is_none(), "{:?}", app.models.error);
             assert!(iced_runtime::task::into_stream(task).is_some(), "saving reaches the gateway");
+            assert!(app.catalog_request() == before_save, "a pending Save cannot start an apply-capable catalog");
             assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k3", "pending Save is not a commit");
             // Authored unit acknowledgement; save_tests also drives the actual native Save task.
             let owner = app.models.provider_push.clone().unwrap();
-            let _ = app.models_update(Action::ProviderPushed(owner, Ok(serde_json::json!({}))));
+            let listing = app.models_update(Action::ProviderPushed(owner, Ok(serde_json::json!({}))));
+            assert!(iced_runtime::task::into_stream(listing).is_some(), "the owned committed Save starts its catalog");
+            assert!(app.models.loading);
+            assert!(!app.models.catalog_draft, "the catalog belongs to the committed provider, not a form test");
+            assert!(app.models.catalog_apply_route.is_some());
+            assert!(app.models.catalog_apply_route == app.catalog_gateway());
+            assert!(app.catalog_request() != before_save);
             assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k4");
             assert_eq!(route(&vault).protocol.as_deref(), Some("responses"));
             let request = app.catalog_request();
             let _ = app.models_update(Action::Loaded(request, Ok((source, recommended))));
             assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
             assert_eq!(app.models.saved.entries.len(), 1);
+            assert_eq!(app.models.saved.entries[0].model, "kimi-k4");
+            assert_eq!(app.models.saved.entries[0].options.api_protocol.as_deref(), Some("responses"));
+        });
+    }
+
+    #[test]
+    fn endpoint_protocol_no_push_save_lists_committed_models_but_close_does_not() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let directory = tempfile::tempdir().unwrap();
+            app.models.vault = Some(EndpointStore::open(directory.path()).unwrap());
+            app.config = go_config("kimi-k3");
+            app.config.kind = ProviderKind::CommandCode;
+            app.config.base_url = mercury_engine::COMMANDCODE.into();
+            app.connections.config.mode = crate::connections::Mode::Cloud;
+            app.screen = Screen::Provider;
+            app.settings_view = settings::View::CustomEndpoints;
+            let before = app.models.generation;
+            let committed = app.models.committed_provider_revision;
+            let listing = app.models_update(Action::SaveEndpoint);
+            assert_eq!(app.models.committed_provider_revision, committed.wrapping_add(1));
+            assert_eq!(app.models.generation, before.wrapping_add(1));
+            assert!(app.models.loading && !app.models.catalog_draft);
+            assert!(iced_runtime::task::into_stream(listing).is_some());
+            let source = app.config.base_url.clone();
+            let request = app.catalog_request();
+            let _ = app.models_update(Action::Loaded(request, Ok((source,
+                vec![route_model("kimi-k3", "responses", &[])]))));
+            assert_eq!(app.models.saved.entries.len(), 1);
+            assert_eq!(app.models.saved.entries[0].options.api_protocol.as_deref(), Some("responses"));
+            let generation = app.models.generation;
+            let _ = app.models_update(Action::ApplyProvider(true));
+            assert_eq!(app.models.committed_provider_revision, committed.wrapping_add(2));
+            assert_eq!(app.models.generation, generation, "Save-and-close does not request a new catalog");
+            assert!(!app.models.loading);
+            assert!(matches!(app.screen, Screen::Chat));
         });
     }
 

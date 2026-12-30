@@ -17,20 +17,43 @@ fn managed() -> Config {
     }
 }
 
-async fn fixture() -> (tempfile::TempDir, RunningGateway, OwnerConnection, GatewayClient) {
+type ControlTask = tokio::task::JoinHandle<anyhow::Result<()>>;
+
+async fn native_gateway(root: &Path, config: Config) -> (RunningGateway, ControlTask) {
+    let lock = super::super::try_profile_lock(root).unwrap().unwrap();
+    let profile = super::super::profile_id(root).unwrap();
+    let gateway = Gateway::start_profile(GatewayConfig::new(root, config), profile, "default".into(), lock)
+        .await.unwrap();
+    // Gateway::start alone has no private control service. Use the same authenticated
+    // listener as GatewayHost, with the runtime's actual canonical profile identity.
+    let control = super::super::hosted_control(root.to_owned(), gateway.shared.clone()).unwrap();
+    (gateway, tokio::spawn(control))
+}
+
+async fn shutdown_native(gateway: RunningGateway, control: ControlTask) {
+    // The control future retains Shared and its profile lock. Release and join that
+    // exact owned task before waiting for gateway shutdown or starting its replacement.
+    control.abort();
+    assert!(control.await.unwrap_err().is_cancelled());
+    gateway.shutdown().await.unwrap();
+}
+
+async fn fixture() -> (tempfile::TempDir, RunningGateway, OwnerConnection, GatewayClient, ControlTask) {
     let directory = tempfile::tempdir().unwrap();
     let config = Config {
         base_url: "http://127.0.0.1:1/v1".into(), model: "generic-model".into(),
         api_key: "generic-fixture".into(), ..Default::default()
     };
-    let gateway = Gateway::start(GatewayConfig::new(directory.path(), config)).await.unwrap();
+    let (gateway, control) = native_gateway(directory.path(), config).await;
     let owner = discover(directory.path()).await.unwrap().unwrap();
+    assert_eq!(owner.instance_id(), gateway.shared.instance_id);
+    assert_eq!(owner.profile, gateway.shared.profile_id);
     let client = GatewayClient::new(ClientOptions::default());
     owner.connect(&client).await.unwrap();
     client.request("provider.set", json!({"base_url":"http://127.0.0.1:1/v1",
         "model":"generic-model","api_key":"generic-fixture","endpoint_protocol":"messages"})).await.unwrap();
     assert_eq!(client.request("provider.get", json!({})).await.unwrap()["source"], "profile");
-    (directory, gateway, owner, client)
+    (directory, gateway, owner, client, control)
 }
 
 fn active_bytes(root: &Path) -> Vec<u8> {
@@ -47,7 +70,7 @@ async fn assert_busy(root: &Path, gateway: &RunningGateway, original: &[u8]) {
 
 #[tokio::test]
 async fn native_managed_apply_replaces_generic_active_and_preserves_key_clear_on_restart() {
-    let (directory, gateway, owner, client) = fixture().await;
+    let (directory, gateway, owner, client, control) = fixture().await;
     let root = directory.path();
     let summary = gateway.shared.library.create_session(None, None).unwrap();
     let session = gateway.shared.session(&summary.id).await.unwrap();
@@ -82,19 +105,19 @@ async fn native_managed_apply_replaces_generic_active_and_preserves_key_clear_on
     assert_eq!(active_bytes(root), before);
     drop(session);
     client.close();
-    gateway.shutdown().await.unwrap();
+    shutdown_native(gateway, control).await;
 
-    let restarted = Gateway::start(GatewayConfig::new(root, desired)).await.unwrap();
+    let (restarted, control) = native_gateway(root, desired).await;
     assert!(restarted.shared.provider() == cleared, "saved empty key wins over the stale fallback");
     let current = ensure_configured(root, &cleared).await.unwrap();
     assert_ne!(current.instance_id(), owner.instance_id());
     assert!(vault.config("active").unwrap().api_key.is_empty());
-    restarted.shutdown().await.unwrap();
+    shutdown_native(restarted, control).await;
 }
 
 #[tokio::test]
 async fn native_managed_apply_rejects_foreign_owner_invalid_settings_and_remote_authority() {
-    let (directory, gateway, owner, client) = fixture().await;
+    let (directory, gateway, owner, client, control) = fixture().await;
     let before = active_bytes(directory.path());
     let desired = managed();
     for field in ["profile_id", "instance_id", "configuration"] {
@@ -118,12 +141,12 @@ async fn native_managed_apply_rejects_foreign_owner_invalid_settings_and_remote_
     assert_eq!(active_bytes(directory.path()), before);
     assert!(!gateway.shared.shutdown.is_cancelled());
     client.close();
-    gateway.shutdown().await.unwrap();
+    shutdown_native(gateway, control).await;
 }
 
 #[tokio::test]
 async fn native_managed_apply_keeps_loaded_stored_receipt_queue_and_drain_fences() {
-    let (directory, gateway, owner, client) = fixture().await;
+    let (directory, gateway, owner, client, control) = fixture().await;
     let root = directory.path();
     let before = active_bytes(root);
     let loaded = gateway.shared.library.create_session(None, None).unwrap();
@@ -160,7 +183,7 @@ async fn native_managed_apply_keeps_loaded_stored_receipt_queue_and_drain_fences
     assert_eq!(active_bytes(root), after);
     drop(session);
     client.close();
-    gateway.shutdown().await.unwrap();
+    shutdown_native(gateway, control).await;
 }
 
 #[tokio::test]
@@ -176,12 +199,13 @@ async fn native_matching_managed_identity_keeps_owner_only_route_metadata() {
         base_url: "http://127.0.0.1:3/v1".into(), api_key: String::new()
     });
     config.validate().unwrap();
-    let gateway = Gateway::start(GatewayConfig::new(directory.path(), config.clone())).await.unwrap();
+    let (gateway, control) = native_gateway(directory.path(), config.clone()).await;
     let owner = discover(directory.path()).await.unwrap().unwrap();
+    assert_eq!(owner.profile, gateway.shared.profile_id);
     let before = fs::read(directory.path().join("providers/endpoints.json")).ok();
     let applied = apply_managed_provider(directory.path(), &config).await.unwrap();
     assert_eq!(applied.instance_id(), owner.instance_id());
     assert!(gateway.shared.provider() == config, "matching identity must keep non-serialized imported route authority");
     assert_eq!(fs::read(directory.path().join("providers/endpoints.json")).ok(), before);
-    gateway.shutdown().await.unwrap();
+    shutdown_native(gateway, control).await;
 }
