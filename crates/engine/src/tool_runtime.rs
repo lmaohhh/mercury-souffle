@@ -2,11 +2,15 @@
 #[cfg(test)]
 #[path = "tool_runtime_tests.rs"]
 mod tests;
-use crate::{Event, ToolCall, loop_guard::{GuardLog, GuardReceipt, tools::{Admission, OutcomeKind, ToolLoopGuard, ToolPolicy}}};
+use crate::{ToolCall, loop_guard::{GuardLog, GuardReceipt, tools::{Admission, OutcomeKind, ToolLoopGuard, ToolPolicy}}};
 use anyhow::Result;
-use async_channel::Sender;
 use serde_json::Value;
 use std::{collections::HashMap, sync::{Arc, Mutex}};
+
+/// Receipt publication is owned by the execution coordinator, not guard state.
+pub(crate) trait GuardEventSink {
+    fn publish_guard(&self, receipt: GuardReceipt);
+}
 
 #[derive(Clone)]
 pub(crate) struct ToolRuntime(Arc<Mutex<State>>, pub Arc<Mutex<crate::tool_journal::PendingBatch>>);
@@ -40,7 +44,7 @@ impl ToolRuntime {
         Ok(())
     }
     pub fn claim(&self, call: &ToolCall) -> Option<Admission> { self.0.lock().expect("tool guard poisoned").reply.remove(&call.id) }
-    pub fn claim_available(&self, call: &ToolCall, available: bool, events: &Sender<Event>) -> (Option<Admission>,Option<String>) {
+    pub fn claim_available(&self, call: &ToolCall, available: bool, events: &impl GuardEventSink) -> (Option<Admission>,Option<String>) {
         match self.claim(call) {
             Some(Admission::Refuse(receipt)) if available => (None,Some(self.refuse(receipt,call,None,events).to_string())),
             admission => (admission,None),
@@ -49,13 +53,13 @@ impl ToolRuntime {
     pub fn nested(&self, owner: &str, name: &str, args: &Value) -> Result<Admission> {
         Ok(self.0.lock().expect("tool guard poisoned").guard.admit_batch(&[(owner,name,args,policy(name,args,owner))])?.pop().expect("one leaf"))
     }
-    pub fn observe(&self, admission: Option<Admission>, kind: OutcomeKind, value: &Value, call: &ToolCall, parent: Option<(&str,u32)>, events: &Sender<Event>) -> Vec<GuardReceipt> {
+    pub fn observe(&self, admission: Option<Admission>, kind: OutcomeKind, value: &Value, call: &ToolCall, parent: Option<(&str,u32)>, events: &impl GuardEventSink) -> Vec<GuardReceipt> {
         let Some(Admission::Permit(permit)) = admission else { return Vec::new(); };
         let mut state = self.0.lock().expect("tool guard poisoned");
         let notices = state.guard.observe(permit,kind,value);
         notices.into_iter().map(|notice| record(&mut state,notice,call,parent,events)).collect()
     }
-    pub fn refuse(&self, receipt: GuardReceipt, call: &ToolCall, parent: Option<(&str,u32)>, events: &Sender<Event>) -> Value {
+    pub fn refuse(&self, receipt: GuardReceipt, call: &ToolCall, parent: Option<(&str,u32)>, events: &impl GuardEventSink) -> Value {
         let mut state = self.0.lock().expect("tool guard poisoned");
         record(&mut state,receipt,call,parent,events).refusal()
     }
@@ -66,7 +70,7 @@ impl ToolRuntime {
             && (notice.tool_call_id.as_deref() == Some(call.id.as_str())
                 || notice.parent_tool_call_id.as_deref() == Some(call.id.as_str()))).cloned().collect()
     }
-    pub fn observe_journal(&self, events: &Sender<Event>) {
+    pub fn observe_journal(&self, events: &impl GuardEventSink) {
         let observations: Vec<_> = {
             let mut journal = self.1.lock().expect("tool journal poisoned");
             journal.slots.iter_mut().filter_map(|slot| {
@@ -78,7 +82,7 @@ impl ToolRuntime {
         };
         for (call,admission,kind,value) in observations { self.observe(admission,kind,&value,&call,None,events); }
     }
-    pub fn settle_journal(&self, turn: &mut crate::Turn, events: &Sender<Event>) {
+    pub fn settle_journal(&self, turn: &mut crate::Turn, events: &impl GuardEventSink) {
         self.observe_journal(events);
         let pending: Vec<_> = {
             let mut journal = self.1.lock().expect("tool journal poisoned");
@@ -112,13 +116,13 @@ impl ToolRuntime {
     }
 }
 
-fn record(state: &mut State, mut notice: GuardReceipt, call: &ToolCall, parent: Option<(&str,u32)>, events: &Sender<Event>) -> GuardReceipt {
+fn record(state: &mut State, mut notice: GuardReceipt, call: &ToolCall, parent: Option<(&str,u32)>, events: &impl GuardEventSink) -> GuardReceipt {
     notice.entry_index = state.entry;
     if let Some((parent,ordinal)) = parent {
         notice.parent_tool_call_id = Some(parent.to_owned()); notice.helper_ordinal = Some(ordinal);
     } else { notice.tool_call_id = Some(call.id.clone()); }
     state.log.record(notice.clone());
-    let _ = events.try_send(Event::LoopGuard(notice.clone()));
+    events.publish_guard(notice.clone());
     notice
 }
 

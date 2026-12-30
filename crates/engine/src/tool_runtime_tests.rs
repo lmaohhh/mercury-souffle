@@ -16,6 +16,26 @@ fn observe(guard: &mut ToolLoopGuard, admission: Admission, kind: OutcomeKind, v
 }
 
 #[test]
+fn guard_receipts_publish_once_on_the_original_execution_event_channel() {
+    let runtime=ToolRuntime::new(32);
+    let (events,inbox)=async_channel::unbounded::<crate::Event>();
+    for index in 0..2 {
+        let current=ToolCall{id:format!("read-{index}"),name:"read_file".into(),arguments:json!({"path":"same"}).to_string()};
+        runtime.freeze(index,std::slice::from_ref(&current),&BTreeMap::from([("read_file".into(),"stock".into())])).unwrap();
+        let notices=runtime.observe(runtime.claim(&current),OutcomeKind::Executed,&json!({"content":"same"}),&current,None,&events);
+        assert_eq!(notices.len(),index);
+    }
+    let crate::Event::LoopGuard(receipt)=inbox.try_recv().expect("native guard event") else {panic!("wrong execution event")};
+    assert_eq!(receipt.code,GuardCode::UnchangedRead);
+    assert_eq!(receipt.action,GuardAction::Warn);
+    assert_eq!(receipt.observed,2);
+    assert_eq!(receipt.entry_index,1);
+    assert_eq!(receipt.tool_call_id.as_deref(),Some("read-1"));
+    assert_eq!(runtime.log().guard_receipts,vec![receipt]);
+    assert!(inbox.try_recv().is_err(),"one observation must not duplicate publication");
+}
+
+#[test]
 fn journal_reused_id_is_deduplicated_only_in_its_own_assistant_reply() {
     let current = call("reused");
     let assistant = || Entry::Assistant { text:String::new(), calls:vec![current.clone()], continuation:None };
@@ -30,7 +50,7 @@ fn journal_reused_id_is_deduplicated_only_in_its_own_assistant_reply() {
         journal.begin(std::slice::from_ref(&current),vec![admission]);
         journal.complete(0,(true,json!({"landed":"current reply result"})));
     }
-    let (events, _) = async_channel::unbounded();
+    let (events, _) = async_channel::unbounded::<crate::Event>();
     guard.settle_journal(&mut turn,&events);
     assert_eq!(turn.entries.len(),4,"earlier reply IDs cannot discard current completed results");
     assert!(matches!(&turn.entries[3],Entry::Tool { approved:true,result,.. } if result.contains("current reply result")));
@@ -53,7 +73,7 @@ fn notices_keep_native_fields_and_call_ids_do_not_import_another_reply_warning()
     let tool = call("reused");
     let owners = BTreeMap::from([(tool.name.clone(),"stock".into())]);
     runtime.freeze(0,std::slice::from_ref(&tool),&owners).unwrap();
-    let (events,_) = async_channel::unbounded();
+    let (events,_) = async_channel::unbounded::<crate::Event>();
     runtime.refuse(notice,&tool,None,&events);
     assert_eq!(runtime.notices(&tool).len(),1);
     runtime.freeze(2,std::slice::from_ref(&tool),&owners).unwrap();

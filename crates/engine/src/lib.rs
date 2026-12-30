@@ -257,6 +257,12 @@ pub struct Session { processes: Option<processes::Registry>, code_execution: cod
     dm_chain: bot_relay::DmChain,
 }
 
+impl tool_runtime::GuardEventSink for Sender<Event> {
+    fn publish_guard(&self, receipt: loop_guard::GuardReceipt) {
+        let _ = self.try_send(Event::LoopGuard(receipt));
+    }
+}
+
 /// Usage is still observable when persistence fails. Send the warning first.
 fn record_reply_usage(
     directory: &Path,
