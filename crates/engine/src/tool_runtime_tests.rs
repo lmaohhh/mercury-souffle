@@ -36,6 +36,42 @@ fn guard_receipts_publish_once_on_the_original_execution_event_channel() {
 }
 
 #[test]
+fn cancellation_warning_owns_the_first_model_slot_regardless_of_which_rpc_completed() {
+    for completed in [0,1] {
+        let runtime=ToolRuntime::new(32);
+        let (events,_)=async_channel::unbounded::<crate::Event>();
+        let owners=BTreeMap::from([("fixture_effect".into(),"stock".into())]);
+        let seed=call("seed");
+        runtime.freeze(0,std::slice::from_ref(&seed),&owners).unwrap();
+        runtime.observe(runtime.claim(&seed),OutcomeKind::Executed,&json!({"error":"seed failure"}),&seed,None,&events);
+        let calls=vec![call("first-model-slot"),call("second-model-slot")];
+        runtime.freeze(0,&calls,&owners).unwrap();
+        let admissions=calls.iter().map(|call|runtime.claim(call)).collect();
+        {
+            let mut journal=runtime.1.lock().unwrap();
+            journal.begin(&calls,admissions);journal.dispatched(0);journal.dispatched(1);
+            journal.complete(completed,(true,json!({"isError":true,"error":"completed native failure"})));
+        }
+        let mut turn=Turn {guards:Default::default(),attachments:vec![],prompt:"fixture".into(),context:String::new(),model:"fixture".into(),
+            entries:vec![Entry::Assistant{text:String::new(),calls:calls.clone(),continuation:None}],status:Status::Interrupted,message_times:vec![]};
+        runtime.settle_journal(&mut turn,&events);
+        let notices=runtime.log().guard_receipts;
+        let warning=notices.iter().find(|r|r.code==GuardCode::ExactFailure).unwrap();
+        assert_eq!(warning.observed,2);
+        assert_eq!(warning.tool_call_id.as_deref(),Some("first-model-slot"));
+        assert_eq!(turn.entries.len(),3);
+        for (slot,entry) in turn.entries.iter().skip(1).enumerate() {
+            let Entry::Tool{id,approved,result,..}=entry else {panic!("missing journaled original slot")};
+            assert_eq!(id,&calls[slot].id);assert_eq!(*approved,slot==completed);
+            let value:Value=serde_json::from_str(result).unwrap();
+            if slot==completed {assert_eq!(value["error"],"completed native failure");}
+            else {assert_eq!(value["code"],"tool_effect_unconfirmed");}
+        }
+        runtime.settle_journal(&mut turn,&events);assert_eq!(turn.entries.len(),3);
+    }
+}
+
+#[test]
 fn journal_reused_id_is_deduplicated_only_in_its_own_assistant_reply() {
     let current = call("reused");
     let assistant = || Entry::Assistant { text:String::new(), calls:vec![current.clone()], continuation:None };

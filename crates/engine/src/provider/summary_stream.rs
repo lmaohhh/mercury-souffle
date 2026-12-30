@@ -91,6 +91,7 @@ impl Pass {
         field: &str,
         clock: &mut Deadlines,
     ) -> Result<()> {
+        self.chat.reasoning_field = field.to_owned();
         let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
         let media = content_type.split(';').next().unwrap_or_default().trim();
         ensure!(media.is_empty() || media.eq_ignore_ascii_case("text/event-stream")

@@ -40,6 +40,23 @@ fn metered_summary(wire: Wire, text: &str, reasoning: bool, final_only: bool) ->
     }
 }
 
+#[tokio::test]
+async fn foreground_summary_watches_the_configured_chat_reasoning_carrier() {
+    let frames=vec![Frame::sse(metered_summary(Wire::Chat,&loops(),true,false).replace("reasoning_content","reasoning_text")),
+        Frame::sse(metered_summary(Wire::Chat,&prose(800),true,false).replace("reasoning_content","reasoning_text"))];
+    let script=Script::new(frames);let peer=Peer::start(script.clone()).await;
+    let base=configured(&peer,Wire::Chat);
+    let provider=Provider::new_with_options(base.config().clone(),crate::models::GenerationOptions{reasoning_field:Some("reasoning_text".into()),..Default::default()}).unwrap();
+    let messages=vec![json!({"role":"user","content":"summary carrier fixture"})];
+    let error=provider.summarize_on_route(&messages,None).await.err().expect("custom readable summary reasoning must stop");
+    let stopped=error.downcast_ref::<OutputLoop>().unwrap();
+    assert_eq!(stopped.receipt.output_channel,Some(crate::loop_guard::receipt::OutputChannel::Reasoning));
+    assert_eq!(stopped.usage,Some(crate::usage::Usage{input:51,output:7,cache_read:0,cache_write:0}));
+    assert!(!crate::provider::can_fallback(&error));assert_eq!(script.sends(),1);
+    let (text,output)=provider.summarize_on_route(&messages,None).await.unwrap();
+    assert_eq!(text,"brief");assert!(output.final_event);assert!(output.maintenance_error.is_none());assert_eq!(script.sends(),2);
+}
+
 fn healthy_summary(result: (String, ProviderOutput), expected: &str) {
     let (text, output) = result;
     assert_eq!(text, expected);

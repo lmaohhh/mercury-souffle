@@ -83,21 +83,22 @@ impl ToolRuntime {
         for (call,admission,kind,value) in observations { self.observe(admission,kind,&value,&call,None,events); }
     }
     pub fn settle_journal(&self, turn: &mut crate::Turn, events: &impl GuardEventSink) {
-        self.observe_journal(events);
+        // Cancellation owns all remaining slots together. Observe native model
+        // order, including unconfirmed earlier work, before any later completion.
         let pending: Vec<_> = {
             let mut journal = self.1.lock().expect("tool journal poisoned");
             journal.slots.iter_mut().filter_map(|slot| {
                 if slot.observed { return None; }
-                let kind = match slot.phase {
-                    crate::tool_journal::Phase::Dispatched => OutcomeKind::UnknownEffect,
-                    crate::tool_journal::Phase::NotStarted => OutcomeKind::NotRun,
-                    crate::tool_journal::Phase::Completed(..) => return None,
+                let (kind,value) = match &slot.phase {
+                    crate::tool_journal::Phase::Dispatched => (OutcomeKind::UnknownEffect,Value::Null),
+                    crate::tool_journal::Phase::NotStarted => (OutcomeKind::NotRun,Value::Null),
+                    crate::tool_journal::Phase::Completed(_,value) => (slot.kind,value.clone()),
                 };
                 slot.observed = true;
-                Some((slot.call.clone(),slot.admission.take(),kind))
+                Some((slot.call.clone(),slot.admission.take(),kind,value))
             }).collect()
         };
-        for (call,admission,kind) in pending { self.observe(admission,kind,&Value::Null,&call,None,events); }
+        for (call,admission,kind,value) in pending { self.observe(admission,kind,&value,&call,None,events); }
         let entry_index = self.0.lock().expect("tool guard poisoned").entry;
         let mut journal = self.1.lock().expect("tool journal poisoned");
         for slot in journal.slots.drain(..).filter(|slot| !slot.acknowledged) {
