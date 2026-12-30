@@ -1084,8 +1084,25 @@ class VisiblePublicationProvenance(unittest.TestCase):
             real_verify(directory, verify_cua=False, **kw)))
         argv = ["publish-windows-release.py", "--artifact-id", "321", "--action-artifact-digest",
                 artifact["digest"].removeprefix("sha256:"), "--output", str(output)]
-        with mock.patch.dict(main.__globals__, globals_patch), mock.patch.dict(os.environ, environment), mock.patch.object(sys, "argv", argv):
-            main()
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(main.__globals__, globals_patch),
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(sys, "stderr", stderr),
+        ):
+            try:
+                main()
+            except SystemExit as error:
+                self.assertEqual(error.code, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("Publication stopped;", stderr.getvalue())
+                self.assertFalse(output.exists())
+                raise
+        self.assertEqual(stderr.getvalue(), "")
+        receipt = json.loads(output.read_bytes())
+        self.assertEqual(json.loads(stdout.getvalue()), {k: v for k, v in receipt.items() if k != "assets"})
         return raw_proof
 
     def test_both_validated_roles_are_visible_in_actual_fake_release_body_and_receipt(self):
