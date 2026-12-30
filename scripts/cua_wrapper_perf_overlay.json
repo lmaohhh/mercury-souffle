@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "crates/gateway/src/cua/perf_tests.rs",
-      "sha256": "8b61ec41d3546e2736cd6f7f6b324fcf01911183c59214dae20d56131b330eb1"
+      "sha256": "a26a92c08563c7a443611b014476d06f71c5bc74ae8dc46fa623fe3111729b25"
     },
     {
       "path": "crates/gateway/src/cua/perf_fixture.rs",
@@ -11,7 +11,7 @@
     },
     {
       "path": "crates/gateway/src/cua/perf_peer.rs",
-      "sha256": "a8d2cdf466a4c3bc5e80d716ae28eacd7b94d2ffd8afaa9d24a9f01ead5ad605"
+      "sha256": "f32c66ec133c4bc4439cdbdf932f5b69672178c629434d809b211f7613ad5eae"
     },
     {
       "path": "crates/gateway/src/cua/perf_alloc.rs",
@@ -19,7 +19,7 @@
     },
     {
       "path": "crates/gateway/src/cua/perf_contract.rs",
-      "sha256": "42c1151805da443e0e22a3eabaf3e95f26ebe0eb8ca4578790a5f880da1e83d2"
+      "sha256": "0127c9a171e6874bf608aeb57934658482161b91064e15e78dfd9b312ee0b969"
     },
     {
       "path": "crates/gateway/src/cua/perf_goldens.json",

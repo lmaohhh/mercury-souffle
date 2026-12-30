@@ -41,3 +41,20 @@ pub(super) fn after(case: &str) -> Result<u64> {
         "W2"|"W3"|"W4"=>"warm_capture_serial",_=>"warm_listing_after_serial"};
     m[key].as_u64().context("missing independent serial expectation")
 }
+
+
+#[test]
+fn source_model_binds_exact_mcp_and_native_argv() {
+    let source=include_str!("../../../engine/src/mcp.rs").replace("\r\n","\n");
+    let model=model().unwrap();
+    assert_eq!(model["mcp_source_sha256"],fixture::hash_bytes(source.as_bytes()));
+    let start=source.find("impl TrustedStdioSession").unwrap();
+    let constructor=&source[start..source[start..].find("pub fn specs").unwrap()+start];
+    let expected=if constructor.contains("args: vec![\"mcp\".into(), \"--legacy-mcp\".into()]") {
+        serde_json::json!(["mcp","--legacy-mcp"])
+    } else {
+        assert!(constructor.contains("args: vec![\"mcp\".into()]"));
+        serde_json::json!(["mcp"])
+    };
+    assert_eq!(model["native_argv"],expected);
+}

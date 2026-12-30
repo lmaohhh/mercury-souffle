@@ -513,3 +513,115 @@ fn matched_worker() {
         _=>panic!("unknown/non-Unicode MERCURY_CUA_PERF_MODE"),
     }
 }
+
+
+// Independently authored sequences. These tests call the actual Script::call boundary.
+fn boundary_script(case: &str, flags: bool) -> Script {
+    let mode=if case=="W4" {"vision"} else {"ax"};
+    let expected_capture=if flags {
+        json!({"pid":7,"window_id":11,"include_screenshot":mode=="vision",
+            "include_accessibility_tree":true,"tree_format":"elements"})
+    } else {json!({"pid":7,"window_id":11,"capture_mode":mode})};
+    let count=match case {"W5"=>2,"W6"=>8,_=>1};
+    Script {pending:vec![Value::Null;count].into(),calls:0,valid:true,case:case.into(),
+        expected_capture,expected_input:fixture::driver_arguments("W5")}
+}
+
+fn boundary_sequence(case: &str, flags: bool) -> Vec<(&'static str,Value)> {
+    let capture=if flags {
+        json!({"include_accessibility_tree":true,"tree_format":"elements","pid":7,
+            "window_id":11,"include_screenshot":case=="W4"})
+    } else {
+        json!({"window_id":11,"pid":7,"capture_mode":if case=="W4" {"vision"} else {"ax"}})
+    };
+    match case {
+        "W1"=>vec![("list_windows",json!({}))],
+        "W2"|"W3"|"W4"=>vec![("get_window_state",capture)],
+        "W5"=>vec![("get_window_state",capture),("type_text",json!({"pid":7,"window_id":11,
+            "element_token":"sdeadbeef:7","text":"t".repeat(16384),"delivery_mode":"background"}))],
+        "W6"=>vec![("list_windows",json!({}));8],
+        _=>panic!("not a scripted regression case"),
+    }
+}
+
+fn boundary_admitted(case: &str, flags: bool, sequence: Vec<(&str,Value)>) -> bool {
+    let mut script=boundary_script(case,flags);
+    for (method,args) in sequence {
+        if script.call(method,&args).is_err() {return false;}
+    }
+    let count=match case {"W5"=>2,"W6"=>8,_=>1};
+    script.valid && script.pending.is_empty() && script.calls==count
+}
+
+#[test]
+fn scripted_sequence_rejects_eight_reviewed_substitutions() {
+    for flags in [false,true] {
+        for case in ["W2","W3","W4","W5"] {
+            let sequence=boundary_sequence(case,flags);
+            assert!(boundary_admitted(case,flags,sequence.clone()),"positive {case}/{flags}");
+            let mut wrong=sequence;
+            if case=="W5" {
+                // Setup was real capture; a capture in the measured input phase must fail.
+                wrong[1]=wrong[0].clone();
+            } else {wrong[0]=("list_windows",json!({}));}
+            assert!(!boundary_admitted(case,flags,wrong),"wrong phase/method admitted {case}/{flags}");
+        }
+    }
+}
+
+#[test]
+fn scripted_sequence_rejects_method_arguments_missing_extra_and_reordered() {
+    for flags in [false,true] {
+        for case in ["W1","W2","W3","W4","W5","W6"] {
+            let sequence=boundary_sequence(case,flags);
+            assert!(boundary_admitted(case,flags,sequence.clone()));
+            let mut wrong=sequence.clone();wrong[0].0="not_the_authored_method";
+            assert!(!boundary_admitted(case,flags,wrong),"wrong method {case}/{flags}");
+            let mut wrong=sequence.clone();wrong[0].1=json!({"unexpected":true});
+            assert!(!boundary_admitted(case,flags,wrong),"wrong arguments {case}/{flags}");
+            let mut wrong=sequence.clone();wrong.pop();
+            assert!(!boundary_admitted(case,flags,wrong),"missing call {case}/{flags}");
+            let mut wrong=sequence.clone();wrong.push(sequence[0].clone());
+            assert!(!boundary_admitted(case,flags,wrong),"extra call {case}/{flags}");
+        }
+        let mut wrong=boundary_sequence("W5",flags);wrong.reverse();
+        assert!(!boundary_admitted("W5",flags,wrong),"measured input before setup {flags}");
+    }
+}
+
+#[test]
+fn scripted_sequence_rejects_cross_model_and_late_substitutions() {
+    for flags in [false,true] {
+        for case in ["W2","W3","W4","W5"] {
+            let mut wrong=boundary_sequence(case,flags);
+            wrong[0]=boundary_sequence(case,!flags)[0].clone();
+            assert!(!boundary_admitted(case,flags,wrong),"wrong capture schema {case}/{flags}");
+        }
+        for case in ["W1","W6"] {
+            let mut wrong=boundary_sequence(case,flags);
+            *wrong.last_mut().unwrap()=boundary_sequence("W2",flags)[0].clone();
+            assert!(!boundary_admitted(case,flags,wrong),"capture instead of listing {case}/{flags}");
+        }
+        let mut wrong=boundary_sequence("W5",flags);
+        wrong[1].1["element_token"]=json!("sdeadbeef:0");
+        assert!(!boundary_admitted("W5",flags,wrong),"wrong private token {flags}");
+        let mut wrong=boundary_sequence("W6",flags);
+        wrong[7].1=json!({"pid":7});
+        assert!(!boundary_admitted("W6",flags,wrong),"wrong eighth listing {flags}");
+    }
+}
+
+#[test]
+fn metadata_commits_only_native_inputs_and_full_fixture_identity() {
+    for case in fixture::CASES {
+        let meta=metadata(case).expect("metadata");
+        let golden=fixture::golden(case);
+        assert_eq!(meta["fixture_sha256"],fixture::hash(&golden));
+        if matches!(case,"T1"|"T2") {
+            assert!(meta["native_inputs"].is_object(),"native receipts missing for {case}");
+            assert_eq!(meta["native_inputs"],golden["native_inputs"]);
+        } else {
+            assert!(meta.get("native_inputs").is_none());
+        }
+    }
+}
