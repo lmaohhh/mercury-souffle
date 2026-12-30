@@ -4,7 +4,7 @@ use crate::history::{Entry, Status, Summary, ToolCall, Turn};
 fn exchanges(count: usize) -> History {
     let mut history = History::default();
     for index in 0..count {
-        history.turns.push(Turn {
+        history.turns.push(Turn { guards: Default::default(),
             attachments: vec![],
             prompt: format!("question {index}"),
             context: String::new(),

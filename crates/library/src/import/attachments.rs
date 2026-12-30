@@ -107,7 +107,7 @@ mod tests {
     use mercury_engine::{History, Status, Turn};
 
     fn turn(prompt: impl Into<String>) -> Turn {
-        Turn {
+        Turn { guards: Default::default(),
             prompt: prompt.into(), status: Status::Complete, model: "fixture".into(),
             context: String::new(), entries: vec![], attachments: vec![], message_times: vec![],
         }

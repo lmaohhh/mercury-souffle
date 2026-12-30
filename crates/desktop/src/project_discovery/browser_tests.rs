@@ -13,7 +13,7 @@ pub(crate) fn saved(library: &Library, project: &Project, title: &str) -> Sessio
     let chat = library.create_session(Some(&project.id), Some(title)).unwrap();
     mercury_engine::Session::open(&chat.directory)
         .unwrap()
-        .record_turn(mercury_engine::Turn {
+        .record_turn(mercury_engine::Turn { guards: Default::default(),
             prompt: title.into(),
             context: String::new(),
             attachments: vec![],

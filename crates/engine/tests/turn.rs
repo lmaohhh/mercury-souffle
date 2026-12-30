@@ -159,7 +159,7 @@ async fn external_connector_revocation_keeps_the_advertised_prefix_until_refresh
     let server = tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });
     let profile = tempdir().unwrap();
     let chat = tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("{url}/v1"), model:"fixture".into(), api_key:String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: format!("{url}/v1"), model:"fixture".into(), api_key:String::new() };
     connector::save(profile.path(), &format!("{url}/mcp"), "fixture-principal-one", false).unwrap();
     std::fs::write(profile.path().join("SOUL.md"), "Initial fixture persona").unwrap();
     let (events, _receiver) = async_channel::unbounded();
@@ -219,7 +219,7 @@ async fn a_chat_turn_continues_when_its_mcp_server_is_unavailable() {
     let dir = tempdir().unwrap();
     mercury_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
     let mut session = Session::open_for_profile(dir.path(), None, profile.path()).unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: format!("{origin}/v1"), model: "fixture".into(), api_key: String::new() };
     let (events, received) = async_channel::unbounded();
     session.turn(config, "Hello".into(), events, CancellationToken::new()).await.unwrap();
 
@@ -314,7 +314,7 @@ def register(ctx):
     let router = Router::new().route("/v1/chat/completions", post(record)).with_state(requests.clone());
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
     let config = Config { base_url, model:"contribution-fixture".into(), api_key:String::new(),
-        kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None };
+        kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
     let (events, _messages) = async_channel::unbounded::<Event>();
     let assert_model = |index: usize, prompt: &str, context: Option<&str>| {
         let requests = requests.lock().unwrap();
@@ -488,7 +488,7 @@ async fn mcp_turn_fixture(
     mercury_engine::connector::save(profile.path(), &format!("{origin}/mcp"), "", false).unwrap();
     let changes = json!({"approval_mode":"off", "max_turns":max_turns});
     mercury_engine::settings::ProfileSettings::update(profile.path(), changes.as_object().unwrap()).unwrap();
-    (Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("{origin}/v1"), model:"mcp-turn-fixture".into(), api_key:String::new() }, profile, state, server)
+    (Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: format!("{origin}/v1"), model:"mcp-turn-fixture".into(), api_key:String::new() }, profile, state, server)
 }
 
 async fn assert_one_delete(state: &McpTurnState) {
@@ -590,7 +590,7 @@ async fn run_mcp_pair(
     let (events, messages) = async_channel::unbounded();
     let config = Config {
         base_url: format!("{origin}/v1"), model: "mcp-pair-fixture".into(), api_key: String::new(),
-        kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+        kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None,
     };
     let outcome = tokio::time::timeout(Duration::from_secs(20), async {
         tokio::join!(session.turn(config, "Run two utilities".into(), events, CancellationToken::new()), async {
@@ -756,7 +756,7 @@ async fn setup_with(model: axum::routing::MethodRouter<Requests>) -> (Config, Re
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, server).await.unwrap(); });
-    (Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url, api_key: String::new(), model:"turn-test".into() }, seen)
+    (Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url, api_key: String::new(), model:"turn-test".into() }, seen)
 }
 
 #[tokio::test]
@@ -905,7 +905,7 @@ async fn check_profile_notes(review_required: bool) {
     let requests=Requests::default();
     let router=Router::new().route("/v1/chat/completions",post(memory_model)).with_state(requests.clone());
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config=Config{kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(),api_key:String::new()};
+    let config=Config{kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url:format!("http://{}/v1",listener.local_addr().unwrap()), model:"fixture".into(),api_key:String::new()};
     tokio::spawn(async move { axum::serve(listener,router).await.unwrap(); });
     let profile=tempdir().unwrap(); let first=tempdir().unwrap(); let second=tempdir().unwrap();
     if review_required {
@@ -1003,7 +1003,7 @@ async fn group_round_runs_each_member_in_its_profile_over_one_transcript() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(echo)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url, api_key: String::new(), model: "group".into() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url, api_key: String::new(), model: "group".into() };
     let root = tempdir().unwrap();
     let chat = root.path().join("chat");
     std::fs::create_dir_all(&chat).unwrap();
@@ -1057,7 +1057,7 @@ async fn delegation_runs_children_and_returns_their_answers() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url, api_key: String::new(), model: "m".into() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url, api_key: String::new(), model: "m".into() };
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
     let (tx, rx) = async_channel::unbounded();
@@ -1129,7 +1129,7 @@ async fn a_delegated_batch_is_bounded_to_the_parents_remaining_context() {
         ]})) }))
         .route("/v1/chat/completions", post(model)).with_state(fixture.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None,
         base_url, api_key: String::new(), model: "parent-model".into() };
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
@@ -1236,7 +1236,7 @@ async fn background_delegation_uses_its_role_route_recovers_results_and_cancels_
     let controls = session.delegation_controls();
     let (events, _receiver) = async_channel::unbounded();
     let config = Config { base_url, model:"parent-model".into(), api_key:String::new(),
-        kind:Default::default(), commandcode_env_zdr: None, cliproxyapi:None };
+        kind:Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi:None };
     tokio::time::timeout(Duration::from_secs(5),
         session.turn(config.clone(), "Start two background children.".into(), events, CancellationToken::new()))
         .await.expect("the parent must not wait for background work").unwrap();
@@ -1338,7 +1338,7 @@ async fn a_chat_that_outgrows_the_model_is_compressed_and_goes_on() {
     let seen = Requests::default();
     let app = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: format!("http://{}/v1", listener.local_addr().unwrap()), model: "small-local-model".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: format!("http://{}/v1", listener.local_addr().unwrap()), model: "small-local-model".into(), api_key: String::new() };
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let dir = tempdir().unwrap();
     let mut session = Session::open(dir.path()).unwrap();
@@ -1388,7 +1388,7 @@ async fn a_codex_responses_105_turn_limit_compacts_once_without_replaying_a_comp
     }).as_object().unwrap()).unwrap();
     let config = Config {
         kind: mercury_engine::ProviderKind::CommandCode,
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("{origin}/v1"),
         model: "fixture-model".into(),
@@ -1449,7 +1449,7 @@ async fn provider_fallback_uses_the_same_prompt_and_ordered_tools() {
     let app = Router::new().route("/v1/chat/completions", post(model)).with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
-        kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, model: "primary".into(), api_key: String::new(),
+        kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, model: "primary".into(), api_key: String::new(),
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
     };
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
@@ -1494,7 +1494,7 @@ async fn a_primary_client_that_cannot_start_sends_the_turn_to_the_next_fallback(
     let store = mercury_engine::credentials::EndpointStore::open(&profile.path().join("providers")).unwrap();
     let saved = store.save(None, "Fixture", &Config {
         base_url: format!("{origin}/v1"), model: "secondary".into(), api_key: "fallback-key".into(),
-        kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+        kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None,
     }).unwrap();
     mercury_engine::settings::ProfileSettings::update(profile.path(), json!({
         "approval_mode": "off",
@@ -1507,7 +1507,7 @@ async fn a_primary_client_that_cannot_start_sends_the_turn_to_the_next_fallback(
     // The primary resolves, but its inference client cannot be built without a key.
     let primary = Config {
         kind: mercury_engine::ProviderKind::CommandCode, base_url: mercury_engine::COMMANDCODE.into(),
-        model: "primary".into(), api_key: String::new(), commandcode_env_zdr: None, cliproxyapi: None,
+        model: "primary".into(), api_key: String::new(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None,
     };
     let (tx, events) = async_channel::unbounded();
     let mut session = Session::open_for_profile(chat.path(), None, profile.path()).unwrap();
@@ -1669,7 +1669,7 @@ async fn fallback_preflights_the_smaller_reported_context_window() {
         ]})) }))
         .route("/v1/chat/completions", post(model)).with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, model:"primary".into(),
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, model:"primary".into(),
         api_key:String::new(), base_url:format!("http://{}/v1", listener.local_addr().unwrap()) };
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
     let mut session = Session::open(dir.path()).unwrap();
@@ -1729,7 +1729,7 @@ async fn delegating_server() -> (Config, Requests) {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(delegating_model)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    (Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url, api_key: String::new(), model: "m".into() }, seen)
+    (Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url, api_key: String::new(), model: "m".into() }, seen)
 }
 
 #[tokio::test]
@@ -1842,7 +1842,7 @@ async fn ineligible_turns_refuse_forced_managed_skill_proposals() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("http://{}/v1", listener.local_addr().unwrap()),
         model: "fixture".into(),
@@ -1907,7 +1907,7 @@ async fn conversations_pin_the_instructions_of_their_own_worktree() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let app = Router::new().route("/v1/chat/completions", post(capture)).with_state(seen.clone());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url, api_key: String::new(), model: "fixture".into() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url, api_key: String::new(), model: "fixture".into() };
     let root = tempdir().unwrap();
     let profile = root.path().join("profile");
     std::fs::create_dir_all(&profile).unwrap();
@@ -1987,7 +1987,7 @@ async fn only_native_bot_chat_claims_mail_and_settles_a_visible_answer() {
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap(); });
     let config = Config {
-        kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None,
+        kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None,
         base_url, api_key: String::new(), model: "turn-test".into(),
     };
     let dir = tempdir().unwrap();

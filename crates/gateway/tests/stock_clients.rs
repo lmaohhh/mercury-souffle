@@ -452,7 +452,7 @@ async fn stock_history_pages_are_read_only_and_use_canonical_rows() {
         .unwrap();
     let id = &summary.id;
     let mut history = History::default();
-    history.turns.push(Turn { message_times: vec![],
+    history.turns.push(Turn { guards: Default::default(), message_times: vec![],
         prompt: "First".into(),
         model: "fixture".into(),
         context: String::new(),

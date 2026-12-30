@@ -40,7 +40,7 @@ async fn terminal_tools_and_checkpoint_paths_follow_profile_settings() {
         model: "test-model".into(),
         api_key: String::new(),
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
     };
 
@@ -141,7 +141,7 @@ async fn reopened_pre_upgrade_snapshot_and_checkpoint_toggle_keep_terminal_usabl
         model: "test-model".into(),
         api_key: String::new(),
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
     };
 

@@ -385,7 +385,7 @@ fn source_message(
 }
 fn history(entries: Vec<Entry>) -> History {
     let mut history = History::default();
-    history.turns.push(Turn { message_times: vec![], context: String::new(),
+    history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: String::new(),
         attachments: vec![],
         prompt: "Synthetic fixture prompt".into(),
         model: "fixture-model".into(),

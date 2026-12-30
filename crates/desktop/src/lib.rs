@@ -24,6 +24,7 @@ mod git;
 mod welcome;
 mod settings;
 mod models;
+mod endpoint_format;
 mod reasoning;
 mod voice;
 mod terminal;
@@ -1066,7 +1067,7 @@ impl Mercury {
     }
     fn is_portal(&self) -> bool { self.config.kind.is_auto() && portal::is_portal(&self.config.base_url) }
     fn portal_config(&self) -> Config {
-        Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: portal::INFERENCE.into(), model: if self.is_portal() { self.config.model.clone() } else { mercury_engine::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| portal::AUTO_MODEL.into()) }, api_key: String::new() }
+        Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: portal::INFERENCE.into(), model: if self.is_portal() { self.config.model.clone() } else { mercury_engine::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| portal::AUTO_MODEL.into()) }, api_key: String::new() }
     }
     fn ready(&self) -> bool { self.config.validate().is_ok() && (!self.is_portal() || self.portal_connected) }
     fn workspace(&self) -> Option<PathBuf> {
@@ -1790,7 +1791,7 @@ impl Mercury {
         let edits_settings = matches!(&message,
             Message::ChoosePortal(_) | Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
             | Message::Models(models::Action::Select(..) | models::Action::Preset(_) | models::Action::UseEndpoint(_)
-                | models::Action::CliproxyApi(_)
+                | models::Action::CliproxyApi(_) | models::Action::EndpointProtocol(_)
                 | models::Action::SaveEndpoint | models::Action::ApplyProvider(_) | models::Action::SaveOptions | models::Action::ResetOptions)
             | Message::Reasoning(reasoning::Action::Pick(_) | reasoning::Action::Fast | reasoning::Action::Toggle)
             | Message::Account(accounts::Action::Use(_)) | Message::SaveProvider);
@@ -1802,11 +1803,11 @@ impl Mercury {
             self.note(tr("Wait for the message to be acknowledged before changing chat settings."));
             return Task::none();
         }
-        let before = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
+        let before = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options), self.config.endpoint_protocol);
         let draft_edit = matches!(&message, Message::BaseUrl(_) | Message::Model(_) | Message::ApiKey(_)
-            | Message::Models(models::Action::CliproxyApi(_)));
+            | Message::Models(models::Action::CliproxyApi(_) | models::Action::EndpointProtocol(_)));
         let endpoint_draft = self.endpoint_draft(&message);
-        let commit = matches!(&message, Message::SaveProvider | Message::Models(models::Action::SaveEndpoint | models::Action::ApplyProvider(_)));
+        let provider_revision = models::provider_save_revision(self);
         let remote_form = match &message {
             Message::Models(models::Action::SaveOptions) => Some(false),
             Message::Models(models::Action::ResetOptions) => Some(true),
@@ -1818,9 +1819,9 @@ impl Mercury {
         let work = self.update_inner(message);
         let drafting = self.settle_endpoint_draft(endpoint_draft);
         accounts::sign_in::retain_local(self);
-        let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options));
+        let after = (self.config.kind, self.config.base_url.clone(), self.config.model.clone(), self.config.api_key.clone(), self.config.cliproxyapi.clone(), serde_json::json!(self.models.options), self.config.endpoint_protocol);
         let changed = before != after;
-        if changed { self.chat.settings_explicit = true; }
+        if (changed && !drafting) || models::provider_save_applied(self, provider_revision) { self.chat.settings_explicit = true; }
         let settings = if self.chat.is_remote() {
             if let Some(reset) = remote_form && !self.running && self.models.error.is_none() {
                 // The form edits user preferences. The remote model owns its provider group and
@@ -1837,7 +1838,7 @@ impl Mercury {
             } else {
                 Task::none()
             }
-        } else if (changed && !draft_edit && !drafting) || commit {
+        } else if (changed && !draft_edit && !drafting) || models::provider_save_applied(self, provider_revision) {
             if self.running { self.hold_local_settings() } else { self.sync_selected_settings(None) }
         } else {
             Task::none()
@@ -2440,6 +2441,7 @@ impl Mercury {
             Message::BaseUrl(value) if !self.running => {
                 if value != self.config.base_url {
                     self.config.api_key.clear();
+                    self.config.endpoint_protocol = None;
                     if let Some(settings) = &mut self.config.cliproxyapi {
                         std::sync::Arc::make_mut(settings).management_api_key.clear();
                     }
@@ -3070,6 +3072,9 @@ fn hides_as_draft(fresh_draft: bool, remote: bool, current: bool) -> bool {
 type MarkdownRow = Vec<Option<markdown::Content>>;
 
 fn update_row(row: &mut MarkdownRow, old: Option<&mercury_engine::Turn>, turn: &mercury_engine::Turn) {
+    let turn = turn.accepted_view();
+    let previous = old.map(mercury_engine::Turn::accepted_view);
+    let old = previous.as_deref();
     row.resize_with(turn.entries.len(), || None);
     for (index, (slot, entry)) in row.iter_mut().zip(&turn.entries).enumerate() {
         let Entry::Assistant { text, .. } = entry else {
@@ -3739,7 +3744,7 @@ mod sidebar_row_tests {
             let summary = app.library.as_ref().unwrap().create_session(None, Some("Thinking")).unwrap();
             app.open_gateway_chat(summary);
             app.chat.ready = true;
-            app.history.turns.push(mercury_engine::Turn {
+            app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
                 attachments: vec![], message_times: vec![], prompt: "p".into(), context: String::new(),
                 model: "m".into(), status: mercury_engine::Status::Complete,
                 entries: vec![mercury_engine::Entry::Assistant { text: "the answer".into(), calls: vec![], continuation: None }],

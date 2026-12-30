@@ -1794,7 +1794,7 @@ mod tests {
         let opened = Library::open(&work.path).unwrap();
         let chat = opened.create_session(None, Some("Completed chat")).unwrap();
         let mut history = mercury_engine::History::default();
-        history.turns.push(mercury_engine::Turn {
+        history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             prompt: "Summarize these notes".into(), model: "fixture".into(), context: String::new(),
             attachments: vec![], entries: vec![], status: mercury_engine::Status::Complete,

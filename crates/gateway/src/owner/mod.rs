@@ -3,6 +3,8 @@ mod cli;
 mod migration;
 pub use migration::default_dir;
 mod holder;
+mod managed_provider;
+pub use managed_provider::apply_managed_provider;
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod transport;
@@ -575,6 +577,10 @@ fn provider_identity(provider: &Config, instance: &str) -> String {
         digest.update(&[0]);
         digest.update(&serde_json::to_vec(settings.as_ref()).expect("CLIProxyAPI settings are serializable"));
     }
+    if let Some(protocol) = provider.endpoint_protocol {
+        digest.update(b"\0endpoint_protocol\0");
+        digest.update(protocol.as_str().as_bytes());
+    }
     digest.finish().as_ref().iter().map(|byte| format!("{byte:02x}")).collect()
 }
 async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<OwnerConnection> {
@@ -593,6 +599,7 @@ async fn ensure_with(root: &Path, provider: &Config, exe: &Path) -> Result<Owner
         .env("MERCURY_MODEL", &provider.model)
         .env("MERCURY_API_KEY", &provider.api_key)
         .env("MERCURY_PROVIDER_KIND", provider.kind.as_str())
+        .env("MERCURY_ENDPOINT_PROTOCOL", provider.endpoint_protocol.map(|p| p.as_str()).unwrap_or_default())
         .env_remove(mercury_engine::environment::legacy(mercury_engine::cliproxyapi::SETTINGS_ENV).unwrap())
         .env_remove(mercury_engine::cliproxyapi::SETTINGS_ENV)
         .stdin(Stdio::null())
@@ -696,6 +703,62 @@ fn profile_ticket(shared: &Shared, params: &Value) -> Result<String> {
         _ => anyhow::bail!("unsupported_purpose"),
     }
     .context("too_many_tickets")
+}
+
+/// Reconcile a digest-only reconnect before deciding whether its owner must
+/// restart. This owns the admission/persistence checks; control_reply only
+/// renders the acknowledgement and carries its stop-after-reply decision.
+async fn configure_provider_restart(shared: &Shared, home: &str, params: &Value) -> Result<bool> {
+    let instance = &shared.instance_id;
+    ensure!(params["profile_id"] == home && params["instance_id"] == instance.as_str(), "owner_identity_mismatch");
+    let configuration = params["configuration"].as_str().context("Missing provider configuration")?;
+    ensure!(configuration.len() == 64 && configuration.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid provider configuration");
+    ensure!(shared.is_accepting_work(), "owner_draining");
+    if configuration == provider_identity(&shared.provider(), instance) {
+        return Ok(false);
+    }
+    let sessions = shared.sessions.lock().await;
+    let _admissions = super::lock(&shared.admissions);
+    ensure!(shared.is_accepting_work(), "owner_draining");
+    ensure!(shared.scheduler.gateway_claims()?.is_empty(), "Wait for scheduled gateway work to finish before changing providers");
+    ensure!(sessions.values().all(|session| {
+        let view = super::lock(&session.view);
+        !view.running && view.authority.receipts.iter().all(|receipt| receipt.status == "terminal")
+    }), "Stop or settle pending gateway work before changing providers");
+    for summary in shared.library.authority_sessions()? {
+        if sessions.contains_key(&summary.id) { continue; }
+        let (_, authority) = mercury_engine::read_conversation(&summary.directory)?;
+        ensure!(authority.unwrap_or_default()["receipts"].as_array().into_iter().flatten()
+            .all(|receipt| receipt["status"] == "terminal"),
+            "Stop or settle pending gateway work before changing providers");
+        if let Ok(file) = File::open(summary.directory.join("queued-prompts.json")) {
+            let saved: Value = serde_json::from_reader(file)?;
+            ensure!(saved["entries"].as_array().is_none_or(Vec::is_empty) && saved["in_flight"].is_null(),
+                "Stop or settle pending gateway work before changing providers");
+        }
+    }
+    // Fence new admissions before acknowledging the restart. The selected
+    // endpoint can never be applied to an old queued turn.
+    shared.admission_paused.cancel();
+    shared.shutdown.cancel();
+    Ok(true)
+}
+
+/// A native managed Save shares the existing admission and provider owners.
+/// A matching owner acknowledges without rewriting its imported-only metadata.
+async fn apply_managed_provider_request(shared: &Shared, home: &str, params: &Value) -> Result<Value> {
+    let (configuration, config) = managed_provider::parse(params, home, &shared.instance_id)?;
+    {
+        let _admissions = super::lock(&shared.admissions);
+        ensure!(shared.is_accepting_work(), "owner_draining");
+        let current = shared.provider();
+        if configuration == provider_identity(&current, &shared.instance_id) {
+            current.validate()?;
+            return Ok(json!({"configured":true}));
+        }
+    }
+    crate::provider::apply_managed(shared, config).await
+        .map_err(|error| anyhow::anyhow!("{}", error.message))
 }
 
 async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value, bool) {
@@ -820,40 +883,12 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                     }
                 }
             }
+            Some("rust.apply-managed-provider") => {
+                apply_managed_provider_request(shared, home, params).await
+            }
             Some("rust.configure-provider") => {
-                ensure!(params["profile_id"] == home && params["instance_id"] == instance.as_str(), "owner_identity_mismatch");
-                let configuration = params["configuration"].as_str().context("Missing provider configuration")?;
-                ensure!(configuration.len() == 64 && configuration.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid provider configuration");
-                ensure!(shared.is_accepting_work(), "owner_draining");
-                if configuration == provider_identity(&shared.provider(), instance) {
-                    return Ok(json!({"configured":true}));
-                }
-                let sessions = shared.sessions.lock().await;
-                let _admissions = super::lock(&shared.admissions);
-                ensure!(shared.is_accepting_work(), "owner_draining");
-                ensure!(shared.scheduler.gateway_claims()?.is_empty(), "Wait for scheduled gateway work to finish before changing providers");
-                ensure!(sessions.values().all(|session| {
-                    let view = super::lock(&session.view);
-                    !view.running && view.authority.receipts.iter().all(|receipt| receipt.status == "terminal")
-                }), "Stop or settle pending gateway work before changing providers");
-                for summary in shared.library.authority_sessions()? {
-                    if sessions.contains_key(&summary.id) { continue; }
-                    let (_, authority) = mercury_engine::read_conversation(&summary.directory)?;
-                    ensure!(authority.unwrap_or_default()["receipts"].as_array().into_iter().flatten()
-                        .all(|receipt| receipt["status"] == "terminal"),
-                        "Stop or settle pending gateway work before changing providers");
-                    if let Ok(file) = File::open(summary.directory.join("queued-prompts.json")) {
-                        let saved: Value = serde_json::from_reader(file)?;
-                        ensure!(saved["entries"].as_array().is_none_or(Vec::is_empty) && saved["in_flight"].is_null(),
-                            "Stop or settle pending gateway work before changing providers");
-                    }
-                }
-                // Fence new admissions before acknowledging the restart. The
-                // selected endpoint can never be applied to an old queued turn.
-                shared.admission_paused.cancel();
-                shared.shutdown.cancel();
-                stop = true;
-                Ok(json!({"stopping":true}))
+                stop = configure_provider_restart(shared, home, params).await?;
+                Ok(if stop { json!({"stopping":true}) } else { json!({"configured":true}) })
             }
             _ => bail!("unknown_verb"),
         }
@@ -951,12 +986,16 @@ mod tests {
 
     #[test]
     fn provider_comparison_is_instance_scoped_and_ignores_model_selection() {
-        let mut config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "https://api.openai.com/v1/".into(), model: "first".into(), api_key: "synthetic-key".into() };
+        let mut config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "https://api.openai.com/v1/".into(), model: "first".into(), api_key: "synthetic-key".into() };
         let first = provider_identity(&config, "owner-a");
         config.model = "second".into();
         config.base_url.pop();
         assert_eq!(first, provider_identity(&config, "owner-a"));
         assert_ne!(first, provider_identity(&config, "owner-b"));
+        config.endpoint_protocol = Some(mercury_engine::EndpointProtocol::Responses);
+        assert_ne!(first, provider_identity(&config, "owner-a"));
+        config.endpoint_protocol = None;
+        assert_eq!(first, provider_identity(&config, "owner-a"));
         config.kind = mercury_engine::ProviderKind::CliProxyApi;
         assert_ne!(first, provider_identity(&config, "owner-a"));
         let prior = provider_identity(&config, "owner-a");
@@ -974,7 +1013,7 @@ mod tests {
     async fn provider_restart_refuses_work_then_fences_late_admission() {
         let directory = tempfile::tempdir().unwrap();
         let home = profile_id(directory.path()).unwrap();
-        let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "first".into(), api_key: "synthetic-key".into() };
+        let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "first".into(), api_key: "synthetic-key".into() };
         let gateway = Gateway::start(GatewayConfig::new(directory.path(), config.clone())).await.unwrap();
         let summary = gateway.shared.library.create_session(None, None).unwrap();
         let session = gateway.shared.session(&summary.id).await.unwrap_or_else(|error| panic!("{}", error.message));
@@ -985,6 +1024,9 @@ mod tests {
         let mut model_only = config.clone(); model_only.model = "second".into();
         let (same, stopping) = control_reply(&request(&model_only), &home, &gateway.shared).await;
         assert_eq!(same["result"]["configured"], true); assert!(!stopping);
+        let mut wire_only = config.clone(); wire_only.endpoint_protocol = Some(mercury_engine::EndpointProtocol::Responses);
+        let (busy_wire, stopping_wire) = control_reply(&request(&wire_only), &home, &gateway.shared).await;
+        assert_eq!(busy_wire["ok"], false); assert!(!stopping_wire);
         let mut changed = config.clone(); changed.base_url = "http://127.0.0.1:2/v1".into();
         let (busy, stopping) = control_reply(&request(&changed), &home, &gateway.shared).await;
         assert_eq!(busy["ok"], false); assert!(!stopping); assert!(!gateway.shared.shutdown.is_cancelled());
@@ -1223,3 +1265,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "endpoint_protocol_tests.rs"]
+mod endpoint_protocol_tests;

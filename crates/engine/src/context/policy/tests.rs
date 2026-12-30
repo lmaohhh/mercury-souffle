@@ -18,7 +18,7 @@ fn independent_token_bands_and_unknown_windows() {
 }
 
 fn exchange(text: &str) -> Turn {
-    Turn {
+    Turn { guards: Default::default(),
         prompt: text.into(),
         context: String::new(),
         model: "m".into(),

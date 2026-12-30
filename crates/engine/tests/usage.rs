@@ -63,7 +63,7 @@ async fn each_reported_request_is_kept_with_its_turn_and_route_and_sent_to_the_c
         .unwrap();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("{origin}/v1"),
         model: "fixture".into(),
@@ -191,7 +191,7 @@ async fn a_chat_paused_past_five_minutes_asks_the_cache_for_an_hour_and_keeps_it
     let chat = tempdir().unwrap();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("{origin}/v1/messages"),
         model: "claude-fixture".into(),

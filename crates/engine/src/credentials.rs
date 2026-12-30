@@ -23,6 +23,8 @@ pub struct EndpointProfile {
     pub has_key: bool,
     #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
     pub kind: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint_protocol: Option<crate::EndpointProtocol>,
     /// The native protocol last chosen for this endpoint's model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub protocol: Option<String>,
@@ -42,6 +44,8 @@ struct Record {
     pool_rejected: bool,
     #[serde(default, skip_serializing_if = "ProviderKind::is_auto")]
     kind: ProviderKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    endpoint_protocol: Option<crate::EndpointProtocol>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     cliproxyapi: String,
     /// Older records stored only the protocol. Read it as a route and rewrite it as `native`.
@@ -88,7 +92,7 @@ impl EndpointSnapshot {
                 endpoints.push(EndpointProfile {
                     id: entry.id.clone(), name: entry.name.clone(), base_url: entry.config.base_url.clone(),
                     model: entry.config.model.clone(), has_key: !entry.config.api_key.is_empty(),
-                    kind: entry.config.kind, protocol: None, native: None,
+                    kind: entry.config.kind, endpoint_protocol: entry.config.endpoint_protocol, protocol: None, native: None,
                 });
             }
         }
@@ -117,6 +121,7 @@ impl Record {
             model: self.model.clone(),
             api_key: crate::secret::unseal(&self.api_key)?,
             kind: self.kind,
+            endpoint_protocol: self.endpoint_protocol,
             commandcode_env_zdr: None,
             cliproxyapi: if self.cliproxyapi.is_empty() {
                 None
@@ -205,6 +210,7 @@ impl EndpointStore {
         Ok(Config {
             base_url: record.scope.clone(),
             model: record.model.clone(),
+            endpoint_protocol: record.endpoint_protocol,
             api_key: crate::secret::unseal(&record.api_key)?,
             ..Default::default()
         })
@@ -296,8 +302,13 @@ impl EndpointStore {
     /// Replace a provider and its native route in the same file commit.
     /// An empty route explicitly clears the previous model's protocol.
     pub fn save_with_route(&self, id: &str, name: &str, config: &Config, route: &NativeRoute) -> Result<EndpointProfile> {
-        route.validate()?;
-        self.save_inner(Some(id), name, config, Some(route))
+        self.save_endpoint(Some(id), name, config, Some(route))
+    }
+
+    /// Atomically save an endpoint and optional catalog route. None preserves opaque legacy metadata.
+    pub fn save_endpoint(&self, id: Option<&str>, name: &str, config: &Config, route: Option<&NativeRoute>) -> Result<EndpointProfile> {
+        if let Some(route) = route { route.validate()?; }
+        self.save_inner(id, name, config, route)
     }
 
     fn save_inner(&self, id: Option<&str>, name: &str, config: &Config, route: Option<&NativeRoute>) -> Result<EndpointProfile> {
@@ -335,7 +346,7 @@ impl EndpointStore {
             return Ok(EndpointProfile {
                 id, name: entry.name, base_url: scope, model: config.model.trim().into(),
                 has_key: !entry.config.api_key.is_empty(), kind: entry.config.kind,
-                protocol: None, native: None,
+                endpoint_protocol: config.endpoint_protocol, protocol: None, native: None,
             });
         }
         let record = Record {
@@ -348,6 +359,7 @@ impl EndpointStore {
             scope,
             api_key: crate::secret::seal(&self.dir, config.api_key.trim())?,
             kind: config.kind,
+            endpoint_protocol: config.endpoint_protocol,
             cliproxyapi: match (config.kind, &config.cliproxyapi) {
                 (ProviderKind::CliProxyApi, Some(settings)) =>
                     crate::secret::seal(&self.dir, &serde_json::to_string(settings.as_ref())?)?,
@@ -473,6 +485,7 @@ impl EndpointStore {
             api_key: crate::secret::seal(&self.dir, "")?,
             pool_rejected: false,
             kind: config.kind,
+            endpoint_protocol: config.endpoint_protocol,
             cliproxyapi: match (config.kind, &config.cliproxyapi) {
                 (ProviderKind::CliProxyApi, Some(settings)) =>
                     crate::secret::seal(&self.dir, &serde_json::to_string(settings.as_ref())?)?,
@@ -563,6 +576,7 @@ fn public(record: &Record) -> EndpointProfile {
         model: record.model.clone(),
         has_key: !record.api_key.is_empty(),
         kind: record.kind,
+        endpoint_protocol: record.endpoint_protocol,
         protocol: native.as_ref().and_then(|route| route.protocol.clone()),
         native,
     }
@@ -578,6 +592,9 @@ fn reject_link(path: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod endpoint_protocol_tests;
 
 #[cfg(test)]
 mod tests {
@@ -607,7 +624,7 @@ mod tests {
             model: "sample".into(),
             api_key: "proxy-client-fixture".into(),
             kind: ProviderKind::CliProxyApi,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: Some(std::sync::Arc::new(settings)),
         };
         let public = store.save(Some("proxy"), "CLIProxyAPI", &config).unwrap();

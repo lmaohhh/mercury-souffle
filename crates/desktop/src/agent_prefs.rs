@@ -9,6 +9,8 @@ use crate::appearance::text;
 use mercury_engine::{Config, credentials::{EndpointProfile, EndpointStore}, portal};
 use iced::{Alignment, Element, Fill, widget::{Space, button, column, container, row, scrollable, slider, text_input}};
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+mod tests;
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -24,6 +26,8 @@ pub(super) enum Action {
     FormUrl(String),
     FormModel(String),
     FormKey(String),
+    FormProtocol(Option<mercury_engine::EndpointProtocol>),
+    CancelForm,
     Add,
     Remove(String),
 }
@@ -39,12 +43,27 @@ impl std::fmt::Debug for Action {
             Self::SaveModel => f.write_str("SaveModel"), Self::Add => f.write_str("Add"),
             Self::AutoRead(on) | Self::WakeWord(on) => write!(f, "{on}"),
             Self::Speed(speed) => write!(f, "Speed({speed})"),
+            Self::FormProtocol(choice) => write!(f, "FormProtocol({choice:?})"),
+            Self::CancelForm => f.write_str("CancelForm"),
         }
     }
 }
 
 #[derive(Default)]
-struct Form { name: String, base_url: String, model: String, key: String }
+struct Form { name: String, base_url: String, model: String, key: String, endpoint_protocol: Option<mercury_engine::EndpointProtocol> }
+
+impl Form {
+    fn config(&self) -> Config {
+        Config { endpoint_protocol:self.endpoint_protocol, base_url:self.base_url.trim().into(), model:self.model.trim().into(), api_key:self.key.trim().into(), ..Default::default() }
+    }
+    fn set_url(&mut self, value: String) {
+        if value != self.base_url { self.key.clear(); self.endpoint_protocol = None; }
+        self.base_url = value;
+    }
+    fn set_protocol(&mut self, choice: Option<mercury_engine::EndpointProtocol>) {
+        if self.config().endpoint_protocol_editable() { self.endpoint_protocol = choice; }
+    }
+}
 
 pub(super) struct State {
     root: PathBuf,
@@ -126,19 +145,12 @@ pub(super) fn update(state: &mut State, action: Action) {
         Action::Speed(speed) => state.save_voice(|saved| saved.speed = (speed * 10.0).round() / 10.0),
         Action::Locale(locale) => if locale.len() <= 64 { state.save_voice(|saved| saved.locale = locale); },
         Action::FormName(v) => state.form.name = v,
-        Action::FormUrl(v) => state.form.base_url = v,
+        Action::FormUrl(v) => state.form.set_url(v),
         Action::FormModel(v) => state.form.model = v,
         Action::FormKey(v) => state.form.key = v,
-        Action::Add => {
-            let form = std::mem::take(&mut state.form);
-            let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: form.base_url.trim().into(), model: form.model.trim().into(), api_key: form.key.trim().into() };
-            let saved = state.store().and_then(|store| store.save(None, form.name.trim(), &config).map_err(|e| format!("{e:#}")));
-            match saved {
-                Ok(endpoint) => { state.note = Some(crate::tr_format!("{} saved.", "已保存 {}。", "已儲存 {}。", endpoint.name)); state.error = None; state.reload_endpoints(); }
-                // Keep what was typed, except the key, so a fix is one field away.
-                Err(error) => { state.error = Some(error); state.form = Form { key: String::new(), ..form }; }
-            }
-        }
+        Action::FormProtocol(choice) => state.form.set_protocol(choice),
+        Action::CancelForm => state.form = Form::default(),
+        Action::Add => add_endpoint(state),
         Action::Remove(id) => {
             match state.store().and_then(|store| store.remove(&id).map_err(|e| format!("{e:#}"))) {
                 Ok(()) => {
@@ -155,6 +167,17 @@ pub(super) fn update(state: &mut State, action: Action) {
                 Err(error) => state.error = Some(error),
             }
         }
+    }
+}
+
+fn add_endpoint(state: &mut State) {
+    let form = std::mem::take(&mut state.form);
+    let config = form.config();
+    let saved = state.store().and_then(|store| store.save(None, form.name.trim(), &config).map_err(|e| format!("{e:#}")));
+    match saved {
+        Ok(endpoint) => { state.note = Some(crate::tr_format!("{} saved.", "已保存 {}。", "已儲存 {}。", endpoint.name)); state.error = None; state.reload_endpoints(); }
+        // Keep what was typed, except the key, so a fix is one field away.
+        Err(error) => { state.error = Some(error); state.form = Form { key: String::new(), ..form }; }
     }
 }
 
@@ -215,14 +238,17 @@ pub(super) fn providers_view(state: &State, dark: bool) -> Element<'_, Message> 
             button(text(tr("Remove")).size(12)).padding([6, 12]).style(button::danger).on_press(act(Action::Remove(endpoint.id.clone()))).into(), dark)
     }).collect();
     if rows.is_empty() { rows.push(container(text(tr("No custom endpoints yet.")).size(13).color(roles::ink(dark, 0.55))).padding([12, 16]).into()); }
+    let draft = state.form.config();
     let form = column![
         row![field(tr("Name"), &state.form.name, Action::FormName).width(Fill), field(tr("Default model (optional)"), &state.form.model, Action::FormModel).width(Fill)].spacing(8),
         field("https://provider.example/v1", &state.form.base_url, Action::FormUrl),
+        super::endpoint_format::control(&draft, &Default::default(), true, |choice| act(Action::FormProtocol(choice))),
         row![field(tr("API key"), &state.form.key, Action::FormKey).secure(true).width(Fill),
             button(text(tr("Add endpoint")).size(12)).padding([7, 14]).on_press_maybe((!state.form.name.trim().is_empty() && !state.form.base_url.trim().is_empty()).then(|| act(Action::Add)))].spacing(8).align_y(Alignment::Center),
+        button(text(tr("Cancel")).size(12)).style(button::text).on_press(act(Action::CancelForm)),
         text(tr("The key is sealed in this agent's own store; this window cannot read it back.")).size(12).color(roles::ink(dark, 0.5)),
     ].spacing(8);
-    let mut body = column![settings::card(rows, dark), settings::card(vec![settings::card_row_stacked(tr("Add a custom endpoint"), tr("An OpenAI-compatible or Anthropic API."), form.into(), dark)], dark)].spacing(16);
+    let mut body = column![settings::card(rows, dark), settings::card(vec![settings::card_row_stacked(tr("Add a custom endpoint"), tr("Chat Completions, Responses or Messages. Edits are saved only by Add endpoint."), form.into(), dark)], dark)].spacing(16);
     if let Some(line) = status(state, dark) { body = body.push(line); }
     body = body.push(Space::new().height(8));
     scrollable(body).height(Fill).into()

@@ -16,7 +16,7 @@ fn result(name: &str, body: &str) -> Entry {
 }
 
 fn turn(entries: Vec<Entry>, status: Status) -> Turn {
-    Turn { attachments: vec![], message_times: vec![], prompt: "What time is it?".into(), context: String::new(), model: "m".into(), entries, status }
+    Turn { guards: Default::default(), attachments: vec![], message_times: vec![], prompt: "What time is it?".into(), context: String::new(), model: "m".into(), entries, status }
 }
 
 fn texts(app: &Mercury) -> Vec<String> { element_texts(app.transcript(false)) }

@@ -334,7 +334,7 @@ mod tests {
         let dir = root.join("sessions").join("a");
         std::fs::create_dir_all(&dir).unwrap();
         let mut history = History::default();
-        history.turns = prompts.into_iter().map(|prompt| Turn { message_times: vec![],
+        history.turns = prompts.into_iter().map(|prompt| Turn { guards: Default::default(), message_times: vec![],
             prompt,
             context: String::new(),
             model: "m".into(),
@@ -515,7 +515,7 @@ mod tests {
         let dir = root.path().join("sessions").join("a");
         std::fs::create_dir_all(&dir).unwrap();
         let (store, mut history) = crate::history::Store::open(&dir).unwrap();
-        history.turns.push(Turn { message_times: vec![],
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![],
             prompt: "alpha beacon".into(),
             context: "secret-context".into(),
             model: "m".into(),
@@ -554,7 +554,7 @@ mod tests {
         );
         rebuild(root.path(), &ids).unwrap();
         assert_eq!(before, search(root.path(), &ids, &query("alpha")).unwrap());
-        history.turns.push(Turn { message_times: vec![],
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![],
             prompt: "removedmarker".into(),
             context: String::new(),
             model: "m".into(),
@@ -613,7 +613,7 @@ mod tests {
         let dir = root.path().join("sessions").join("legacy");
         std::fs::create_dir_all(&dir).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn { message_times: vec![],
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![],
             prompt: format!("{} hiddenneedle punctuation", "prefix ".repeat(100)),
             context: String::new(),
             model: "m".into(),
@@ -687,7 +687,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             let mut history = History::default();
             for text in ["common older", "common newer"] {
-                history.turns.push(Turn { message_times: vec![],
+                history.turns.push(Turn { guards: Default::default(), message_times: vec![],
                     prompt: text.into(),
                     context: String::new(),
                     model: "m".into(),
@@ -717,7 +717,7 @@ mod tests {
         let dir = root.path().join("sessions").join("legacy");
         std::fs::create_dir_all(&dir).unwrap();
         let mut history = History::default();
-        history.turns.push(Turn { message_times: vec![],
+        history.turns.push(Turn { guards: Default::default(), message_times: vec![],
             prompt: "running message".into(),
             context: String::new(),
             model: "m".into(),

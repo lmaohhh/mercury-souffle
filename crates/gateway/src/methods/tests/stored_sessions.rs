@@ -92,7 +92,7 @@ async fn stored_branch_follows_the_stored_parent() {
     let parent = library.create_session(None, Some("Stored parent")).unwrap();
     let mut history = mercury_engine::History::default();
     for prompt in ["first question", "second question"] {
-        history.turns.push(mercury_engine::Turn {
+        history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             context: String::new(),
             attachments: vec![],
@@ -206,7 +206,7 @@ async fn branch_stored_cleans_up_the_child_when_the_cwd_move_fails() {
     // delete the destination folder after the branch validates the cwd
     // but before the internal move canonicalizes it again.
     let mut history = mercury_engine::History::default();
-    history.turns.push(mercury_engine::Turn {
+    history.turns.push(mercury_engine::Turn { guards: Default::default(),
         message_times: vec![],
         context: String::new(),
         attachments: vec![],

@@ -7,6 +7,11 @@ use std::time::Duration;
 const RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const INFERENCE_TIMEOUT: Duration = Duration::from_secs(60);
 
+enum StructuredToolStep {
+    Complete(Value),
+    Call((String,String,Value,Vec<Value>)),
+}
+
 impl Provider {
     pub(crate) async fn resolve_for_inference(&self) -> Result<Option<Self>> {
         if !self.config.kind.is_auto() || !self.config.api_key.trim().is_empty()
@@ -141,6 +146,8 @@ impl Provider {
                 body
             }
         };
+        let guard = crate::tool_runtime::ToolRuntime::current().unwrap_or_else(|| crate::tool_runtime::ToolRuntime::new(tool.max_results));
+        let (guard_events, _guard_events_rx) = async_channel::bounded(64);
         let mut ids = std::collections::BTreeSet::new();
         let mut replay = None::<String>;
         for iteration in 0..=tool.max_results {
@@ -148,106 +155,10 @@ impl Provider {
                 body.to_string().len() <= tool.max_input_bytes,
                 "Structured tool request exceeds its limit"
             );
-            let step = match self.protocol {
-                Protocol::OpenAi => {
-                    let (reply, scope) = self.request_json(&self.endpoint, &mut body, replay.as_deref(), RESPONSE_BYTES).await?;
-                    replay = Some(scope);
-                    let choice = &reply["choices"][0];
-                    let message = &choice["message"];
-                    let calls = message["tool_calls"]
-                        .as_array()
-                        .map_or(&[][..], Vec::as_slice);
-                    let text = message["content"].as_str().unwrap_or_default();
-                    if calls.is_empty() {
-                        ensure!(
-                            choice["finish_reason"]
-                                .as_str()
-                                .is_none_or(|why| why == "stop"),
-                            "Provider did not finish structured output"
-                        );
-                        return serde_json::from_str(text)
-                            .context("Invalid terminal tool-job JSON");
-                    }
-                    ensure!(
-                        calls.len() == 1 && text.trim().is_empty(),
-                        "Unexpected structured tool calls"
-                    );
-                    let call = &calls[0];
-                    let function = &call["function"];
-                    (
-                        call["id"].as_str().unwrap_or_default().to_owned(),
-                        function["name"].as_str().unwrap_or_default().to_owned(),
-                        serde_json::from_str(function["arguments"].as_str().unwrap_or_default())
-                            .context("Invalid local tool arguments")?,
-                        {
-                            let mut assistant = json!({"role":"assistant","content":message["content"],"tool_calls":calls});
-                            if let Some(reasoning) = message["reasoning_content"].as_str() {
-                                assistant["reasoning_content"] = json!(reasoning);
-                            }
-                            vec![assistant]
-                        },
-                    )
-                }
-                Protocol::Anthropic => {
-                    let (reply, scope) = self.request_json(&self.endpoint, &mut body, replay.as_deref(), RESPONSE_BYTES).await?;
-                    replay = Some(scope);
-                    let blocks = reply["content"]
-                        .as_array()
-                        .context("Missing structured tool response")?;
-                    let mut calls = blocks.iter().filter(|block| block["type"] == "tool_use");
-                    let Some(call) = calls.next() else {
-                        ensure!(
-                            reply["stop_reason"] == "end_turn",
-                            "Provider did not finish structured output"
-                        );
-                        let text = blocks
-                            .iter()
-                            .filter(|block| block["type"] == "text")
-                            .filter_map(|block| block["text"].as_str())
-                            .collect::<String>();
-                        return serde_json::from_str(&text)
-                            .context("Invalid terminal tool-job JSON");
-                    };
-                    ensure!(
-                        reply["stop_reason"] == "tool_use" && calls.next().is_none(),
-                        "Unexpected structured tool calls"
-                    );
-                    (
-                        call["id"].as_str().unwrap_or_default().to_owned(),
-                        call["name"].as_str().unwrap_or_default().to_owned(),
-                        call["input"].clone(),
-                        vec![json!({"role":"assistant","content":blocks})],
-                    )
-                }
-                Protocol::Responses => {
-                    let mut text = String::new();
-                    let (output, scope) = self.request_stream(&mut body, replay.as_deref(), true, Some(INFERENCE_TIMEOUT), false, true, |delta| {
-                        text.push_str(delta);
-                        Ok(())
-                    }).await?;
-                    replay = Some(scope);
-                    let mut calls = output
-                        .response_items
-                        .iter()
-                        .filter(|item| item["type"] == "function_call");
-                    let Some(call) = calls.next() else {
-                        ensure!(output.calls.is_empty(), "Missing structured tool call item");
-                        return serde_json::from_str(&text)
-                            .context("Invalid terminal tool-job JSON");
-                    };
-                    ensure!(
-                        calls.next().is_none() && text.trim().is_empty(),
-                        "Unexpected structured tool calls"
-                    );
-                    let id = call["call_id"].as_str().unwrap_or_default().to_owned();
-                    let function = call["name"].as_str().unwrap_or_default().to_owned();
-                    let arguments =
-                        serde_json::from_str(call["arguments"].as_str().unwrap_or_default())
-                            .context("Invalid local tool arguments")?;
-                    (id, function, arguments, output.response_items)
-                }
+            let (id,function,arguments,assistant) = match self.structured_tool_step(&mut body,&mut replay).await? {
+                StructuredToolStep::Complete(value) => return Ok(value),
+                StructuredToolStep::Call(step) => step,
             };
-            let (id, function, arguments, assistant) = step;
             ensure!(
                 iteration < tool.max_results
                     && function == tool.name
@@ -257,7 +168,18 @@ impl Provider {
                     && arguments.is_object(),
                 "Unexpected, repeated, or exhausted local tool call"
             );
-            let result = run(arguments)?.to_string();
+            let call = crate::ToolCall { id:id.clone(),name:function.clone(),arguments:arguments.to_string() };
+            let result = match guard.nested("structured",&function,&arguments)? {
+                crate::loop_guard::tools::Admission::Refuse(receipt) => guard.refuse(receipt,&call,None,&guard_events),
+                admission => {
+                    let value = run(arguments)?;
+                    let notices = guard.observe(Some(admission),crate::loop_guard::tools::OutcomeKind::Executed,&value,&call,None,&guard_events);
+                    let value = crate::tool_runtime::annotate(value,notices.clone());
+                    // Nonobject callback contracts remain intact; bounded advice travels in this
+                    // protocol-owned result envelope rather than changing the callback's API.
+                    if notices.is_empty() || value.is_object() { value } else { json!({"result":value,"_mercury_guard":notices}) }
+                }
+            }.to_string();
             let (field, continuation) = match self.protocol {
                 Protocol::OpenAi => (
                     "messages",
@@ -280,6 +202,74 @@ impl Provider {
             turns.push(continuation);
         }
         unreachable!("the last structured turn cannot request another tool response")
+    }
+
+    async fn structured_tool_step(&self, body: &mut Value, replay: &mut Option<String>) -> Result<StructuredToolStep> {
+        match self.protocol {
+            Protocol::OpenAi => self.chat_tool_step(body,replay).await,
+            Protocol::Anthropic => self.messages_tool_step(body,replay).await,
+            Protocol::Responses => self.responses_tool_step(body,replay).await,
+        }
+    }
+
+    async fn chat_tool_step(&self, body: &mut Value, replay: &mut Option<String>) -> Result<StructuredToolStep> {
+        let (reply,scope) = self.request_json(&self.endpoint,body,replay.as_deref(),RESPONSE_BYTES).await?;
+        *replay = Some(scope);
+        let choice = &reply["choices"][0];
+        let message = &choice["message"];
+        let calls = message["tool_calls"].as_array().map_or(&[][..],Vec::as_slice);
+        let text = message["content"].as_str().unwrap_or_default();
+        if calls.is_empty() {
+            ensure!(choice["finish_reason"].as_str().is_none_or(|why|why == "stop"),"Provider did not finish structured output");
+            return serde_json::from_str(text).context("Invalid terminal tool-job JSON").map(StructuredToolStep::Complete);
+        }
+        ensure!(calls.len() == 1 && text.trim().is_empty(),"Unexpected structured tool calls");
+        let call = &calls[0];
+        let function = &call["function"];
+        let mut assistant = json!({"role":"assistant","content":message["content"],"tool_calls":calls});
+        if let Some(reasoning) = message["reasoning_content"].as_str() { assistant["reasoning_content"] = json!(reasoning); }
+        Ok(StructuredToolStep::Call((
+            call["id"].as_str().unwrap_or_default().to_owned(),
+            function["name"].as_str().unwrap_or_default().to_owned(),
+            serde_json::from_str(function["arguments"].as_str().unwrap_or_default()).context("Invalid local tool arguments")?,
+            vec![assistant],
+        )))
+    }
+
+    async fn messages_tool_step(&self, body: &mut Value, replay: &mut Option<String>) -> Result<StructuredToolStep> {
+        let (reply,scope) = self.request_json(&self.endpoint,body,replay.as_deref(),RESPONSE_BYTES).await?;
+        *replay = Some(scope);
+        let blocks = reply["content"].as_array().context("Missing structured tool response")?;
+        let mut calls = blocks.iter().filter(|block|block["type"] == "tool_use");
+        let Some(call) = calls.next() else {
+            ensure!(reply["stop_reason"] == "end_turn","Provider did not finish structured output");
+            let text = blocks.iter().filter(|block|block["type"] == "text")
+                .filter_map(|block|block["text"].as_str()).collect::<String>();
+            return serde_json::from_str(&text).context("Invalid terminal tool-job JSON").map(StructuredToolStep::Complete);
+        };
+        ensure!(reply["stop_reason"] == "tool_use" && calls.next().is_none(),"Unexpected structured tool calls");
+        Ok(StructuredToolStep::Call((
+            call["id"].as_str().unwrap_or_default().to_owned(),call["name"].as_str().unwrap_or_default().to_owned(),
+            call["input"].clone(),vec![json!({"role":"assistant","content":blocks})],
+        )))
+    }
+
+    async fn responses_tool_step(&self, body: &mut Value, replay: &mut Option<String>) -> Result<StructuredToolStep> {
+        let mut text = String::new();
+        let (output,scope) = self.request_stream(body,replay.as_deref(),true,Some(INFERENCE_TIMEOUT),false,true,|delta| {
+            text.push_str(delta); Ok(())
+        }).await?;
+        *replay = Some(scope);
+        let mut calls = output.response_items.iter().filter(|item|item["type"] == "function_call");
+        let Some(call) = calls.next() else {
+            ensure!(output.calls.is_empty(),"Missing structured tool call item");
+            return serde_json::from_str(&text).context("Invalid terminal tool-job JSON").map(StructuredToolStep::Complete);
+        };
+        ensure!(calls.next().is_none() && text.trim().is_empty(),"Unexpected structured tool calls");
+        let id = call["call_id"].as_str().unwrap_or_default().to_owned();
+        let function = call["name"].as_str().unwrap_or_default().to_owned();
+        let arguments = serde_json::from_str(call["arguments"].as_str().unwrap_or_default()).context("Invalid local tool arguments")?;
+        Ok(StructuredToolStep::Call((id,function,arguments,output.response_items)))
     }
 
     pub(crate) fn embedding_url(&self) -> Result<Url> {
@@ -354,6 +344,9 @@ impl Provider {
         ensure!(limit > 0, "No provider response budget");
         let (response, scope) = self.model_request(endpoint, body, replay, RequestFormat::Json { limit }, |_| Ok(())).await?;
         let ModelResponse::Json(reply) = response else { unreachable!("expected model JSON response") };
+        if endpoint == &self.endpoint {
+            super::watch_json(&reply, self.protocol, self.options.reasoning_field.as_deref().unwrap_or_default())?;
+        }
         Ok((reply, scope))
     }
 

@@ -160,7 +160,7 @@ fn saved_credentials_precede_chat_bootstrap_and_remote_tabs_keep_their_targets()
     assert!(std::env::var_os("MERCURY_BASE_URL").is_none());
     assert!(std::env::var_os("MERCURY_API_KEY").is_none());
     assert!(std::env::var_os("MERCURY_MODEL").is_none());
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: mercury_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: mercury_engine::OPENAI.into(), model: "saved-model".into(), api_key: "synthetic-saved-key".into() };
     let vault = mercury_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap();
     vault.save(None, "Saved provider", &config).unwrap();
     Preferences::save(&config, None).unwrap();
@@ -258,7 +258,7 @@ async fn two_desktop_viewers_resume_the_same_tool_turn() {
     mercury_engine::settings::ProfileSettings::update(&root, &changes).unwrap();
     let config = Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("http://{addr}/v1"),
         model: "fixture-model".into(),
@@ -447,7 +447,7 @@ async fn nous_qwen_send_approve_stream_and_reopen() {
     let _ = test_root();
     Preferences::save(&Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: portal::INFERENCE.into(),
         model: "qwen/qwen4-max:free".into(),
@@ -1270,7 +1270,7 @@ fn another_agents_model_voice_and_providers_are_edited_on_its_page_and_saved_to_
             base_url: "http://127.0.0.1:8317/v1".into(),
             model: "initial-proxy-model".into(),
             kind: ProviderKind::CliProxyApi,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             api_key: "proxy-fixture-key".into(),
         }).unwrap();
@@ -1674,7 +1674,7 @@ fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
         let _ = app.update(Message::Onboarding(onboarding::Action::Close));
-        app.history.turns.push(mercury_engine::Turn {
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: "Partial".into(), calls: vec![] }],
@@ -1698,7 +1698,7 @@ fn a_paused_reply_reads_as_continuing_and_lets_drafts_queue() {
 fn a_redirected_remote_reply_streams_into_its_own_entry() {
     isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        app.history.turns.push(mercury_engine::Turn { message_times: vec![],
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(), message_times: vec![],
             attachments: vec![], prompt: "Write a long answer".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: "The old partial answer".into(), calls: vec![] }],
             status: mercury_engine::Status::Running,
@@ -1715,7 +1715,7 @@ fn a_redirected_remote_reply_streams_into_its_own_entry() {
 }
 
 fn compacted_history(app: &mut Mercury, summary: &str) {
-    let turn = |prompt: String, reply: &str| mercury_engine::Turn { message_times: vec![],
+    let turn = |prompt: String, reply: &str| mercury_engine::Turn { guards: Default::default(), message_times: vec![],
         attachments: vec![], prompt, context: String::new(), model: "m".into(),
         entries: vec![
             Entry::Tool { id: "t".into(), name: "clock".into(), approved: true, result: "12345678".into(), content: None },
@@ -1964,5 +1964,25 @@ fn the_cache_item_shows_what_the_gateway_reported_about_the_prompt_cache() {
         assert_eq!(statusbar::Cache::Unreported.tooltip(), "Prompt cache hit rate (not reported by this provider)");
         assert_eq!(statusbar::Cache::Missed.tooltip(), "Nothing was read from the prompt cache");
         assert_eq!(statusbar::Cache::Hit(75).tooltip(), "Share of the prompt read from the prompt cache");
+    });
+}
+
+#[test]
+fn endpoint_protocol_native_buttons_bind_three_values_and_respect_managed_busy() {
+    use mercury_engine::{Config, EndpointProtocol, models::GenerationOptions};
+    use crate::models::Action;
+    isolated_ui_test(|| {
+        let mut config = Config { base_url:"https://example.test/custom/responses".into(), ..Default::default() };
+        let options = GenerationOptions::default();
+        let edit = |choice| Message::Models(Action::EndpointProtocol(choice));
+        for (label, protocol) in [("Chat Completions",EndpointProtocol::ChatCompletions),("Responses",EndpointProtocol::Responses),("Messages",EndpointProtocol::Messages)] {
+            assert!(matches!(click_label(crate::endpoint_format::control(&config,&options,true,edit),label).as_slice(),[Message::Models(Action::EndpointProtocol(Some(chosen)))] if *chosen == protocol));
+            assert!(click_label(crate::endpoint_format::control(&config,&options,false,edit),label).is_empty());
+        }
+        assert!(config.endpoint_protocol.is_none(), "rendering is not an edit");
+        config.endpoint_protocol=Some(EndpointProtocol::Responses);
+        assert!(element_texts(crate::endpoint_format::control(&config,&options,true,edit)).contains(&"Responses · POST /custom/responses".to_owned()));
+        config.base_url="https://chatgpt.com/backend-api/codex".into();
+        assert!(click_label(crate::endpoint_format::control(&config,&options,true,edit),"Messages").is_empty());
     });
 }

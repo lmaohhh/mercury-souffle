@@ -501,11 +501,13 @@ fn api_key_editor(app: &Mercury) -> Element<'_, Message> {
         .push(name)
         .push(key)
         .push(model)
+        .push(super::endpoint_format::control(&app.config, &app.models.options, editable && !app.chat.submitting && !app.chat.held.applying, |choice| Message::Models(Action::EndpointProtocol(choice))))
         .push(text(tr("Saved privately for this endpoint. Changing the endpoint never forwards this key to another host.")).size(12).color(p.muted))
         .push(row![
             button(text(tr("Discover models")).size(12)).on_press_maybe(connection_testable(app.running, app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7, 10]).style(button::secondary),
             button(text(tr("Choose model")).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::Open))).padding([7, 10]).style(button::secondary),
             Space::new().width(Fill),
+            button(text(tr("Cancel")).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::CancelEndpoint))).style(button::text),
             button(text(tr("Save")).size(13)).on_press_maybe(editable.then_some(Message::Models(Action::ApplyProvider(false)))).padding([7, 14]),
         ].spacing(8));
     container(section)
@@ -609,7 +611,7 @@ fn endpoints(app: &Mercury) -> Element<'_, Message> {
     if editable {endpoint=endpoint.on_input(Message::BaseUrl);model=model.on_input(Message::Model);key=key.on_input(Message::ApiKey);name=name.on_input(|value|Message::Models(Action::Name(value)));}
     let preset=|preset:Preset,label:&'static str| button(text(label).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::Preset(preset)))).padding([6,10]).style(button::secondary);
     let mut content=column![section_heading("globe",tr("Custom endpoints"),app.dark),
-        text(tr("Connect Mercury to an OpenAI-compatible server, a native Anthropic Messages endpoint or a CLIProxyAPI proxy. Choose a saved endpoint to edit it, or add one.")).size(12).color(p.muted),
+        text(tr("Connect with Chat Completions, Responses or Messages, or use a managed proxy. Choosing a saved endpoint puts it in use; form edits apply only when saved.")).size(12).color(p.muted),
         super::models::endpoint_rows(app),
         text(tr("Add an endpoint")).size(12),
         row![
@@ -628,12 +630,14 @@ fn endpoints(app: &Mercury) -> Element<'_, Message> {
     if let Some(hint)=address_hint(app.config.kind) {content=content.push(text(hint).size(12).color(p.muted));}
     content=content.push(text(tr("API key")).size(12)).push(key);
     if let Some(hint)=missing_key_hint(&app.config) {content=content.push(text(hint).size(12).color(p.muted));}
+    content=content.push(super::endpoint_format::control(&app.config, &app.models.options, editable && !app.chat.submitting && !app.chat.held.applying, |choice| Message::Models(Action::EndpointProtocol(choice))));
     content=content.push(text(tr("Model")).size(12)).push(model)
         .push(row![button(text(tr("Test connection")).size(12)).on_press_maybe(connection_testable(app.running,app.models.loading).then_some(Message::Models(Action::Refresh))).padding([7,10]).style(button::secondary),
             button(text(tr("Choose model")).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::Open))).padding([7,10]).style(button::secondary),Space::new().width(Fill),
+            button(text(tr("Cancel")).size(12)).on_press_maybe(editable.then_some(Message::Models(Action::CancelEndpoint))).style(button::text),
             button(text(tr("Save")).size(13)).on_press_maybe(editable.then_some(Message::Models(Action::SaveEndpoint))).padding([7,14])].spacing(8));
     if app.models.loading {
-        content=content.push(text(tr("Testing the connection…")).size(12).color(p.muted));
+        content=content.push(text(tr("Discovering the model catalog (not an inference test)…")).size(12).color(p.muted));
     } else if let Some(error)=&app.models.error {
         content=content.push(text(error).size(12).color(p.muted));
     } else if let Some(result)=connection_result(app.models.listed_models(&app.config)) {
@@ -974,6 +978,7 @@ mod endpoint_text_tests {
                 model: "gemini-2.5-pro".into(),
                 has_key: true,
                 kind: ProviderKind::Auto,
+                endpoint_protocol: None,
                 protocol: None,
                 native: None,
             },
@@ -984,6 +989,7 @@ mod endpoint_text_tests {
                 model: String::new(),
                 has_key: false,
                 kind: ProviderKind::CliProxyApi,
+                endpoint_protocol: None,
                 protocol: None,
                 native: None,
             },

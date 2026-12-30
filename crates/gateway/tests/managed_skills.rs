@@ -189,7 +189,7 @@ impl SkillProvider {
     fn config(&self) -> Config {
         Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: format!("http://{}/v1", self.address),
             model: "managed-skills-fixture".into(),

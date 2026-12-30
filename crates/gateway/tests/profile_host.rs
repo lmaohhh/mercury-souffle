@@ -54,7 +54,7 @@ impl LocalModel {
             model: "profile-host-fixture".into(),
             api_key: String::new(),
             kind: mercury_engine::ProviderKind::Auto,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         }
     }

@@ -1,4 +1,6 @@
 mod support;
+#[path = "provider/endpoint_protocol.rs"]
+mod endpoint_protocol;
 
 use axum::response::IntoResponse;
 use mercury_engine::Config;

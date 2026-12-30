@@ -1,6 +1,7 @@
 use crate::{cliproxyapi, history::{Entry, History, Status, ToolCall}};
+use crate::{output_runtime::OutputSlot, loop_guard::OutputChannel};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use eventsource_stream::{EventStreamError, Eventsource};
+use eventsource_stream::EventStreamError;
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -26,7 +27,7 @@ pub const DEFAULT_MODEL: &str = "openrouter/free";
 const COMMANDCODE_DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash";
 
 const MAX_REPLY_BYTES: usize = 1_048_576;
-const MAX_TOOL_CALLS: usize = 8;
+pub(crate) const MAX_TOOL_CALLS: usize = 8;
 const MAX_ARGUMENT_BYTES: usize = 65_536;
 const MAX_STREAM_BYTES: usize = 16 * 1_048_576;
 const TRANSIENT_RETRY_DELAY: Duration = Duration::from_millis(100);
@@ -35,6 +36,12 @@ const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const RESPONSES_FIRST_EVENT_GRACE: Duration = Duration::from_secs(2390);
 const TURN_LIMIT_MESSAGE: &str = "当前会话模型已回复 100 轮，达到上限。Codex 请输入 /compact 压缩上下文后继续，或输入 /new 新开会话；其他客户端请新建对话。This conversation has reached 100 model turns. Run /compact to continue with a summarized context, or /new to start a new session.";
 
+mod endpoint_protocol;
+mod output_guards;
+#[cfg(debug_assertions)]
+mod output_progress;
+use output_guards::{watch_details, watch_json};
+pub use endpoint_protocol::{EndpointProtocol, EndpointRoutePreview};
 mod audio;
 mod checkpoints;
 pub(crate) use checkpoints::RefitRequired;
@@ -46,6 +53,7 @@ pub(crate) use responses_reasoning::{clear_opaque_replay, clear_replay};
 mod responses_reasoning;
 mod summary;
 mod summary_stream;
+mod sse_input;
 #[cfg(test)]
 mod summary_tests;
 
@@ -57,6 +65,8 @@ pub struct Config {
     pub model: String,
     pub api_key: String,
     pub kind: ProviderKind,
+    /// Explicit generic API wire. Absence keeps legacy automatic/managed routing.
+    pub endpoint_protocol: Option<EndpointProtocol>,
     pub cliproxyapi: Option<std::sync::Arc<cliproxyapi::CliproxyApiOptions>>,
     /// Headless Command Code retention choice captured with the environment provider.
     pub commandcode_env_zdr: Option<bool>,
@@ -178,6 +188,8 @@ impl Config {
             model: crate::environment::var("MERCURY_MODEL").ok().flatten().unwrap_or_else(|| default_model.into()),
             api_key: key.unwrap_or_default(),
             kind,
+            endpoint_protocol: crate::environment::var("MERCURY_ENDPOINT_PROTOCOL").ok().flatten()
+                .and_then(|value| EndpointProtocol::ALL.into_iter().find(|p| p.as_str() == value)),
             commandcode_env_zdr: kind.is_commandcode().then(commandcode_zdr_env).flatten(),
             cliproxyapi: (kind == ProviderKind::CliProxyApi).then(cliproxyapi::CliproxyApiOptions::from_env)
                 .flatten().map(std::sync::Arc::new),
@@ -418,6 +430,9 @@ impl Config {
             // Native protocol routing is chosen per selected model in `Provider::build`.
             return self.commandcode_native_endpoint(None);
         }
+        if let Some(route) = self.explicit_generic_endpoint(url.clone()) {
+            return Ok(route);
+        }
         if is_codex_subscription_url(&url) {
             let path = if path.ends_with("/responses") { path } else { format!("{path}/responses") };
             url.set_path(&path);
@@ -447,6 +462,89 @@ impl Config {
     }
 }
 
+impl From<EndpointProtocol> for Protocol {
+    fn from(protocol: EndpointProtocol) -> Self {
+        match protocol {
+            EndpointProtocol::ChatCompletions => Self::OpenAi,
+            EndpointProtocol::Responses => Self::Responses,
+            EndpointProtocol::Messages => Self::Anthropic,
+        }
+    }
+}
+
+impl From<Protocol> for EndpointProtocol {
+    fn from(protocol: Protocol) -> Self {
+        match protocol {
+            Protocol::OpenAi => Self::ChatCompletions,
+            Protocol::Responses => Self::Responses,
+            Protocol::Anthropic => Self::Messages,
+        }
+    }
+}
+
+impl Config {
+    /// OAuth/subscription and provider-managed routes keep their own protocol and auth policy.
+    /// Official OpenAI/Anthropic API keys remain ordinary generic endpoints.
+    pub fn endpoint_protocol_editable(&self) -> bool {
+        self.kind == ProviderKind::Auto
+            && !crate::portal::is_portal(&self.base_url)
+            && !self.is_codex_subscription()
+            && !(self.api_key.trim().is_empty() && crate::accounts::CATALOG.iter().any(|account|
+                account.base_url == self.base_url.trim().trim_end_matches('/')))
+    }
+
+    pub(super) fn is_codex_subscription(&self) -> bool {
+        self.kind.is_auto() && Url::parse(self.base_url.trim()).is_ok_and(|url| is_codex_subscription_url(&url))
+    }
+
+    pub fn endpoint_route_preview(&self, options: &crate::models::GenerationOptions) -> Result<EndpointRoutePreview> {
+        self.validated_base_url()?;
+        let (mut protocol, mut url) = if self.kind.is_opencode_go() {
+            self.opencode_go_native_endpoint(options.api_protocol.as_deref(), options.api_base_url.as_deref())?
+        } else if self.kind.is_commandcode() {
+            self.commandcode_native_endpoint(options.api_protocol.as_deref())?
+        } else {
+            self.endpoint_for_group(options.provider_group.as_deref(), true)?
+        };
+        let catalog_pending = self.kind == ProviderKind::CliProxyApi && self.proxy_preview_wire(options).is_none();
+        if let Some(wire) = self.proxy_preview_wire(options).filter(|_| self.kind == ProviderKind::CliProxyApi) {
+            let base = url.path().strip_suffix(protocol.path()).unwrap_or(url.path());
+            let path = format!("{base}{}", Protocol::from(wire).path());
+            url.set_path(&path);
+            protocol = wire.into();
+        }
+        Ok(EndpointRoutePreview { protocol: protocol.into(), path: url.path().into(), managed: !self.endpoint_protocol_editable(), catalog_pending })
+    }
+
+    fn proxy_preview_wire(&self, options: &crate::models::GenerationOptions) -> Option<crate::cliproxyapi::Wire> {
+        let settings = self.cliproxyapi.as_deref()?;
+        settings.selected_route(&self.model, options.provider_group.as_deref()).and_then(|selection| selection.wire)
+            .or_else(|| settings.groups.get(options.provider_group.as_deref()?).and_then(|group| group.api_mode))
+    }
+
+    /// Validate without modifying saved controls or constructing an HTTP client.
+    pub fn validate_endpoint_options(&self, options: &crate::models::GenerationOptions) -> Result<()> {
+        options.validate()?;
+        let Some(protocol) = self.endpoint_protocol.filter(|_| self.endpoint_protocol_editable()) else { return Ok(()); };
+        let mut body = serde_json::json!({});
+        match protocol {
+            EndpointProtocol::Responses => {
+                ensure!(options.temperature.is_none() && !options.fast, "Generic Responses does not support the saved temperature or fast setting; change those controls before saving");
+                options.apply_responses(&mut body)
+            }
+            EndpointProtocol::Messages => {
+                ensure!(!options.fast, "Generic Messages does not support the saved fast setting; change that control before saving");
+                options.apply(&mut body, true)
+            }
+            EndpointProtocol::ChatCompletions => options.apply(&mut body, false),
+        }
+    }
+
+    fn explicit_generic_endpoint(&self, url: Url) -> Option<(Protocol, Url)> {
+        let choice = self.endpoint_protocol.filter(|_| self.endpoint_protocol_editable())?;
+        Some((choice.into(), endpoint_protocol::explicit_endpoint(url, choice)))
+    }
+}
 pub(crate) fn validate_url(raw: &str) -> Result<Url> {
     let url = parse_url(raw)?;
     ensure!(
@@ -529,6 +627,7 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
     let remaining = &history.turns[skipped.min(history.turns.len())..];
     let latest_turn = remaining.len().saturating_sub(1);
     for (turn_index, turn) in remaining.iter().enumerate() {
+        let turn = turn.accepted_view();
         let current_turn = turn_index == latest_turn;
         // A running turn maps one entry to one message; callers rely on that.
         let stopped = match turn.status {
@@ -793,6 +892,7 @@ fn delta_reasoning<'a>(delta: &'a Delta, field: &str) -> Option<&'a str> {
 
 #[derive(Default)]
 struct OpenAiStream {
+    guard: OutputSlot,
     cache_refresh: bool,
     reasoning_content: Option<String>,
     reasoning_field: String,
@@ -836,7 +936,9 @@ impl OpenAiStream {
                     "Provider sent conflicting response data after its finish reason");
                 continue;
             }
+            watch_details(&self.guard, choice.delta.other.get("reasoning_details"))?;
             if let Some(part) = delta_reasoning(&choice.delta, field).map(str::to_owned) {
+                self.guard.push(OutputChannel::Reasoning, &part)?;
                 let saved = self.reasoning_content.get_or_insert_with(String::new);
                 ensure!(saved.len() + part.len() <= MAX_REPLY_BYTES, "Provider continuation exceeded the maximum size");
                 saved.push_str(&part);
@@ -901,6 +1003,7 @@ impl OpenAiStream {
 
 enum Block {
     Text,
+    Thinking,
     Tool {
         call: ToolCall,
         initial_input: Value,
@@ -911,6 +1014,7 @@ enum Block {
 
 #[derive(Default)]
 struct AnthropicStream {
+    guard: OutputSlot,
     cache_refresh: bool,
     blocks: BTreeMap<usize, (Block, bool)>,
     started: bool,
@@ -961,6 +1065,10 @@ impl AnthropicStream {
                             emit,
                         )?;
                         Block::Text
+                    }
+                    Some("thinking") => {
+                        self.guard.push(OutputChannel::Reasoning, content["thinking"].as_str().unwrap_or_default())?;
+                        Block::Thinking
                     }
                     Some("tool_use") => {
                         self.tool_count += 1;
@@ -1028,7 +1136,11 @@ impl AnthropicStream {
                         call.arguments.push_str(partial);
                         check_call_size(call)?;
                     }
-                    _ => {} // Thinking/signature and future deltas are not user-facing text.
+                    Some("thinking_delta") => {
+                        ensure!(matches!(block, Block::Thinking), "Anthropic thinking delta does not match its block");
+                        self.guard.push(OutputChannel::Reasoning, delta["thinking"].as_str().unwrap_or_default())?;
+                    }
+                    _ => {} // Signatures and encrypted thinking are opaque.
                 }
             }
             "content_block_stop" => {
@@ -1895,6 +2007,7 @@ impl Provider {
             None
         };
         options.validate()?;
+        config.validate_endpoint_options(&options)?;
         let (protocol, endpoint) = if config.kind.is_opencode_go() {
             config.opencode_go_native_endpoint(
                 options.api_protocol.as_deref(),
@@ -2126,12 +2239,14 @@ impl Provider {
 
     fn keeps_response_reasoning(&self) -> bool {
         self.protocol == Protocol::Responses
-            && (self.config.kind == ProviderKind::CliProxyApi || self.config.kind.is_commandcode())
+            && (self.config.kind == ProviderKind::CliProxyApi || self.config.kind.is_commandcode()
+                || (self.config.endpoint_protocol_editable() && self.config.endpoint_protocol == Some(EndpointProtocol::Responses)))
     }
 
     pub(crate) fn persistent_turn(&self, tools: &[Value]) -> bool {
         self.protocol == Protocol::Responses
             && self.config.kind == ProviderKind::Auto
+            && (!self.config.endpoint_protocol_editable() || self.config.endpoint_protocol.is_none())
             && !tools.is_empty()
             && self.options.reasoning_effort.as_deref() == Some(responses_reasoning::PERSISTENT_EFFORT)
             && responses_reasoning::persistent_model(&self.config.model)
@@ -2602,7 +2717,7 @@ impl Provider {
         let endpoint = self.catalog_url()?;
         // The subscription catalog gates models on CLI compatibility, independently of
         // this desktop's release. An empty catalog can try the legacy sentinel.
-        let versions: &[Option<&str>] = if self.config.kind.is_auto() && self.protocol == Protocol::Responses {
+        let versions: &[Option<&str>] = if self.config.is_codex_subscription() && self.protocol == Protocol::Responses {
             &[Some("99.0.0"), Some("0.0.0")]
         } else {
             &[None]
@@ -2704,7 +2819,7 @@ impl Provider {
                     }
                 }
             }
-            Protocol::Responses if self.config.kind.is_auto() => {
+            Protocol::Responses if self.config.is_codex_subscription() => {
                 request = request.bearer_auth(key).header("originator", "hermes-agent")
                     .header("User-Agent", concat!("HermesAgent/", env!("CARGO_PKG_VERSION")));
                 for (name, value) in codex_account_headers(key) { request = request.header(name, value); }
@@ -2768,7 +2883,10 @@ impl Provider {
     }
 
     fn summary_failure(&self, error: anyhow::Error) -> anyhow::Error {
-        let mut failure = Self::request_failure(error);
+        let mut failure = match Self::request_failure(error) {
+            Ok(failure) => failure,
+            Err(stopped) => return stopped,
+        };
         failure.message = self.error_message(&failure.message);
         failure.cooldown_route = Some(self.cooldown_identity());
         let error = failure.into();
@@ -2892,7 +3010,7 @@ impl Provider {
                 Ok(output) => return Ok((output, scope)),
                 Err(error) => error,
             };
-            let mut failure = Self::request_failure(error);
+            let mut failure = Self::request_failure(error)?;
             if let Some(attempt) = &compact {
                 // Only the turn has the budget and readable history needed for a retry.
                 attempt.check_rejection(&failure)?;
@@ -2957,14 +3075,6 @@ impl Provider {
             "The model request differs from its bound provider route"
         );
         Ok(())
-    }
-
-    /// Keep a provider failure intact; describe any other error as permanent.
-    fn request_failure(error: anyhow::Error) -> ProviderFailure {
-        match error.downcast::<ProviderFailure>() {
-            Ok(failure) => failure,
-            Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
-        }
     }
 
     /// Post the prepared wire and read the answer in the request's format.
@@ -3087,12 +3197,18 @@ impl Provider {
             "Provider did not return a server-sent event stream (it answered with {media}); check its endpoint and streaming support"
         );
         let retry_after = retry_after(&response);
+        #[cfg(debug_assertions)]
+        let progress = output_progress::Progress::new(self.protocol as u8);
+        #[cfg(debug_assertions)]
+        let byte_progress = progress.clone();
         let mut streamed_bytes = 0;
         let first_substantive = Arc::new(AtomicBool::new(self.protocol != Protocol::Responses));
         let first_deadline = tokio::time::Instant::now() + RESPONSES_FIRST_EVENT_GRACE;
         let bytes = response.bytes_stream().map(move |chunk| -> Result<_> {
             let chunk = chunk.map_err(|_| transient("Provider stream interrupted"))?;
             streamed_bytes += chunk.len();
+            #[cfg(debug_assertions)]
+            byte_progress.chunk(chunk.len());
             ensure!(
                 streamed_bytes <= MAX_STREAM_BYTES,
                 "Provider stream exceeded the maximum size"
@@ -3101,16 +3217,31 @@ impl Provider {
         });
         let bytes = Box::pin(bytes);
         let bytes = timed_stream(bytes, first_substantive.clone(), first_deadline);
-        let mut events = Box::pin(bytes.eventsource());
+        let mut events = Box::pin(sse_input::events(bytes));
         // Paid maintenance must meter truncated responses. Ordinary turns
         // must still reject incomplete answers, including ones with usage.
+        let guard = OutputSlot::current();
+        guard.begin()?;
+        let mut watched_emit = |text: &str| -> Result<()> {
+            #[cfg(debug_assertions)]
+            let entered = progress.guard_enter(cache_refresh, text.len());
+            let accepted = if cache_refresh { guard.push(OutputChannel::Visible, text) }
+                else { guard.push_visible(text) };
+            #[cfg(debug_assertions)]
+            progress.guard_return(entered, accepted.is_err());
+            accepted?;
+            emit(text)
+        };
+        let emit = &mut watched_emit;
         let mut openai = OpenAiStream {
+            guard: guard.clone(),
             cache_refresh,
             reasoning_field: reasoning_carrier_field(self.options.reasoning_field.as_deref().unwrap_or_default()).to_owned(),
             ..OpenAiStream::default()
         };
-        let mut anthropic = AnthropicStream { cache_refresh, ..Default::default() };
+        let mut anthropic = AnthropicStream { guard: guard.clone(), cache_refresh, ..Default::default() };
         let mut responses = ResponsesStream {
+            guard: guard.clone(),
             keep_items,
             aliases: self.aliases_reserved_tools(),
             sealing: self.compaction.triggers(),
@@ -3124,6 +3255,8 @@ impl Provider {
                     EventStreamError::Transport(error) => error,
                     _ => anyhow!("Provider stream interrupted or contained invalid event framing"),
                 })?;
+                #[cfg(debug_assertions)]
+                progress.event(event.data.len());
                 if event.data.trim().is_empty() {
                     continue;
                 }
@@ -3137,16 +3270,13 @@ impl Provider {
                     Protocol::Anthropic => anthropic.accept(&event.data, emit),
                     Protocol::Responses => responses.accept(&event.data, emit),
                 };
-                committed |= match self.protocol {
-                    Protocol::OpenAi => openai.content_bytes > 0 || !openai.calls.is_empty()
-                        || openai.reasoning_content.as_ref().is_some_and(|text| !text.is_empty()),
-                    Protocol::Anthropic => !anthropic.blocks.is_empty(),
-                    Protocol::Responses => responses.has_output || responses.content_bytes > 0 || !responses.calls.is_empty(),
-                };
+                committed |= stream_committed(self.protocol,&openai,&anthropic,&responses);
+                guard.usage(stream_usage(self.protocol,&openai,&anthropic,&responses));
                 if done? {
                     break;
                 }
             }
+            guard.finish(false)?;
             let final_event = stream_final_event(self.protocol, &openai, &anthropic, &responses);
             let reasoning_summary = std::mem::take(&mut responses.reasoning_summary);
             let response_items = std::mem::take(&mut responses.items);
@@ -3176,15 +3306,32 @@ impl Provider {
                 final_event, rejected_reasoning: false, replay_route: None, cache_body: None,
             })
         }.await;
+        let result = match guard.finish(false) {
+            Err(error) => Err(error.into()),
+            Ok(()) => result,
+        };
         result.map_err(|error: anyhow::Error| {
-            let mut failure = match error.downcast::<ProviderFailure>() {
+            let mut failure = match Self::request_failure(error) {
                 Ok(failure) => failure,
-                Err(error) => ProviderFailure::new(FailureKind::Permanent, format!("{error:#}")),
+                Err(stopped) => return stopped,
             };
             failure.committed |= committed;
             failure.set_retry_after(retry_after);
             failure.into()
         })
+    }
+}
+
+fn stream_usage(protocol: Protocol, chat: &OpenAiStream, messages: &AnthropicStream, responses: &ResponsesStream) -> Option<crate::usage::Usage> {
+    match protocol { Protocol::OpenAi => chat.usage, Protocol::Anthropic => messages.usage, Protocol::Responses => responses.usage }
+}
+
+fn stream_committed(protocol: Protocol, chat: &OpenAiStream, messages: &AnthropicStream, responses: &ResponsesStream) -> bool {
+    match protocol {
+        Protocol::OpenAi => chat.content_bytes > 0 || !chat.calls.is_empty()
+            || chat.reasoning_content.as_ref().is_some_and(|text| !text.is_empty()),
+        Protocol::Anthropic => !messages.blocks.is_empty(),
+        Protocol::Responses => responses.has_output || responses.content_bytes > 0 || !responses.calls.is_empty(),
     }
 }
 
@@ -3336,6 +3483,8 @@ fn responses_body_aliased(
 
 #[derive(Default)]
 struct ResponsesStream {
+    guard: OutputSlot,
+    reasoning_shown: BTreeMap<(u64, usize, bool), usize>,
     has_output: bool,
     calls: Vec<ToolCall>,
     content_bytes: usize,
@@ -3408,6 +3557,25 @@ impl ResponsesStream {
         Ok(())
     }
 
+    fn complete_output(&mut self, event: &Value, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<()> {
+        if let Some(items) = completed_output(event) {
+            let mut final_ids = HashSet::new();
+            for (index, item) in items.iter().enumerate() {
+                match item["type"].as_str() {
+                    Some("message") => self.complete_message(index as u64, item, emit)?,
+                    Some("reasoning") => self.complete_reasoning(index as u64, item)?,
+                    Some("function_call") => {
+                        let id = item["call_id"].as_str().unwrap_or_default();
+                        ensure!(final_ids.insert(id), "Duplicate tool-call ID in final output");
+                        if !self.calls.iter().any(|call| call.id == id) { self.record_call(item)?; }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn accept(&mut self, data: &str, emit: &mut impl FnMut(&str) -> Result<()>) -> Result<bool> {
         let event: Value = serde_json::from_str(data).map_err(|_| anyhow!("Invalid provider stream event"))?;
         let kind = event["type"].as_str().unwrap_or_default();
@@ -3441,7 +3609,11 @@ impl ResponsesStream {
                 emit_text(&mut self.content_bytes, delta, emit)?;
                 *self.shown.entry((index, part)).or_default() += delta.len();
             },
-            "response.reasoning_summary_text.delta" => if let Some(delta) = event["delta"].as_str() {
+            "response.reasoning_text.delta" | "response.reasoning_summary_text.delta" => if let Some(delta) = event["delta"].as_str() {
+                let summary = kind == "response.reasoning_summary_text.delta";
+                let part = event[if summary { "summary_index" } else { "content_index" }].as_u64().unwrap_or(0) as usize;
+                self.guard.push(if summary { OutputChannel::ReasoningDetails } else { OutputChannel::Reasoning }, delta)?;
+                *self.reasoning_shown.entry((index, part, summary)).or_default() += delta.len();
                 let available = (8 * 1024usize).saturating_sub(self.reasoning_summary.len());
                 self.reasoning_summary.push_str(&delta[..delta.floor_char_boundary(available.min(delta.len()))]);
             },
@@ -3451,24 +3623,15 @@ impl ResponsesStream {
             "response.output_item.done" if event["item"]["type"] == "message" => {
                 self.complete_message(index, &event["item"], emit)?;
             }
+            "response.output_item.done" if event["item"]["type"] == "reasoning" => {
+                self.complete_reasoning(index, &event["item"])?;
+            }
             "response.completed" | "response.done" => {
                 if let Some(usage) = event.pointer("/response/usage").and_then(crate::usage::Usage::responses) {
                     self.usage = Some(usage);
+                    self.guard.usage(self.usage);
                 }
-                if let Some(items) = completed_output(&event) {
-                    let mut final_ids = HashSet::new();
-                    for (index, item) in items.iter().enumerate() {
-                        match item["type"].as_str() {
-                            Some("message") => self.complete_message(index as u64, item, emit)?,
-                            Some("function_call") => {
-                                let id = item["call_id"].as_str().unwrap_or_default();
-                                ensure!(final_ids.insert(id), "Duplicate tool-call ID in final output");
-                                if !self.calls.iter().any(|call| call.id == id) { self.record_call(item)?; }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
+                self.complete_output(&event,emit)?;
                 self.done = true;
                 return Ok(true);
             }

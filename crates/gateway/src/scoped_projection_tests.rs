@@ -23,7 +23,7 @@ fn message_count_matches_transcript_row_count() {
     assert_eq!(message_count(&empty), transcript("sid", &empty, None).len());
 
     let mut single_prompt = History::default();
-    single_prompt.turns.push(mercury_engine::Turn {
+    single_prompt.turns.push(mercury_engine::Turn { guards: Default::default(),
         prompt: "hello".into(),
         attachments: Vec::new(),
         context: String::new(),
@@ -36,7 +36,7 @@ fn message_count_matches_transcript_row_count() {
     assert_eq!(message_count(&single_prompt), transcript("sid", &single_prompt, None).len());
 
     let mut multi = single_prompt.clone();
-    multi.turns.push(mercury_engine::Turn {
+    multi.turns.push(mercury_engine::Turn { guards: Default::default(),
         prompt: "next".into(),
         attachments: Vec::new(),
         context: String::new(),

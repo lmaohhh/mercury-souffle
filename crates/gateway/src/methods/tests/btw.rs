@@ -88,7 +88,7 @@ async fn btw_answers_from_snapshot_without_touching_history() {
 
     // Seed one completed turn directly in the live view.
     let live = shared.session(&sid).await.unwrap();
-    lock(&live.view).history.turns.push(mercury_engine::Turn {
+    lock(&live.view).history.turns.push(mercury_engine::Turn { guards: Default::default(),
         message_times: vec![],
         context: "private execution context fixture".into(),
         attachments: vec![],
@@ -238,7 +238,7 @@ async fn btw_snapshot_keeps_the_summary_when_turns_overflow_the_budget() {
     // One summarized turn plus enough long later turns to overflow the
     // snapshot budget several times over: the summary stays pinned.
     let live = shared.session(&sid).await.unwrap();
-    let turn = |prompt: &str| mercury_engine::Turn {
+    let turn = |prompt: &str| mercury_engine::Turn { guards: Default::default(),
         message_times: vec![],
         context: String::new(),
         attachments: vec![],

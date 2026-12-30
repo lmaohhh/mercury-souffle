@@ -47,7 +47,7 @@ async fn closing_local_search_restores_the_catalog_without_gateway_tasks() {
     let row = library.create_session(None, Some("Meeting notes")).unwrap();
     mercury_engine::Session::open(&row.directory)
         .unwrap()
-        .record_turn(mercury_engine::Turn {
+        .record_turn(mercury_engine::Turn { guards: Default::default(),
             prompt: "Meeting notes".into(),
             context: String::new(),
             attachments: vec![],

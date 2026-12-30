@@ -20,7 +20,7 @@ fn saved(lib: &Library, project: Option<&str>, title: &str) -> SessionSummary {
     let row = lib.create_session(project, Some(title)).unwrap();
     Session::open(&row.directory)
         .unwrap()
-        .record_turn(mercury_engine::Turn {
+        .record_turn(mercury_engine::Turn { guards: Default::default(),
             prompt: title.into(),
             context: String::new(),
             attachments: vec![],

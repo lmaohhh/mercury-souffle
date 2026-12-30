@@ -49,6 +49,7 @@ mod roster_sessions;
 mod shell_exec;
 mod workspace_recovery;
 mod transcript_page;
+mod guard_presentation;
 mod tool_preview;
 mod upload;
 mod webhooks;
@@ -4410,6 +4411,8 @@ impl Shared {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
             }
         }
+        // Reconcile even a terminal-only rejection before releasing a held answer.
+        self.settle_snapshot(&session, &mut stream, history.turns.get(initial_count));
         // Publish the held answer once, unless it was an intentional silence.
         self.settle_finish(&session, &mut stream, restricted);
         if restricted {
@@ -4456,6 +4459,7 @@ impl Shared {
         };
         let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
+        guard_presentation::terminal(&mut payload, history.turns.get(initial_count), restricted);
         mark_delivery(&mut payload, quiet, stream.hold.steered());
         if !restricted && let Some(route) = effective_route {
             payload["route"] = json!(route);
@@ -4668,7 +4672,8 @@ impl Shared {
         if !stream.hold.holding() {
             return;
         }
-        let Some(last) = turn.and_then(|turn| turn.entries.last()) else { return };
+        let Some(turn) = turn.map(mercury_engine::Turn::accepted_view) else { return };
+        let Some(last) = turn.entries.last() else { return };
         match last {
             Entry::Tool { .. } => {
                 if let Some(held) = stream.hold.before_tool() {
@@ -4703,6 +4708,44 @@ impl Shared {
         !stream.hold.holding() && has_calls && has_text && stream.sealed.insert(index)
     }
 
+    fn handle_snapshot(self: &Arc<Self>, session: &Arc<LiveSession>, history: History, stream: &mut TurnStream) {
+        if let Some(turn) = history.turns.last() {
+            let turn = turn.accepted_view();
+            for (index, entry) in turn.entries.iter().enumerate() {
+                match entry {
+                    Entry::User { .. } => {}
+                    Entry::Assistant { text, calls, .. } => {
+                        if Self::should_publish_interim(stream, index, !calls.is_empty(), !text.is_empty())
+                        {
+                            self.emit(session,"message.interim",json!({"text":text,"already_streamed":true,"turn_id":stream.id,"segment":stream.segment}));
+                            stream.segment += 1;
+                            stream.offset = 0;
+                        }
+                        for (slot,call) in calls.iter().enumerate() {
+                            if stream.tools.insert((index,slot)) {
+                                if let Some((feedback, stop)) = stream.first_tool_feedback.take()
+                                    && !stop.is_cancelled()
+                                {
+                                    feedback(stop);
+                                }
+                                self.emit(session,"tool.start",json!({"tool_id":call.id,"name":call.name,"args":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null),"args_text":call.arguments}));
+                            }
+                        }
+                    }
+                    Entry::Tool {
+                        id, name, result, approved, ..
+                    } => {
+                        if stream.results.insert(index) {
+                            self.emit(session,"tool.complete",json!({"tool_id":id,"name":name,"approved":approved,"result":serde_json::from_str::<Value>(result).unwrap_or_else(|_|json!(result)),"result_text":result}));
+                        }
+                    }
+                }
+            }
+        }
+        self.settle_snapshot(session, stream, history.turns.last());
+        lock(&session.view).history = history;
+    }
+
     fn handle_event(
         self: &Arc<Self>,
         session: &Arc<LiveSession>,
@@ -4722,6 +4765,7 @@ impl Shared {
                 self.emit(session, "session.usage", json!({"usage": usage, "latest": true}))
             }
             Event::Warning(message) => self.emit(session, "message.warning", json!({"message":message})),
+            Event::LoopGuard(guard) => self.emit(session, "message.warning", json!({"message":guard.message,"guard":guard})),
             Event::Clarification { question, choices, answer } => {
                 if stream.unattended {
                     return;
@@ -4747,42 +4791,7 @@ impl Shared {
             Event::ReasoningSummary(text) => self.emit(session, "reasoning.available", json!({
                 "text":text,"turn_id":stream.id,"segment":stream.segment
             })),
-            Event::Snapshot(history) => {
-                if let Some(turn) = history.turns.last() {
-                    for (index, entry) in turn.entries.iter().enumerate() {
-                        match entry {
-                            Entry::User { .. } => {}
-                            Entry::Assistant { text, calls, .. } => {
-                                if Self::should_publish_interim(stream, index, !calls.is_empty(), !text.is_empty())
-                                {
-                                    self.emit(session,"message.interim",json!({"text":text,"already_streamed":true,"turn_id":stream.id,"segment":stream.segment}));
-                                    stream.segment += 1;
-                                    stream.offset = 0;
-                                }
-                                for call in calls {
-                                    if stream.tools.insert(call.id.clone()) {
-                                        if let Some((feedback, stop)) = stream.first_tool_feedback.take()
-                                            && !stop.is_cancelled()
-                                        {
-                                            feedback(stop);
-                                        }
-                                        self.emit(session,"tool.start",json!({"tool_id":call.id,"name":call.name,"args":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null),"args_text":call.arguments}));
-                                    }
-                                }
-                            }
-                            Entry::Tool {
-                                id, name, result, approved, ..
-                            } => {
-                                if stream.results.insert(id.clone()) {
-                                    self.emit(session,"tool.complete",json!({"tool_id":id,"name":name,"approved":approved,"result":serde_json::from_str::<Value>(result).unwrap_or_else(|_|json!(result)),"result_text":result}));
-                                }
-                            }
-                        }
-                    }
-                }
-                self.settle_snapshot(session, stream, history.turns.last());
-                lock(&session.view).history = history;
-            }
+            Event::Snapshot(history) => self.handle_snapshot(session, history, stream),
             Event::Approval { call, answer, expires_ms } => {
                 if stream.unattended { let _ = answer.try_send(false); return; }
                 let tool = messaging::tool_key(&call.name, &call.arguments).ok();
@@ -4867,8 +4876,8 @@ struct TurnStream {
     segment: u64,
     offset: usize,
     sealed: std::collections::HashSet<usize>,
-    tools: std::collections::HashSet<String>,
-    results: std::collections::HashSet<String>,
+    tools: std::collections::HashSet<(usize,usize)>,
+    results: std::collections::HashSet<usize>,
 }
 
 /// The one cwd normalization shared by member authorization and the
@@ -5008,6 +5017,7 @@ fn settled_reply(stream: &TurnStream, turn: Option<&mercury_engine::Turn>, statu
         String::new()
     } else {
         turn.and_then(|turn| {
+            let turn = turn.accepted_view();
             turn.entries.iter().rev().find_map(|entry| match entry {
                 Entry::Assistant { text, .. } => Some(text.clone()),
                 _ => None,
@@ -5060,7 +5070,7 @@ fn turn_receipt<'a>(authority: Option<&'a Authority>, turn_index: usize) -> Opti
 /// ordinary chat that prints the literal marker keeps it.
 fn visible_last_reply(history: &History, authority: Option<&Authority>) -> Option<String> {
     let index = history.turns.len().checked_sub(1)?;
-    let turn = &history.turns[index];
+    let turn = history.turns[index].accepted_view();
     let receipt = turn_receipt(authority, index);
     // Select the row once, then decide about that exact row: an empty trailing entry must
     // not hide an earlier marker from the check and then return it as the preview.
@@ -5069,7 +5079,7 @@ fn visible_last_reply(history: &History, authority: Option<&Authority>) -> Optio
     )?;
     let mercury_engine::Entry::Assistant { text, .. } = &turn.entries[position] else { return None };
     let steered = turn.entries[..position].iter().any(|entry| matches!(entry, Entry::User { .. }));
-    if automation(receipt) && !steered && withheld_reply(text, turn_running(turn, receipt)) {
+    if automation(receipt) && !steered && withheld_reply(text, turn_running(&turn, receipt)) {
         return None;
     }
     Some(shorten(text, 160))
@@ -5099,7 +5109,10 @@ fn turn_transcript<'a>(
     // After a stored steer the turn is interactive delivery, whatever its admission said.
     let steer_from = turn.entries.iter().position(|entry| matches!(entry, Entry::User { .. })).map(|index| index + 1);
     let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
-    transcript_page::entries(turn, receipt, restored_at, ordinals).map(move |(ordinal, entry, timestamp)| {
+    let accepted = turn.accepted_view();
+    transcript_page::entries(turn, receipt, restored_at, ordinals).map(move |(ordinal, _, timestamp)| {
+        let turn = accepted.as_ref();
+        let entry = ordinal.checked_sub(1).and_then(|index| turn.entries.get(index));
         #[cfg(test)]
         transcript_page::PROJECTED.set(transcript_page::PROJECTED.get() + 1);
         let mut message = match entry {
@@ -5140,6 +5153,7 @@ fn turn_transcript<'a>(
         }
         message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
         message["compacted"] = json!(compacted);
+        guard_presentation::row(&mut message, turn, ordinal);
         message
     })
 }
@@ -5290,6 +5304,7 @@ impl Shared {
         let catalog_changed = state.source != source
             || state.config.kind != config.kind
             || state.config.base_url != config.base_url
+            || state.config.endpoint_protocol != config.endpoint_protocol
             || state.config.api_key != config.api_key
             || state.config.cliproxyapi != config.cliproxyapi
             || state.route != route;
@@ -5327,6 +5342,7 @@ impl Shared {
         config.api_key.clone_from(&rotation.api_key);
         config.base_url.clone_from(&rotation.config.base_url);
         config.kind = rotation.config.kind;
+        config.endpoint_protocol = rotation.config.endpoint_protocol;
         if let Some(endpoint) = &mut settings.model_endpoint
             && let Ok(fresh) =
                 provider_catalog::ModelEndpoint::new(endpoint.id.clone(), &config)

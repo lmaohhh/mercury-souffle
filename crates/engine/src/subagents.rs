@@ -255,6 +255,10 @@ fn child_scope(
     );
     let mut hash = ring::digest::Context::new(&ring::digest::SHA256);
     hash.update(&serde_json::to_vec(&(owner, grant, provider))?);
+    if let Some(protocol) = config.endpoint_protocol {
+        hash.update(b"\0endpoint_protocol\0");
+        hash.update(protocol.as_str().as_bytes());
+    }
     for credential in config.credential_values() {
         hash.update(&(credential.len() as u64).to_be_bytes());
         hash.update(credential.as_bytes());
@@ -513,6 +517,7 @@ async fn forward_child_events(
                 }
             }
             Event::Snapshot(history) => if let Some(turn) = history.turns.last() {
+                let turn = turn.accepted_view();
                 let calls: Vec<_> = turn.entries.iter().filter_map(|e| if let Entry::Assistant { calls, .. } = e { Some(calls) } else { None }).flatten().collect();
                 let done = turn.entries.iter().filter(|e| matches!(e, Entry::Tool { .. })).count();
                 live.tool_count = previous_calls + calls.len();
@@ -523,7 +528,7 @@ async fn forward_child_events(
                 live.updated_at = now();
                 if let Some(events) = &events { let _ = events.send(Event::Subagent(live.clone())).await; }
             },
-            Event::Text(_) | Event::ReasoningSummary(_) | Event::Warning(_) | Event::Subagent(_) | Event::MemoryRecall(_) | Event::Usage(_) | Event::Clarification { .. } | Event::Correction { .. } => {}
+            Event::Text(_) | Event::ReasoningSummary(_) | Event::Warning(_) | Event::LoopGuard(_) | Event::Subagent(_) | Event::MemoryRecall(_) | Event::Usage(_) | Event::Clarification { .. } | Event::Correction { .. } => {}
         }
     }
 }

@@ -228,7 +228,7 @@ impl Provider {
     fn config(&self) -> Config {
         Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url: format!("http://{}/v1", self.address),
             model: "fixture-model".into(),
@@ -867,7 +867,7 @@ async fn detach_others_failures_preserve_the_original_attachment() {
     let root = TempDir::new().unwrap();
     let library = mercury_library::Library::open(root.path()).unwrap();
     let ids: Vec<_> = (0..65).map(|index| library.create_session(None, Some(&format!("Switch fixture {index}"))).unwrap().id).collect();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(root.path(), config)).await.unwrap();
     let mut holder = Client::native(&gateway).await;
     let mut viewer = Client::native(&gateway).await;
@@ -921,7 +921,7 @@ async fn successful_detach_others_releases_the_old_session_only() {
     let library = mercury_library::Library::open(root.path()).unwrap();
     let old = library.create_session(None, Some("Old switch target")).unwrap().id;
     let new = library.create_session(None, Some("New switch target")).unwrap().id;
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(root.path(), config)).await.unwrap();
     let mut client = Client::native(&gateway).await;
     client.ok("session.resume", json!({"session_id":old})).await;
@@ -944,7 +944,7 @@ async fn foreground_chat_switches_release_only_that_viewers_old_attachments() {
     let ids: Vec<_> = (0..65).map(|index| {
         library.create_session(None, Some(&format!("Saved chat {index}"))).unwrap().id
     }).collect();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(home.path(), config)).await.unwrap();
     let mut viewer = Client::native(&gateway).await;
     let mut other = Client::native(&gateway).await;
@@ -1017,6 +1017,8 @@ impl PortableGateway {
 
 #[path = "websocket/profile_notes.rs"]
 mod profile_notes;
+#[path = "websocket/loop_guards.rs"]
+mod loop_guards;
 
 #[tokio::test]
 async fn disabled_memory_ignores_broken_enrollment_and_profile_notes() {

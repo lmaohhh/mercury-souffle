@@ -3,7 +3,7 @@ use super::*;
 #[tokio::test]
 async fn session_prune_modes_never_delete_live_sessions() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);
@@ -43,7 +43,7 @@ async fn session_prune_modes_never_delete_live_sessions() {
 async fn a_prune_that_stops_partway_reports_what_it_deleted_and_restores_the_failed_chat() {
     use fs2::FileExt as _;
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);
@@ -101,7 +101,7 @@ async fn a_prune_that_stops_partway_reports_what_it_deleted_and_restores_the_fai
 #[tokio::test]
 async fn a_prune_whose_memory_fence_fails_reports_the_chat_it_left_archived() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config.clone())).await.unwrap();
     let local = peer(true);
     let mut closed = Vec::new();
@@ -147,7 +147,7 @@ async fn a_prune_whose_memory_fence_fails_reports_the_chat_it_left_archived() {
 async fn a_prune_spares_a_chat_selected_or_pinned_after_it_was_listed() {
     use super::dispatch::PruneMode;
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);
@@ -189,7 +189,7 @@ async fn a_prune_spares_a_chat_selected_or_pinned_after_it_was_listed() {
 async fn a_prune_stops_when_the_catalog_cannot_be_read() {
     use super::dispatch::PruneMode;
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);
@@ -229,7 +229,7 @@ async fn a_prune_stops_when_the_catalog_cannot_be_read() {
 async fn a_prune_never_counts_a_chat_whose_folder_went_missing_as_deleted() {
     use super::dispatch::PruneMode;
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);
@@ -278,7 +278,7 @@ async fn a_prune_never_counts_a_chat_whose_folder_went_missing_as_deleted() {
 #[tokio::test]
 async fn session_prune_empty_and_never_active_sweeps() {
     let dir = tempfile::tempdir().unwrap();
-    let config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
+    let config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: "http://127.0.0.1:1/v1".into(), model: "fixture".into(), api_key: String::new() };
     let gateway = Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap();
     let shared = &gateway.shared;
     let local = peer(true);

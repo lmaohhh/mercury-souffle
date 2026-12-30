@@ -243,7 +243,7 @@ mod tests {
 
     #[test]
     fn delivery_text_uses_the_last_nonempty_assistant_reply() {
-        let mut turn = Turn {
+        let mut turn = Turn { guards: Default::default(),
             attachments: vec![],
             prompt: "scheduled prompt".into(),
             context: String::new(),
@@ -265,7 +265,7 @@ mod tests {
 
     #[test]
     fn a_turn_is_quiet_only_when_its_final_reply_is_a_marker() {
-        let turn = |replies: &[&str]| Turn {
+        let turn = |replies: &[&str]| Turn { guards: Default::default(),
             attachments: vec![], prompt: "scheduled".into(), context: String::new(),
             model: "fixture".into(), status: Status::Complete, message_times: vec![],
             entries: replies.iter().map(|text| Entry::Assistant {

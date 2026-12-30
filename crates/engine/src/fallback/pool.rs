@@ -130,6 +130,7 @@ impl Chain {
             };
             if config.kind != self.primary.kind
                 || config.base_url != scope
+                || config.endpoint_protocol != self.primary.endpoint_protocol
                 || config.model != self.primary.model.trim()
                 || config.api_key.is_empty()
             {
@@ -193,3 +194,5 @@ impl Chain {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod endpoint_protocol_tests;

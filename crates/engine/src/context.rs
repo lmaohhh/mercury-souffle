@@ -382,6 +382,7 @@ pub(crate) fn ego_budget(provider: &Provider, used: usize) -> usize {
 }
 
 pub(crate) fn is_overflow(error: &anyhow::Error) -> bool {
+    if crate::loop_guard::output::is_loop(error) { return false; }
     if let Some(classified) = crate::provider::is_overflow(error) {
         return classified;
     }
@@ -557,6 +558,7 @@ fn parts(text: &str, room: usize) -> impl Iterator<Item = &str> {
 
 /// One turn as plain text for the summarizer.
 fn describe(turn: &Turn, session: &Path) -> Result<String> {
+    let turn = turn.accepted_view();
     let clip = |text: &str, max: usize| match text.len() > max {
         true => format!("{} […]", &text[..text.floor_char_boundary(max)]),
         false => text.to_owned(),
@@ -601,6 +603,7 @@ fn describe(turn: &Turn, session: &Path) -> Result<String> {
 }
 
 fn turn_tokens(turn: &Turn) -> usize {
+    let turn = turn.accepted_view();
     let entries: usize = turn.entries.iter().map(|entry| match entry {
         Entry::User { text } => text.len(),
         Entry::Assistant { text, calls, continuation } => text.len() + continuation.as_ref().map_or(0, |c| c.reasoning_content.len()) + calls.iter().map(|call| call.arguments.len() + call.name.len()).sum::<usize>(),
@@ -729,6 +732,7 @@ impl Summarizer<'_> {
                             pending.start = index;
                             piece.clear();
                         }
+                        Err(error) if crate::loop_guard::output::is_loop(&error) => return Err(error),
                         Err(_) if self.use_fallback => {
                             return Ok(fallback::summary(&text, history, pending, self.redact));
                         }
@@ -741,6 +745,7 @@ impl Summarizer<'_> {
         }
         match self.request(session, &text, &piece).await {
             Ok(reply) => Ok(reply),
+            Err(error) if crate::loop_guard::output::is_loop(&error) => Err(error),
             Err(_) if self.use_fallback => Ok(fallback::summary(&text, history, pending, self.redact)),
             Err(error) => Err(error),
         }
@@ -941,7 +946,7 @@ mod fallback {
             notes.push(line[..end].to_owned(), MAX_SUMMARY);
         }
         for index in range {
-            let turn = &history.turns[index];
+            let turn = history.turns[index].accepted_view();
             notes.note("User", &turn.prompt, redact);
             for (offset, entry) in turn.entries.iter().enumerate() {
                 match entry {

@@ -105,7 +105,7 @@ impl Model {
         Self {
             config: Config {
                 kind: Default::default(),
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
                 base_url: format!("http://{address}/v1"),
                 model: "fixture-model".into(),

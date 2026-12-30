@@ -63,7 +63,7 @@ impl Mercury {
         let epoch = self.run_id;
         let push = if provider {
             self.push_provider_to_remote().map(move |message| match message {
-                Message::Models(models::Action::ProviderPushed(result)) => Message::Gateway(epoch, remote::Update::HeldProviderPushed(result)),
+                Message::Models(models::Action::ProviderPushed(_, result)) => Message::Gateway(epoch, remote::Update::HeldProviderPushed(result)),
                 message => message,
             })
         } else { Task::none() };

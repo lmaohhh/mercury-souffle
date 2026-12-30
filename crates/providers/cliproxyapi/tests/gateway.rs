@@ -86,7 +86,7 @@ async fn model_options_lists_cliproxyapi_groups() {
         model: "claude-fixture".into(),
         api_key: String::new(),
         kind: mercury_engine::ProviderKind::CliProxyApi,
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
     };
     let vault =
@@ -239,7 +239,7 @@ async fn current_group_sessions_require_reselection_after_billing_key_rotation()
             model: "devin/fixture".into(),
             api_key: "fixture-cpa-client".into(),
             kind: ProviderKind::CliProxyApi,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: Some(Arc::new(settings)),
         };
         Gateway::start(GatewayConfig::new(dir.path(), config)).await.unwrap()
@@ -403,7 +403,7 @@ async fn cpa_command_reads_devin_health_and_quota_from_an_attached_private_sessi
     options.management_api_key = "command-management-fixture".into();
     let config = Config {
         kind: ProviderKind::CliProxyApi,
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: Some(Arc::new(options)),
         base_url: format!("http://{address}/v1"),
         model: "devin/fixture".into(),
@@ -575,7 +575,7 @@ async fn telegram_cpa_is_operator_only_and_uses_the_durable_command_reply_in_bot
                     model: "devin/fixture".into(),
                     kind: ProviderKind::CliProxyApi,
                     api_key: "fixture-client-key".into(),
-                    commandcode_env_zdr: None,
+                    commandcode_env_zdr: None, endpoint_protocol: None,
                     cliproxyapi: Some(Arc::new(cpa)),
                 },
             )

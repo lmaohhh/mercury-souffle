@@ -364,7 +364,7 @@ impl Connection {
         let captured = self.provider.lock().unwrap();
         captured.base_url == provider.base_url && captured.api_key == provider.api_key
             && captured.kind == provider.kind && captured.cliproxyapi == provider.cliproxyapi
-            && captured.model == provider.model
+            && captured.model == provider.model && captured.endpoint_protocol == provider.endpoint_protocol
     }
     pub fn select_settings(&self) -> u64 {
         self.selection.fetch_add(1, Ordering::SeqCst) + 1
@@ -779,9 +779,9 @@ impl Connection {
             (describe_error(method, &error), reason)
         })
     }
-    async fn selected_settings(
-        &self, sid: &str, provider: &Config, options: &mercury_engine::models::GenerationOptions, selection: u64,
-    ) -> Result<Value, String> {
+    async fn selected_provider(
+        &self, provider: &Config, selection: u64,
+    ) -> Result<mercury_gateway::owner::OwnerConnection, String> {
         self.selection_is_current(selection)?;
         let owner = mercury_gateway::owner::ensure_configured(&self.root, provider)
             .await.map_err(|e| crate::tr_format!("Could not apply provider settings: {e:#}", "无法应用提供商设置：{e:#}", "無法套用供應商設定：{e:#}"))?;
@@ -792,6 +792,28 @@ impl Connection {
             *self.owner_instance.lock().unwrap() = Some(owner.instance_id().to_owned());
         }
         *self.provider.lock().unwrap() = provider.clone();
+        self.selection_is_current(selection)?;
+        Ok(owner)
+    }
+
+    /// Managed local providers retain their typed owner configuration, not generic provider.set.
+    pub async fn configure_local_provider(&self, provider: &Config, selection: u64) -> Result<Value, String> {
+        if !matches!(&self.route, Route::Local) { return Err("Local provider configuration requires its native owner".into()); }
+        let _configuration = self.configuration.lock().await;
+        let _connecting = self.connecting.lock().await;
+        self.selection_is_current(selection)?;
+        mercury_gateway::owner::apply_managed_provider(&self.root, provider).await
+            .map_err(|e| crate::tr_format!("Could not apply provider settings: {e:#}", "无法应用提供商设置：{e:#}", "無法套用供應商設定：{e:#}"))?;
+        // Recheck the selection and the owner/configuration identity through the
+        // existing connection path before returning the owned Save ACK.
+        let owner = self.selected_provider(provider, selection).await?;
+        Ok(json!({"configured":true,"expected_instance_id":owner.instance_id()}))
+    }
+
+    async fn selected_settings(
+        &self, sid: &str, provider: &Config, options: &mercury_engine::models::GenerationOptions, selection: u64,
+    ) -> Result<Value, String> {
+        let owner = self.selected_provider(provider, selection).await?;
         let desired = json!({"model":provider.model,"generation_options":options});
         for _ in 0..3 {
             let mut snapshot = self.resume(sid, false).await?;
@@ -1229,7 +1251,7 @@ fn admit_hidden_prompt(history: &mut History, row: &Value, model: &str, open_hid
     let text = row["text"].as_str().or_else(|| row["content"].as_str()).unwrap_or_default();
     let stopped = history.turns.last().is_some_and(|turn| turn.status == Status::Interrupted);
     if starts_hidden_turn(text, stopped) {
-        history.turns.push(Turn {
+        history.turns.push(Turn { guards: Default::default(),
             message_times: vec![],
             context: String::new(),
             attachments: vec![],
@@ -1253,7 +1275,7 @@ fn admit_user_row(history: &mut History, row: &Value, text: &str, hidden: bool, 
         if let Some(turn) = history.turns.last_mut() { turn.entries.push(Entry::User { text: text.into() }); }
         return;
     }
-    history.turns.push(Turn {
+    history.turns.push(Turn { guards: Default::default(),
         message_times: vec![],
         context: String::new(),
         attachments: vec![],

@@ -202,6 +202,10 @@ impl View {
 }
 #[cfg(test)]
 impl View {
+    pub(super) fn settings_revision_for_test(&self) -> u64 {
+        self.settings_revision
+    }
+
     pub(super) fn pending_submission_for_test(&self) -> Option<(&str, &Value)> {
         self.pending.as_ref().map(|pending| (pending.id.as_str(), &pending.params))
     }
@@ -1629,7 +1633,7 @@ impl Mercury {
                     && active["turn_index"].as_u64() == Some(history.turns.len() as u64)
                     && let Some(prompt) = active["text"].as_str()
                 {
-                    history.turns.push(mercury_engine::Turn { message_times: vec![],
+                    history.turns.push(mercury_engine::Turn { guards: Default::default(), message_times: vec![],
                         prompt: prompt.into(),
                         model: active["model"].as_str().unwrap_or_default().into(),
                         context: String::new(),

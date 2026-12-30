@@ -1,7 +1,7 @@
 //! Summary SSE has its own progress clock. Reuse the native turn decoders for
 //! sequencing and finality, but never retain a continuation or expose tool calls.
 use super::*;
-use crate::usage::Usage;
+use crate::{usage::Usage,loop_guard::output::is_loop};
 use tokio::time::Instant;
 
 const SUMMARY_BYTES: usize = 256 * 1024;
@@ -44,10 +44,15 @@ pub(super) async fn run(
     let send = Provider::send_request(request, authenticated, provider.config.kind);
     let response = clock.wait(send).await??;
     let mut pass = Pass::default();
+    // Summary bytes are not a conversation entry; never trim an unrelated raw row.
+    pass.guard.bind(usize::MAX,0);
+    pass.guard.begin()?;
     let wire = provider.protocol;
     let field = provider.options.reasoning_field.as_deref().unwrap_or_default();
     let result = pass.receive(response, wire, reasoning_carrier_field(field), &mut clock).await;
+    pass.guard.finish(result.is_err())?;
     if let Err(error) = result {
+        if is_loop(&error) { return Err(error); }
         if pass.output.usage.is_none() {
             return Err(error);
         }
@@ -56,14 +61,26 @@ pub(super) async fn run(
     Ok(pass.finish(wire, cap))
 }
 
-#[derive(Default)]
 struct Pass {
+    guard: OutputSlot,
     text: String,
     output: ProviderOutput,
     metered: bool,
     chat: OpenAiStream,
     messages: AnthropicStream,
     responses: ResponsesStream,
+}
+
+impl Default for Pass {
+    fn default() -> Self {
+        let guard = OutputSlot::default();
+        Self {
+            guard:guard.clone(), text:String::new(), output:ProviderOutput::default(), metered:false,
+            chat:OpenAiStream { guard:guard.clone(),..Default::default() },
+            messages:AnthropicStream { guard:guard.clone(),..Default::default() },
+            responses:ResponsesStream { guard,..Default::default() },
+        }
+    }
 }
 
 impl Pass {
@@ -74,6 +91,7 @@ impl Pass {
         field: &str,
         clock: &mut Deadlines,
     ) -> Result<()> {
+        self.chat.reasoning_field = field.to_owned();
         let content_type = response.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("");
         let media = content_type.split(';').next().unwrap_or_default().trim();
         ensure!(media.is_empty() || media.eq_ignore_ascii_case("text/event-stream")
@@ -85,7 +103,7 @@ impl Pass {
             ensure!(size <= MAX_STREAM_BYTES, "Summary stream exceeded the maximum size");
             Ok(chunk)
         });
-        let mut events = Box::pin(bytes.eventsource());
+        let mut events = Box::pin(sse_input::events(bytes));
         while let Some(event) = clock.wait(events.next()).await? {
             let event = event.map_err(|_| anyhow!("Invalid or interrupted summary event stream"))?;
             let data = event.data.trim();
@@ -98,6 +116,7 @@ impl Pass {
             }
             let value: Value = serde_json::from_str(data).context("Invalid summary event")?;
             self.account(wire, &value);
+            self.guard.usage(self.output.usage);
             if event.event == "error" || value["type"] == "error" || !value["error"].is_null() {
                 return Err(provider_error(&value));
             }
@@ -108,6 +127,7 @@ impl Pass {
                         clock.progress(Instant::now());
                     }
                     Ok(_) => {}
+                    Err(error) if is_loop(&error) => return Err(error),
                     Err(_) => self.discard(),
                 }
             }
@@ -207,6 +227,7 @@ impl Pass {
     fn decode(&mut self, wire: Protocol, data: &str) -> Result<bool> {
         let mut progress = false;
         let mut emit = |part: &str| -> Result<()> {
+            self.guard.push(OutputChannel::Visible,part)?;
             ensure!(part.len() <= SUMMARY_BYTES - self.text.len(), "Oversized summary");
             self.text.push_str(part);
             progress |= !part.trim().is_empty();

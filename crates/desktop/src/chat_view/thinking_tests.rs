@@ -4,7 +4,7 @@ use super::*;
 fn a_reasoning_delta_lands_beside_the_reply_and_not_in_it() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
-        app.history.turns.push(mercury_engine::Turn {
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             prompt: "question".into(), context: String::new(), model: "fixture".into(),
             attachments: vec![], entries: vec![], status: mercury_engine::Status::Running,
@@ -25,7 +25,7 @@ fn a_reasoning_delta_lands_beside_the_reply_and_not_in_it() {
 fn a_completed_reasoning_block_still_shows_when_no_text_streams() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
-        app.history.turns.push(mercury_engine::Turn {
+        app.history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             prompt: "question".into(), context: String::new(), model: "fixture".into(),
             attachments: vec![], entries: vec![], status: mercury_engine::Status::Running,

@@ -473,7 +473,7 @@ fn import_instance(
             base_url: source.to_string(),
             model,
             api_key,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: Some(Arc::new(options)),
         },
     })

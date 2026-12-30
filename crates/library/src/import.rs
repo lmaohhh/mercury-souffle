@@ -933,7 +933,7 @@ fn convert_history(archive: &UpstreamArchive) -> (History, usize, Vec<String>) {
             if text.trim().is_empty() {
                 warnings.insert("An upstream user message has no text; its complete original content is retained in upstream-source.json.".to_owned());
             }
-            history.turns.push(Turn { context: String::new(),
+            history.turns.push(Turn { guards: Default::default(), context: String::new(),
                 attachments: vec![],
                 prompt: text,
                 model,
@@ -948,7 +948,7 @@ fn convert_history(archive: &UpstreamArchive) -> (History, usize, Vec<String>) {
             continue;
         }
         if history.turns.is_empty() {
-            history.turns.push(Turn { context: String::new(),
+            history.turns.push(Turn { guards: Default::default(), context: String::new(),
                 attachments: vec![],
                 prompt: "[Imported upstream conversation begins here]".to_owned(),
                 model,

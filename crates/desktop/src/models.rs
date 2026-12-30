@@ -3,7 +3,7 @@ use crate::i18n::tr;
 use crate::appearance::text;
 use super::{Config, Mercury, Message, Preferences, Screen, Session, connections, remote, settings, ui};
 use mercury_engine::{
-    CLIPROXYAPI, OPENCODE_GO, ProviderKind,
+    CLIPROXYAPI, OPENCODE_GO, EndpointProtocol, ProviderKind,
     credentials::{EndpointProfile, EndpointStore, scope_for},
     models::{GenerationOptions, Model, provider_group_label},
     portal,
@@ -23,9 +23,13 @@ use std::{
 
 pub(super) mod cliproxyapi;
 pub(super) mod fallbacks;
+mod endpoint_protocol;
+use endpoint_protocol::{ProviderPushOwner, ProviderPushRequest};
 
 #[cfg(test)]
 mod image_tests;
+#[cfg(test)]
+mod save_tests;
 
 #[derive(Clone)]
 pub(super) enum Action {
@@ -44,6 +48,8 @@ pub(super) enum Action {
     Preset(Preset),
     Name(String),
     SaveEndpoint,
+    EndpointProtocol(Option<mercury_engine::EndpointProtocol>),
+    CancelEndpoint,
     UseEndpoint(String),
     RemoveEndpoint(String),
     ApplyProvider(bool),
@@ -58,7 +64,7 @@ pub(super) enum Action {
     RefreshUsage,
     UsageApplied(UsageRequest, Result<serde_json::Value, String>),
     UsageLoaded(UsageRequest, Result<mercury_engine::models::GoUsage, String>),
-    ProviderPushed(Result<serde_json::Value, String>),
+    ProviderPushed(ProviderPushRequest, Result<serde_json::Value, String>),
 }
 impl std::fmt::Debug for Action {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -169,6 +175,7 @@ fn catalog_key(profile: Option<&Path>, endpoint: Option<&str>, config: &Config) 
     config.kind.as_str().hash(&mut hasher);
     config.base_url.hash(&mut hasher);
     config.api_key.hash(&mut hasher);
+    config.endpoint_protocol.hash(&mut hasher);
     endpoint.hash(&mut hasher);
     hasher.finish()
 }
@@ -203,6 +210,10 @@ pub(super) struct CatalogRequest {
 pub(super) struct State {
     usage_request: Option<UsageRequest>,
     usage_apply: Option<UsageRequest>,
+    provider_push: Option<ProviderPushRequest>,
+    pending_endpoint_save: Option<bool>,
+    apply_error: Option<(ProviderPushOwner, String)>,
+    committed_provider_revision: u64,
     pub picker: bool,
     pub return_focus: Option<&'static str>,
     pub query: String,
@@ -247,6 +258,10 @@ impl Default for State {
     fn default() -> Self {
         Self {
             picker: false,
+            provider_push: None,
+            pending_endpoint_save: None,
+            apply_error: None,
+            committed_provider_revision: 0,
             return_focus: None,
             query: String::new(),
             catalog: Vec::new(),
@@ -289,15 +304,21 @@ impl Default for State {
 /// How preferences name a chosen account sign-in, beside saved endpoint IDs.
 pub(super) fn account_choice(id: &str) -> String { format!("account:{id}") }
 
-/// The `provider.set` body for a remote gateway. A catalog-routed selection (OpenCode Go,
-/// Command Code) carries the whole native route so sessions created without desktop options keep
-/// the catalog's base URL and reasoning metadata, not just the protocol.
+/// Only successful endpoint saves may commit the draft to the connected session.
+pub(super) fn provider_save_revision(app: &Mercury) -> u64 { app.models.committed_provider_revision }
+
+pub(super) fn provider_save_applied(app: &Mercury, previous: u64) -> bool {
+    previous != app.models.committed_provider_revision && !app.running && app.models.error.is_none()
+}
+
+/// Endpoint policy is separate from the complete vendor catalog route sent with a remote save.
 fn remote_provider_payload(config: &Config, options: &GenerationOptions) -> serde_json::Value {
     let mut body = serde_json::json!({
         "base_url": config.base_url.clone(),
         "model": config.model.clone(),
         "api_key": config.api_key.clone(),
         "kind": config.kind,
+        "endpoint_protocol": config.endpoint_protocol,
     });
     if config.kind.uses_catalog_route() {
         let route = options.native_route();
@@ -347,6 +368,7 @@ fn restore_endpoint(vault: &EndpointStore, endpoints: &[EndpointProfile], config
         config.api_key = saved.api_key;
         config.cliproxyapi = saved.cliproxyapi;
     }
+    if let Some(profile) = &profile { config.endpoint_protocol = profile.endpoint_protocol; }
     Ok(profile)
 }
 
@@ -493,6 +515,7 @@ impl State {
         self.catalog_apply_route = None;
         self.catalog_draft = false;
         self.error = None;
+        self.apply_error = None;
     }
     pub fn load_options(&mut self, config: &Config) {
         let endpoint = self.option_endpoint(config);
@@ -642,6 +665,8 @@ pub(super) struct EndpointDraft {
     active: Option<ActiveProvider>,
     /// The message chooses a saved endpoint to use, which is not a draft.
     uses_saved: bool,
+    context: Option<settings::View>,
+    opens_form: bool,
 }
 
 pub(super) fn image_endpoint(config: &Config) -> Option<String> {
@@ -674,7 +699,14 @@ impl Mercury {
     /// The Custom Endpoints form is open. What is typed, tested or picked there is a draft: the
     /// vault, the model in use and a remote gateway change when the user saves, and not before.
     pub(super) fn drafting_endpoint(&self) -> bool {
-        self.screen == Screen::Provider && self.settings_view == settings::View::CustomEndpoints
+        self.endpoint_form_context().is_some()
+    }
+
+    fn endpoint_form_context(&self) -> Option<settings::View> {
+        if self.screen == Screen::Provider && matches!(self.settings_view, settings::View::CustomEndpoints | settings::View::ApiKeys) {
+            return Some(self.settings_view);
+        }
+        crate::profiles::current_provider_form(self).then_some(settings::View::CustomEndpoints)
     }
 
     fn active_provider(&self) -> ActiveProvider {
@@ -690,6 +722,8 @@ impl Mercury {
         EndpointDraft {
             active: (!self.drafting_endpoint()).then(|| self.active_provider()),
             uses_saved: matches!(message, Message::Models(Action::UseEndpoint(_))),
+            context: self.endpoint_form_context(),
+            opens_form: matches!(message, Message::Models(Action::Preset(_))),
         }
     }
 
@@ -699,26 +733,7 @@ impl Mercury {
     /// endpoint to use, replaces what is held. Returns whether the message only moved the draft,
     /// so the chat's settings are not applied again for it.
     pub(super) fn settle_endpoint_draft(&mut self, draft: EndpointDraft) -> bool {
-        let drafting = self.drafting_endpoint();
-        let mut restored = false;
-        match (draft.active, drafting) {
-            (Some(active), true) => self.models.held = Some(active),
-            (None, false) => {
-                if let Some(active) = self.models.held.take() {
-                    restored = true;
-                    self.config = active.config;
-                    self.models.selected_endpoint = active.selected_endpoint;
-                    self.models.endpoint_name = active.endpoint_name;
-                    self.models.cliproxyapi_group = Default::default();
-                    self.models.invalidate();
-                    self.models.restore_catalog(&self.config);
-                    self.models.options = active.options;
-                    self.models.show_options();
-                }
-            }
-            _ => {}
-        }
-        restored || (drafting && !draft.uses_saved)
+        settle_endpoint_protocol_draft(self, draft)
     }
 
     /// The form's provider was saved or chosen for use: it is what leaving the form keeps.
@@ -793,7 +808,7 @@ impl Mercury {
         self.models.loading = true;
         self.models.catalog_apply_route = if refresh { self.catalog_gateway() } else { None };
         self.models.catalog_draft = self.drafting_endpoint();
-        self.models.error = None;
+        self.models.error = self.provider_apply_error();
         let request = CatalogRequest {
             generation: self.models.generation,
             scope: key,
@@ -847,7 +862,9 @@ impl Mercury {
     /// to the gateway that is actually running the chats.
     pub(super) fn push_provider_to_remote(&mut self) -> Task<Message> {
         match self.connections.config.mode {
-            connections::Mode::Local | connections::Mode::Cloud => return Task::none(),
+            connections::Mode::Cloud => return Task::none(),
+            connections::Mode::Local if self.is_portal() => return Task::none(),
+            connections::Mode::Local => {}
             connections::Mode::Remote | connections::Mode::Ssh => {}
         }
         if self.is_portal() {
@@ -861,12 +878,37 @@ impl Mercury {
                 return Task::none();
             }
         };
+        if self.connections.config.mode == connections::Mode::Local && self.config.kind == ProviderKind::CliProxyApi {
+            let selection = conn.select_settings();
+            let config = self.config.clone();
+            let request = self.begin_provider_push();
+            return Task::perform(async move { conn.configure_local_provider(&config, selection).await },
+                move |result| Message::Models(Action::ProviderPushed(request.clone(), result)));
+        }
         let body = remote_provider_payload(&self.config, &self.models.options);
+        let request = self.begin_provider_push();
         Task::perform(
             async move { conn.request("provider.set", body).await },
-            |result| Message::Models(Action::ProviderPushed(result)),
+            move |result| Message::Models(Action::ProviderPushed(request.clone(), result)),
         )
     }
+    fn provider_push_owner(&self) -> ProviderPushOwner {
+        ProviderPushOwner { owner:self.catalog_owner(), epoch:self.run_id, model:self.config.model.clone(),
+            options:serde_json::json!(self.models.options), mode:self.connections.config.mode, gateway:self.chat.route_key(),
+            endpoint_name:self.models.endpoint_name.clone() }
+    }
+
+    fn provider_apply_error(&self) -> Option<String> {
+        self.models.apply_error.as_ref().filter(|(owner, _)| owner == &self.provider_push_owner())
+            .map(|(_, message)| message.clone())
+    }
+
+    fn begin_provider_push(&mut self) -> ProviderPushRequest {
+        let request = ProviderPushRequest::new(self.provider_push_owner());
+        self.models.provider_push = Some(request.clone());
+        request
+    }
+
     fn begin_usage(&mut self) -> UsageRequest {
         let request = UsageRequest {
             id: uuid::Uuid::new_v4(),
@@ -921,7 +963,7 @@ impl Mercury {
             return push;
         }
         push.map(move |message| match message {
-            Message::Models(Action::ProviderPushed(result)) =>
+            Message::Models(Action::ProviderPushed(_, result)) =>
                 Message::Models(Action::UsageApplied(request.clone(), result)),
             other => other,
         })
@@ -940,7 +982,7 @@ impl Mercury {
             self.models.usage_apply = None;
         }
         if !request.matches(self) { return Task::none(); }
-        let push = self.models_update(Action::ProviderPushed(result));
+        let push = complete_provider_push(self, result);
         if refresh { Task::batch([push, self.refresh_opencode_usage()]) } else { push }
     }
 
@@ -1112,7 +1154,7 @@ impl Mercury {
                         self.models.catalog_endpoint = scope_for(&endpoint, self.config.kind).ok();
                         self.models.catalog_at = Some(Instant::now());
                         self.models.catalog_retry_at = None;
-                        self.models.error = None;
+                        self.models.error = self.provider_apply_error();
                         self.portal_connected = portal::is_available();
                         if apply_route && self.config.kind.uses_catalog_route() {
                             let mut route_changed = false;
@@ -1184,7 +1226,7 @@ impl Mercury {
                         Preset::CommandCode => ProviderKind::CommandCode,
                         _ => ProviderKind::Auto,
                     },
-                    commandcode_env_zdr: None,
+                    commandcode_env_zdr: None, endpoint_protocol: None,
                     cliproxyapi: None,
                     base_url: preset.base().into(),
                     model: if preset == Preset::Nous {
@@ -1218,6 +1260,8 @@ impl Mercury {
                     return self.discover_models();
                 }
             }
+            Action::EndpointProtocol(protocol) => edit_endpoint_protocol(self, protocol),
+            Action::CancelEndpoint => return cancel_endpoint_draft(self),
             Action::Name(value) => self.models.endpoint_name = value,
             Action::UseEndpoint(id) if !self.running => {
                 match self
@@ -1279,19 +1323,7 @@ impl Mercury {
                 }
             }
             Action::SaveEndpoint | Action::ApplyProvider(_) if !self.running => {
-                let close = matches!(action, Action::ApplyProvider(true));
-                match self.persist_provider(close) {
-                    Ok(()) => {
-                        self.note(tr("Provider settings saved"));
-                        let refresh = self.refresh_perception_runtime();
-                        let push = self.apply_with_usage(false);
-                        if !close {
-                            return Task::batch([self.discover_saved_models(), refresh, push]);
-                        }
-                        return Task::batch([refresh, push]);
-                    }
-                    Err(error) => self.models.error = Some(error),
-                }
+                return save_endpoint_provider(self, matches!(action, Action::ApplyProvider(true)));
             }
             Action::Disconnect if !self.running && !self.models.disconnecting => {
                 if let Some(cancel) = self.portal_cancel.take() {
@@ -1433,19 +1465,14 @@ impl Mercury {
             Action::RefreshUsage if !self.running => return self.refresh_opencode_usage(),
             Action::UsageApplied(request, result) => return self.usage_applied(request, result),
             Action::UsageLoaded(request, result) => self.usage_loaded(request, result),
-            Action::ProviderPushed(result) => match result {
-                Ok(_) => {
-                    self.note(tr("Provider applied to the remote gateway"));
-                    return self.refresh_gateway_chat();
-                }
-                Err(error) => self.models.error = Some(error),
-            },
+            Action::ProviderPushed(request, result) => return owned_provider_pushed(self, request, result),
             _ => {}
         }
         Task::none()
     }
     fn persist_provider(&mut self, close: bool) -> Result<(), String> {
         self.config.validate().map_err(|e| e.to_string())?;
+        self.config.validate_endpoint_options(&self.models.options).map_err(|e| e.to_string())?;
         if !self.is_portal() {
             let name = if self.models.endpoint_name.trim().is_empty() {
                 tr("Custom endpoint")
@@ -1457,17 +1484,15 @@ impl Mercury {
                 .vault
                 .as_ref()
                 .ok_or(tr("Private provider storage is unavailable"))?;
-            let saved = vault
-                .save(self.models.selected_endpoint.as_deref(), name, &self.config)
+            let route = self.config.kind.uses_catalog_route().then(|| self.models.options.native_route());
+            let saved = vault.save_endpoint(self.models.selected_endpoint.as_deref(), name, &self.config, route.as_ref())
                 .map_err(|e| e.to_string())?;
-            let route = self.config.kind.uses_catalog_route()
-                .then(|| self.models.options.native_route())
-                .unwrap_or_default();
-            vault.set_route(&saved.id, (!route.is_empty()).then_some(&route)).map_err(|e| e.to_string())?;
             self.models.selected_endpoint = Some(saved.id);
             self.models.reload_endpoints();
         }
         Preferences::save(&self.config, self.models.selected_endpoint.as_deref())?;
+        self.models.committed_provider_revision = self.models.committed_provider_revision.wrapping_add(1);
+        self.models.error = None;
         self.commit_endpoint_draft();
         if close {
             self.screen = Screen::Chat;
@@ -1477,6 +1502,123 @@ impl Mercury {
     }
 }
 
+fn edit_endpoint_protocol(app: &mut Mercury, protocol: Option<EndpointProtocol>) {
+    if app.running || app.chat.submitting || app.chat.held.applying || !app.drafting_endpoint()
+        || !app.config.endpoint_protocol_editable() || app.config.endpoint_protocol == protocol {
+        return;
+    }
+    app.config.endpoint_protocol = protocol;
+    app.models.invalidate();
+}
+
+fn save_endpoint_provider(app: &mut Mercury, close: bool) -> Task<Message> {
+    let valid = app.config.validate().and_then(|()| app.config.validate_endpoint_options(&app.models.options));
+    if let Err(error) = valid { app.models.error = Some(error.to_string()); return Task::none(); }
+    if !app.is_portal() && app.models.vault.is_none() {
+        app.models.error = Some(tr("Private provider storage is unavailable").into());
+        return Task::none();
+    }
+    app.models.pending_endpoint_save = Some(close);
+    app.models.apply_error = None;
+    let push = app.apply_with_usage(false);
+    if push.units() == 0 {
+        app.models.pending_endpoint_save = None;
+        if app.models.error.is_some() { return push; }
+        return match app.persist_provider(close) {
+            Ok(()) => {
+                let catalog = if close { Task::none() } else { app.discover_saved_models() };
+                Task::batch([catalog, app.refresh_perception_runtime()])
+            }
+            Err(error) => { app.models.error = Some(error); Task::none() }
+        };
+    }
+    push
+}
+
+fn cancel_endpoint_draft(app: &mut Mercury) -> Task<Message> {
+    if app.running || app.chat.submitting || app.chat.held.applying || !app.drafting_endpoint() {
+        return Task::none();
+    }
+    app.models.picker = false;
+    if app.screen == Screen::Profiles {
+        return crate::profiles::update(app, crate::profiles::Action::Settings(None));
+    }
+    app.screen = Screen::Chat;
+    Task::none()
+}
+
+fn restore_endpoint_draft(app: &mut Mercury, active: ActiveProvider) {
+    app.config = active.config;
+    app.models.selected_endpoint = active.selected_endpoint;
+    app.models.endpoint_name = active.endpoint_name;
+    app.models.cliproxyapi_group = Default::default();
+    app.models.invalidate();
+    app.models.restore_catalog(&app.config);
+    app.models.options = active.options;
+    app.models.show_options();
+}
+
+fn retire_endpoint_save(app: &mut Mercury) {
+    if app.models.pending_endpoint_save.is_some() && let Some(connection) = app.chat.connection.as_ref() {
+        connection.select_settings();
+    }
+    app.models.pending_endpoint_save = None;
+    app.models.provider_push = None;
+    app.models.usage_apply = None;
+    app.models.apply_error = None;
+}
+
+fn settle_endpoint_protocol_draft(app: &mut Mercury, draft: EndpointDraft) -> bool {
+    if app.models.provider_push.as_ref().is_some_and(|request| !request.matches(&app.provider_push_owner())) {
+        retire_endpoint_save(app);
+    }
+    let context = app.endpoint_form_context();
+    let mut restored = false;
+    if draft.context.is_some() && context != draft.context {
+        retire_endpoint_save(app);
+        // A different settings page discards the abandoned form. A preset opens its own new form.
+        let form = draft.opens_form.then(|| app.active_provider());
+        if let Some(active) = app.models.held.take() {
+            restore_endpoint_draft(app, active);
+            restored = true;
+        }
+        if context.is_some() { app.models.held = Some(app.active_provider()); }
+        if let Some(form) = form { restore_endpoint_draft(app, form); }
+    } else if context.is_some() && let Some(active) = draft.active {
+        app.models.held = Some(active);
+    }
+    restored || (context.is_some() && !draft.uses_saved)
+}
+
+fn owned_provider_pushed(app: &mut Mercury, request: ProviderPushRequest, result: Result<serde_json::Value, String>) -> Task<Message> {
+    if app.models.provider_push.as_ref() != Some(&request) || !request.matches(&app.provider_push_owner()) { return Task::none(); }
+    app.models.provider_push = None;
+    complete_provider_push(app, result)
+}
+
+/// Specialized usage completions retain their own existing request/owner fence before calling.
+fn complete_provider_push(app: &mut Mercury, result: Result<serde_json::Value, String>) -> Task<Message> {
+    match result {
+        Ok(_) => {
+            app.models.apply_error = None;
+            let mut catalog = Task::none();
+            if let Some(close) = app.models.pending_endpoint_save.take() {
+                if let Err(error) = app.persist_provider(close) {
+                    app.models.error = Some(error); return Task::none();
+                }
+                if !close { catalog = app.discover_saved_models(); }
+            }
+            app.note(tr("Provider settings applied"));
+            Task::batch([catalog, app.refresh_gateway_chat(), app.refresh_perception_runtime()])
+        }
+        Err(error) => {
+            app.models.pending_endpoint_save = None;
+            app.models.apply_error = Some((app.provider_push_owner(), error.clone()));
+            app.models.error = Some(error);
+            Task::none()
+        }
+    }
+}
 fn picker_title() -> iced::widget::Text<'static> {
     text(tr("Select a model")).size(16).font(ui::medium())
 }
@@ -2119,6 +2261,147 @@ mod tests {
     use super::*;
 
     #[test]
+    fn endpoint_protocol_protocol_edit_is_draft_only_and_save_cancel_preserve_endpoint_ownership() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            let dir = tempfile::tempdir().unwrap();
+            let vault = EndpointStore::open(dir.path()).unwrap();
+            app.models.vault = Some(vault.clone());
+            app.config = Config { base_url:"http://127.0.0.1:1/custom".into(), model:"fixture".into(), api_key:"fixture-key".into(), ..Default::default() };
+            app.models.options = GenerationOptions { max_output_tokens:Some(321), ..Default::default() };
+            let active = app.config.clone();
+            let prefs = || std::fs::read(Preferences::path().unwrap()).ok();
+            let before = prefs();
+            let revision = app.chat.settings_revision_for_test();
+            let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
+            for protocol in EndpointProtocol::ALL {
+                let options = serde_json::json!(app.models.options);
+                let owner = app.catalog_request();
+                let _ = app.update(Message::Models(Action::EndpointProtocol(Some(protocol))));
+                assert_eq!(app.config.endpoint_protocol, Some(protocol));
+                assert_eq!(app.config.api_key, active.api_key);
+                assert_eq!(app.config.base_url, active.base_url);
+                assert_eq!(app.config.model, active.model);
+                assert_eq!(serde_json::json!(app.models.options), options);
+                assert_eq!(app.chat.settings_revision_for_test(), revision);
+                assert_eq!(prefs(), before);
+                assert!(vault.list().unwrap().is_empty());
+                let _ = app.update(Message::Models(Action::Loaded(owner, Err("stale catalog".into()))));
+                assert!(app.models.error.is_none());
+            }
+            let _ = app.update(Message::Models(Action::CancelEndpoint));
+            assert!(app.config == active);
+            let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
+            let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
+            save_tests::commit_save(&mut app);
+            assert!(app.models.error.is_none(), "{:?}", app.models.error);
+            let id = app.models.selected_endpoint.clone().unwrap();
+            assert_eq!(vault.config(&id).unwrap().endpoint_protocol,Some(EndpointProtocol::Responses));
+            let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Messages))));
+            let _ = app.update(Message::Models(Action::CancelEndpoint));
+            assert_eq!(app.config.endpoint_protocol, Some(EndpointProtocol::Responses));
+            assert_eq!(app.models.selected_endpoint.as_deref(),Some(id.as_str()));
+            let _ = app.update(Message::Models(Action::UseEndpoint(id)));
+            assert_eq!(app.config.endpoint_protocol, Some(EndpointProtocol::Responses));
+        });
+    }
+
+    #[test]
+    fn endpoint_protocol_protocol_action_rejects_busy_managed_and_non_form_injection() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.config = Config { base_url:"https://example.test/v1".into(), model:"fixture".into(), ..Default::default() };
+            let edit = || Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses)));
+            app.screen = Screen::Chat;
+            let _ = app.update(edit());
+            assert!(app.config.endpoint_protocol.is_none());
+            let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
+            app.running = true; let _ = app.update(edit()); assert!(app.config.endpoint_protocol.is_none());
+            app.running = false; app.chat.submitting = true; let _ = app.update(edit()); assert!(app.config.endpoint_protocol.is_none());
+            app.chat.submitting = false; app.chat.held.applying = true; let _ = app.update(edit()); assert!(app.config.endpoint_protocol.is_none());
+            app.chat.held.applying = false;
+            app.config.base_url = "https://chatgpt.com/backend-api/codex".into();
+            let _ = app.update(edit()); assert!(app.config.endpoint_protocol.is_none());
+        });
+    }
+
+    #[test]
+    fn endpoint_protocol_failed_protocol_save_does_not_apply_or_replace_held_baseline() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.config = Config { base_url:"http://127.0.0.1:1/v1".into(), model:"fixture".into(), ..Default::default() };
+            let active = app.config.clone();
+            let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
+            let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
+            app.models.vault = None;
+            let revision = app.chat.settings_revision_for_test();
+            let _ = app.update(Message::Models(Action::SaveEndpoint));
+            assert!(app.models.error.is_some());
+            assert_eq!(app.chat.settings_revision_for_test(),revision);
+            let _ = app.update(Message::Models(Action::CancelEndpoint));
+            assert!(app.config == active);
+        });
+    }
+
+    #[test]
+    fn endpoint_protocol_api_key_protocol_draft_discards_on_another_settings_page() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _) = Mercury::new();
+            app.config = Config { base_url:mercury_engine::OPENAI.into(), model:"fixture".into(), api_key:"fixture-key".into(), ..Default::default() };
+            let _ = app.update(Message::SettingsView(settings::View::ApiKeys));
+            let revision = app.chat.settings_revision_for_test();
+            let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
+            assert_eq!(app.config.endpoint_protocol,Some(EndpointProtocol::Responses));
+            assert_eq!(app.chat.settings_revision_for_test(),revision);
+            let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
+            assert!(app.config.endpoint_protocol.is_none());
+        });
+    }
+
+    #[test]
+    fn endpoint_protocol_generic_provider_completion_cannot_cross_owner_or_supersede_newer_save() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app,_)=Mercury::new();
+            app.config=Config { base_url:"http://127.0.0.1:1/v1".into(),model:"fixture".into(),..Default::default() };
+            let first=app.begin_provider_push();
+            let second=app.begin_provider_push();
+            let _=app.update(Message::Models(Action::ProviderPushed(first,Err("stale-save".into()))));
+            assert!(app.models.error.is_none());
+            app.config.endpoint_protocol=Some(EndpointProtocol::Responses);
+            let _=app.update(Message::Models(Action::ProviderPushed(second,Err("stale-format".into()))));
+            assert!(app.models.error.is_none());
+            let third=app.begin_provider_push();
+            app.run_id=app.run_id.wrapping_add(1);
+            let _=app.update(Message::Models(Action::ProviderPushed(third,Err("stale-session".into()))));
+            assert!(app.models.error.is_none());
+            let current=app.begin_provider_push();
+            let _=app.update(Message::Models(Action::ProviderPushed(current,Err("current-save-error".into()))));
+            assert_eq!(app.models.error.as_deref(),Some("current-save-error"));
+        });
+    }
+
+    #[test]
+    fn endpoint_protocol_noop_auto_save_keeps_absence_and_opaque_route() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app,_)=Mercury::new();
+            let home=tempfile::tempdir().unwrap();
+            let store=EndpointStore::open(home.path()).unwrap();
+            app.config=Config { base_url:"http://127.0.0.1:1/v1".into(),model:"fixture".into(),..Default::default() };
+            let opaque=mercury_engine::models::NativeRoute { protocol:Some("future-vendor".into()),reasoning_field:Some("native_reasoning".into()),..Default::default() };
+            store.save_with_route("auto","Automatic",&app.config,&opaque).unwrap();
+            app.models.vault=Some(store.clone());
+            app.models.selected_endpoint=Some("auto".into());
+            app.models.endpoint_name="Automatic".into();
+            let _=app.update(Message::SettingsView(settings::View::CustomEndpoints));
+            save_tests::commit_save(&mut app);
+            assert!(app.models.error.is_none(),"{:?}",app.models.error);
+            assert!(store.config("auto").unwrap().endpoint_protocol.is_none());
+            assert_eq!(store.native_route("auto").unwrap(),Some(opaque));
+            assert!(!std::fs::read_to_string(home.path().join("endpoints.json")).unwrap().contains("endpoint_protocol"));
+        });
+    }
+
+    #[test]
     fn file_selected_cliproxyapi_group_overrides_stale_saved_model_option() {
         use mercury_engine::cliproxyapi::{CliproxyApiOptions, ImportedProfile, ImportedSelection, Wire};
 
@@ -2315,6 +2598,7 @@ mod tests {
             model: String::new(),
             has_key: false,
             kind: ProviderKind::Auto,
+            endpoint_protocol: None,
             protocol: Some("messages".into()),
             native: None,
         };
@@ -2337,7 +2621,7 @@ mod tests {
             base_url: OPENCODE_GO.into(),
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let mut state = State {
@@ -2374,7 +2658,7 @@ mod tests {
                 base_url: OPENCODE_GO.into(),
                 model: "kimi-k3".into(),
                 api_key: "go-fixture-key".into(),
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             let saved = vault.save(None, "OpenCode Go", &config).unwrap();
@@ -2401,7 +2685,7 @@ mod tests {
             model: "fixture-model".into(),
             api_key: "custom-fixture-key".into(),
             kind: ProviderKind::Auto,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let custom = vault.save(Some("custom"), "Custom", &config).unwrap();
@@ -2421,7 +2705,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let vault = EndpointStore::open(dir.path()).unwrap();
         let url = "https://api.example.com/v1";
-        let key = |api_key: &str| Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: url.into(), model: "m".into(), api_key: api_key.into() };
+        let key = |api_key: &str| Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: url.into(), model: "m".into(), api_key: api_key.into() };
         vault.save(None, "Personal", &key("personal-fixture-key")).unwrap();
         let work = vault.save(None, "Work", &key("work-fixture-key")).unwrap();
         let endpoints = vault.list().unwrap();
@@ -2438,9 +2722,9 @@ mod tests {
         }
         // A chosen account sign-in is not swapped for a saved key with the same URL.
         let account = mercury_engine::accounts::CATALOG.iter().find(|a| mercury_engine::accounts::for_base_url(a.base_url).is_some()).unwrap();
-        vault.save(None, "Shared", &Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: "shared-fixture-key".into() }).unwrap();
+        vault.save(None, "Shared", &Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: "shared-fixture-key".into() }).unwrap();
         let endpoints = vault.list().unwrap();
-        let mut config = Config { kind: Default::default(), commandcode_env_zdr: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
+        let mut config = Config { kind: Default::default(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None, base_url: account.base_url.into(), model: "m".into(), api_key: String::new() };
         assert!(restore_endpoint(&vault, &endpoints, &mut config, Some(&account_choice(account.id))).unwrap().is_none());
         assert!(config.api_key.is_empty(), "the account authenticates, not the saved key");
         // An explicit key is never replaced.
@@ -2472,7 +2756,7 @@ mod tests {
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
             kind: ProviderKind::OpenCodeGo,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         });
         assert_eq!(state.options.api_protocol.as_deref(), Some("responses"));
@@ -2513,7 +2797,7 @@ mod tests {
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
             kind: ProviderKind::OpenCodeGo,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let saved = vault.save(None, "OpenCode Go", &config).unwrap();
@@ -2546,7 +2830,7 @@ mod tests {
             model: "kimi-k3".into(),
             api_key: "go-fixture-key".into(),
             kind: ProviderKind::OpenCodeGo,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let options = GenerationOptions {
@@ -2579,7 +2863,7 @@ mod tests {
             base_url: OPENCODE_GO.into(),
             model: model.into(),
             api_key: "go-fixture-key".into(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         }
     }
@@ -2592,6 +2876,7 @@ mod tests {
             model: String::new(),
             has_key: false,
             kind,
+            endpoint_protocol: None,
             protocol: None,
             native: None,
         }
@@ -2695,7 +2980,7 @@ mod tests {
     fn a_loaded_non_go_catalog_does_not_take_a_native_route() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Mercury::new();
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "kimi-k3".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "kimi-k3".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             let source = scope_for(&app.config.base_url, app.config.kind).unwrap();
             let request = CatalogRequest { generation: app.models.generation, scope: source.clone(), owner: app.catalog_owner() };
             let _ = app.update(Message::Models(Action::Loaded(
@@ -2741,7 +3026,7 @@ mod tests {
     fn selecting_a_model_outside_go_keeps_the_saved_route() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Mercury::new();
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             app.models.catalog = vec![route_model("kimi-k3", "responses", &[])];
             let _ = app.update(Message::Models(Action::Select("kimi-k3".into(), None)));
             assert_eq!(app.models.options.api_protocol, None);
@@ -2756,7 +3041,7 @@ mod tests {
                 let _ = app.update(Message::Models(Action::Select(id.into(), group.map(str::to_owned))));
                 app.config.model.clone()
             };
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             app.models.catalog = vec![route_model("kimi-k3", "responses", &[])];
             assert_eq!(pick(&mut app, "unlisted", None), "other");
             assert_eq!(pick(&mut app, "kimi-k3", Some("team")), "other", "the model is not in that group");
@@ -2794,7 +3079,7 @@ mod tests {
     fn a_preset_changes_nothing_while_a_turn_is_running() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _) = crate::Mercury::new();
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "other".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             let (config, screen, view) = (app.config.clone(), app.screen, app.settings_view);
             app.running = true;
             let _ = app.update(Message::Models(Action::Preset(Preset::Ollama)));
@@ -2864,7 +3149,7 @@ mod tests {
             app.models.vault = Some(vault.clone());
             let preferences = || std::fs::read(crate::Preferences::path().unwrap()).ok();
             // A working provider is in use before the form opens.
-            app.config = Config { kind: ProviderKind::Auto, base_url: "http://127.0.0.1:2/v1".into(), model: "active-before-form".into(), api_key: "active-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "http://127.0.0.1:2/v1".into(), model: "active-before-form".into(), api_key: "active-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             app.models.selected_endpoint = None;
             app.models.endpoint_name = "Working".into();
             app.models.options = GenerationOptions { max_output_tokens: Some(321), ..Default::default() };
@@ -2911,7 +3196,7 @@ mod tests {
 
             // Save stores the endpoint, once, and it stays in use after leaving.
             test_and_choose(&mut app);
-            let _ = app.update(Message::Models(Action::SaveEndpoint));
+            save_tests::commit_save(&mut app);
             assert!(app.models.error.is_none(), "{:?}", app.models.error);
             let stored = vault.list().unwrap();
             assert_eq!(stored.len(), 1);
@@ -2944,7 +3229,7 @@ mod tests {
                 let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
                 let _ = app.update(Message::ApiKey("removed-key".into()));
                 let _ = app.update(Message::Model("qwen3".into()));
-                let _ = app.update(Message::Models(Action::SaveEndpoint));
+                save_tests::commit_save(app);
                 assert!(app.models.error.is_none(), "{:?}", app.models.error);
                 app.models.selected_endpoint.clone().expect("saving selects the endpoint")
             };
@@ -3033,15 +3318,63 @@ mod tests {
 
             // Save stores the pick with the route its catalog entry recommends and sends the
             // gateway that provider. The list it then asks for saves the model's options.
+            let before_save = app.catalog_request();
             let task = app.models_update(Action::SaveEndpoint);
             assert!(app.models.error.is_none(), "{:?}", app.models.error);
             assert!(iced_runtime::task::into_stream(task).is_some(), "saving reaches the gateway");
+            assert!(app.catalog_request() == before_save, "a pending Save cannot start an apply-capable catalog");
+            assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k3", "pending Save is not a commit");
+            // Authored unit acknowledgement; save_tests also drives the actual native Save task.
+            let owner = app.models.provider_push.clone().unwrap();
+            let listing = app.models_update(Action::ProviderPushed(owner, Ok(serde_json::json!({}))));
+            assert!(iced_runtime::task::into_stream(listing).is_some(), "the owned committed Save starts its catalog");
+            assert!(app.models.loading);
+            assert!(!app.models.catalog_draft, "the catalog belongs to the committed provider, not a form test");
+            assert!(app.models.catalog_apply_route.is_some());
+            assert!(app.models.catalog_apply_route == app.catalog_gateway());
+            assert!(app.catalog_request() != before_save);
             assert_eq!(vault.config(&saved.id).unwrap().model, "kimi-k4");
             assert_eq!(route(&vault).protocol.as_deref(), Some("responses"));
             let request = app.catalog_request();
             let _ = app.models_update(Action::Loaded(request, Ok((source, recommended))));
             assert_eq!(app.models.options.api_protocol.as_deref(), Some("responses"));
             assert_eq!(app.models.saved.entries.len(), 1);
+            assert_eq!(app.models.saved.entries[0].model, "kimi-k4");
+            assert_eq!(app.models.saved.entries[0].options.api_protocol.as_deref(), Some("responses"));
+        });
+    }
+
+    #[test]
+    fn endpoint_protocol_no_push_save_lists_committed_models_but_close_does_not() {
+        crate::interaction_tests::isolated_ui_test(|| {
+            let (mut app, _boot) = Mercury::new();
+            let directory = tempfile::tempdir().unwrap();
+            app.models.vault = Some(EndpointStore::open(directory.path()).unwrap());
+            app.config = go_config("kimi-k3");
+            app.config.kind = ProviderKind::CommandCode;
+            app.config.base_url = mercury_engine::COMMANDCODE.into();
+            app.connections.config.mode = crate::connections::Mode::Cloud;
+            app.screen = Screen::Provider;
+            app.settings_view = settings::View::CustomEndpoints;
+            let before = app.models.generation;
+            let committed = app.models.committed_provider_revision;
+            let listing = app.models_update(Action::SaveEndpoint);
+            assert_eq!(app.models.committed_provider_revision, committed.wrapping_add(1));
+            assert_eq!(app.models.generation, before.wrapping_add(1));
+            assert!(app.models.loading && !app.models.catalog_draft);
+            assert!(iced_runtime::task::into_stream(listing).is_some());
+            let source = app.config.base_url.clone();
+            let request = app.catalog_request();
+            let _ = app.models_update(Action::Loaded(request, Ok((source,
+                vec![route_model("kimi-k3", "responses", &[])]))));
+            assert_eq!(app.models.saved.entries.len(), 1);
+            assert_eq!(app.models.saved.entries[0].options.api_protocol.as_deref(), Some("responses"));
+            let generation = app.models.generation;
+            let _ = app.models_update(Action::ApplyProvider(true));
+            assert_eq!(app.models.committed_provider_revision, committed.wrapping_add(2));
+            assert_eq!(app.models.generation, generation, "Save-and-close does not request a new catalog");
+            assert!(!app.models.loading);
+            assert!(matches!(app.screen, Screen::Chat));
         });
     }
 
@@ -3063,7 +3396,7 @@ mod tests {
             model: "claude-sonnet-5-5".into(),
             api_key: "cc-fixture-key".into(),
             kind: ProviderKind::CommandCode,
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         };
         let options = GenerationOptions {
@@ -3119,7 +3452,7 @@ mod tests {
                 model: "claude-sonnet-5-5".into(),
                 api_key: "cc-fixture-key".into(),
                 kind: ProviderKind::CommandCode,
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             let saved = vault.save(None, "Command Code", &config).unwrap();
@@ -3162,7 +3495,7 @@ mod tests {
             let (mut app, _) = crate::Mercury::new();
             let directory = tempfile::tempdir().unwrap();
             let vault = EndpointStore::open(directory.path()).unwrap();
-            let config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "fixture-model".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            let config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "fixture-model".into(), api_key: "fixture-key".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             let saved = vault.save(None, "Custom", &config).unwrap();
             app.models.vault = Some(vault.clone());
             app.models.endpoints = vault.list().unwrap();
@@ -3184,7 +3517,7 @@ mod tests {
                 model: "claude-sonnet-5-5".into(),
                 api_key: "cc-fixture-key".into(),
                 kind: ProviderKind::CommandCode,
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             app.models.options.zdr = true;
@@ -3261,7 +3594,7 @@ mod tests {
                 base_url: "https://example.test/v1".into(),
                 model: "old-model".into(),
                 api_key: "fixture-key".into(),
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             app.models.options_readable = true;
@@ -3279,7 +3612,7 @@ mod tests {
                 base_url: mercury_engine::COMMANDCODE.into(),
                 model: "old-model".into(),
                 api_key: "cc-fixture-key".into(),
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             app.models.catalog = vec![Model { id: "claude-sonnet-5-5".into(), ..Default::default() }];
@@ -3297,7 +3630,7 @@ mod tests {
                 base_url: mercury_engine::CLIPROXYAPI.into(),
                 model: "old-model".into(),
                 api_key: "cpa-fixture-key".into(),
-                commandcode_env_zdr: None,
+                commandcode_env_zdr: None, endpoint_protocol: None,
                 cliproxyapi: None,
             };
             app.models.options_readable = true;
@@ -3453,7 +3786,7 @@ mod tests {
             let _ = app.update(Message::Models(Action::RefreshUsage));
             assert!(app.models.usage_loading);
 
-            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "m".into(), api_key: "k".into(), commandcode_env_zdr: None, cliproxyapi: None };
+            app.config = Config { kind: ProviderKind::Auto, base_url: "https://example.test/v1".into(), model: "m".into(), api_key: "k".into(), commandcode_env_zdr: None, endpoint_protocol: None, cliproxyapi: None };
             app.models.usage = Some(Default::default());
             app.models.usage_loading = false;
             let _ = app.update(Message::Models(Action::RefreshUsage));
@@ -3558,7 +3891,7 @@ mod tests {
             base_url: "https://example.test/v1".into(),
             model: "chosen".into(),
             api_key: "fixture-key".into(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
         }
     }

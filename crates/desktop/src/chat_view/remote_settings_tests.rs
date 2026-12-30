@@ -288,17 +288,58 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
     });
 }
 
+async fn local_settings_chat(app: &mut Mercury) -> (mercury_gateway::GatewayHost, std::sync::Arc<remote::Connection>) {
+    let root = app.library.as_ref().unwrap().root().to_owned();
+    let host = mercury_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
+    host.start_profile(mercury_gateway::GatewayConfig::new(&root, app.config.clone())).await.unwrap();
+    let connection = remote::Connection::new(root, remote::Route::Local, app.config.clone());
+    let sid = connection.request("session.create", json!({"source":"gui"})).await.unwrap()["session_id"]
+        .as_str().unwrap().to_owned();
+    app.chat.connection = Some(connection.clone());
+    app.chat.sid = Some(sid.clone());
+    app.current = Some(app.library.as_ref().unwrap().session(&sid).unwrap());
+    (host, connection)
+}
+
+async fn endpoint_settings_reply(task: Task<Message>, provider: bool) -> Message {
+    let mut stream = iced_runtime::task::into_stream(task).expect("settings must start real asynchronous work");
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while let Some(action) = stream.next().await {
+            if let iced_runtime::Action::Output(message) = action {
+                let wanted = match &message {
+                    Message::Models(models::Action::ProviderPushed(..)) => provider,
+                    Message::Gateway(_, remote::Update::Configured(..)) => !provider,
+                    _ => false,
+                };
+                if wanted { return message; }
+            }
+        }
+        panic!("settings task never returned its native acknowledgement");
+    }).await.unwrap()
+}
+
+async fn apply_saved_settings(app: &mut Mercury, work: Task<Message>) {
+    let before = app.chat.settings_revision;
+    let reply = endpoint_settings_reply(work, true).await;
+    assert!(matches!(&reply, Message::Models(models::Action::ProviderPushed(_, Ok(_)))));
+    assert_eq!(app.chat.settings_revision, before, "running the provider future cannot deliver its ACK to the UI");
+    let synchronization = app.update(reply);
+    assert_eq!(app.chat.settings_revision, before.wrapping_add(1), "the owned ACK schedules settings exactly once");
+    let configured = endpoint_settings_reply(synchronization, false).await;
+    assert!(matches!(&configured, Message::Gateway(_, remote::Update::Configured(_, Ok(_)))));
+    let _ = app.update(configured);
+}
+
 #[test]
 fn a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        let root = app.library.as_ref().unwrap().root().to_owned();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         app.config.kind = mercury_engine::ProviderKind::Auto;
         app.config.base_url = "http://127.0.0.1:1/v1".into();
         app.config.api_key.clear();
         app.connections.config.mode = connections::Mode::Local;
-        app.chat.connection = Some(remote::Connection::new(root, remote::Route::Local, app.config.clone()));
-        app.chat.sid = Some("local-chat".into());
+        let (host, connection) = runtime.block_on(local_settings_chat(&mut app));
         app.models.catalog = ["first", "second", "third"].into_iter()
             .map(|id| mercury_engine::models::Model { id: id.into(), ..Default::default() }).collect();
         let pick = |app: &mut Mercury, id: &str| {
@@ -310,6 +351,11 @@ fn a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved() {
         let working = app.config.model.clone();
         let _ = app.update(Message::Models(models::Action::Preset(models::Preset::Custom)));
         let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
+        for protocol in mercury_engine::EndpointProtocol::ALL {
+            let _ = app.update(Message::Models(models::Action::EndpointProtocol(Some(protocol))));
+            assert_eq!(app.chat.settings_revision, 0, "protocol buttons edit only the form, not the connected session");
+        }
+        let _ = app.update(Message::Models(models::Action::EndpointProtocol(Some(mercury_engine::EndpointProtocol::Responses))));
         app.models.catalog = ["first", "second", "third"].into_iter()
             .map(|id| mercury_engine::models::Model { id: id.into(), ..Default::default() }).collect();
         pick(&mut app, "first");
@@ -325,8 +371,12 @@ fn a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved() {
         app.settings_view = settings::View::CustomEndpoints;
         pick(&mut app, "first");
         assert_eq!(app.chat.settings_revision, 0);
-        let _ = app.update(Message::Models(models::Action::SaveEndpoint));
-        assert_eq!(app.chat.settings_revision, 1, "saving applies it");
+        let work = app.update(Message::Models(models::Action::SaveEndpoint));
+        assert_eq!(app.chat.settings_revision, 0, "the Save gesture must wait for its provider ACK");
+        runtime.block_on(apply_saved_settings(&mut app, work));
+        assert_eq!(app.chat.settings_revision, 1, "saving applies it after the owned ACK");
+        let snapshot = runtime.block_on(connection.request("session.resume", json!({"session_id":app.chat.sid}))).unwrap();
+        assert_eq!(snapshot["info"]["model"], "first");
 
         // The same pick on another settings page, or from the chat, applies at once.
         app.settings_view = settings::View::Models;
@@ -336,6 +386,8 @@ fn a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved() {
         app.settings_view = settings::View::CustomEndpoints;
         pick(&mut app, "third");
         assert_eq!(app.chat.settings_revision, 3);
+        connection.close();
+        runtime.block_on(host.shutdown()).unwrap();
     });
 }
 
@@ -343,13 +395,12 @@ fn a_model_picked_in_the_endpoint_form_reaches_the_chat_only_when_saved() {
 fn a_local_settings_draft_leaves_the_session_alone_until_settings_are_saved() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _boot) = Mercury::new();
-        let root = app.library.as_ref().unwrap().root().to_owned();
+        let runtime = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
         app.config.kind = mercury_engine::ProviderKind::Auto;
         app.config.base_url = "http://127.0.0.1:1/v1".into();
         app.config.api_key.clear();
         app.connections.config.mode = connections::Mode::Local;
-        app.chat.connection = Some(remote::Connection::new(root, remote::Route::Local, app.config.clone()));
-        app.chat.sid = Some("local-chat".into());
+        let (host, connection) = runtime.block_on(local_settings_chat(&mut app));
         app.chat.settings_explicit = false;
 
         let current = app.config.model.clone();
@@ -367,8 +418,15 @@ fn a_local_settings_draft_leaves_the_session_alone_until_settings_are_saved() {
         assert_eq!(app.chat.settings_revision, 0);
         let _ = app.update(Message::Models(models::Action::SaveOptions));
         assert_eq!(app.chat.settings_revision, 1);
-        let _ = app.update(Message::SaveProvider);
+        let work = app.update(Message::SaveProvider);
+        assert_eq!(app.chat.settings_revision, 1, "SaveProvider also waits for its provider ACK");
+        runtime.block_on(apply_saved_settings(&mut app, work));
         assert_eq!(app.chat.settings_revision, 2);
+        let snapshot = runtime.block_on(connection.request("session.resume", json!({"session_id":app.chat.sid}))).unwrap();
+        assert_eq!(snapshot["info"]["model"], "draft-model");
+        assert_eq!(snapshot["info"]["generation_options"]["max_output_tokens"], 70);
+        connection.close();
+        runtime.block_on(host.shutdown()).unwrap();
     });
 }
 

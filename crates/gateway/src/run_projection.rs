@@ -484,7 +484,7 @@ mod tests {
         {
             let mut view = lock(&session.view);
             view.history = History::default();
-            view.history.turns.push(Turn { prompt: "question".into(), context: String::new(), attachments: vec![],
+            view.history.turns.push(Turn { guards: Default::default(), prompt: "question".into(), context: String::new(), attachments: vec![],
                 model: "fixture".into(), entries: entries.clone(), status: Status::Running, message_times: vec![] });
             view.authority.receipts.push_back(receipt);
             view.running = true;

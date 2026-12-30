@@ -190,7 +190,11 @@ impl PendingMemoryCapture {
             "memory source no longer matches the committed capture"
         );
         Self::validate_rows(&rows)?;
-        Ok(rows)
+        // Receipts continue to verify their exact raw provenance. The Archive
+        // consumer, like Echo, receives only the owning accepted projection.
+        let accepted = self.rows(&turn.accepted_view());
+        Self::validate_rows(&accepted)?;
+        Ok(accepted)
     }
 
     /// Verify the original receipt before deriving a staging input. The admission
@@ -201,7 +205,8 @@ impl PendingMemoryCapture {
         binding: &CaptureBinding,
         retention: Option<MemoryRetentionBinding>,
     ) -> Result<Self> {
-        let rows = self.verified_rows(turn)?;
+        self.verified_rows(turn)?;
+        let rows = self.rows(turn);
         ensure!(
             self.receipt.is_none()
                 && self.binding.profile_id == binding.profile_id
@@ -224,6 +229,7 @@ impl PendingMemoryCapture {
     }
 
     fn echo(&self, turn: &Turn) -> Vec<CapturedEcho> {
+        let turn = turn.accepted_view();
         if !self.archive_by_entry {
             return Vec::new();
         }
@@ -501,7 +507,7 @@ mod tests {
             rel_id: "rel".into(),
             phy_id: "phy".into(),
         };
-        let mut turn = Turn { message_times: vec![],
+        let mut turn = Turn { guards: Default::default(), message_times: vec![],
             attachments: vec![],
             prompt: "password=example".into(),
             context: "private file content".into(),

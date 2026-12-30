@@ -58,7 +58,7 @@ fn fixture() -> (Mercury, Fake) {
     app.open_chat(chat);
     app.portal_connected = true;
     app.chat.ready = true;
-    app.history.turns = vec![mercury_engine::Turn {
+    app.history.turns = vec![mercury_engine::Turn { guards: Default::default(),
         prompt: "First".into(),
         model: "fixture".into(),
         context: String::new(),

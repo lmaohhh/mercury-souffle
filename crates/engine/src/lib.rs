@@ -12,6 +12,10 @@ pub mod language;
 pub mod text;
 pub mod herdr;
 mod history;
+pub mod loop_guard;
+mod output_runtime;
+mod tool_runtime;
+mod tool_journal;
 pub mod native_root;
 pub mod history_search;
 mod hosted_effects;
@@ -100,7 +104,7 @@ pub mod petgen;
 pub use history::{Entry, History, Status, ToolCall, Turn, read_conversation, read_history, read_original_conversation, conversation_json, conversation_may_have_turns, conversation_turns, create_conversation, delete_conversation, has_conversation, restore_conversation, saved_conversation};
 pub mod cliproxyapi;
 pub mod fallback;
-pub use provider::{Config, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
+pub use provider::{Config, EndpointProtocol, EndpointRoutePreview, ProviderKind, DEFAULT_MODEL, OPENROUTER, OPENAI, ANTHROPIC, GOOGLE_AI_STUDIO, CLIPROXYAPI, OPENCODE_GO, COMMANDCODE};
 pub use history::{Store as ConversationWriter, persist_with_retry};
 use history::{PromptSnapshot, Store};
 use std::sync::Arc;
@@ -118,6 +122,7 @@ pub enum Event {
     /// A provider-supplied readable reasoning summary; never the opaque replay payload.
     ReasoningSummary(String),
     Warning(String),
+    LoopGuard(loop_guard::GuardReceipt),
     Approval { call: ToolCall, answer: Sender<bool>, expires_ms: i64 },
     Clarification { question: String, choices: Vec<String>, answer: Sender<String> },
     Correction { text: String },
@@ -219,6 +224,9 @@ fn active_provider_route(provider: &Provider) -> inference::ProviderRoute {
 }
 
 #[cfg(test)]
+#[path = "../tests/loop_guards/support/mod.rs"]
+mod loop_guard_test_support;
+#[cfg(test)]
 mod provider_route_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -247,6 +255,12 @@ pub struct Session { processes: Option<processes::Registry>, code_execution: cod
     /// Canonical Bot Chat bot name when the gateway opened this session as one.
     bot_chat: Option<String>,
     dm_chain: bot_relay::DmChain,
+}
+
+impl tool_runtime::GuardEventSink for Sender<Event> {
+    fn publish_guard(&self, receipt: loop_guard::GuardReceipt) {
+        let _ = self.try_send(Event::LoopGuard(receipt));
+    }
 }
 
 /// Usage is still observable when persistence fails. Send the warning first.
@@ -528,15 +542,7 @@ impl Session {
         }
         // A direct engine caller may supply only a Go endpoint and model. Recover the saved
         // native route so the base chat path does not silently use Chat Completions.
-        if needs_saved_native_route(&options, &config) {
-            let root = self.profile_root.join("providers");
-            if root.is_dir()
-                && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&root)
-                    .and_then(|store| store.native_route_for_config(&config))
-            {
-                options.fill_native_route(&route);
-            }
-        }
+        self.restore_saved_native_route(&config,&mut options);
         options.validate()?;
         Attachment::validate_set(&attachments)?;
         let input = if controls.restricted { SessionInput::TextOnly } else { self.input };
@@ -578,7 +584,7 @@ impl Session {
             }
         };
         let stopped = context.is_none();
-        self.history.turns.push(Turn { message_times: vec![], context: context.unwrap_or_default(), prompt, model, attachments, entries:vec![], status:Status::Running });
+        self.history.turns.push(Turn { guards: Default::default(), message_times: vec![], context: context.unwrap_or_default(), prompt, model, attachments, entries:vec![], status:Status::Running });
         self.publish(&events, controls.defer_history())?;
         if stopped {
             self.history.turns[index].status = Status::Interrupted;
@@ -605,6 +611,10 @@ impl Session {
                 self.publish(&events, controls.defer_history())?;
             }
         }
+        let output_guard = output_runtime::OutputSlot::default();
+        let allowance = provider::MAX_TOOL_CALLS.checked_mul(self.settings.max_turns)
+            .and_then(|n| n.checked_mul(code_execution::RPC_BUDGET + 1)).context("Native tool allowance overflow")?;
+        let tool_guard = tool_runtime::ToolRuntime::new(allowance);
         let result = hosted_effects::drive(controls.hosted_lease_expires_at_ms, &cancel, async {
             hosted_effects::check()?;
             let original = config.clone();
@@ -689,10 +699,11 @@ impl Session {
             let route = active_provider_route(&provider);
             // Keep the model-turn state out of the nested route and lease futures.
             let model_turn = Box::pin(self.run_model(
-                index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls,
+                index, provider, fallbacks, tried, python_memory, &events, &cancel, &controls, &output_guard,
             ));
-            plugin_worker::scope_route(route, model_turn).await
+            tool_guard.scope(plugin_worker::scope_route(route, model_turn)).await
         }).await;
+        self.settle_turn_guards(index,&tool_guard,&output_guard,&result,&events)?;
         let result = match result {
             Ok(result) => result,
             Err(error) => {
@@ -737,6 +748,52 @@ impl Session {
         Ok(())
     }
 
+    fn restore_saved_native_route(&self, config: &Config, options: &mut models::GenerationOptions) {
+        if needs_saved_native_route(options,config) {
+            let root = self.profile_root.join("providers");
+            if root.is_dir() && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&root)
+                .and_then(|store|store.native_route_for_config(config)) {
+                options.fill_native_route(&route);
+            }
+        }
+    }
+
+    fn discard_rejected_reasoning(&mut self, rejected: bool, route: Option<&str>) {
+        if rejected && let Some(route) = route {
+            for entry in self.history.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
+                if let Entry::Assistant { continuation, .. } = entry
+                    && continuation.as_ref().is_some_and(|saved| saved.route == route) {
+                    history::ProviderContinuation::clear_reasoning(continuation,true);
+                }
+            }
+        }
+    }
+
+    fn settle_turn_guards(
+        &mut self, index: usize, tools: &tool_runtime::ToolRuntime, output: &output_runtime::OutputSlot,
+        result: &std::result::Result<Option<Result<()>>, HostedEffectUnconfirmed>, events: &Sender<Event>,
+    ) -> Result<()> {
+        tools.settle_journal(&mut self.history.turns[index],events);
+        self.history.turns[index].guards = tools.log();
+        if matches!(result,Ok(None) | Err(_)) { let _ = output.finish(true); }
+        if let Some((entry, delta)) = output.take_rejected_visible() {
+            let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.get_mut(entry) else {
+                bail!("Stopped output lost its bound raw assistant entry");
+            };
+            text.push_str(&delta);
+        }
+        let stopped = output.take().or_else(|| result.as_ref().ok()?.as_ref()?.as_ref().err()?
+            .downcast_ref::<loop_guard::output::OutputLoop>().cloned());
+        if let Some(error) = stopped {
+            self.history.turns[index].guards.record(error.receipt.clone());
+            let _ = events.try_send(Event::LoopGuard(error.receipt));
+            if let Some(usage) = error.usage {
+                record_reply_usage(&self.directory,self.effective_route.as_ref(),index,(usage,None),events)?;
+            }
+        }
+        Ok(())
+    }
+
     async fn fit_model_messages(
         &mut self,
         index: usize,
@@ -750,11 +807,21 @@ impl Session {
         defer_commit: bool,
     ) -> Result<()> {
         let redact = self.settings.redact_secrets;
-        if self.automatic_enabled() && context::compress_with_budget(
-            &mut self.history, index, provider, budget, redact, &self.directory,
-            self.optimization_plugin, dispatch_budget,
-        ).await? {
-            self.refresh_compacted_messages(index, messages, replay, events, defer_commit)?;
+        if self.automatic_enabled() {
+            let compressed = context::compress_with_budget(
+                &mut self.history, index, provider, budget, redact, &self.directory,
+                self.optimization_plugin, dispatch_budget,
+            ).await;
+            // A fallback's foreground summary can stop before that fallback is
+            // installed for chat inference. Its physical bill belongs here,
+            // not to the previous chat route. Non-dispatch/success keeps the
+            // ordinary inference owner unchanged.
+            if compressed.as_ref().err().is_some_and(loop_guard::output::is_loop) {
+                self.effective_route = Some(inference::effective_identity(provider));
+            }
+            if compressed? {
+                self.refresh_compacted_messages(index, messages, replay, events, defer_commit)?;
+            }
         }
         context::shorten_tool_results(messages, tools, budget);
         Ok(())
@@ -810,7 +877,10 @@ impl Session {
             result = context::compress_for_turn_limit(
                 &mut candidate, index, provider, budget, self.settings.redact_secrets,
                 &self.directory, summary_dispatch_budget,
-            ) => result.unwrap_or(false),
+            ) => match result {
+                Err(error) if loop_guard::output::is_loop(&error) => return Err(error),
+                result => result.unwrap_or(false),
+            },
         };
         if !recovered || cancel.is_cancelled() { return Ok(false); }
         let mut earlier = provider::conversation_messages(&candidate, &self.directory, continuation_route)?;
@@ -900,7 +970,7 @@ impl Session {
         &mut self, index: usize, mut provider: Provider, mut fallbacks: fallback::Chain,
         mut tried: std::collections::HashSet<[u8; 32]>,
         python_memory: Option<plugins::PythonMemory>, events: &Sender<Event>,
-        cancel: &CancellationToken, controls: &TurnControls,
+        cancel: &CancellationToken, controls: &TurnControls, output_guard: &output_runtime::OutputSlot,
     ) -> Result<()> {
         self.reasoning_summaries.clear();
         let mut summary_dispatch_budget = context::SummaryDispatchBudget::default();
@@ -1206,6 +1276,9 @@ impl Session {
             let budget = context::budget(&provider, size).await;
             hosted_effects::check()?;
             let compaction = TurnCompaction::begin(self, input, controls, &mut provider, budget);
+            // Foreground compression is already a physical request on this exact
+            // route. Its typed stop and bill may precede the first chat inference.
+            self.effective_route = Some(inference::effective_identity(&provider));
             let mut messages = self.round_messages(
                 index, &provider, budget, size, compaction, advertised, &system,
                 continuation_route.as_deref(), &mut summary_dispatch_budget, events,
@@ -1343,7 +1416,8 @@ impl Session {
                     self.configure_cache_tier(&mut provider, &identity);
                 }
                 self.effective_route = Some(identity);
-                let reply = provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
+                output_guard.bind(self.history.turns[index].entries.len().saturating_sub(1), 0);
+                let reply = output_guard.scope(provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
                     streamed = true;
                     turn_has_delivered_text |= !delta.is_empty();
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
@@ -1355,7 +1429,7 @@ impl Session {
                         saved = Instant::now();
                     }
                     Ok(())
-                });
+                }));
                 let reply = {
                     tokio::pin!(reply);
                     loop {
@@ -1371,6 +1445,7 @@ impl Session {
                     }
                 };
                 let Some(reply) = reply else {
+                    output_guard.finish(true)?;
                     if matches!(self.history.turns[index].entries.last(),
                         Some(Entry::Assistant { text, calls, .. }) if text.is_empty() && calls.is_empty())
                     {
@@ -1378,6 +1453,7 @@ impl Session {
                     }
                     continue 'round;
                 };
+                if reply.as_ref().err().is_some_and(loop_guard::output::is_loop) { return Err(reply.err().expect("loop error")); }
                 if let Some(reason) = provider::RefitRequired::pending(&reply, streamed, retried) {
                     hosted_effects::check()?;
                     if let (Some(query), Some(handoff)) = (context_query, handoff.as_ref()) {
@@ -1475,15 +1551,7 @@ impl Session {
             }
             self.summary_after_reply(&provider, budget, index, output.usage, sent_tokens,
                 controls, output.calls.is_empty(), cancel, events);
-            if output.rejected_reasoning && let Some(route) = continuation_route.as_deref() {
-                for entry in self.history.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
-                    if let Entry::Assistant { continuation, .. } = entry
-                        && continuation.as_ref().is_some_and(|saved| saved.route == route)
-                    {
-                        history::ProviderContinuation::clear_reasoning(continuation, true);
-                    }
-                }
-            }
+            self.discard_rejected_reasoning(output.rejected_reasoning,continuation_route.as_deref());
             continuation_route = output.replay_route.clone();
             if let Some(Entry::Assistant { continuation, .. }) = self.history.turns[index].entries.last_mut() {
                 *continuation = output.continuation;
@@ -1503,6 +1571,10 @@ impl Session {
             }
             self.publish(events, controls.defer_history())?;
             ensure!(round < self.settings.max_turns, "Stopped after {} rounds of tool calls",self.settings.max_turns);
+            let tool_guard = tool_runtime::ToolRuntime::current().context("Missing turn tool guard")?;
+            let tool_policies = mcp.iter().flat_map(|server| server.guard_policies()
+                .filter_map(move |(name,policy)| server.owner().map(|owner| ((owner.to_owned(),name),policy)))).collect();
+            tool_guard.freeze_policies(self.history.turns[index].entries.len().saturating_sub(1), &calls, &snapshot.owners, &tool_policies)?;
             let mut memory_called = false;
             let mut remaining = calls.as_slice();
             while let Some((call, next)) = remaining.split_first() {
@@ -1512,6 +1584,7 @@ impl Session {
                     let results = batch.run(&mut mcp, &self.settings, &self.profile_root, events).await?;
                     let count = std::num::NonZeroUsize::new(results.len())
                         .context("MCP batch returned no results")?;
+                    self.history.turns[index].guards = tool_guard.log();
                     for (call, (approved, value)) in remaining.iter().zip(results) {
                         let (result, media) = if approved && tool_media::has_media(&value) {
                             (String::new(), Some(value))
@@ -1520,6 +1593,7 @@ impl Session {
                         };
                         self.finish_tool(index, call.clone(), (approved, result, media, None), &mut mcp,
                             allowed_skills, events, controls.defer_history()).await?;
+                        tool_guard.1.lock().expect("tool journal poisoned").acknowledge(&call.id);
                     }
                     remaining = &remaining[count.get()..];
                     continue;
@@ -1529,6 +1603,7 @@ impl Session {
                 hosted_effects::check()?;
                 let mut media_result = None;
                 let mut skill_read = None;
+                let mut outcome = loop_guard::tools::OutcomeKind::NotRun;
                 let owner = snapshot.owners.get(&call.name);
                 let spec = advertised.iter().find(|spec| spec["function"]["name"] == call.name);
                 let live_spec = live.tools.iter().find(|spec| spec["function"]["name"] == call.name);
@@ -1570,7 +1645,10 @@ impl Session {
                     #[cfg(feature = "warlock")]
                     warlock: warlock.as_ref(),
                 });
-                let (approved, result) = if !available {
+                let (admission,refusal) = tool_guard.claim_available(&call,available,events);
+                let (approved, result) = if let Some(refusal) = refusal {
+                    (false,refusal)
+                } else if !available {
                     (false, unavailable_tool().to_string())
                 } else if call.name == "clarify" && clarify {
                     turn_controls::clarify(&call, events, self.settings.approval_timeout).await?
@@ -1724,11 +1802,15 @@ impl Session {
                             mcp: &mut mcp,
                             media_result: &mut media_result,
                             skill_read: &mut skill_read,
+                            outcome: &mut outcome,
                             #[cfg(feature = "warlock")]
                             warlock: warlock.as_ref(),
                         },
                     ).await?
                 };
+                let raw = media_result.clone().unwrap_or_else(|| serde_json::from_str(&result).unwrap_or_else(|_| Value::String(result.clone())));
+                tool_guard.observe(admission,tool_runtime::resolve(outcome,approved),&raw,&call,None,events);
+                self.history.turns[index].guards = tool_guard.log();
                 self.finish_tool(index, call, (approved, result, media_result, skill_read), &mut mcp,
                     allowed_skills, events, controls.defer_history()).await?;
             }
@@ -1808,6 +1890,7 @@ impl Session {
             mcp,
             media_result,
             skill_read,
+            outcome,
             #[cfg(feature = "warlock")]
             warlock,
         } = context;
@@ -1825,6 +1908,7 @@ impl Session {
                     plugin_request,
                     session_id,
                     skill_read,
+                    outcome,
                 };
                 let (approved, output) = handle_tool(
                     call,
@@ -1928,6 +2012,9 @@ impl Session {
             profile: &self.profile_root,
             session_id,
             live_specs: &nested_specs,
+            live_owners: &live.owners,
+            parent_call: &call.id,
+            ordinal: 0,
         };
         let result = kernels.execute_with_protected(&owner, code, reset, enabled, &protected, cancel, dispatcher).await;
         self.code_execution = kernels;
@@ -1976,6 +2063,10 @@ impl Session {
             None => page,
         };
         if approved && let Some(hints) = self.tools.project_hints(&call.arguments) { result.push_str(&hints); }
+        if let Some(guard) = tool_runtime::ToolRuntime::current() {
+            let notices = guard.notices(&call);
+            for notice in notices { result.push_str(&format!("\n[Mercury guard: {}]",notice.message)); }
+        }
         self.history.turns[index].entries.push(Entry::Tool { id: call.id, name: call.name, approved, result, content });
         self.publish(events, defer_history)
     }
@@ -2034,6 +2125,7 @@ struct ToolDispatchContext<'a> {
     mcp: &'a mut Vec<mcp::Mcp>,
     media_result: &'a mut Option<Value>,
     skill_read: &'a mut Option<managed_skills::SkillUse>,
+    outcome: &'a mut loop_guard::tools::OutcomeKind,
     #[cfg(feature = "warlock")]
     warlock: Option<&'a native_warlock::Turn>,
 }
@@ -2046,6 +2138,7 @@ struct ToolContract<'a> {
     plugin_request: Option<&'a plugin_hooks::ToolRequest>,
     session_id: Option<String>,
     skill_read: &'a mut Option<managed_skills::SkillUse>,
+    outcome: &'a mut loop_guard::tools::OutcomeKind,
 }
 
 fn add_code_execution_specs(
@@ -2074,15 +2167,19 @@ struct CodeRpcDispatcher<'a> {
     profile: &'a Path,
     session_id: Option<String>,
     live_specs: &'a [Value],
+    live_owners: &'a std::collections::BTreeMap<String,String>,
+    parent_call: &'a str,
+    ordinal: u32,
 }
 
 impl code_execution::RpcDispatcher for CodeRpcDispatcher<'_> {
     fn dispatch<'a>(&'a mut self, rpc: code_execution::RpcCall) -> impl std::future::Future<Output = Value> + Send + 'a {
+        self.ordinal = self.ordinal.saturating_add(1);
         dispatch_code_rpc(
             rpc, self.index, self.events, self.context,
             self.processes.as_deref_mut(), self.mcp.as_mut_slice(),
             self.settings, self.profile,
-            self.session_id.clone(), self.live_specs,
+            self.session_id.clone(), self.live_specs, self.live_owners, self.parent_call, self.ordinal,
         )
     }
 }
@@ -2093,9 +2190,11 @@ async fn dispatch_code_rpc(
     mcp: &mut [mcp::Mcp], settings: &settings::ProfileSettings, profile: &Path,
     session_id: Option<String>,
     live_specs: &[Value],
+    live_owners: &std::collections::BTreeMap<String,String>, parent_call: &str, ordinal: u32,
 ) -> Value {
     let name = rpc.name;
     let mut args = rpc.args;
+    let mut validation_error = None;
     if !code_execution::NESTED_TOOL_NAMES.contains(&name.as_str()) || !tool_enabled_now(profile, &name) {
         return unavailable_tool();
     }
@@ -2119,11 +2218,11 @@ async fn dispatch_code_rpc(
             }
         }
         "patch" => {
-            return json!({"error":"Mercury's approved patch API uses line-numbered hunks and does not accept old_string/new_string or V4A arguments; call the native patch tool directly."});
+            validation_error = Some("Mercury's approved patch API uses line-numbered hunks and does not accept old_string/new_string or V4A arguments; call the native patch tool directly.");
         }
         "terminal" => {
             if args.as_object().is_none_or(|fields| fields.keys().any(|key| !["command","timeout","workdir"].contains(&key.as_str()))) {
-                return json!({"error":"Nested terminal accepts command, timeout, and workdir only; background and PTY execution are unavailable."});
+                validation_error = Some("Nested terminal accepts command, timeout, and workdir only; background and PTY execution are unavailable.");
             }
         }
         _ => {}
@@ -2135,7 +2234,18 @@ async fn dispatch_code_rpc(
     if let Some(message) = plugin_hooks::pre_tool_call(mcp, &call, None).await {
         return json!({"error":message});
     }
+    let Some(owner) = live_owners.get(&name) else { return unavailable_tool(); };
+    let guard = tool_runtime::ToolRuntime::current();
+    let admission = match &guard {
+        Some(guard) => match guard.nested(owner,&name,&args) {
+            Ok(loop_guard::tools::Admission::Refuse(receipt)) => return guard.refuse(receipt,&call,Some((parent_call,ordinal)),events),
+            Ok(admission) => Some(admission),
+            Err(error) => return json!({"error":error.to_string()}),
+        },
+        None => None,
+    };
     let mut skill_read = None;
+    let mut outcome = loop_guard::tools::OutcomeKind::NotRun;
     let contract = ToolContract {
         #[cfg(feature = "warlock")]
         warlock: None,
@@ -2144,15 +2254,22 @@ async fn dispatch_code_rpc(
         plugin_request: None,
         session_id,
         skill_read: &mut skill_read,
+        outcome: &mut outcome,
     };
-    match handle_tool(&call,index,events,context,processes,mcp,settings,profile,contract).await {
-        Ok((true,value)) => {
-            let transformed = plugin_hooks::after_tool_call(mcp,&call,value.to_string()).await;
-            serde_json::from_str(&transformed).unwrap_or_else(|_| Value::String(transformed))
+    let (approved,value) = if let Some(error) = validation_error {
+        tool_runtime::validation(contract.outcome,error)
+    } else {
+        match handle_tool(&call,index,events,context,processes,mcp,settings,profile,contract).await {
+            Ok(result) => result,
+            Err(error) => (true,json!({"error":format!("{error:#}")})),
         }
-        Ok((false,value)) => value,
-        Err(error) => json!({"error":format!("{error:#}")}),
-    }
+    };
+    let notices = guard.as_ref().map(|guard| guard.observe(admission,tool_runtime::resolve(outcome,approved),&value,&call,Some((parent_call,ordinal)),events)).unwrap_or_default();
+    let value = if approved {
+        let transformed = plugin_hooks::after_tool_call(mcp,&call,value.to_string()).await;
+        serde_json::from_str(&transformed).unwrap_or_else(|_| Value::String(transformed))
+    } else { value };
+    tool_runtime::annotate(value,notices)
 }
 
 fn tool_enabled_now(profile: &Path, name: &str) -> bool {
@@ -2237,7 +2354,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     if enabled_tool_settings(profile, &call.name).is_none() { return Ok((false, unavailable_tool())); }
     let args: Value = match serde_json::from_str(&call.arguments) {
         Ok(Value::Object(map)) => Value::Object(map),
-        _ => return Ok((false, json!({"error":"Tool arguments must be a JSON object"}))),
+        _ => return Ok(tool_runtime::validation(contract.outcome,"Tool arguments must be a JSON object")),
     };
     // This is a native profile tool, never an MCP/plugin name. Its mutations
     // only create immutable pending reviews; activation remains an operator
@@ -2261,11 +2378,11 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     if matches!(call.name.as_str(),"terminal"|"process_manage") && let Some(registry) = processes {
         let mut request = match processes::Request::parse(&call.name,args.clone()) {
             Ok(request) => request,
-            Err(error) => return Ok((false,json!({"error":error.to_string()}))),
+            Err(error) => return Ok(tool_runtime::validation(contract.outcome,error)),
         };
         let checkpoint = match registry.prepare_checkpoint(&mut request, context) {
             Ok(checkpoint) => checkpoint,
-            Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
+            Err(error) => return Ok(tool_runtime::validation(contract.outcome,format!("{error:#}"))),
         };
         if settings.needs_approval(&call.name,request.mutates(),false) {
             let review = match &checkpoint {
@@ -2299,7 +2416,7 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
     let mutates = if external.is_none() {
         match tools::validate(&call.name, &args, context) {
             Ok(approval) => approval.mutates_workspace,
-            Err(error) => return Ok((false, json!({"error":format!("{error:#}")}))),
+            Err(error) => return Ok(tool_runtime::validation(contract.outcome,format!("{error:#}"))),
         }
     } else { false };
     let review = contract.plugin_request
@@ -2322,7 +2439,9 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
                 return Ok((false, unavailable_tool()));
             }
             let _effect = hosted_effects::enter()?;
-            mcp.call_with_task(&call.name, &args, contract.plugin_request.map(|request| request.id.as_str())).await
+            let reply = mcp.call_with_task(&call.name, &args, contract.plugin_request.map(|request| request.id.as_str())).await;
+            if let Err(error) = &reply { *contract.outcome = mcp::failure_kind(error); }
+            reply
         }
         None => {
             hosted_effects::check()?;
@@ -2350,8 +2469,13 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             }else{local}
         },
     }.unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
-    if call.name=="get_current_time" && let Some(utc)=value["utc"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
-        let (time,zone)=if let Ok(zone)=settings.timezone.parse::<chrono_tz::Tz>() {
+    localize_tool_time(&call.name,&settings.timezone,&mut value);
+    Ok((true, value))
+}
+
+fn localize_tool_time(name: &str, timezone: &str, value: &mut Value) {
+    if name=="get_current_time" && let Some(utc)=value["utc"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
+        let (time,zone)=if let Ok(zone)=timezone.parse::<chrono_tz::Tz>() {
             (utc.with_timezone(&zone).to_rfc3339(),zone.to_string())
         } else {
             let local=utc.with_timezone(&chrono::Local);
@@ -2359,7 +2483,6 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         };
         value["local"]=json!(time); value["timezone"]=json!(zone);
     }
-    Ok((true, value))
 }
 
 use skill_catalog::merge_skills;

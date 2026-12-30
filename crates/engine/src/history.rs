@@ -1,4 +1,5 @@
 use crate::db;
+mod accepted;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,8 @@ pub enum Status { Running, Complete, Interrupted, Failed(String) }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Turn {
+    #[serde(default, flatten)]
+    pub guards: crate::loop_guard::GuardLog,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<crate::Attachment>,
     pub prompt: String,
@@ -897,7 +900,7 @@ mod storage_tests {
     use serde_json::json;
 
     pub(super) fn running(text: &str) -> Turn {
-        Turn { message_times: vec![], attachments: vec![], prompt: "p".into(), context: String::new(), model: "m".into(),
+        Turn { guards: Default::default(), message_times: vec![], attachments: vec![], prompt: "p".into(), context: String::new(), model: "m".into(),
             entries: vec![Entry::Assistant { continuation: None, text: text.into(), calls: vec![] }], status: Status::Running }
     }
 

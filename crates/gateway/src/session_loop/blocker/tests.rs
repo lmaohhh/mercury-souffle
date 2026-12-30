@@ -243,7 +243,7 @@ fn input(session: &LiveSession, at: i64) -> Attachment {
     let attachment =
         Attachment::capture_bytes(&session.dir, REPORT.into(), b"name,score\nfixture,2\n").unwrap();
     let mut view = lock(&session.view);
-    view.history.turns.push(Turn {
+    view.history.turns.push(Turn { guards: Default::default(),
         prompt: "Here is the input".into(),
         attachments: vec![attachment.clone()],
         entries: vec![],

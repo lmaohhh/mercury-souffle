@@ -7,7 +7,7 @@ use axum::{
 use std::{convert::Infallible, sync::Arc};
 
 fn turn(prompt: &str, reply: &str) -> Turn {
-    Turn {
+    Turn { guards: Default::default(),
         message_times: vec![],
         attachments: vec![],
         prompt: prompt.into(),
@@ -97,7 +97,7 @@ async fn provider(reply: &'static str) -> (Provider, Arc<Mutex<Vec<Value>>>) {
     (
         Provider::new(Config {
             kind: Default::default(),
-            commandcode_env_zdr: None,
+            commandcode_env_zdr: None, endpoint_protocol: None,
             cliproxyapi: None,
             base_url,
             model: "m".into(),
@@ -164,7 +164,7 @@ fn attachments_count_toward_the_retained_context_and_reach_the_summary() {
     )
     .unwrap();
     let mut history = History::default();
-    history.turns.push(Turn {
+    history.turns.push(Turn { guards: Default::default(),
         attachments: vec![file],
         ..turn("summarize it", "ok")
     });
@@ -196,7 +196,7 @@ async fn a_catalog_recovers_after_an_outage_and_windows_stay_endpoint_scoped() {
         model: "same-id".into(),
         api_key: String::new(),
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
     };
     let souffle = Config {
@@ -233,7 +233,7 @@ async fn headroom_is_what_the_window_leaves_after_this_turn() {
         model: "headroom".into(),
         api_key: String::new(),
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
     };
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -472,7 +472,7 @@ async fn turn_limit_compaction_rejects_truncated_summary_without_mutating_histor
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let provider = Provider::new(Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url,
         model: "m".into(),
@@ -534,7 +534,7 @@ async fn turn_limit_compaction_requires_a_final_event_and_restores_history() {
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let provider = Provider::new(Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url,
         model: "m".into(),
@@ -578,7 +578,7 @@ async fn turn_limit_compaction_requires_a_final_event_and_restores_history() {
 async fn a_failing_summarizer_does_not_stop_the_chat() {
     let provider = Provider::new(Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: "http://127.0.0.1:1/v1".into(),
         model: "m".into(),
@@ -653,7 +653,7 @@ fn recognizes_provider_overflow_errors() {
 fn a_body_cap_shrinks_the_request_without_relearning_the_window() {
     let provider = Provider::new(Config {
         kind: Default::default(),
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: "http://127.0.0.1:1/v1".into(),
         model: "body-cap-fixture".into(),
@@ -705,7 +705,7 @@ async fn oneshot_honors_the_supplied_native_route_and_session() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
         kind: crate::provider::ProviderKind::OpenCodeGo,
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("http://{}", listener.local_addr().unwrap()),
         model: "gpt-6-luna".into(),
@@ -763,7 +763,7 @@ async fn compaction_sends_the_same_conversation_session_as_the_chat() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let config = Config {
         kind: crate::provider::ProviderKind::OpenCodeGo,
-        commandcode_env_zdr: None,
+        commandcode_env_zdr: None, endpoint_protocol: None,
         cliproxyapi: None,
         base_url: format!("http://{}", listener.local_addr().unwrap()),
         model: "m".into(),

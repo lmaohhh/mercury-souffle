@@ -9,7 +9,7 @@ async fn session_undo_drops_the_last_turn_of_an_attached_session() {
     let parent = library.create_session(None, Some("Stored parent")).unwrap();
     let mut history = mercury_engine::History::default();
     for prompt in ["first question", ""] {
-        history.turns.push(mercury_engine::Turn {
+        history.turns.push(mercury_engine::Turn { guards: Default::default(),
             message_times: vec![],
             context: String::new(),
             attachments: vec![],

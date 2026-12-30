@@ -240,6 +240,7 @@ impl Shared {
             config.api_key.clone_from(&rotation.api_key);
             config.base_url.clone_from(&rotation.config.base_url);
             config.kind = rotation.config.kind;
+            config.endpoint_protocol = rotation.config.endpoint_protocol;
         }
         // Sessions not loaded here keep their scope on disk; re-mint it
         // there too, or reopening one would fence it as provider-changed.

@@ -944,7 +944,7 @@ mod route_selection_tests {
         // Candidate policy checks free_only (fail-closed for unknown pricing), saved ZDR under
         // data_collection=deny, upstream OpenRouter `only` vs local allowlists, and ignore.
         let route = FallbackProvider { provider: "endpoint:cc-1".into(), model: "text-only".into(), provider_group: None, api_mode: None, base_url: None };
-        let cc_cfg = Config { kind: ProviderKind::CommandCode, base_url: crate::COMMANDCODE.into(), model: "text-only".into(), commandcode_env_zdr: None, ..Default::default() };
+        let cc_cfg = Config { kind: ProviderKind::CommandCode, base_url: crate::COMMANDCODE.into(), model: "text-only".into(), commandcode_env_zdr: None, endpoint_protocol: None, ..Default::default() };
         let free_policy = ProviderRoutingPolicy { defaults: RoutingRule { free_only: Some(true), ..Default::default() }, ..Default::default() };
         assert!(free_policy.check_candidate(&route, &cc_cfg, Some(&text_only), true).is_err());
         let or_route = FallbackProvider { provider: "endpoint:or-1".into(), model: "anthropic/claude-sonnet-4".into(), provider_group: None, api_mode: None, base_url: None };

@@ -737,7 +737,7 @@ fn step(name: &str, result_id: Option<&str>) -> History {
         });
     }
     let mut history = History::default();
-    history.turns.push(Turn {
+    history.turns.push(Turn { guards: Default::default(),
         status: Status::Interrupted,
         prompt: "previous".into(),
         entries,
@@ -903,3 +903,6 @@ async fn a_cancelled_parent_fences_an_automatic_attempt_before_the_operator_can_
     assert_eq!(outcome(&settled)["recovered"], false);
     assert_eq!(ledger.stop_automatic_resume().unwrap(), 0);
 }
+
+#[path = "tests/endpoint_protocol.rs"]
+mod endpoint_protocol;
