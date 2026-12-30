@@ -41,6 +41,7 @@ impl CallGate {
     }
 }
 pub struct Script {
+    pub trace: bool,
     pub frames: Mutex<VecDeque<Frame>>,
     pub requests: Mutex<Vec<Value>>,
     pub effects: Mutex<Vec<Value>>,
@@ -59,10 +60,11 @@ pub struct Script {
     pub release: Semaphore,
 }
 impl Default for Script {
-    fn default() -> Self {Self {frames:Mutex::default(),requests:Mutex::default(),effects:Mutex::default(),tool_rows:Mutex::default(),served_tool_rows:Mutex::default(),helper_requests:Mutex::default(),helper_completions:Mutex::default(),call_gates:Mutex::default(),body_gates:Mutex::default(),completion_order:Mutex::default(),workers:Mutex::default(),calls:AtomicUsize::new(0),closed:AtomicUsize::new(0),started:Notify::new(),effect_completed:Notify::new(),release:Semaphore::new(0)}}
+    fn default() -> Self {Self {trace:false,frames:Mutex::default(),requests:Mutex::default(),effects:Mutex::default(),tool_rows:Mutex::default(),served_tool_rows:Mutex::default(),helper_requests:Mutex::default(),helper_completions:Mutex::default(),call_gates:Mutex::default(),body_gates:Mutex::default(),completion_order:Mutex::default(),workers:Mutex::default(),calls:AtomicUsize::new(0),closed:AtomicUsize::new(0),started:Notify::new(),effect_completed:Notify::new(),release:Semaphore::new(0)}}
 }
 impl Script {
     pub fn new(frames: Vec<Frame>) -> Arc<Self> { Arc::new(Self { frames:Mutex::new(frames.into()),release:Semaphore::new(0),..Default::default() }) }
+    pub fn traced(frames: Vec<Frame>) -> Arc<Self> { Arc::new(Self {trace:true,frames:Mutex::new(frames.into()),..Default::default()}) }
     pub fn gate(&self,index:usize) -> Arc<CallGate> {
         let gate=CallGate::new();
         assert!(self.call_gates.lock().unwrap().insert(index,gate.clone()).is_none());
@@ -87,35 +89,56 @@ impl Peer {
         let url=format!("http://{}",listener.local_addr().unwrap());
         let app=Router::new().route("/mcp",post(mcp).delete(||async{StatusCode::NO_CONTENT})).route("/helper-wait/{slot}",get(helper_wait)).fallback(post(model)).with_state(script.clone());
         let task=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
+        if script.trace { eprintln!("[output-deadline] peer={:p} stage=listen url={url}",Arc::as_ptr(&script)); }
         Self {url,script,task}
     }
 }
-struct Closed(Arc<Script>,Option<Arc<BodyWitness>>);
+struct Closed {
+    script: Arc<Script>, body_witness: Option<Arc<BodyWitness>>,
+    request: usize, bytes: usize, total: usize, chunks: usize, started: std::time::Instant,
+}
+impl Closed {
+    fn mark(&self,stage:&str) {
+        if self.script.trace { eprintln!("[output-deadline] peer={:p} request={} stage={stage} yielded_bytes={} total_bytes={} chunks={} elapsed_ms={}",Arc::as_ptr(&self.script),self.request,self.bytes,self.total,self.chunks,self.started.elapsed().as_millis()); }
+    }
+    fn yielded(&mut self,bytes:usize) {
+        if !self.script.trace { return; }
+        self.bytes+=bytes; self.chunks+=1;
+        if self.chunks==1 || self.chunks%4096==0 || self.bytes==self.total { self.mark("body-yield"); }
+    }
+}
 impl Drop for Closed {
     fn drop(&mut self) {
-        self.0.closed.fetch_add(1,SeqCst);
-        if let Some(witness)=&self.1 {
+        self.script.closed.fetch_add(1,SeqCst);
+        if let Some(witness)=&self.body_witness {
             witness.drops.fetch_add(1,SeqCst);
             witness.dropped.add_permits(1);
         }
+        self.mark("body-drop");
     }
 }
 async fn model(State(script):State<Arc<Script>>,OriginalUri(uri):OriginalUri,Json(body):Json<Value>) -> Response {
-    script.requests.lock().unwrap().push(json!({"path":uri.path(),"body":body}));
+    let request={let mut requests=script.requests.lock().unwrap();requests.push(json!({"path":uri.path(),"body":body}));requests.len()};
     let frame=script.frames.lock().unwrap().pop_front().unwrap_or_else(|| Frame::json(json!({"error":{"message":"unexpected-retry"}})));
+    if script.trace { eprintln!("[output-deadline] peer={:p} request={request} stage=http-accepted path={} body_bytes={} width={} hold={} json={}",Arc::as_ptr(&script),uri.path(),frame.body.len(),frame.width,frame.hold,frame.json); }
     if frame.json { return (StatusCode::from_u16(frame.status).unwrap(),[("content-type","application/json")],frame.body).into_response(); }
     let chunks:Vec<_>=frame.body.as_bytes().chunks(frame.width).map(Bytes::copy_from_slice).collect();
-    let witness=Closed(script.clone(),frame.body_witness);
-    let stream=futures_util::stream::unfold((chunks.into_iter(),frame.hold,Some(witness),script),|(mut chunks,hold,witness,script)|async move {
-        if let Some(chunk)=chunks.next() { return Some((Ok::<_,Infallible>(chunk),(chunks,hold,witness,script))); }
+    let witness=Closed {script:script.clone(),body_witness:frame.body_witness,request,bytes:0,total:frame.body.len(),chunks:0,started:std::time::Instant::now()};
+    let stream=futures_util::stream::unfold((chunks.into_iter(),frame.hold,Some(witness),script),|(mut chunks,hold,mut witness,script)|async move {
+        if let Some(chunk)=chunks.next() {
+            if let Some(closed)=witness.as_mut() { closed.yielded(chunk.len()); }
+            return Some((Ok::<_,Infallible>(chunk),(chunks,hold,witness,script)));
+        }
         if hold {
+            if let Some(closed)=witness.as_ref() { closed.mark("held-wait"); }
             script.started.notify_one();
             let _=script.release.acquire().await.unwrap();
-            if let Some(body)=witness.as_ref().and_then(|closed|closed.1.as_ref()) {
+            if let Some(body)=witness.as_ref().and_then(|closed|closed.body_witness.as_ref()) {
                 body.tail_reads.fetch_add(1,SeqCst);
                 return Some((Ok(Bytes::from_static(b"data: HELD_TAIL_MUST_NOT_BE_READ\n\n")),(chunks,false,witness,script)));
             }
         }
+        if let Some(closed)=witness.as_ref() { closed.mark("body-eof"); }
         None
     });
     Response::builder().header("content-type","text/event-stream").body(Body::from_stream(stream)).unwrap()

@@ -110,20 +110,24 @@ async fn single_delta_retains_exact_raw_entry_without_rejected_live_text() {
     for wire in Wire::ALL {
         for reasoning in [false, true] {
             for final_only in [false, true] {
+                let diagnostic_started = std::time::Instant::now();
+                eprintln!("[output-deadline] case=single wire={wire:?} reasoning={reasoning} final_only={final_only} stage=subcase-begin");
                 let (prefix, text) = single_delta_text();
-                let script = Script::new(vec![
+                let script = Script::traced(vec![
                     Frame::sse(tool_reply(wire, &[("landed", "write_file", json!({"path":"delta-entry.txt","content":"landed-once"}))])),
                     single_delta_frame(wire, &text, reasoning, final_only),
                     Frame::sse(reply(wire, "fresh response", false, false)),
                 ]);
                 let peer = Peer::start(script.clone()).await;
-                let secondary = Script::new(vec![Frame::sse(reply(wire, "unexpected fallback", false, false))]);
+                let secondary = Script::traced(vec![Frame::sse(reply(wire, "unexpected fallback", false, false))]);
                 let backup = Peer::start(secondary.clone()).await;
                 let root = tempfile::tempdir().unwrap(); profile(root.path()); fallback(root.path(), &backup, wire);
                 let mut session = Session::open(root.path()).unwrap();
                 session.record_turn(serde_json::from_value(json!({"prompt":"older prompt","model":"fixture","entries":[{"role":"assistant","text":"Prior raw quotation 🧭","calls":[]}],"status":{"state":"complete"}})).unwrap()).unwrap();
                 let prior = session.history().clone();
+                eprintln!("[output-deadline] case=single stage=guarded-begin elapsed_ms={}",diagnostic_started.elapsed().as_millis());
                 let events = run(&mut session, config(&peer, wire)).await;
+                eprintln!("[output-deadline] case=single stage=guarded-return elapsed_ms={} sends={} events={}",diagnostic_started.elapsed().as_millis(),script.sends(),events.len());
                 assert_eq!(script.sends(), 2, "one tool round and one output; no automatic retry");
                 assert_eq!(secondary.sends(), 0);
                 assert_route(&script, wire, "guard-fixture", 2);
@@ -176,7 +180,9 @@ async fn single_delta_retains_exact_raw_entry_without_rejected_live_text() {
                 let mut reopened = Session::open(root.path()).unwrap();
                 assert_eq!(reopened.history(), &raw_history);
                 assert_eq!(usage::read(root.path()).unwrap(), records);
+                eprintln!("[output-deadline] case=single stage=fresh-begin elapsed_ms={}",diagnostic_started.elapsed().as_millis());
                 run(&mut reopened, config(&peer, wire)).await;
+                eprintln!("[output-deadline] case=single stage=fresh-return elapsed_ms={} sends={}",diagnostic_started.elapsed().as_millis(),script.sends());
                 assert_eq!(&reopened.history().turns[..2], raw_history.turns.as_slice(), "drain once, never rewrite the prior raw entry");
                 assert_eq!(reopened.history().turns[2].status, Status::Complete);
                 assert!(matches!(&reopened.history().turns[2].entries[0], Entry::Assistant {text, ..} if text.starts_with("fresh response") && !text.contains("REJECTED_SINGLE_DELTA_END_")));
@@ -187,6 +193,7 @@ async fn single_delta_retains_exact_raw_entry_without_rejected_live_text() {
                 assert!(!replay.contains("REJECTED_SINGLE_DELTA_END_"));
                 drop(requests);
                 assert_eq!(script.sends(), 3); assert_eq!(secondary.sends(), 0);
+                eprintln!("[output-deadline] case=single wire={wire:?} reasoning={reasoning} final_only={final_only} stage=subcase-complete elapsed_ms={}",diagnostic_started.elapsed().as_millis());
             }
         }
     }
@@ -276,26 +283,47 @@ async fn cancelled_visible_delta_is_not_retained_twice_or_leaked_to_next_turn() 
 
 #[tokio::test]
 async fn redirected_request_retains_failed_piece_on_its_original_entry_only() {
+    let diagnostic_started = std::time::Instant::now();
+    eprintln!("[output-deadline] case=redirect wire=Chat stage=subcase-begin");
     let prefix = "Accepted before redirect 🧭.\n";
     let (_, text) = single_delta_text();
     let (held, witness) = Frame::sse(partial_delta(Wire::Chat, prefix)).held_with_witness();
-    let script = Script::new(vec![held, single_delta_frame(Wire::Chat, &text, false, false), Frame::sse(reply(Wire::Chat, "fresh after redirect", false, false))]);
+    let script = Script::traced(vec![held, single_delta_frame(Wire::Chat, &text, false, false), Frame::sse(reply(Wire::Chat, "fresh after redirect", false, false))]);
     let peer = Peer::start(script.clone()).await; let root = tempfile::tempdir().unwrap(); profile(root.path());
     let mut session = Session::open(root.path()).unwrap();
     let (events, inbox) = async_channel::unbounded(); let (corrections, correction_inbox) = async_channel::unbounded();
     let controls = mercury_engine::TurnControls {corrections:Some(correction_inbox), ..Default::default()};
     let controller = async {
+        eprintln!("[output-deadline] case=redirect stage=controller-start");
         let mut received = Vec::new();
         while let Ok(event) = inbox.recv().await {
             let delivered = matches!(&event, Event::Text(text) if text == prefix);
+            eprintln!("[output-deadline] case=redirect stage=controller-event elapsed_ms={} {} prefix_match={delivered}",diagnostic_started.elapsed().as_millis(),output_deadline_event(&event));
             received.push(event);
-            if delivered { corrections.send(mercury_engine::TurnCorrection::Redirect("Redirect to the new request".into())).await.unwrap(); break; }
+            if delivered {
+                eprintln!("[output-deadline] case=redirect stage=correction-send");
+                corrections.send(mercury_engine::TurnCorrection::Redirect("Redirect to the new request".into())).await.unwrap();
+                eprintln!("[output-deadline] case=redirect stage=correction-sent");
+                break;
+            }
         }
+        eprintln!("[output-deadline] case=redirect stage=controller-return elapsed_ms={}",diagnostic_started.elapsed().as_millis());
         received
     };
-    let (result, mut received) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::join!(session.run_controlled_turn(config(&peer, Wire::Chat), Default::default(), "redirect fixture".into(), vec![], events, CancellationToken::new(), controls), controller)
-    }).await.expect("redirect deadline"); result.unwrap();
+    let joined = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let turn = async {
+            eprintln!("[output-deadline] case=redirect stage=turn-begin");
+            let result = session.run_controlled_turn(config(&peer, Wire::Chat), Default::default(), "redirect fixture".into(), vec![], events, CancellationToken::new(), controls).await;
+            eprintln!("[output-deadline] case=redirect stage=turn-return elapsed_ms={} ok={}",diagnostic_started.elapsed().as_millis(),result.is_ok());
+            result
+        };
+        tokio::join!(turn, controller)
+    }).await;
+    eprintln!("[output-deadline] case=redirect stage=join-return elapsed_ms={} timed_out={} buffered_events={} turns={}",diagnostic_started.elapsed().as_millis(),joined.is_err(),inbox.len(),session.history().turns.len());
+    if joined.is_err() {
+        while let Ok(event)=inbox.try_recv() { eprintln!("[output-deadline] timeout-event {}",output_deadline_event(&event)); }
+    }
+    let (result, mut received) = joined.expect("redirect deadline"); result.unwrap();
     received.extend(std::iter::from_fn(|| inbox.try_recv().ok()));
     let turn = &session.history().turns[0];
     assert!(matches!(&turn.status, Status::Failed(_)));
@@ -314,7 +342,9 @@ async fn redirected_request_retains_failed_piece_on_its_original_entry_only() {
     assert_eq!(witness.tail_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
     let raw_turn = turn.clone();
     // The admitted-turn caller owns terminal commit. A following ordinary turn publishes both.
+    eprintln!("[output-deadline] case=redirect stage=fresh-begin elapsed_ms={}",diagnostic_started.elapsed().as_millis());
     run(&mut session, config(&peer, Wire::Chat)).await;
+    eprintln!("[output-deadline] case=redirect stage=fresh-return elapsed_ms={}",diagnostic_started.elapsed().as_millis());
     assert_eq!(session.history().turns[0], raw_turn);
     assert_eq!(session.history().turns[1].status, Status::Complete);
     assert_eq!(script.sends(), 3);

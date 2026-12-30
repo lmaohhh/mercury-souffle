@@ -29,8 +29,25 @@ fn mcp(root:&std::path::Path,peer:&Peer,parallel:bool) {
 }
 async fn run(session:&mut Session,config:Config)->Vec<Event> {
     let (events,inbox)=async_channel::unbounded();
-    tokio::time::timeout(std::time::Duration::from_secs(30),session.turn(config,"Independent fixture request".into(),events,CancellationToken::new())).await.expect("turn deadline").unwrap();
+    let result=tokio::time::timeout(std::time::Duration::from_secs(30),session.turn(config,"Independent fixture request".into(),events,CancellationToken::new())).await;
+    if result.is_err() {
+        eprintln!("[output-deadline] stage=turn-timeout turns={} buffered_events={}",session.history().turns.len(),inbox.len());
+        while let Ok(event)=inbox.try_recv() { eprintln!("[output-deadline] timeout-event {}",output_deadline_event(&event)); }
+    }
+    result.expect("turn deadline").unwrap();
     std::iter::from_fn(||inbox.try_recv().ok()).collect()
+}
+
+fn output_deadline_event(event:&Event)->String {
+    match event {
+        Event::Snapshot(history)=>format!("snapshot turns={} entries={}",history.turns.len(),history.turns.last().map_or(0,|turn|turn.entries.len())),
+        Event::Text(text)=>format!("text bytes={}",text.len()),
+        Event::Correction{text}=>format!("correction bytes={}",text.len()),
+        Event::LoopGuard(receipt)=>format!("loop-guard entry={} code={:?} channel={:?} keep={:?}",receipt.entry_index,receipt.code,receipt.channel,receipt.replay_keep_bytes),
+        Event::Usage(_)=>"usage".into(),
+        Event::Warning(_)=>"warning".into(),
+        _=>"other".into(),
+    }
 }
 
 fn fallback(root:&std::path::Path,peer:&Peer,wire:Wire) {
