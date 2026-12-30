@@ -1,3 +1,6 @@
+#[path="tests/loop_guards.rs"]
+mod loop_guards;
+
 use super::*;
 use crate::{Config, credentials::EndpointStore};
 use axum::{Json, Router, http::HeaderMap, routing::post};

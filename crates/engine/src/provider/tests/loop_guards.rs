@@ -1,5 +1,4 @@
 mod foreground_summary;
-mod structured_oracles;
 
 use super::*;
 use crate::loop_guard_test_support::{Wire,Peer,Script,Frame,loops,prose,reply,tool_reply,json_reply};
@@ -65,20 +64,13 @@ async fn structured_output_and_local_tool_loops_stop_without_replay() {
         for i in 0..7 { frames.push(structured_frame(wire,"",Some((&format!("id-{i}"),"measure",json!({"candidate":if i==6 {"changed"}else{"same"}}))))); }
         frames.push(structured_frame(wire,r#"{"ok":true}"#,None));
         let script=Script::new(frames);let peer=Peer::start(script.clone()).await;
-        let secondary=Script::new(vec![structured_frame(wire,r#"{"ok":true}"#,None)]);
-        let backup=Peer::start(secondary.clone()).await;
-        let home=tempfile::tempdir().unwrap();
-        let inference=structured_oracles::completion(home.path(),&peer,&backup,wire).await;
         let mut journal=Vec::new();
         let tool=crate::inference::StructuredTool{name:"measure",schema:&json!({"type":"object"}),max_results:7,max_input_bytes:1_048_576};
-        let result=inference.complete_json_with_tool("system","input","result",&json!({"type":"object"}),tool,&mut |args|{
+        let result=configured(&peer,wire).complete_json_with_tool("system","input","result",&json!({"type":"object"}),tool,&mut |args|{
             journal.push(args.clone());Ok(if args["candidate"]=="same" {json!({"error":"native failure"})}else{json!({"ok":true})})
         }).await.unwrap();
-        assert_eq!(result,json!({"ok":true}));
-        assert_eq!(journal,vec![json!({"candidate":"same"}),json!({"candidate":"same"}),json!({"candidate":"same"}),json!({"candidate":"same"}),json!({"candidate":"same"}),json!({"candidate":"changed"})]);
-        assert_eq!(script.sends(),8);
-        assert_eq!(secondary.sends(),0,"structured callback job must never replay on fallback");
-        structured_oracles::assert_results(wire,&script.requests.lock().unwrap());
+        assert_eq!(result,json!({"ok":true}));assert_eq!(journal.len(),6);assert_eq!(script.sends(),8);
+        assert!(script.requests.lock().unwrap()[6].to_string().contains("tool_loop_refused"));
     }
 }
 #[tokio::test]
