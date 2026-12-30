@@ -258,6 +258,112 @@ class Accounting(unittest.TestCase):
                 v.verify_results(self.results, self.build)
             node.st_file_attributes = 0
 
+    def cargo_layout(self, prefix='targets/candidate-time', other=None):
+        MemoryPath.reset()
+        self.root.mkdir()
+        self.layout()
+        static = self.root/'static'
+        folder = 'release/build/serde-1234567890abcdef'
+        first = static/prefix/folder/'build-script-build.exe'
+        second = static/(other or prefix)/folder/'build_script_build-1234567890abcdef.exe'
+        pdb = static/'inputs/native-peer.pdb'
+        for path, data in ((first, b'build script'), (second, b'build script'), (pdb, b'symbols')):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            name = path.relative_to(static).as_posix()
+            self.build['static_inventory'][name] = c.digest(data)
+            self.build['static_sizes'][name] = len(data)
+        # Separate observations of one file, so inconsistent stats can be injected.
+        second.lstat().st_ino = first.lstat().st_ino
+        first.lstat().st_nlink = second.lstat().st_nlink = 2
+        (self.root/'build.json').write_bytes(c.compact(self.build)+b'\n')
+        return first, second, pdb
+
+    def test_cargo_groups_and_peer_symbols(self):
+        for key in ('baseline-time', 'baseline-alloc', 'candidate-time', 'candidate-alloc'):
+            with self.subTest(key=key):
+                a, b, pdb = self.cargo_layout('targets/'+key)
+                with self.assertRaisesRegex(c.Invalid, 'overlay identity'):
+                    v.verify_build(self.args)
+                inventory = c.OutputInventory(self.root, self.build, complete=False)
+                self.assertTrue({a, b, pdb} <= set(inventory.snapshot))
+                self.results.mkdir()
+                (self.root/'measure-private').mkdir()
+                inventory.bind()
+                MemoryPath.reads.clear()
+                iterdir = MemoryPath.iterdir
+                def top_only(path):
+                    self.assertIn(path, (self.root, self.root/'static'))
+                    return iterdir(path)
+                with mock.patch.object(MemoryPath, 'iterdir', top_only):
+                    for _ in range(len(inventory.snapshot)):
+                        inventory.sample()
+                self.assertEqual(MemoryPath.reads, [])
+                inventory.unchanged()
+                for name in FILES:
+                    (self.results/name).write_bytes(b'{}')
+                c.verify_output(self.results, self.build)
+                self.assertTrue({a, b, pdb} <= set(MemoryPath.reads))
+
+    def test_cargo_group_scope(self):
+        for prefix, other in [('targets/candidate-time', 'targets/baseline-time'),
+                              ('targets/candidate-time', 'targets/candidate-alloc'),
+                              ('targets/control-time', None), ('targets/candidate-time-extra', None),
+                              ('logs', None), ('sources/baseline', None), ('inputs', None)]:
+            self.cargo_layout(prefix, other)
+            with self.subTest(prefix=prefix, other=other), self.assertRaises(c.Invalid):
+                c.OutputInventory(self.root, self.build)
+        self.cargo_layout()
+        a, b = (self.root/'static/inputs'/name for name in ('baseline-time.exe', 'control-time.exe'))
+        b.lstat().st_ino = a.lstat().st_ino
+        a.lstat().st_nlink = b.lstat().st_nlink = 2
+        with self.assertRaises(c.Invalid):
+            c.OutputInventory(self.root, self.build)
+
+    def test_cargo_group_receipts(self):
+        for fault in ('omitted alias', 'unlisted pdb', 'missing alias', 'different hash', 'different size'):
+            a, b, pdb = self.cargo_layout()
+            path = pdb if fault == 'unlisted pdb' else b
+            key = path.relative_to(self.root/'static').as_posix()
+            if fault == 'missing alias':
+                path.unlink()
+            elif fault.startswith('different'):
+                # Each path still matches its own receipt, but not its alias.
+                data = b'X'*a.stat().st_size + (b'!' if fault == 'different size' else b'')
+                path.write_bytes(data)
+                self.build['static_inventory'][key] = c.digest(data)
+                self.build['static_sizes'][key] = len(data)
+            else:
+                del self.build['static_inventory'][key], self.build['static_sizes'][key]
+            (self.root/'build.json').write_bytes(c.compact(self.build)+b'\n')
+            with self.subTest(fault=fault), self.assertRaises(c.Invalid):
+                c.OutputInventory(self.root, self.build)
+
+    def test_cargo_group_identity_and_count(self):
+        a, b, _ = self.cargo_layout()
+        for field, left, right in [('st_nlink', 3, 3), ('st_nlink', 2, 1), ('st_nlink', 2, 3),
+                                   ('st_ino', 0, 0), ('st_dev', 1, 2), ('st_dev', 0, 0),
+                                   ('st_file_attributes', 0, 1024), ('st_mode', stat.S_IFREG, stat.S_IFLNK)]:
+            with self.subTest(field=field, values=(left, right)), \
+                    mock.patch.object(a.stat(), field, left), mock.patch.object(b.stat(), field, right), \
+                    self.assertRaises(c.Invalid):
+                c.OutputInventory(self.root, self.build)
+
+    def test_cargo_group_drift_at_sample_and_cold_scan(self):
+        a, b, _ = self.cargo_layout()
+        inventory = c.OutputInventory(self.root, self.build)
+        self.results.mkdir()
+        (self.root/'measure-private').mkdir()
+        inventory.bind()
+        for field, value in [('st_nlink', 3), ('st_ino', 999), ('st_file_attributes', 1024)]:
+            with self.subTest(field=field), mock.patch.object(b.stat(), field, value):
+                inventory.samples = iter([a])  # The other alias drifted.
+                with self.assertRaises(c.Invalid):
+                    inventory.sample()
+                inventory.samples = iter([inventory.static])  # Force the cold scan to catch it.
+                with self.assertRaises(c.Invalid):
+                    inventory.unchanged()
+
     def test_live_roots_and_cold_only_hashes(self):
         self.layout()
         m = runner.Measurement(self.args, self.build, guard_factory=lambda *a, **kw: None)
