@@ -61,6 +61,20 @@ class WorkflowContract(unittest.TestCase):
                 self.assertIn("          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64\n", selected[0])
         self.assertIn("      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4\n", build)
 
+    def test_cua_identity_checkout_includes_merge_parents(self):
+        # A depth-one checkout makes git show --format=%P return no parents.
+        source = (ROOT / ".github/workflows/cua-check.yml").read_text(encoding="utf-8")
+        steps = source.split("\n    steps:\n", 1)[1].split("\n      - ")
+        checkouts = [step for step in steps if "uses: actions/checkout@" in step]
+        emitters = [step for step in steps if "scripts/release_gate.py identity --output" in step]
+        self.assertEqual((len(checkouts), len(emitters)), (1, 1))
+        self.assertLess(steps.index(checkouts[0]), steps.index(emitters[0]))
+        self.assertIn("          persist-credentials: false", checkouts[0].splitlines())
+        depths = [line.split(":", 1)[1].strip() for line in checkouts[0].splitlines()
+                  if line.startswith("          fetch-depth:")]
+        self.assertEqual(len(depths), 1, "checkout must fetch the tested commit's parents")
+        self.assertTrue(depths[0].isdecimal() and int(depths[0]) != 1, depths)
+
     def test_matched_suite_uses_pinned_archive_and_all_mechanism_suites(self):
         text = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
         checks = text.split("- name: Check the native fixture and matched supervisor mechanisms", 1)[1].split("- name:", 1)[0]
@@ -69,7 +83,8 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("aefd73e97b35ac14609ce793649243578d1956ba -- crates/gateway/src/cua.rs crates/engine/src/mcp.rs", checks)
         self.assertIn("$env:MERCURY_CUA_TEST_BASE_ARCHIVE", checks)
         commands = [line.strip() for line in checks.splitlines() if line.strip()]
-        for script in ('scripts/test_prepare_mcp_peer.py', 'scripts/test_cua_wrapper_perf_build.py', 'scripts/test_cua_wrapper_perf_deadline.py', 'scripts/test_cua_wrapper_perf.py'):
+        for script in ('scripts/test_prepare_mcp_peer.py', 'scripts/test_cua_wrapper_perf_build.py', 'scripts/test_cua_wrapper_perf_deadline.py', 'scripts/test_cua_wrapper_perf.py',
+                       'scripts/test_cua_wrapper_perf_accounting.py', 'scripts/test_cua_wrapper_perf_evidence.py', 'scripts/test_cua_wrapper_perf_ownership.py'):
             with self.subTest(script=script):
                 command = "& $env:PYO3_PYTHON -B " + script
                 self.assertEqual(commands.count(command), 1)
