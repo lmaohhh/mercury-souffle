@@ -1,1 +1,12 @@
 /.standards/** -text whitespace=cr-at-eol
+
+# Match the byte hashes used by the CUA overlay and its common test peer.
+/crates/engine/src/mcp/native_peer.rs text eol=lf
+/crates/gateway/src/cua/perf_alloc.rs text eol=lf
+/crates/gateway/src/cua/perf_contract.rs text eol=lf
+/crates/gateway/src/cua/perf_fixture.rs text eol=lf
+/crates/gateway/src/cua/perf_goldens.json text eol=lf
+/crates/gateway/src/cua/perf_peer.rs text eol=lf
+/crates/gateway/src/cua/perf_source_contracts.json text eol=lf
+/crates/gateway/src/cua/perf_tests.rs text eol=lf
+/scripts/cua_wrapper_perf_overlay.json text eol=lf
