@@ -698,7 +698,7 @@ impl TrustedStdioSession {
         let parent = binary.parent().context("Configured stdio MCP server has no parent directory")?;
         let spec = Stdio {
             command: binary.to_string_lossy().into_owned(),
-            args: vec!["mcp".into()],
+            args: vec!["mcp".into(), "--legacy-mcp".into()],
             env: vec![],
             cwd: parent.to_owned(),
             inherit: crate::environment::Inherit::None,
