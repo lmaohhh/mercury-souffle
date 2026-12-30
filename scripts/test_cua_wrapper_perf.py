@@ -335,6 +335,94 @@ class ProtocolMechanisms(unittest.TestCase):
             (home/"reply.template").write_bytes((root/"reply.template").read_bytes())
             with self.assertRaisesRegex(c.Invalid,"private"):m.store.size()
 
+    def _at_exit(self, td, case):
+        # Use the real store and registration callback; no sampler thread or
+        # synchronized fake-worker disposal can fill in a missed EXIT charge.
+        m=object.__new__(runner.Measurement)
+        base=Path(td).resolve();m.private=base/"private";home=m.private/"calibration-B0"
+        root=home/"mercury-cua-perf-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+        root.mkdir(parents=True)
+        m.home_sessions={home:"calibration:B0"};m.instances=set();m.inputs={};m.active=None
+        m.store=c.ArtifactStore(base/"results");m.store.external_size=m.private_output_bytes
+        public=b"unrelated history\n";(m.store.root/"events.jsonl").write_bytes(public)
+        gold,table=fake.resources();image=b"synthetic input";exe=root/c.PEER_NAME
+        sources={name:dict(pristine={c.MCP:c.digest(blobs[c.MCP])},
+                           overlaid={c.MCP:c.digest(blobs[c.MCP])})
+                 for name,blobs in fake.archive_sources().items()}
+        m.build=dict(goldens=gold,source_contracts=table,sources=sources,
+                     peer=dict(fake.receipt(image),path="static/inputs/native-peer.exe"),
+                     static_sizes={"inputs/native-peer.exe":len(image)})
+        exe.write_bytes(image)
+        for name,data in fake.static_inputs(case).items():(root/name).write_bytes(data)
+        owner=types.SimpleNamespace(registered={111},on_exit=m.peer_exiting)
+        m.begin_command(owner,home,dict(id=10,op="oracle",case=case,iterations=1))
+        m.register_peer(owner,111,dict(image=str(exe),created=100))
+        launch=dict(args=["mcp"],cwd=str(root),executable=str(exe),environment_names=[])
+        (root/"launch.json").write_bytes(fake.encoded(launch))
+        (root/"wire.jsonl").write_bytes(fake.requests(1));(root/"eof.seen").write_bytes(b"EOF")
+        combined=m.store.reserve+len(public)+sum(p.stat().st_size for p in root.iterdir())
+        self.assertEqual(len(m.inputs),3);self.assertLess(m.store.peak,combined)
+        broker=object.__new__(w.OwnedJob.ReceiptBroker)
+        broker.api=mock.Mock();broker.owner=owner;broker.active={111};broker.job=object()
+        broker.errors=[];broker.error=None
+        return m,broker,root,combined
+
+    def test_exit_charges_all_six_files_before_continuation_without_a_monitor_tick(self):
+        for case,short,kill_fails in itertools.product(("T1","T2"),(0,1),(False,True)):
+            if kill_fails and not short:continue
+            with self.subTest(case=case,short=short,kill_fails=kill_fails), tempfile.TemporaryDirectory() as td:
+                m,broker,root,total=self._at_exit(td,case);m.store.cap=total-short
+                peer=m.active["peers"][0];observed=[]
+                def continued(event,status):
+                    observed.append((m.store.peak,dict(m.inputs),"exit" in peer,broker.api.terminate.called))
+                    # Rust can unlink immediately, without consulting Python's lock.
+                    for p in root.iterdir():p.unlink()
+                    root.rmdir()
+                broker.api.debug_continue.side_effect=continued
+                event=types.SimpleNamespace(dwDebugEventCode=5,dwProcessId=111)
+                if kill_fails:broker.api.terminate.side_effect=OSError("kill refused")
+                try:broker._dispatch(event)
+                except OSError as exc:
+                    self.assertTrue(kill_fails);self.assertEqual(str(exc),"kill refused")
+                self.assertEqual(broker.owner.registered,set())
+                self.assertEqual(m.store.peak,total,"EXIT missed combined private bytes")
+                self.assertFalse(m.inputs)
+                if short:
+                    self.assertIsInstance(broker.error,c.Invalid);self.assertEqual(str(broker.error),"artifact cap")
+                    broker.api.terminate.assert_called_once_with(broker.job);self.assertNotIn("exit",peer)
+                else:
+                    self.assertIsNone(broker.error);broker.api.terminate.assert_not_called()
+                    self.assertTrue(peer["exit"]["eof"])
+                self.assertEqual(observed,[] if kill_fails else [(total,{},not short,bool(short))])
+                self.assertEqual(root.exists(),kill_fails)
+
+    def test_exit_requires_an_intact_charge_even_after_transcript_validation(self):
+        for omission in ("home","peer","wire.jsonl"):
+            with self.subTest(omission=omission), tempfile.TemporaryDirectory() as td:
+                m,broker,root,_=self._at_exit(td,"T1");listing=Path.iterdir
+                def omit(path):
+                    entries=list(listing(path))
+                    if not m.inputs:
+                        if omission=="home" and path==m.private:return iter(())
+                        if omission=="peer" and path==root.parent:return iter(())
+                        if path==root:entries=[p for p in entries if p.name!=omission]
+                    return iter(entries)
+                with mock.patch.object(Path,"iterdir",omit), self.assertRaisesRegex(c.Invalid,"incomplete private exit charge"):
+                    m.peer_exiting(broker.owner,111)
+                self.assertNotIn("exit",m.active["peers"][0]);self.assertFalse(m.inputs)
+
+    def test_interrupted_listing_requires_the_retired_directory_to_be_gone(self):
+        with tempfile.TemporaryDirectory() as td:
+            m,broker,root,_=self._at_exit(td,"T1");m.peer_exiting(broker.owner,111)
+            listing=Path.iterdir
+            def interrupted(path):
+                if path==root:raise FileNotFoundError("partial listing")
+                return listing(path)
+            with mock.patch.object(Path,"iterdir",interrupted), self.assertRaisesRegex(c.Invalid,"incomplete retired listing"):
+                m.store.size()
+            for file in root.iterdir():file.unlink()
+            root.rmdir();self.assertEqual(m.store.size(),(m.store.root/"events.jsonl").stat().st_size)
+
     def test_retired_fixture_disposal_waits_for_the_directory_sample(self):
         from concurrent.futures import ThreadPoolExecutor
 
