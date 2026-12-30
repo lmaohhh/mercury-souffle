@@ -747,7 +747,11 @@ impl ProfileCua {
         match request.action.as_str() {
             "list_windows" => {
                 let value = call_read(&mut state, "list_windows", json!({}), &cancel).await?;
-                Ok((true, json!({"status":"ok","windows":value,"authority":authority})))
+                let mut listing = serde_json::Map::new();
+                listing.insert("status".into(), "ok".into());
+                listing.insert("windows".into(), value);
+                listing.insert("authority".into(), json!(authority));
+                Ok((true, Value::Object(listing)))
             }
             "capture" | "state" => {
                 let target = request.target.clone().ok_or_else(|| {
@@ -851,7 +855,7 @@ fn input_outcome(
     value: Value,
 ) -> (bool, Value) {
     let malformed = !acknowledgement_valid(&value);
-    let structured = value["structuredContent"].clone();
+    let structured = &value["structuredContent"];
     let is_tool_error = value["isError"].as_bool() == Some(true);
     let structured_effect = structured["effect"].as_str();
     let explicit_refusal = structured["status"] == "refused"
@@ -860,54 +864,45 @@ fn input_outcome(
     let status = if malformed {
         "unknown_effect"
     } else if is_tool_error {
-        if explicit_refusal {
-            "refused"
-        } else {
-            "unknown_effect"
-        }
+        if explicit_refusal { "refused" } else { "unknown_effect" }
     } else if explicit_refusal {
         "refused"
     } else {
         "applied"
     };
-    let effect = if malformed { "unknown" } else { structured_effect.unwrap_or(if is_tool_error || explicit_refusal {
-        "unknown"
-    } else {
-        "acknowledged"
-    }) };
-    let verified = if malformed { Value::Null } else { structured
-        .get("verified")
-        .cloned()
-        .or_else(|| value.get("verified").cloned())
-        .unwrap_or(Value::Null) };
-    let mut outcome = json!({
-        "status": status,
-        "effect": effect,
-        "verified": verified,
-        "target": target,
-        "delivery_mode": request.delivery_mode,
-        "driver": value,
-        "structuredContent": structured,
-        "call_id": call_id,
-    });
+    let effect = if malformed { "unknown" } else {
+        structured_effect.unwrap_or(if is_tool_error || explicit_refusal { "unknown" } else { "acknowledged" })
+    };
+    let verified = if malformed { Value::Null } else {
+        structured.get("verified").or_else(|| value.get("verified")).cloned().unwrap_or(Value::Null)
+    };
+    let mut outcome = serde_json::Map::new();
+    outcome.insert("status".into(), status.into());
+    outcome.insert("effect".into(), effect.into());
+    outcome.insert("verified".into(), verified);
+    outcome.insert("target".into(), json!(target));
+    outcome.insert("delivery_mode".into(), request.delivery_mode.clone().into());
+    outcome.insert("structuredContent".into(), structured.clone());
+    outcome.insert("call_id".into(), call_id.into());
     if status != "refused" {
-        outcome["verdict"] = json!({"next_step":"fresh_capture","effect":effect});
+        outcome.insert("verdict".into(), json!({"next_step":"fresh_capture","effect":effect}));
     }
-    if let Some(fields) = outcome["structuredContent"].as_object().cloned() {
+    // Reserve driver before exposing structured fields; a driver-supplied collision
+    // must not replace Mercury's raw envelope or its other authoritative fields.
+    outcome.insert("driver".into(), Value::Null);
+    if let Some(fields) = structured.as_object() {
         for (key, field) in fields {
-            if !outcome
-                .as_object()
-                .is_some_and(|object| object.contains_key(&key))
-            {
-                outcome[key] = field;
+            if !outcome.contains_key(key) {
+                outcome.insert(key.clone(), field.clone());
             }
         }
     }
     if malformed {
-        outcome["error"] = json!({"code":"driver_ack_invalid",
-            "message":"The driver acknowledgement is malformed; the effect is unknown and was not replayed"});
+        outcome.insert("error".into(), json!({"code":"driver_ack_invalid",
+            "message":"The driver acknowledgement is malformed; the effect is unknown and was not replayed"}));
     }
-    (!malformed && !is_tool_error && !explicit_refusal, outcome)
+    outcome.insert("driver".into(), value);
+    (!malformed && !is_tool_error && !explicit_refusal, Value::Object(outcome))
 }
 
 fn validate_live_schema(specs: &[Value]) -> CuaResult<BTreeSet<String>> {
@@ -972,7 +967,7 @@ fn checked_read_value(state: &mut CuaState, name: &str, value: Value) -> CuaResu
         return Err(CuaDiagnostic::new("driver_schema_invalid",
             "The CUA read returned a malformed result object"));
     }
-    Ok(value.clone())
+    Ok(value)
 }
 
 fn install_snapshot(
@@ -1101,22 +1096,25 @@ fn parse_driver_token(token: &str) -> Option<usize> {
     index.parse().ok()
 }
 
-fn sanitize_driver_value(value: &Value) -> Value {
+fn sanitize_driver_value(value: &mut Value) {
     match value {
-        Value::Object(object) => Value::Object(
-            object
-                .iter()
-                .filter(|(key, _)| key.as_str() != "element_token")
-                .map(|(key, value)| (key.clone(), sanitize_driver_value(value)))
-                .collect(),
-        ),
-        Value::Array(values) => Value::Array(values.iter().map(sanitize_driver_value).collect()),
-        other => other.clone(),
+        Value::Object(object) => {
+            object.remove("element_token");
+            for value in object.values_mut() {
+                sanitize_driver_value(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                sanitize_driver_value(value);
+            }
+        }
+        _ => {}
     }
 }
 
 fn snapshot_value(
-    value: Value,
+    mut value: Value,
     authority: &CuaAuthority,
     target: &CuaTarget,
     serial: u64,
@@ -1137,7 +1135,7 @@ fn snapshot_value(
     if !normalized_object(&value) {
         return Err(CuaDiagnostic::new("driver_schema_invalid", "The CUA capture result is malformed"));
     }
-    let elements = capture_elements(&value)?.to_vec();
+    let elements = capture_elements(&value)?;
     let mut pending_tokens = BTreeMap::new();
     if elements.len() > MAX_ELEMENTS {
         return Err(CuaDiagnostic::new(
@@ -1180,16 +1178,17 @@ fn snapshot_value(
         }
         public_elements.push(public);
     }
+    sanitize_driver_value(&mut value);
+    let mut snapshot = serde_json::Map::new();
+    snapshot.insert("status".into(), "captured".into());
+    snapshot.insert("target".into(), json!(target));
+    snapshot.insert("capture_serial".into(), serial.into());
+    snapshot.insert("elements".into(), Value::Array(public_elements));
+    snapshot.insert("driver".into(), value);
+    snapshot.insert("authority".into(), json!(authority));
+    snapshot.insert("next_step".into(), "use_element_token_or_capture_again".into());
     tokens.extend(pending_tokens);
-    Ok(json!({
-        "status":"captured",
-        "target":target,
-        "capture_serial":serial,
-        "elements":public_elements,
-        "driver":sanitize_driver_value(&value),
-        "authority":authority,
-        "next_step":"use_element_token_or_capture_again",
-    }))
+    Ok(Value::Object(snapshot))
 }
 
 fn element_token(authority: &CuaAuthority, serial: u64, index: usize) -> String {
@@ -2402,3 +2401,7 @@ mod reliability_tests;
 #[cfg(test)]
 #[path = "cua/receipt_tests.rs"]
 mod receipt_tests;
+
+#[cfg(test)]
+#[path = "cua/owned_tests.rs"]
+mod owned_tests;
