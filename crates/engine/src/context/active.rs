@@ -13,6 +13,14 @@ fn assistant_rows(messages: &[Value]) -> usize {
                 && (row["content"]
                     .as_str()
                     .is_some_and(|s| !s.trim().is_empty())
+                    || row["content"].as_array().is_some_and(|parts| {
+                        parts.iter().any(|part| {
+                            part["type"] == "text"
+                                && part["text"]
+                                    .as_str()
+                                    .is_some_and(|s| !s.trim().is_empty())
+                        })
+                    })
                     || row["tool_calls"]
                         .as_array()
                         .is_some_and(|calls| !calls.is_empty()))

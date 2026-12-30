@@ -2480,7 +2480,7 @@ impl Provider {
     /// Whether this error is Command Code's `400 unsupported_model` (or `invalid_request_error`
     /// naming an unsupported model), meaning the saved wire is wrong for the selected model.
     fn unsupported_model(&self, error: &anyhow::Error) -> bool {
-        if !self.config.kind.is_commandcode() {
+        if !self.config.kind.is_commandcode() || is_response_turn_limit(self, error) {
             return false;
         }
         let Some(failure) = error.downcast_ref::<ProviderFailure>() else {
@@ -3011,7 +3011,8 @@ impl Provider {
                 Err(error) => error,
             };
             let mut failure = Self::request_failure(error)?;
-            if let Some(attempt) = &compact {
+            // A display code must not turn an exact HTTP limit into a checkpoint refit.
+            if let Some(attempt) = &compact && !failure.turn_limit {
                 // Only the turn has the budget and readable history needed for a retry.
                 attempt.check_rejection(&failure)?;
             }
@@ -3123,6 +3124,10 @@ impl Provider {
         rejected_reasoning: &mut bool,
         format: RequestFormat,
     ) -> Result<bool> {
+        // Only the engine owns the readable-history compaction and its turn-scoped retry.
+        if self.protocol == Protocol::Responses && failure.turn_limit {
+            return Ok(false);
+        }
         if !failure.committed && !matches!(format, RequestFormat::Stream { cache_refresh: true, .. })
             && !matches!(format, RequestFormat::Stream { allow_retries: false, .. }) {
             if self.recover_rejected_credential(credential, failure).await? {
