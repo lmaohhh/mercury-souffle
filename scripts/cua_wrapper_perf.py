@@ -478,6 +478,8 @@ class Measurement:
             self.phase("timing",80,self.timing)
             self.phase("allocation",15,self.allocate)
             self.phase("diagnostics",10,self.diagnose)
+            # Publication uses only the remainder of the original absolute deadline.
+            self.guard.phase_start("finalize",max(.001,self.guard.deadline-self.guard.clock()))
             require(len(self.peer_traces)==len(self.instances)==552,"native peer lifetime coverage")
             self.store.put("peer-evidence.json",dict(peer_sha256=self.build["peer"]["sha256"],
                 sessions=self.peer_traces,all_eof=True,unexpected_files=[],
@@ -485,7 +487,6 @@ class Measurement:
             require(not any(self.private.iterdir()),"unreaped private fixture directory")
             from cua_wrapper_perf_verify import summarize
             self.store.put("summary.json",summarize(self.rows,self.events,self.allocations))
-            self.guard.phase_start("finalize",max(.001,self.guard.deadline-self.guard.clock()))
             monitor=self.guard.finish()
             run=dict(schema=1,status="complete",limits=LIMITS,phases=self.phases,
                 build_sha256=file_hash(self.output/"build.json"),overlay_sha256=self.build["overlay_sha256"],
