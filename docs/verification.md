@@ -83,19 +83,22 @@ this change are **NOT RUN**. A source check cannot establish what went over HTTP
 | End-to-end recovery | In [engine tests](../crates/engine/tests), `turn_limit_sync.rs` drives a Session against a loopback Responses peer. Compare the rejected and retried bodies: fewer serialized assistant messages after the join, a separate summary, the pending question once and the same call/result IDs, order and continuation data. Check one completed effect, one summary dispatch and one recovery retry in the success fixture. |
 | Existing safeguards | Repeated rejection, earlier delivered text, cancellation and disabling compression during summarization exercise existing limits. The [prepared tests](../crates/engine/src/context/prepared/tests/port.rs) cover ready, running, absent, stale and failed work. The original [105-turn completed-effect test](../crates/engine/tests/turn.rs) and the four exact provider checks below remain in scope. |
 
-With the [test prerequisites](development.md#what-ci-runs) in place, list the
-new selections first. Confirm both active and provider tests in the library
-and the expected cases in the integration target. An empty list is not a pass.
+With the [test prerequisites](development.md#what-ci-runs) in place, run the
+six checks from the repository root. The [selection guard](../scripts/check_turn_limit_selection.py)
+compares each filtered `--list --format=terse` result with the pinned names
+and the full target list, then runs that selection once. Require a successful
+exit, every expected test passed, none failed or ignored and the remaining
+target tests accounted for as filtered out. Update the pinned names when
+adding a regression; do not accept an empty or partial selection.
 
 ```sh
-cargo test --locked -p mercury-engine --lib turn_limit_sync_ -- --list --format=terse
-cargo test --locked -p mercury-engine --test turn_limit_sync turn_limit_sync_ -- --list --format=terse
-cargo test --locked -p mercury-engine --lib turn_limit_sync_
-cargo test --locked -p mercury-engine --lib provider::tests::response_turn_limit_matches_only_exact_http_400_messages -- --exact
-cargo test --locked -p mercury-engine --lib provider::tests::response_turn_limit_accepts_the_full_observed_105_turn_variant -- --exact
-cargo test --locked -p mercury-engine --lib provider::tests::turn_limit_recovery_is_responses_only_and_precommit -- --exact
-cargo test --locked -p mercury-engine --lib provider::tests::a_responses_turn_limit_http_400_is_not_retried_inside_the_provider -- --exact
-cargo test --locked -p mercury-engine --test turn_limit_sync turn_limit_sync_
+python3 -B scripts/test_turn_limit_selection.py
+python3 -B scripts/check_turn_limit_selection.py library
+python3 -B scripts/check_turn_limit_selection.py http-400
+python3 -B scripts/check_turn_limit_selection.py full-105
+python3 -B scripts/check_turn_limit_selection.py precommit
+python3 -B scripts/check_turn_limit_selection.py one-send
+python3 -B scripts/check_turn_limit_selection.py session
 ```
 
 [Durable turn publication](../.github/workflows/turn-publication.yml) runs

@@ -4,6 +4,8 @@ on:
   pull_request:
     paths:
       - .github/workflows/turn-publication.yml
+      - scripts/check_turn_limit_selection.py
+      - scripts/test_turn_limit_selection.py
       - crates/engine/src/history.rs
       - crates/engine/src/native_root.rs
       - crates/engine/src/free_tier.rs
@@ -130,18 +132,20 @@ jobs:
           a_chat_that_outgrows_the_model_is_compressed_and_goes_on
           a_codex_responses_105_turn_limit_compacts_once_without_replaying_a_completed_effect
           fallback_preflights_the_smaller_reported_context_window
+      - name: Test the turn-limit selection guard
+        run: python3 -B scripts/test_turn_limit_selection.py
       - name: Check phased-text and provider turn-limit sync regressions
-        run: cargo test --locked -p mercury-engine --lib turn_limit_sync_
+        run: python3 -B scripts/check_turn_limit_selection.py library
       - name: Retain exact HTTP 400 model-turn classification
-        run: cargo test --locked -p mercury-engine --lib provider::tests::response_turn_limit_matches_only_exact_http_400_messages -- --exact
+        run: python3 -B scripts/check_turn_limit_selection.py http-400
       - name: Retain the full observed 105-turn classifier
-        run: cargo test --locked -p mercury-engine --lib provider::tests::response_turn_limit_accepts_the_full_observed_105_turn_variant -- --exact
+        run: python3 -B scripts/check_turn_limit_selection.py full-105
       - name: Retain Responses-only precommit recovery admission
-        run: cargo test --locked -p mercury-engine --lib provider::tests::turn_limit_recovery_is_responses_only_and_precommit -- --exact
+        run: python3 -B scripts/check_turn_limit_selection.py precommit
       - name: Retain the original provider one-send fence
-        run: cargo test --locked -p mercury-engine --lib provider::tests::a_responses_turn_limit_http_400_is_not_retried_inside_the_provider -- --exact
+        run: python3 -B scripts/check_turn_limit_selection.py one-send
       - name: Check actual Responses turn-limit recovery seams
-        run: cargo test --locked -p mercury-engine --test turn_limit_sync turn_limit_sync_
+        run: python3 -B scripts/check_turn_limit_selection.py session
       - name: Exercise manual compression and preparation ownership
         run: 'cargo test --locked -p mercury-gateway-core --lib -- manual_tests:: summary_preparation::'
       - name: Check prepared handoffs across owner restart
