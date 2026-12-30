@@ -49,6 +49,7 @@ mod roster_sessions;
 mod shell_exec;
 mod workspace_recovery;
 mod transcript_page;
+mod guard_presentation;
 mod tool_preview;
 mod upload;
 mod webhooks;
@@ -4410,6 +4411,8 @@ impl Shared {
                 self.handle_worker_event(&session, event, &mut stream, &cancel, hosted);
             }
         }
+        // Reconcile even a terminal-only rejection before releasing a held answer.
+        self.settle_snapshot(&session, &mut stream, history.turns.get(initial_count));
         // Publish the held answer once, unless it was an intentional silence.
         self.settle_finish(&session, &mut stream, restricted);
         if restricted {
@@ -4456,6 +4459,7 @@ impl Shared {
         };
         let mut payload =
             json!({"text":text,"status":status,"error":error,"partial":status!="complete"});
+        guard_presentation::terminal(&mut payload, history.turns.get(initial_count), restricted);
         mark_delivery(&mut payload, quiet, stream.hold.steered());
         if !restricted && let Some(route) = effective_route {
             payload["route"] = json!(route);
@@ -4668,7 +4672,8 @@ impl Shared {
         if !stream.hold.holding() {
             return;
         }
-        let Some(last) = turn.and_then(|turn| turn.entries.last()) else { return };
+        let Some(turn) = turn.map(mercury_engine::Turn::accepted_view) else { return };
+        let Some(last) = turn.entries.last() else { return };
         match last {
             Entry::Tool { .. } => {
                 if let Some(held) = stream.hold.before_tool() {
@@ -4750,6 +4755,7 @@ impl Shared {
             })),
             Event::Snapshot(history) => {
                 if let Some(turn) = history.turns.last() {
+                    let turn = turn.accepted_view();
                     for (index, entry) in turn.entries.iter().enumerate() {
                         match entry {
                             Entry::User { .. } => {}
@@ -5062,7 +5068,7 @@ fn turn_receipt<'a>(authority: Option<&'a Authority>, turn_index: usize) -> Opti
 /// ordinary chat that prints the literal marker keeps it.
 fn visible_last_reply(history: &History, authority: Option<&Authority>) -> Option<String> {
     let index = history.turns.len().checked_sub(1)?;
-    let turn = &history.turns[index];
+    let turn = history.turns[index].accepted_view();
     let receipt = turn_receipt(authority, index);
     // Select the row once, then decide about that exact row: an empty trailing entry must
     // not hide an earlier marker from the check and then return it as the preview.
@@ -5071,7 +5077,7 @@ fn visible_last_reply(history: &History, authority: Option<&Authority>) -> Optio
     )?;
     let mercury_engine::Entry::Assistant { text, .. } = &turn.entries[position] else { return None };
     let steered = turn.entries[..position].iter().any(|entry| matches!(entry, Entry::User { .. }));
-    if automation(receipt) && !steered && withheld_reply(text, turn_running(turn, receipt)) {
+    if automation(receipt) && !steered && withheld_reply(text, turn_running(&turn, receipt)) {
         return None;
     }
     Some(shorten(text, 160))
@@ -5101,7 +5107,10 @@ fn turn_transcript<'a>(
     // After a stored steer the turn is interactive delivery, whatever its admission said.
     let steer_from = turn.entries.iter().position(|entry| matches!(entry, Entry::User { .. })).map(|index| index + 1);
     let compacted = u8::from(history.active_summary().is_some_and(|summary| turn_index < summary.through));
-    transcript_page::entries(turn, receipt, restored_at, ordinals).map(move |(ordinal, entry, timestamp)| {
+    let accepted = turn.accepted_view();
+    transcript_page::entries(turn, receipt, restored_at, ordinals).map(move |(ordinal, _, timestamp)| {
+        let turn = accepted.as_ref();
+        let entry = ordinal.checked_sub(1).and_then(|index| turn.entries.get(index));
         #[cfg(test)]
         transcript_page::PROJECTED.set(transcript_page::PROJECTED.get() + 1);
         let mut message = match entry {
@@ -5142,6 +5151,7 @@ fn turn_transcript<'a>(
         }
         message["turn_status"] = receipt.map(|r| json!(r.outcome.as_deref().unwrap_or(&r.status))).unwrap_or_else(||json!(turn.status));
         message["compacted"] = json!(compacted);
+        guard_presentation::row(&mut message, turn, ordinal);
         message
     })
 }
