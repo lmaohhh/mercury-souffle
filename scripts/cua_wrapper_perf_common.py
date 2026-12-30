@@ -185,7 +185,7 @@ def noop(d):
     return {"elapsed_ns":ns,"worker_cycles":cycles}
 
 PEER_NAME="mercury-mcp-peer.exe"
-PEER_SOURCE="16bc72860e4b6921f30206dbc054c322effc20b19c30535dc113784296ee7f00"
+PEER_SOURCE="8240577bfb5754d9511e29838cdc58b7d806601f4af59dbd2478da3009cc33f6"
 MCP="crates/engine/src/mcp.rs"
 NATIVE_SCOPE="start/refresh/warm outside operation timers; close/count-check before response"
 ALLOCATION_SCOPE=("requested Rust bytes: owned input/setup through one operation return; counters/peak "

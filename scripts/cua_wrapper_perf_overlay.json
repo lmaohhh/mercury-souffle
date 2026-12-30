@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "crates/gateway/src/cua/perf_tests.rs",
-      "sha256": "b8c01d3fa8c602e20403761d781d7554d1f9493c9b9c4d03799e5000cfc03319"
+      "sha256": "f23c78275b5606b3cd28a2e84e99a9c8fac2d5590f3d03c063a0e12c875a44ba"
     },
     {
       "path": "crates/gateway/src/cua/perf_fixture.rs",

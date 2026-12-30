@@ -612,7 +612,7 @@ class SyntheticFullPipeline(unittest.TestCase):
     def test_common_pool_across_arms_and_missing_base_peer(self):
         self.assertNotIn(b.PEER_SOURCE,self.build["sources"]["baseline"]["pristine"])
         self.assertEqual(self.build["sources"]["candidate"]["pristine"][b.PEER_SOURCE],
-            "16bc72860e4b6921f30206dbc054c322effc20b19c30535dc113784296ee7f00")
+            "8240577bfb5754d9511e29838cdc58b7d806601f4af59dbd2478da3009cc33f6")
         self.assertNotIn("prepared_input_bytes",self.build["goldens"]["W4"])
         # Baseline W4 permits eight; synthetic candidate only five. Same for BOTH passes.
         events=v.jsonl(self.results/"events.jsonl")

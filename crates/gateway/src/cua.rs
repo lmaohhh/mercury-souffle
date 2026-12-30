@@ -227,6 +227,19 @@ fn bundled_driver_from_executable(executable: &Path) -> CuaResult<Option<PathBuf
                 "The bundled CUA driver receipt is invalid",
             )
         })?;
+    validate_bundled_receipt(&receipt)?;
+    let binary = root.join(&receipt.binary);
+    if !binary.is_file() {
+        return Err(CuaDiagnostic::new(
+            "driver_path_unavailable",
+            "The pinned bundled cua-driver executable is missing",
+        ));
+    }
+    verify_bundled_files(&root, &receipt)?;
+    Ok(Some(binary))
+}
+
+fn validate_bundled_receipt(receipt: &BundledDriverReceipt) -> CuaResult<()> {
     if receipt.package != DRIVER_PACKAGE || receipt.version != DRIVER_VERSION {
         return Err(CuaDiagnostic::new(
             "driver_receipt_mismatch",
@@ -260,13 +273,10 @@ fn bundled_driver_from_executable(executable: &Path) -> CuaResult<Option<PathBuf
             "The bundled CUA driver receipt does not cover every required runtime and notice",
         ));
     }
-    let binary = root.join(&receipt.binary);
-    if !binary.is_file() {
-        return Err(CuaDiagnostic::new(
-            "driver_path_unavailable",
-            "The pinned bundled cua-driver executable is missing",
-        ));
-    }
+    Ok(())
+}
+
+fn verify_bundled_files(root: &Path, receipt: &BundledDriverReceipt) -> CuaResult<()> {
     let mut verified_binary = false;
     for (relative, expected) in &receipt.files {
         let relative_path = Path::new(relative);
@@ -316,7 +326,7 @@ fn bundled_driver_from_executable(executable: &Path) -> CuaResult<Option<PathBuf
             "The bundled CUA driver receipt does not hash its executable",
         ));
     }
-    Ok(Some(binary))
+    Ok(())
 }
 
 fn is_sha256(value: &str) -> bool {

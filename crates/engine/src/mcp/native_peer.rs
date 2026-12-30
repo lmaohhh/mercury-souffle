@@ -110,23 +110,7 @@ fn instruction(line: &str, trace: &mut Recorder, input: &mut impl BufRead, outpu
                 return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "expected request"));
             }
         }
-        "line" => {
-            trace.persist()?;
-            output.write_all(text.as_bytes())?;
-            output.write_all(b"\n")?;
-            output.flush()?;
-        }
-        "fragment" => {
-            trace.persist()?;
-            for part in text.as_bytes().chunks(7) {
-                output.write_all(part)?;
-                output.flush()?;
-                thread::yield_now();
-            }
-            output.write_all(b"\n")?;
-            output.flush()?;
-        }
-        "raw" => { trace.persist()?; output.write_all(text.as_bytes())?; output.flush()?; }
+        "line" | "fragment" | "raw" => emit_frame(verb, text, trace, output)?,
         "gate" => gate(trace, text)?,
         "wait-eof" => trace.drain(input)?,
         "ignore-eof" => { trace.drain(input)?; thread::sleep(Duration::from_secs(60)); }
@@ -134,6 +118,23 @@ fn instruction(line: &str, trace: &mut Recorder, input: &mut impl BufRead, outpu
         _ => return Err(io::Error::other("unknown test instruction")),
     }
     Ok(())
+}
+
+fn emit_frame(verb: &str, text: &str, trace: &mut Recorder, output: &mut impl Write) -> io::Result<()> {
+    trace.persist()?;
+    if verb == "fragment" {
+        for part in text.as_bytes().chunks(7) {
+            output.write_all(part)?;
+            output.flush()?;
+            thread::yield_now();
+        }
+    } else {
+        output.write_all(text.as_bytes())?;
+    }
+    if verb != "raw" {
+        output.write_all(b"\n")?;
+    }
+    output.flush()
 }
 
 fn main() -> io::Result<()> {

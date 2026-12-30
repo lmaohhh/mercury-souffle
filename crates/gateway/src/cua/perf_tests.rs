@@ -263,30 +263,14 @@ struct Operation { elapsed:u64, cycles:u64, trace:Value }
 
 async fn execute(case: &str, iterations: u32, timed: bool, expected: &Value,
     #[cfg(feature="cua-perf-alloc")] mut sample: Option<&mut alloc::Sample>) -> Result<Operation> {
+    if case.starts_with('T') {
+        #[cfg(feature = "cua-perf-alloc")]
+        return execute_native(case, iterations, timed, expected, sample).await;
+        #[cfg(not(feature = "cua-perf-alloc"))]
+        return execute_native(case, iterations, timed, expected).await;
+    }
     let mut elapsed = 0u64;
     let mut worker_cycles = 0u64;
-    if case.starts_with('T') {
-        let mut native = peer::Peer::open(case).await?;
-        let args = json!({});
-        for _ in 0..iterations {
-            let (start,c0) = if timed {(Some(Instant::now()),cycles()?)} else {(None,0)};
-            let output = native.session.as_mut().context("native session missing")?.call("list_windows",&args).await;
-            let (ns,cy) = if let Some(start)=start {
-                let c1=cycles()?;
-                (u64::try_from(start.elapsed().as_nanos())?,c1.checked_sub(c0).context("cycle counter went backwards")?)
-            } else {(0,0)};
-            #[cfg(feature="cua-perf-alloc")] if let Some(s)=sample.as_deref_mut() {s.returned();}
-            let output = output?;
-            ensure!(output == *expected && fixture::hash(&output)==fixture::golden(case)["result_sha256"], "independent native output oracle mismatch");
-            elapsed=elapsed.checked_add(ns).context("elapsed overflow")?;
-            worker_cycles=worker_cycles.checked_add(cy).context("cycle sum overflow")?;
-            drop(output);
-        }
-        let expected_argv = &source_contract::model()?["native_argv"];
-        let trace = native.close_checked(iterations, expected_argv).await?;
-        native.dispose()?;
-        return Ok(Operation {elapsed,cycles:worker_cycles,trace});
-    }
     // Every owned scripted response is prepared once before the first operation timer.
     let mut pool=Vec::with_capacity(iterations as usize);
     for _ in 0..iterations {pool.push(Prepared::new(case).await?);}
@@ -308,6 +292,32 @@ async fn execute(case: &str, iterations: u32, timed: bool, expected: &Value,
     Ok(Operation {elapsed,cycles:worker_cycles,trace:json!({"scripted_tool_calls":fixture::calls(case)*u64::from(iterations),
         "setup_tool_calls":if case=="W5" {iterations} else {0},"approvals":if case=="W5" {iterations} else {0},
         "owned_wrappers_closed":iterations,"scripted_boundary_oracle":true})})
+}
+
+async fn execute_native(case: &str, iterations: u32, timed: bool, expected: &Value,
+    #[cfg(feature="cua-perf-alloc")] mut sample: Option<&mut alloc::Sample>) -> Result<Operation> {
+    let mut elapsed = 0u64;
+    let mut worker_cycles = 0u64;
+    let mut native = peer::Peer::open(case).await?;
+    let args = json!({});
+    for _ in 0..iterations {
+        let (start,c0) = if timed {(Some(Instant::now()),cycles()?)} else {(None,0)};
+        let output = native.session.as_mut().context("native session missing")?.call("list_windows",&args).await;
+        let (ns,cy) = if let Some(start)=start {
+            let c1=cycles()?;
+            (u64::try_from(start.elapsed().as_nanos())?,c1.checked_sub(c0).context("cycle counter went backwards")?)
+        } else {(0,0)};
+        #[cfg(feature="cua-perf-alloc")] if let Some(s)=sample.as_deref_mut() {s.returned();}
+        let output = output?;
+        ensure!(output == *expected && fixture::hash(&output)==fixture::golden(case)["result_sha256"], "independent native output oracle mismatch");
+        elapsed=elapsed.checked_add(ns).context("elapsed overflow")?;
+        worker_cycles=worker_cycles.checked_add(cy).context("cycle sum overflow")?;
+        drop(output);
+    }
+    let expected_argv = &source_contract::model()?["native_argv"];
+    let trace = native.close_checked(iterations, expected_argv).await?;
+    native.dispose()?;
+    Ok(Operation {elapsed,cycles:worker_cycles,trace})
 }
 
 fn read_request(reader: &mut impl BufRead) -> Result<Option<Vec<u8>>> {

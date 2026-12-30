@@ -15,7 +15,7 @@ from cua_wrapper_perf_common import (BASE, Invalid, MIB, compact, confined, dige
 MODULE="crates/gateway/src/cua.rs"
 FEATURE_MANIFEST="crates/gateway/core/Cargo.toml"
 PEER_SOURCE="crates/engine/src/mcp/native_peer.rs"
-PEER_SOURCE_SHA256 = "16bc72860e4b6921f30206dbc054c322effc20b19c30535dc113784296ee7f00"
+PEER_SOURCE_SHA256 = "8240577bfb5754d9511e29838cdc58b7d806601f4af59dbd2478da3009cc33f6"
 ATTACHMENT="\n#[cfg(test)]\nmod perf_tests;\n"
 FEATURE="cua-perf-alloc"
 
