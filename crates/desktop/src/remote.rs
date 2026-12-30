@@ -801,6 +801,11 @@ impl Connection {
         if !matches!(&self.route, Route::Local) { return Err("Local provider configuration requires its native owner".into()); }
         let _configuration = self.configuration.lock().await;
         let _connecting = self.connecting.lock().await;
+        self.selection_is_current(selection)?;
+        mercury_gateway::owner::apply_managed_provider(&self.root, provider).await
+            .map_err(|e| crate::tr_format!("Could not apply provider settings: {e:#}", "无法应用提供商设置：{e:#}", "無法套用供應商設定：{e:#}"))?;
+        // Recheck the selection and the owner/configuration identity through the
+        // existing connection path before returning the owned Save ACK.
         let owner = self.selected_provider(provider, selection).await?;
         Ok(json!({"configured":true,"expected_instance_id":owner.instance_id()}))
     }

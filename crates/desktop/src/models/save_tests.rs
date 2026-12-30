@@ -134,3 +134,5 @@ fn endpoint_protocol_apply_errors_belong_to_the_failed_route_not_the_next_catalo
 
 #[path = "save_task_tests.rs"]
 mod task_tests;
+#[path = "managed_save_tests.rs"]
+mod managed_tests;

@@ -3,6 +3,8 @@ mod cli;
 mod migration;
 pub use migration::default_dir;
 mod holder;
+mod managed_provider;
+pub use managed_provider::apply_managed_provider;
 #[cfg(unix)]
 #[path = "unix.rs"]
 mod transport;
@@ -824,6 +826,9 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                         Ok(json!({"stopping":true}))
                     }
                 }
+            }
+            Some("rust.apply-managed-provider") => {
+                managed_provider::apply(shared, home, params).await
             }
             Some("rust.configure-provider") => {
                 ensure!(params["profile_id"] == home && params["instance_id"] == instance.as_str(), "owner_identity_mismatch");

@@ -163,7 +163,7 @@ impl GatewayHost {
 pub mod owner {
     pub use mercury_gateway_core::owner::{
         OwnerConnection, ScopedSessionTicket, default_dir, discover, dispatch_role,
-        ensure_configured, ensure_local, profile_id,
+        apply_managed_provider, ensure_configured, ensure_local, profile_id,
     };
 
     #[cfg(any(feature = "openai-server", test))]

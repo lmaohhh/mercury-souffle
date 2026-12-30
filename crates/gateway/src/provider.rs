@@ -8,6 +8,7 @@ use mercury_engine::credentials::{EndpointStore, scope_for};
 use mercury_engine::models::NativeRoute;
 use mercury_engine::{EndpointProtocol, ProviderKind};
 mod endpoint_protocol;
+pub(super) mod managed;
 
 pub(crate) const ACTIVE: &str = "active";
 pub(crate) const ACTIVE_NAME: &str = "Remote provider";
@@ -242,7 +243,19 @@ async fn apply(shared: &Shared, body: Configure) -> std::result::Result<(), Erro
         return Err(Error::Busy(BUSY_MESSAGE.into()));
     }
 
-    validate_endpoint_sessions(&config, &sessions)?;
+    commit_provider(shared, &sessions, config, route)
+}
+
+/// Persist and publish only after the caller has validated its own authority and
+/// holds the sessions/admissions locks. Both generic and typed local applies use
+/// this same session routing and catalog invalidation boundary.
+fn commit_provider(
+    shared: &Shared,
+    sessions: &HashMap<String, Arc<LiveSession>>,
+    config: Config,
+    route: NativeRoute,
+) -> std::result::Result<(), Error> {
+    validate_endpoint_sessions(&config, sessions)?;
     let vault = store(shared.library.root()).map_err(invalid)?;
     vault.save_with_route(ACTIVE, ACTIVE_NAME, &config, &route).map_err(invalid)?;
     let (old, _, catalog_changed) = shared.replace_provider(config.clone(), route.clone(), Source::Profile);
