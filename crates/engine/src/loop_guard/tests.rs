@@ -186,12 +186,105 @@ fn typed_failures_and_rate_limits_do_not_misclassify_success() {
 
 #[test]
 fn state_caps_bound_work_without_global_false_refusal() {
-    let mut guard = ToolLoopGuard::new(5000);
+    let native=crate::provider::MAX_TOOL_CALLS*12*(crate::code_execution::RPC_BUDGET+1);
+    assert_eq!(native,4896);
+    let mut guard = ToolLoopGuard::new(native);
     for _ in 0..5 { executed(&mut guard,"hot",json!({}),json!({"error":"no"}),ToolPolicy::Read); }
     for i in 0..4500 { executed(&mut guard,"novel",json!({"i":i}),json!({"i":i}),ToolPolicy::Read); }
     assert_eq!(refusal(admit(&mut guard,"hot",json!({}),ToolPolicy::Read)),super::GuardCode::ExactFailure);
-    assert!(guard.retained() <= 5000);
+    assert!(guard.retained() <= native);
     assert!(guard.history_len() <= 64);
-    let fresh = ToolLoopGuard::new(8 * 2 * 51);
-    assert_eq!(fresh.retained(),0);
+    for rounds in [1,2] {
+        let native=crate::provider::MAX_TOOL_CALLS*rounds*(crate::code_execution::RPC_BUDGET+1);
+        assert_eq!(native,408*rounds,"the supported native limits, not an arbitrary engineering map cap");
+        let mut fresh=ToolLoopGuard::new(native);
+        assert_eq!(fresh.retained(),0);
+        for index in 0..native { executed(&mut fresh,"novel",json!({"index":index}),json!({"index":index}),ToolPolicy::Read); }
+        assert_eq!(fresh.retained(),native);
+        assert!(fresh.admit_batch(&[("native","beyond_native_work",&json!({}),ToolPolicy::Read)]).is_err(),"overflow is accounting failure, never loop proof");
+        assert!(fresh.history_len()<=64);
+    }
+}
+
+#[test]
+fn exact_identities_preserve_tool_spelling_paths_and_nested_business_fields() {
+    for (left,right) in [("path","./path"),("path","PATH"),("a/b","a\\b")] {
+        assert_ne!(fp::arguments("native","read_file",&json!({"path":left})),fp::arguments("native","read_file",&json!({"path":right})));
+    }
+    assert_ne!(fp::arguments("native","read_file",&json!({})),fp::arguments("native","Read_File",&json!({})));
+    assert_ne!(fp::result("execute_code",&json!({"data":{"duration_seconds":1},"kernel":{"execution_count":1}})),
+               fp::result("execute_code",&json!({"data":{"duration_seconds":2},"kernel":{"execution_count":2}})));
+    assert_ne!(fp::result("execute_code",&json!({"data":{"kernel":{"execution_count":1}}})),
+               fp::result("execute_code",&json!({"data":{"kernel":{"execution_count":2}}})));
+}
+
+#[test]
+fn denial_and_refusal_are_neutral_but_unconfirmed_effects_remain_failures() {
+    for kind in [OutcomeKind::NotRun,OutcomeKind::GuardRefusal] {
+        let mut guard=ToolLoopGuard::new(100);
+        for _ in 0..8 {
+            let Admission::Permit(permit)=admit(&mut guard,"read_file",json!({}),ToolPolicy::Read) else {panic!("nonexecution created evidence")};
+            assert!(guard.observe(permit,kind,&json!({"error":"not dispatched"})).is_empty());
+        }
+    }
+    let mut guard=ToolLoopGuard::new(100);
+    for attempt in 1..=5 {
+        let Admission::Permit(permit)=admit(&mut guard,"post",json!({}),ToolPolicy::Effect) else {panic!()};
+        let notices=guard.observe(permit,OutcomeKind::UnknownEffect,&json!({"error":"acknowledgement unknown"}));
+        assert_eq!(notices.iter().any(|n|n.code==super::GuardCode::ExactFailure),attempt==2);
+    }
+    assert_eq!(refusal(admit(&mut guard,"post",json!({}),ToolPolicy::Effect)),super::GuardCode::ExactFailure);
+}
+
+#[test]
+fn read_progress_must_be_confirmed_and_new_observations_resaturate() {
+    let mut guard=ToolLoopGuard::new(100);
+    for _ in 0..5 {executed(&mut guard,"read_file",json!({"path":"a"}),json!({"content":"same"}),ToolPolicy::Read);}
+    assert_eq!(refusal(admit(&mut guard,"read_file",json!({"path":"a"}),ToolPolicy::Read)),super::GuardCode::UnchangedRead);
+    let Admission::Permit(permit)=admit(&mut guard,"write_file",json!({"path":"a"}),ToolPolicy::Mutation) else {panic!()};
+    guard.observe(permit,OutcomeKind::NotRun,&json!({"error":"denied"}));
+    executed(&mut guard,"write_file",json!({"path":"a"}),json!({"error":"disk failure"}),ToolPolicy::Mutation);
+    assert_eq!(refusal(admit(&mut guard,"read_file",json!({"path":"a"}),ToolPolicy::Read)),super::GuardCode::UnchangedRead);
+    executed(&mut guard,"write_file",json!({"path":"a"}),json!({"ok":true}),ToolPolicy::Mutation);
+    for attempt in 1..=5 {
+        let notices=executed(&mut guard,"read_file",json!({"path":"a"}),json!({"content":"changed"}),ToolPolicy::Read);
+        assert_eq!(notices.iter().any(|n|n.code==super::GuardCode::UnchangedRead),attempt==2);
+    }
+    assert_eq!(refusal(admit(&mut guard,"read_file",json!({"path":"a"}),ToolPolicy::Read)),super::GuardCode::UnchangedRead);
+}
+
+#[test]
+fn short_cycle_controls_exclude_poll_only_changed_and_unsupported_periods() {
+    for policy in [ToolPolicy::Poll,ToolPolicy::Diagnostic] {
+        let mut guard=ToolLoopGuard::new(100);
+        for index in 0..30 {
+            let notices=executed(&mut guard,"observe",json!({"slot":index%5}),json!({"value":index%5}),policy);
+            assert!(notices.iter().all(|n|n.code!=super::GuardCode::ShortCycle),"period five is not a supported cycle");
+        }
+    }
+    let mut guard=ToolLoopGuard::new(100);
+    for index in 0..30 {
+        assert!(executed(&mut guard,"poll",json!({"slot":index%2}),json!({"value":index%2}),ToolPolicy::Poll).is_empty());
+        let notices=executed(&mut guard,"changed",json!({"slot":index%2}),json!({"value":index}),ToolPolicy::Diagnostic);
+        assert!(notices.iter().all(|n|n.code!=super::GuardCode::ShortCycle));
+    }
+    let mut polls=ToolLoopGuard::new(100);
+    for index in 0..20 {assert!(executed(&mut polls,"poll",json!({"slot":index%2}),json!(index%2),ToolPolicy::Poll).is_empty());}
+}
+
+#[test]
+fn repeated_effect_controls_keep_business_changes_and_intervening_activity() {
+    let mut guard=ToolLoopGuard::new(100);
+    for index in 0..16 {
+        let notices=executed(&mut guard,"post",json!({"body":"same"}),json!({"ok":true,"business_value":index,"receipt_id":index}),ToolPolicy::Effect);
+        assert!(notices.iter().all(|n|n.code!=super::GuardCode::RepeatedEffect));
+    }
+    for index in 0..16 {
+        executed(&mut guard,"post",json!({"body":"same"}),json!({"ok":true,"receipt_id":index}),ToolPolicy::Effect);
+        executed(&mut guard,"read_file",json!({"path":"view"}),json!({"content":index}),ToolPolicy::Read);
+    }
+    for _ in 0..5 {executed(&mut guard,"post",json!({"body":"same"}),json!({"ok":true}),ToolPolicy::Effect);}
+    assert_eq!(refusal(admit(&mut guard,"post",json!({"body":"same"}),ToolPolicy::Effect)),super::GuardCode::RepeatedEffect);
+    let mut fresh_turn=ToolLoopGuard::new(100);
+    assert!(matches!(admit(&mut fresh_turn,"post",json!({"body":"same"}),ToolPolicy::Effect),Admission::Permit(_)));
 }
