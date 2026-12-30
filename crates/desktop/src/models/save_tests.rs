@@ -131,3 +131,6 @@ fn endpoint_protocol_apply_errors_belong_to_the_failed_route_not_the_next_catalo
         assert!(app.models.error.is_none(), "B's owned catalog cannot resurrect A's failed save");
     });
 }
+
+#[path = "save_task_tests.rs"]
+mod task_tests;

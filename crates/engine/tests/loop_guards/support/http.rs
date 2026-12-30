@@ -1,18 +1,53 @@
 use axum::{Json,Router,body::{Body,Bytes},extract::{State,OriginalUri},http::StatusCode,response::{IntoResponse,Response},routing::post};
 use serde_json::{Value,json};
-use std::{collections::VecDeque,convert::Infallible,sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering::SeqCst}}};
+use std::{collections::{BTreeMap,VecDeque},convert::Infallible,sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering::SeqCst}}};
 use tokio::sync::{Notify,Semaphore};
 
-pub struct Frame { pub body: String, pub json: bool, pub width: usize, pub hold: bool }
+pub struct Frame { pub body: String, pub json: bool, pub width: usize, pub hold: bool, pub status: u16, pub body_witness: Option<Arc<BodyWitness>> }
 impl Frame {
-    pub fn sse(body: String) -> Self { Self {body,json:false,width:7,hold:false} }
-    pub fn json(body: Value) -> Self { Self {body:body.to_string(),json:true,width:7,hold:false} }
+    pub fn sse(body: String) -> Self { Self {body,json:false,width:7,hold:false,status:200,body_witness:None} }
+    pub fn json(body: Value) -> Self { Self {body:body.to_string(),json:true,width:7,hold:false,status:200,body_witness:None} }
+    pub fn status(mut self, status:u16) -> Self { self.status=status;self }
     pub fn held(mut self) -> Self { self.hold=true;self }
+    pub fn held_with_witness(mut self) -> (Self,Arc<BodyWitness>) {
+        let witness=Arc::new(BodyWitness::default());
+        self.hold=true;self.body_witness=Some(witness.clone());
+        (self,witness)
+    }
+}
+pub struct BodyWitness {
+    pub drops: AtomicUsize,
+    pub tail_reads: AtomicUsize,
+    pub dropped: Semaphore,
+}
+impl Default for BodyWitness {
+    fn default() -> Self { Self {drops:AtomicUsize::new(0),tail_reads:AtomicUsize::new(0),dropped:Semaphore::new(0)} }
+}
+pub struct CallGate {
+    pub rpc_id: AtomicUsize,
+    pub started: Semaphore,
+    pub release: Semaphore,
+    pub completed: Semaphore,
+}
+impl CallGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self {rpc_id:AtomicUsize::new(0),started:Semaphore::new(0),release:Semaphore::new(0),completed:Semaphore::new(0)})
+    }
+    pub async fn entered(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(10),self.started.acquire()).await.expect("MCP dispatch deadline").unwrap().forget();
+    }
+    pub async fn finished(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(10),self.completed.acquire()).await.expect("MCP completion deadline").unwrap().forget();
+    }
 }
 pub struct Script {
     pub frames: Mutex<VecDeque<Frame>>,
     pub requests: Mutex<Vec<Value>>,
     pub effects: Mutex<Vec<Value>>,
+    pub call_gates: Mutex<BTreeMap<usize,Arc<CallGate>>>,
+    pub body_gates: Mutex<BTreeMap<String,Arc<CallGate>>>,
+    pub completion_order: Mutex<Vec<usize>>,
+    pub workers: Mutex<Vec<tokio::task::AbortHandle>>,
     pub calls: AtomicUsize,
     pub closed: AtomicUsize,
     pub started: Notify,
@@ -20,15 +55,28 @@ pub struct Script {
     pub release: Semaphore,
 }
 impl Default for Script {
-    fn default() -> Self {Self {frames:Mutex::default(),requests:Mutex::default(),effects:Mutex::default(),calls:AtomicUsize::new(0),closed:AtomicUsize::new(0),started:Notify::new(),effect_completed:Notify::new(),release:Semaphore::new(0)}}
+    fn default() -> Self {Self {frames:Mutex::default(),requests:Mutex::default(),effects:Mutex::default(),call_gates:Mutex::default(),body_gates:Mutex::default(),completion_order:Mutex::default(),workers:Mutex::default(),calls:AtomicUsize::new(0),closed:AtomicUsize::new(0),started:Notify::new(),effect_completed:Notify::new(),release:Semaphore::new(0)}}
 }
 impl Script {
     pub fn new(frames: Vec<Frame>) -> Arc<Self> { Arc::new(Self { frames:Mutex::new(frames.into()),release:Semaphore::new(0),..Default::default() }) }
+    pub fn gate(&self,index:usize) -> Arc<CallGate> {
+        let gate=CallGate::new();
+        assert!(self.call_gates.lock().unwrap().insert(index,gate.clone()).is_none());
+        gate
+    }
+    pub fn gate_body(&self,body:&str) -> Arc<CallGate> {
+        let gate=CallGate::new();
+        assert!(self.body_gates.lock().unwrap().insert(body.into(),gate.clone()).is_none());
+        gate
+    }
     pub fn sends(&self) -> usize { self.requests.lock().unwrap().len() }
     pub fn push(&self,frame:Frame) { self.frames.lock().unwrap().push_back(frame); }
 }
 pub struct Peer { pub url:String,pub script:Arc<Script>, task:tokio::task::JoinHandle<()> }
-impl Drop for Peer { fn drop(&mut self) { self.task.abort(); } }
+impl Drop for Peer { fn drop(&mut self) {
+    self.task.abort();
+    for worker in self.script.workers.lock().unwrap().drain(..) {worker.abort();}
+} }
 impl Peer {
     pub async fn start(script: Arc<Script>) -> Self {
         let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -38,17 +86,32 @@ impl Peer {
         Self {url,script,task}
     }
 }
-struct Closed(Arc<Script>);
-impl Drop for Closed { fn drop(&mut self) {self.0.closed.fetch_add(1,SeqCst);} }
+struct Closed(Arc<Script>,Option<Arc<BodyWitness>>);
+impl Drop for Closed {
+    fn drop(&mut self) {
+        self.0.closed.fetch_add(1,SeqCst);
+        if let Some(witness)=&self.1 {
+            witness.drops.fetch_add(1,SeqCst);
+            witness.dropped.add_permits(1);
+        }
+    }
+}
 async fn model(State(script):State<Arc<Script>>,OriginalUri(uri):OriginalUri,Json(body):Json<Value>) -> Response {
     script.requests.lock().unwrap().push(json!({"path":uri.path(),"body":body}));
     let frame=script.frames.lock().unwrap().pop_front().unwrap_or_else(|| Frame::json(json!({"error":{"message":"unexpected-retry"}})));
-    if frame.json { return ([("content-type","application/json")],frame.body).into_response(); }
+    if frame.json { return (StatusCode::from_u16(frame.status).unwrap(),[("content-type","application/json")],frame.body).into_response(); }
     let chunks:Vec<_>=frame.body.as_bytes().chunks(frame.width).map(Bytes::copy_from_slice).collect();
-    let witness=Closed(script.clone());
+    let witness=Closed(script.clone(),frame.body_witness);
     let stream=futures_util::stream::unfold((chunks.into_iter(),frame.hold,Some(witness),script),|(mut chunks,hold,witness,script)|async move {
         if let Some(chunk)=chunks.next() { return Some((Ok::<_,Infallible>(chunk),(chunks,hold,witness,script))); }
-        if hold { script.started.notify_one(); let _=script.release.acquire().await.unwrap(); }
+        if hold {
+            script.started.notify_one();
+            let _=script.release.acquire().await.unwrap();
+            if let Some(body)=witness.as_ref().and_then(|closed|closed.1.as_ref()) {
+                body.tail_reads.fetch_add(1,SeqCst);
+                return Some((Ok(Bytes::from_static(b"data: HELD_TAIL_MUST_NOT_BE_READ\n\n")),(chunks,false,witness,script)));
+            }
+        }
         None
     });
     Response::builder().header("content-type","text/event-stream").body(Body::from_stream(stream)).unwrap()
@@ -60,14 +123,34 @@ async fn mcp(State(script):State<Arc<Script>>,Json(request):Json<Value>) -> Resp
         "tools/list"=>json!({"tools":[{"name":"effect","inputSchema":{"type":"object"}},{"name":"failure","inputSchema":{"type":"object"}},{"name":"blocked","inputSchema":{"type":"object"}}]}),
         "tools/call"=>{
             let index=script.calls.fetch_add(1,SeqCst);
-            let name=&request["params"]["name"];
-            if name == "blocked" { script.started.notify_one(); let _=script.release.acquire().await.unwrap(); }
-            let value=if name == "failure" {json!({"isError":true,"error":"fixture failure"})} else {json!({"ok":true,"comment_id":index,"created_at":index})};
-            script.effects.lock().unwrap().push(json!({"params":request["params"],"result":value}));
-            script.effect_completed.notify_one();
-            value
+            let body=request["params"]["arguments"]["body"].as_str().unwrap_or_default();
+            let gate=script.body_gates.lock().unwrap().get(body).cloned()
+                .or_else(||script.call_gates.lock().unwrap().get(&index).cloned());
+            // Remote effects may outlive their HTTP waiter. Keep fixture work
+            // separately owned so cancellation cannot make the peer falsely safe.
+            let worker=tokio::spawn(mcp_effect(script.clone(),request.clone(),index,gate));
+            script.workers.lock().unwrap().push(worker.abort_handle());
+            worker.await.expect("owned MCP fixture worker")
         }
         _=>return StatusCode::BAD_REQUEST.into_response(),
     };
     ([("mcp-session-id","guard-fixture")],Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result}))).into_response()
+}
+
+async fn mcp_effect(script:Arc<Script>,request:Value,index:usize,gate:Option<Arc<CallGate>>)->Value {
+    let name=&request["params"]["name"];
+    if let Some(gate)=&gate {
+        gate.rpc_id.store(request["id"].as_u64().expect("native numeric MCP id") as usize,SeqCst);
+        gate.started.add_permits(1);
+        gate.release.acquire().await.unwrap().forget();
+    } else if name == "blocked" {
+        script.started.notify_one();script.release.acquire().await.unwrap().forget();
+    }
+    let mut value=if name == "failure" {json!({"isError":true,"error":"fixture failure"})} else {json!({"ok":true,"comment_id":index,"created_at":index})};
+    if name == "failure" && gate.is_some() {value["fixture_request_id"]=request["id"].clone();}
+    script.effects.lock().unwrap().push(json!({"params":request["params"],"result":value}));
+    script.completion_order.lock().unwrap().push(index);
+    script.effect_completed.notify_one();
+    if let Some(gate)=gate {gate.completed.add_permits(1);}
+    value
 }

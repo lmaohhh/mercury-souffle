@@ -2,6 +2,10 @@
 mod support;
 #[path="loop_guards/output.rs"]
 mod output;
+#[path="loop_guards/capture.rs"]
+mod capture;
+#[path="loop_guards/lifecycle.rs"]
+mod lifecycle;
 #[path="loop_guards/tools.rs"]
 mod tools;
 #[path="loop_guards/batch.rs"]
@@ -27,4 +31,21 @@ async fn run(session:&mut Session,config:Config)->Vec<Event> {
     let (events,inbox)=async_channel::unbounded();
     tokio::time::timeout(std::time::Duration::from_secs(30),session.turn(config,"Independent fixture request".into(),events,CancellationToken::new())).await.expect("turn deadline").unwrap();
     std::iter::from_fn(||inbox.try_recv().ok()).collect()
+}
+
+fn fallback(root:&std::path::Path,peer:&Peer,wire:Wire) {
+    let mut alternate=config(peer,wire);alternate.model="guard-secondary".into();
+    let endpoint=mercury_engine::credentials::EndpointStore::open(&root.join("providers")).unwrap().save(Some("guard-secondary"),"Guard secondary",&alternate).unwrap();
+    let patch=json!({"fallback_providers":[{"provider":format!("endpoint:{}",endpoint.id),"model":"guard-secondary"}]});
+    mercury_engine::settings::ProfileSettings::update(root,patch.as_object().unwrap()).unwrap();
+    assert!(mercury_engine::fallback::has_primary_fallbacks(root,&mercury_engine::settings::ProfileSettings::load(root).unwrap()));
+}
+fn assert_route(script:&Script,wire:Wire,model:&str,count:usize) {
+    let requests=script.requests.lock().unwrap();
+    assert_eq!(requests.len(),count);
+    for sent in requests.iter() {
+        assert_eq!(sent["path"],wire.path());
+        assert_eq!(sent["body"]["model"],model);
+        assert!(sent["body"].get("previous_response_id").is_none(),"no hidden continuation is permitted in these one-shot cases");
+    }
 }

@@ -1235,3 +1235,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "endpoint_protocol_tests.rs"]
+mod endpoint_protocol_tests;

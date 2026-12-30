@@ -1,3 +1,6 @@
+mod foreground_summary;
+mod structured_oracles;
+
 use super::*;
 use crate::loop_guard_test_support::{Wire,Peer,Script,Frame,loops,prose,reply,tool_reply,json_reply};
 
@@ -62,24 +65,38 @@ async fn structured_output_and_local_tool_loops_stop_without_replay() {
         for i in 0..7 { frames.push(structured_frame(wire,"",Some((&format!("id-{i}"),"measure",json!({"candidate":if i==6 {"changed"}else{"same"}}))))); }
         frames.push(structured_frame(wire,r#"{"ok":true}"#,None));
         let script=Script::new(frames);let peer=Peer::start(script.clone()).await;
+        let secondary=Script::new(vec![structured_frame(wire,r#"{"ok":true}"#,None)]);
+        let backup=Peer::start(secondary.clone()).await;
+        let home=tempfile::tempdir().unwrap();
+        let inference=structured_oracles::completion(home.path(),&peer,&backup,wire).await;
         let mut journal=Vec::new();
         let tool=crate::inference::StructuredTool{name:"measure",schema:&json!({"type":"object"}),max_results:7,max_input_bytes:1_048_576};
-        let result=configured(&peer,wire).complete_json_with_tool("system","input","result",&json!({"type":"object"}),tool,&mut |args|{
+        let result=inference.complete_json_with_tool("system","input","result",&json!({"type":"object"}),tool,&mut |args|{
             journal.push(args.clone());Ok(if args["candidate"]=="same" {json!({"error":"native failure"})}else{json!({"ok":true})})
         }).await.unwrap();
-        assert_eq!(result,json!({"ok":true}));assert_eq!(journal.len(),6);assert_eq!(script.sends(),8);
-        assert!(script.requests.lock().unwrap()[6].to_string().contains("tool_loop_refused"));
+        assert_eq!(result,json!({"ok":true}));
+        assert_eq!(journal,vec![json!({"candidate":"same"}),json!({"candidate":"same"}),json!({"candidate":"same"}),json!({"candidate":"same"}),json!({"candidate":"same"}),json!({"candidate":"changed"})]);
+        assert_eq!(script.sends(),8);
+        assert_eq!(secondary.sends(),0,"structured callback job must never replay on fallback");
+        structured_oracles::assert_results(wire,&script.requests.lock().unwrap());
     }
 }
 #[tokio::test]
 async fn repetition_drops_stream_and_attempt_watch_resets() {
     for wire in Wire::ALL {
-        let script=Script::new(vec![Frame::sse(reply(wire,&loops(),false,false)).held(),Frame::sse(reply(wire,&prose(1600),false,false)),Frame::sse(reply(wire,&"🧭".repeat(9000),false,false)),Frame::sse(reply(wire,&"🧭".repeat(9000),false,false))]);
+        let (held,body)=Frame::sse(reply(wire,&loops(),false,false)).held_with_witness();
+        let script=Script::new(vec![held,Frame::sse(reply(wire,&prose(1600),false,false)),Frame::sse(reply(wire,&"🧭".repeat(9000),false,false)),Frame::sse(reply(wire,&"🧭".repeat(9000),false,false))]);
         let peer=Peer::start(script.clone()).await;let provider=configured(&peer,wire);
         let error=tokio::time::timeout(std::time::Duration::from_secs(5),provider.stream(user_messages(),|_|Ok(()))).await.unwrap().unwrap_err();
         assert!(crate::loop_guard::output::is_loop(&error));
+        assert_eq!(script.sends(),1);
+        tokio::time::timeout(std::time::Duration::from_secs(5),body.dropped.acquire()).await.expect("the held first response must drop before healthy controls").unwrap().forget();
+        assert_eq!(body.drops.load(std::sync::atomic::Ordering::SeqCst),1);
+        assert_eq!(body.tail_reads.load(std::sync::atomic::Ordering::SeqCst),0);
+        assert_eq!(script.closed.load(std::sync::atomic::Ordering::SeqCst),1);
         for _ in 0..3 {provider.stream(user_messages(),|_|Ok(())).await.unwrap();}
         assert_eq!(script.sends(),4);
-        assert!(script.closed.load(std::sync::atomic::Ordering::SeqCst)>0);
+        assert_eq!(body.drops.load(std::sync::atomic::Ordering::SeqCst),1);
+        assert_eq!(body.tail_reads.load(std::sync::atomic::Ordering::SeqCst),0);
     }
 }

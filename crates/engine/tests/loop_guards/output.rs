@@ -8,14 +8,30 @@ async fn looped_partial_does_not_retry_continue_or_fallback() {
         for reasoning in [false,true] {
             let script=Script::new(vec![Frame::sse(reply(wire,&loops(),reasoning,false))]);
             let peer=Peer::start(script.clone()).await;
-            let root=tempfile::tempdir().unwrap();profile(root.path());
+            let secondary=Script::new(vec![Frame::sse(reply(wire,"secondary healthy",false,false))]);
+            let backup=Peer::start(secondary.clone()).await;
+            let root=tempfile::tempdir().unwrap();profile(root.path());fallback(root.path(),&backup,wire);
             let mut session=Session::open(root.path()).unwrap();
             run(&mut session,config(&peer,wire)).await;
             let turn=&session.history().turns[0];
             assert!(matches!(&turn.status,Status::Failed(_)));
             assert!(turn.guards.guard_output.is_some());
             assert_eq!(script.sends(),1);
+            assert_eq!(secondary.sends(),0,"available fallback must not receive degenerate output");
             assert!(!turn.accepted_view().entries.iter().any(|e|matches!(e,Entry::Assistant{calls,..} if !calls.is_empty())));
+            let failed=turn.clone();
+            let control=tempfile::tempdir().unwrap();profile(control.path());fallback(control.path(),&backup,wire);
+            script.push(Frame::json(json!({"error":{"type":"authentication_error","message":"synthetic pre-output rejection"}})).status(401));
+            let mut recoverable=Session::open(control.path()).unwrap();
+            run(&mut recoverable,config(&peer,wire)).await;
+            assert_eq!(recoverable.history().turns[0].status,Status::Complete);
+            assert_eq!(recoverable.history().turns[0].model,"guard-secondary");
+            assert!(recoverable.history().turns[0].guards.guard_output.is_none());
+            assert_eq!(script.sends(),2,"one rejected-output send and one pre-output control; no continuation");
+            assert_eq!(secondary.sends(),1,"the same secondary must be genuinely reachable");
+            assert_route(&script,wire,"guard-fixture",2);
+            assert_route(&secondary,wire,"guard-secondary",1);
+            assert_eq!(session.history().turns[0],failed);
         }
     }
 }
