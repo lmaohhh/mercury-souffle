@@ -330,10 +330,12 @@ class SupervisorCorrections(unittest.TestCase):
                 for name, function in functions.items(): setattr(self, name, Call(function))
         class Process:
             _handle = 88
+            pid = 101
         kernel = Kernel()
         with patch.object(ctypes, "WinDLL", lambda *a, **k: kernel, create=True):
             job = PROBE["OwnedJob"](Process())
             try:
+                self.assertEqual(job.root_pid, Process.pid)
                 limits = next(row for row in events if row[0] == "limits")
                 self.assertEqual(limits[1] & (0x2000 | 0x100 | 0x200), 0x2000 | 0x100 | 0x200)
                 self.assertEqual(limits[1] & (0x800 | 0x1000), 0, "no breakaway flags")
