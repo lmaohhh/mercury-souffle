@@ -737,7 +737,7 @@ fn step(name: &str, result_id: Option<&str>) -> History {
         });
     }
     let mut history = History::default();
-    history.turns.push(Turn {
+    history.turns.push(Turn { guards: Default::default(),
         status: Status::Interrupted,
         prompt: "previous".into(),
         entries,

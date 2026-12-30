@@ -224,6 +224,9 @@ fn active_provider_route(provider: &Provider) -> inference::ProviderRoute {
 }
 
 #[cfg(test)]
+#[path = "../tests/loop_guards/support/mod.rs"]
+mod loop_guard_test_support;
+#[cfg(test)]
 mod provider_route_tests;
 
 #[derive(Clone, Copy, PartialEq, Eq)]

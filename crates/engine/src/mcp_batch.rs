@@ -452,6 +452,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_admission_and_observation_ignore_completion_schedule() {
+        use crate::loop_guard_test_support::{Wire,Peer,Script,Frame,reply,tool_reply};
+        use crate::loop_guard::tools::{Admission,OutcomeKind};
+        // Exercise the exact production freeze owner before a queued sibling can claim.
+        let guard=crate::tool_runtime::ToolRuntime::new(100);
+        let args=json!({"body":"same"});
+        let (events,_)=async_channel::unbounded();
+        for i in 0..4 {
+            let call=ToolCall{id:format!("seed-{i}"),name:"mcp__failure".into(),arguments:args.to_string()};
+            let admission=guard.nested("owner",&call.name,&args).unwrap();
+            guard.observe(Some(admission),OutcomeKind::Executed,&json!({"error":"failed"}),&call,None,&events);
+        }
+        let calls=[ToolCall{id:"a".into(),name:"mcp__failure".into(),arguments:args.to_string()},ToolCall{id:"c".into(),name:"mcp__failure".into(),arguments:args.to_string()}];
+        guard.freeze(0,&calls,&std::collections::BTreeMap::from([("mcp__failure".into(),"owner".into())])).unwrap();
+        let first=guard.claim(&calls[0]);
+        guard.observe(first,OutcomeKind::Executed,&json!({"error":"fifth"}),&calls[0],None,&events);
+        assert!(matches!(guard.claim(&calls[1]),Some(Admission::Permit(_))),"the queued sibling was admitted before the fifth result");
+        for parallel in [false,true] {
+            for seeds in [4,5] {
+                let mut frames=Vec::new();
+                for i in 0..seeds {frames.push(Frame::sse(tool_reply(Wire::Chat,&[(&format!("seed-{i}"),"mcp__failure",args.clone())])));}
+                frames.push(Frame::sse(tool_reply(Wire::Chat,&[("a","mcp__failure",args.clone()),("b","write_file",json!({"path":"progress.txt","content":"landed"})),("c","mcp__failure",args.clone())])));
+                frames.push(Frame::sse(tool_reply(Wire::Chat,&[("next","mcp__failure",args.clone())])));
+                frames.push(Frame::sse(reply(Wire::Chat,"finished",false,false)));
+                let script=Script::new(frames);let peer=Peer::start(script.clone()).await;let root=tempfile::tempdir().unwrap();
+                let url=format!("{}/mcp",peer.url);
+                crate::connector::save(root.path(),&url,"",false).unwrap();
+                ProfileSettings::update(root.path(),json!({"approval_mode":"off","memory_provider":"off","compression":{"enabled":false},"mcp_server_settings":{(url):{"supports_parallel_tool_calls":parallel,"sampling":{"enabled":false},"elicitation":{"enabled":false}}}}).as_object().unwrap()).unwrap();
+                let mut session=Session::open(root.path()).unwrap();let(events,_)=async_channel::unbounded();
+                session.turn(crate::Config{base_url:format!("{}/v1",peer.url),model:"guard-fixture".into(),..Default::default()},"freeze this reply".into(),events,crate::CancellationToken::new()).await.unwrap();
+                assert_eq!(script.calls.load(SeqCst),if seeds==4 {7}else{6});
+                assert_eq!(std::fs::read_to_string(session.workspace_root().join("progress.txt")).unwrap(),"landed");
+                assert_eq!(session.history().turns[0].status,Status::Complete);
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn publishing_results_preserves_skill_scope_and_file_pages() {
         let profile = tempfile::tempdir().unwrap();
         let mut session = Session::open(profile.path()).unwrap();

@@ -1,5 +1,6 @@
 mod endpoint_protocol;
 mod interrupted_batch;
+mod loop_guards;
 mod persistent;
 use super::*;
 use axum::{
