@@ -319,7 +319,11 @@ async fn invalid_budgets_do_not_send_and_transient_failures_do_not_repeat() {
 
 #[tokio::test]
 async fn new_byte_bound_counts_utf8_and_keeps_late_charges_even_when_text_is_discarded() {
-    let exact = "é".repeat(131_072);
+    // Distinct four-byte scalars reach the byte cap without a repetition stop.
+    let exact: String = (0x10000..0x20000)
+        .map(|scalar| char::from_u32(scalar).unwrap())
+        .collect();
+    assert_eq!(exact.len(), 256 * 1024);
     for extra in ["", "!"] {
         let peer = Peer::serve(200, chat(&format!("{exact}{extra}"), "stop")).await;
         let worker = Provider::new(peer.config())
