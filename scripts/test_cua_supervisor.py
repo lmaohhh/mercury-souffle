@@ -245,6 +245,31 @@ class DrainAndInvocation(unittest.TestCase):
             self.assertEqual(kwargs["stdin"], supervisor.subprocess.DEVNULL)
             self.assertTrue(process._handle.closed)
 
+    def test_selftest_root_is_suspended_without_an_extra_console_host(self):
+        with tempfile.TemporaryDirectory(prefix="selftest-launch-") as temporary, \
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": temporary}), \
+                patch.object(supervisor.subprocess, "Popen", side_effect=OSError("launch boundary")) as popen:
+            with self.assertRaisesRegex(OSError, "launch boundary"):
+                supervisor.supervisor_self_test()
+        popen.assert_called_once()
+        args, options = popen.call_args
+        self.assertIn("--supervisor-peer", args[0])
+        self.assertEqual(options["creationflags"], 0x4 | 0x8)  # suspended + detached from the console
+        self.assertEqual(options["stdout"], supervisor.subprocess.PIPE)
+        self.assertEqual(options["stderr"], supervisor.subprocess.PIPE)
+
+    def test_selftest_grandchild_inherits_job_without_an_extra_console_host(self):
+        with tempfile.TemporaryDirectory(prefix="mercury-cua-supervisor-") as temporary, \
+                patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), \
+                patch.object(supervisor.subprocess, "Popen", side_effect=OSError("launch boundary")) as popen:
+            with self.assertRaisesRegex(OSError, "launch boundary"):
+                supervisor.synthetic_peer("normal", Path(temporary), "1" * 32)
+        popen.assert_called_once()
+        args, options = popen.call_args
+        self.assertIn("--supervisor-grandchild", args[0])
+        self.assertEqual(options["creationflags"], 0x8)  # no console host and no job breakaway
+        self.assertEqual(options["stdin"], supervisor.subprocess.DEVNULL)
+
     def test_selftest_cli_does_not_require_or_touch_driver_root(self):
         probe = runpy.run_path(str(Path(__file__).with_name("probe-cua-windows.py")))
         def forbidden(*args): raise AssertionError("Must not enter driver probe")
