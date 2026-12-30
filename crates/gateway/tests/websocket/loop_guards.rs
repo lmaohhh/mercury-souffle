@@ -9,6 +9,7 @@ struct GuardPeerState {
     output_requests: AtomicUsize,
     tool_requests: AtomicUsize,
     pause_third: AtomicBool,
+    reuse_ids: AtomicBool,
     release: Notify,
 }
 
@@ -72,12 +73,12 @@ async fn guard_model(State(state): State<Arc<GuardPeerState>>, Json(request): Js
     }
     state.tool_requests.fetch_add(1, Ordering::SeqCst);
     let failures = messages.iter().filter(|m| m["role"] == "tool"
-        && m["tool_call_id"].as_str().is_some_and(|id| id.starts_with("guard-failure-"))).count();
+        && m["tool_call_id"].as_str().is_some_and(|id| id.starts_with("guard-failure-") || id == "guard-reused")).count();
     if failures == 2 && state.pause_third.swap(false, Ordering::SeqCst) {
         state.release.notified().await;
     }
     if failures < 6 {
-        let id = format!("guard-failure-{failures}");
+        let id = if state.reuse_ids.load(Ordering::SeqCst) {"guard-reused".to_owned()} else {format!("guard-failure-{failures}")};
         return guard_stream(json!({"tool_calls":[guard_call(&id,"mcp__failure",json!({"same":1}))]}), "tool_calls");
     }
     if !messages.iter().any(|m| m["tool_call_id"] == "guard-progress") {
@@ -124,6 +125,39 @@ fn assert_refusal(events: &[Value], sid: &str, admission: &Value) {
     assert!(events.iter().any(|e| e["type"] == "message.warning"
         && e["payload"]["guard"]["code"] == "exact_failure"
         && e["payload"]["guard"]["observed"] == 2));
+}
+
+#[tokio::test]
+async fn reused_tool_ids_keep_each_reply_lifecycle_refusal_and_replay_once() {
+    let peer=GuardPeer::start().await;peer.state.reuse_ids.store(true,Ordering::SeqCst);
+    let root=TempDir::new().unwrap();let workspace=TempDir::new().unwrap();
+    let gateway=peer.gateway(root.path()).await;let mut client=Client::native(&gateway).await;
+    let sid=create_guard_session(&mut client,workspace.path(),"Reply-local tool IDs").await;
+    let admission=submit_guard(&mut client,&sid,"reused-tool-identities","guard-tools").await;
+    let terminal=client.event("message.complete").await;
+    assert_eq!(terminal["payload"]["status"],"complete");
+    let lifecycles:Vec<_>=client.events.iter().filter(|event|matches!(event["type"].as_str(),Some("tool.start"|"tool.complete"))&&event["payload"]["tool_id"]=="guard-reused").cloned().collect();
+    assert_eq!(lifecycles.len(),12,"six reply-local calls each advertise and complete, despite identical wire IDs");
+    for (slot,pair) in lifecycles.chunks_exact(2).enumerate() {
+        assert_eq!(pair[0]["type"],"tool.start");assert_eq!(pair[1]["type"],"tool.complete");
+        assert_guard_identity(&pair[0],&sid,&admission);assert_guard_identity(&pair[1],&sid,&admission);
+        assert_eq!(pair[1]["payload"]["approved"],slot<5);
+        if slot==5 {assert_eq!(pair[1]["payload"]["result"]["code"],"tool_loop_refused");}
+        else {assert_eq!(pair[1]["payload"]["result"]["isError"],true);}
+    }
+    assert_eq!(peer.state.effects.load(Ordering::SeqCst),5);assert_eq!(peer.state.tool_requests.load(Ordering::SeqCst),8);
+    let replay=client.ok("session.events.since",json!({"session_id":sid,"last_seen":0,"replay_epoch":terminal["replay_epoch"]})).await;
+    let replayed:Vec<_>=replay["events"].as_array().unwrap().iter().filter(|event|matches!(event["type"].as_str(),Some("tool.start"|"tool.complete"))&&event["payload"]["tool_id"]=="guard-reused").cloned().collect();
+    assert_eq!(replayed,lifecycles,"snapshot repetition cannot duplicate or discard a later same-ID result");
+    let history=client.ok("session.history",json!({"session_id":sid})).await;
+    client.socket.close(None).await.unwrap();gateway.shutdown().await.unwrap();
+    let gateway=peer.gateway(root.path()).await;let mut reopened=Client::native(&gateway).await;
+    let restored=reopened.ok("session.resume",json!({"session_id":sid})).await;
+    assert_eq!(restored["messages"],history["messages"]);
+    let receipt=reopened.ok("prompt.receipt",json!({"session_id":sid,"admission_id":admission["admission_id"],"include_result":true})).await;
+    assert_eq!(receipt["result"]["guard_receipts"],terminal["payload"]["guard_receipts"]);
+    assert_eq!(peer.state.effects.load(Ordering::SeqCst),5);
+    reopened.socket.close(None).await.unwrap();gateway.shutdown().await.unwrap();
 }
 
 #[tokio::test]

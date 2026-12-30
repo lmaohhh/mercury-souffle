@@ -4721,8 +4721,8 @@ impl Shared {
                             stream.segment += 1;
                             stream.offset = 0;
                         }
-                        for call in calls {
-                            if stream.tools.insert(call.id.clone()) {
+                        for (slot,call) in calls.iter().enumerate() {
+                            if stream.tools.insert((index,slot)) {
                                 if let Some((feedback, stop)) = stream.first_tool_feedback.take()
                                     && !stop.is_cancelled()
                                 {
@@ -4735,7 +4735,7 @@ impl Shared {
                     Entry::Tool {
                         id, name, result, approved, ..
                     } => {
-                        if stream.results.insert(id.clone()) {
+                        if stream.results.insert(index) {
                             self.emit(session,"tool.complete",json!({"tool_id":id,"name":name,"approved":approved,"result":serde_json::from_str::<Value>(result).unwrap_or_else(|_|json!(result)),"result_text":result}));
                         }
                     }
@@ -4876,8 +4876,8 @@ struct TurnStream {
     segment: u64,
     offset: usize,
     sealed: std::collections::HashSet<usize>,
-    tools: std::collections::HashSet<String>,
-    results: std::collections::HashSet<String>,
+    tools: std::collections::HashSet<(usize,usize)>,
+    results: std::collections::HashSet<usize>,
 }
 
 /// The one cwd normalization shared by member authorization and the
