@@ -288,7 +288,7 @@ fn remote_chat_settings_describe_and_change_the_remote_session() {
     });
 }
 
-async fn local_settings_chat(app: &mut Mercury) -> (mercury_gateway::GatewayHost, remote::Connection) {
+async fn local_settings_chat(app: &mut Mercury) -> (mercury_gateway::GatewayHost, std::sync::Arc<remote::Connection>) {
     let root = app.library.as_ref().unwrap().root().to_owned();
     let host = mercury_gateway::GatewayHost::bind(([127, 0, 0, 1], 0).into()).await.unwrap();
     host.start_profile(mercury_gateway::GatewayConfig::new(&root, app.config.clone())).await.unwrap();
