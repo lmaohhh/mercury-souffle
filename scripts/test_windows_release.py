@@ -43,6 +43,24 @@ class WorkflowContract(unittest.TestCase):
                 self.assertIn("path: dist/release/*", source)
                 self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4", source)
 
+    def test_tag_checks_override_tuned_default_with_portable_execution(self):
+        import re
+        source = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+        build = source.split("\n  build:\n", 1)[1].split("\n  mutants:\n", 1)[0]
+        steps = re.split(r"(?m)^      - ", build)[1:]
+        for signature in (
+            "cargo check --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
+            "cargo +stable build --locked -p mercury-desktop --bin mercury",
+            "cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast",
+            "cargo build --locked -p mercury-gateway --bin mercury-gateway -p mercury-engine --example composer_classifier",
+        ):
+            with self.subTest(signature=signature):
+                selected = [step for step in steps if signature in step]
+                self.assertEqual(len(selected), 1)
+                self.assertIn("\n        env:\n", selected[0])
+                self.assertIn("          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64\n", selected[0])
+        self.assertIn("      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4\n", build)
+
     def test_windows_notices_remain_advisory(self):
         package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
         self.assertIn('"$root/Mercury.exe" --no-verify', package)
