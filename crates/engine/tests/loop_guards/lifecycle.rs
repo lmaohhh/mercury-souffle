@@ -51,3 +51,53 @@ async fn completed_subfloor_repetition_remains_accepted_and_metered_once_when_to
     assert_eq!(reopened.history().turns[0].accepted_view().as_ref(), &raw.turns[0]);
     assert_eq!(usage::read(root.path()).unwrap(), saved);
 }
+
+#[tokio::test]
+async fn preflight_summary_loop_records_its_route_bill_and_terminal_receipt_once() {
+    use axum::{Json,Router,extract::State,response::{IntoResponse,Response},routing::{get,post},http::header};
+    use std::sync::{Arc,Mutex};
+    #[derive(Default)]
+    struct StateData {requests:Mutex<Vec<serde_json::Value>>}
+    async fn model(State(state):State<Arc<StateData>>,Json(body):Json<serde_json::Value>)->Response {
+        let summary=body["messages"][0]["content"].as_str().is_some_and(|text|text.starts_with("You compress"));
+        state.requests.lock().unwrap().push(body);
+        let text=if summary {support::loops()} else {"healthy seed response".to_owned()};
+        let prefix=if summary {format!("data: {}\n\n",json!({"choices":[],"usage":{"prompt_tokens":61,"completion_tokens":13}}))} else {String::new()};
+        ([(header::CONTENT_TYPE,"text/event-stream")],prefix+&support::reply(Wire::Chat,&text,false,false)).into_response()
+    }
+    async fn models()->Json<serde_json::Value> {
+        Json(json!({"data":[{"id":"seed-large","context_length":128000},{"id":"preflight-route-fixture","context_length":12000}]}))
+    }
+    let state=Arc::new(StateData::default());
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
+    let app=Router::new().route("/v1/models",get(models)).route("/v1/chat/completions",post(model)).with_state(state.clone());
+    let server=tokio::spawn(async move {axum::serve(listener,app).await.unwrap()});
+    struct Stop(tokio::task::JoinHandle<()>);impl Drop for Stop {fn drop(&mut self){self.0.abort();}}
+    let _owned_server=Stop(server);
+    let root=tempfile::tempdir().unwrap();profile(root.path());
+    let config=Config{base_url:format!("http://{address}/v1"),model:"preflight-route-fixture".into(),endpoint_protocol:Some(EndpointProtocol::ChatCompletions),..Default::default()};
+    let mut session=Session::open(root.path()).unwrap();let(events,_)=async_channel::unbounded();
+    for index in 0..4 {session.turn(Config{model:"seed-large".into(),..config.clone()},format!("seed turn {index}: {}","independent history ".repeat(700)),events.clone(),CancellationToken::new()).await.unwrap();}
+    assert_eq!(state.requests.lock().unwrap().len(),4);
+    assert!(usage::read(root.path()).unwrap().is_empty());
+    let prior=session.history().clone();drop(session);
+    mercury_engine::settings::ProfileSettings::update(root.path(),json!({"compression":{"enabled":true,"rolling_summary":false},"subscription_compaction":false}).as_object().unwrap()).unwrap();
+    let mut session=Session::open(root.path()).unwrap();assert!(session.effective_route().is_none());
+    let(events,inbox)=async_channel::unbounded();
+    tokio::time::timeout(std::time::Duration::from_secs(30),session.turn(config,"current preflight question".into(),events,CancellationToken::new())).await.unwrap().unwrap();
+    let turn=&session.history().turns[4];
+    assert!(matches!(&turn.status,Status::Failed(reason) if reason.contains(mercury_engine::loop_guard::OUTPUT_NOTICE)&&!reason.contains("route was chosen")));
+    assert!(turn.guards.guard_output.is_some());assert!(turn.entries.is_empty(),"summary stop happens before chat inference");
+    assert_eq!(&session.history().turns[..4],prior.turns.as_slice());assert_eq!(session.history().summary,prior.summary);
+    let records=usage::read(root.path()).unwrap();assert_eq!(records.len(),1);
+    assert_eq!(records[0].turn,4);assert_eq!(records[0].model,"preflight-route-fixture");
+    assert_eq!(records[0].route,session.effective_route().unwrap().provider);
+    assert_eq!(records[0].usage,usage::Usage{input:61,output:13,cache_read:0,cache_write:0});
+    let emitted:Vec<_>=std::iter::from_fn(||inbox.try_recv().ok()).collect();
+    let bills:Vec<_>=emitted.iter().filter_map(|event|if let Event::Usage(record)=event {Some(record.clone())}else{None}).collect();assert_eq!(bills,records);
+    assert_eq!(emitted.iter().filter(|event|matches!(event,Event::LoopGuard(_))).count(),1);
+    let requests=state.requests.lock().unwrap();assert_eq!(requests.len(),5);
+    assert!(requests[4]["messages"][0]["content"].as_str().unwrap().starts_with("You compress"));
+    assert_eq!(requests[4]["model"],"preflight-route-fixture");drop(requests);
+    let history=session.history().clone();drop(session);let reopened=Session::open(root.path()).unwrap();assert_eq!(reopened.history(),&history);assert_eq!(usage::read(root.path()).unwrap(),records);
+}

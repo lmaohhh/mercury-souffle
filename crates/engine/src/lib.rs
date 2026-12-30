@@ -779,11 +779,11 @@ impl Session {
         let stopped = output.take().or_else(|| result.as_ref().ok()?.as_ref()?.as_ref().err()?
             .downcast_ref::<loop_guard::output::OutputLoop>().cloned());
         if let Some(error) = stopped {
+            self.history.turns[index].guards.record(error.receipt.clone());
+            let _ = events.try_send(Event::LoopGuard(error.receipt));
             if let Some(usage) = error.usage {
                 record_reply_usage(&self.directory,self.effective_route.as_ref(),index,(usage,None),events)?;
             }
-            self.history.turns[index].guards.record(error.receipt.clone());
-            let _ = events.try_send(Event::LoopGuard(error.receipt));
         }
         Ok(())
     }
@@ -1260,6 +1260,9 @@ impl Session {
             let budget = context::budget(&provider, size).await;
             hosted_effects::check()?;
             let compaction = TurnCompaction::begin(self, input, controls, &mut provider, budget);
+            // Foreground compression is already a physical request on this exact
+            // route. Its typed stop and bill may precede the first chat inference.
+            self.effective_route = Some(inference::effective_identity(&provider));
             let mut messages = self.round_messages(
                 index, &provider, budget, size, compaction, advertised, &system,
                 continuation_route.as_deref(), &mut summary_dispatch_budget, events,
