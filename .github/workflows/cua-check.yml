@@ -44,8 +44,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'Release consumer tests failed' }
           python -B scripts/test_cua_payload.py
           if ($LASTEXITCODE -ne 0) { throw 'CUA consumer tests failed' }
+          python -B scripts/test_cua_supervisor.py
+          if ($LASTEXITCODE -ne 0) { throw 'CUA supervisor boundary tests failed' }
           python -B scripts/test_release_publication.py
           if ($LASTEXITCODE -ne 0) { throw 'Publication tests failed' }
+      - name: Prove owned supervisor child grandchild limits and cleanup before driver
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          python -B scripts/probe-cua-windows.py --supervisor-self-test --output "$env:RUNNER_TEMP/cua-supervisor-self-test.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted CUA supervisor self-test failed' }
       - name: Stage only pinned CUA archive/signatures/notices/receipt/exact version
         shell: pwsh
         timeout-minutes: 4
@@ -80,6 +88,7 @@ jobs:
           path: |
             ${{ runner.temp }}/source-identity.json
             ${{ runner.temp }}/cua-check-result.json
+            ${{ runner.temp }}/cua-supervisor-self-test.json
             ${{ runner.temp }}/cua-check-stage/Mercury/cua-driver/mercury-cua-driver.json
             ${{ runner.temp }}/cua-check-stage/Mercury/cua-driver/mercury-cua-supplier.json
           if-no-files-found: error
