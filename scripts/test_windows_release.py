@@ -61,6 +61,37 @@ class WorkflowContract(unittest.TestCase):
                 self.assertIn("          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64\n", selected[0])
         self.assertIn("      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4\n", build)
 
+    def test_matched_perf_exports_the_complete_safe_results_layout(self):
+        import fnmatch
+        import re
+        source = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        self.assertEqual(source.count("uses: actions/upload-artifact@"), 1)
+        upload = source.split("uses: actions/upload-artifact@", 1)[1]
+        paths = re.search(r"(?m)^          path: \|\n((?:^            [^\n]*\n)+)", upload)
+        self.assertIsNotNone(paths)
+        marker = "${{ env.PERF_OUTPUT }}/"
+        patterns = [line.strip()[len(marker):] for line in paths.group(1).splitlines()
+                    if line.strip().startswith(marker)]
+        public = {"build.json", "results/run.json", "results/events.jsonl", "results/rows.jsonl",
+                  "results/allocations.jsonl", "results/calibration.json", "results/cleanup.jsonl",
+                  "results/summary.json", "results/console.jsonl", "results/peer-evidence.json"}
+        failures = {"results/failure.json", "results/failure-event.json", "results/hard-deadline.json"}
+        forbidden = {"untrusted.json", "static/inputs/native-peer.exe", "static/sources/raw.json",
+                     "measure-private/worker/reply.template", "measure-private/worker/wire.jsonl",
+                     "results/private/raw.json", "results/build/target/program.exe"}
+        def included(path):
+            parts = path.split("/")
+            return any(len(parts) == len(pattern.split("/"))
+                       and all(fnmatch.fnmatchcase(part, pat) for part, pat in zip(parts, pattern.split("/")))
+                       for pattern in patterns)
+        selected = {path for path in public | failures | forbidden if included(path)}
+        self.assertEqual(selected, public | failures)
+        self.assertEqual(set(patterns), {"build.json", "results/*.json", "results/*.jsonl"})
+        self.assertIn("${{ runner.temp }}/cua-mcp-inventory.txt", upload)
+        self.assertIn("${{ runner.temp }}/cua-wrapper-inventory.txt", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        self.assertIn("retention-days: 14", upload)
+
     def test_windows_notices_remain_advisory(self):
         package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
         self.assertIn('"$root/Mercury.exe" --no-verify', package)

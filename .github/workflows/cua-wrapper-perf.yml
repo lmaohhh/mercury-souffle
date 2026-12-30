@@ -87,14 +87,15 @@ jobs:
         run: |
           & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --stage verify --repo "$env:GITHUB_WORKSPACE" --base aefd73e97b35ac14609ce793649243578d1956ba --candidate "$env:CANDIDATE_SHA" --overlay-dir "$env:GITHUB_WORKSPACE" --overlay-manifest "$env:GITHUB_WORKSPACE/scripts/cua_wrapper_perf_overlay.json" --output "$env:PERF_OUTPUT"
           if ($LASTEXITCODE -ne 0) { throw 'Actual matched result verification failed' }
-      - name: Upload only top-level capped result and manifest files, never build or fixture trees
+      - name: Upload only the capped public result closure and manifest, never private or build trees
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ env.PERF_OUTPUT }}/*.json
-            ${{ env.PERF_OUTPUT }}/*.jsonl
+            ${{ env.PERF_OUTPUT }}/build.json
+            ${{ env.PERF_OUTPUT }}/results/*.json
+            ${{ env.PERF_OUTPUT }}/results/*.jsonl
             ${{ runner.temp }}/cua-mcp-inventory.txt
             ${{ runner.temp }}/cua-wrapper-inventory.txt
           if-no-files-found: error
