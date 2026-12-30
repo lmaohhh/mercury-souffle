@@ -744,6 +744,23 @@ async fn configure_provider_restart(shared: &Shared, home: &str, params: &Value)
     Ok(true)
 }
 
+/// A native managed Save shares the existing admission and provider owners.
+/// A matching owner acknowledges without rewriting its imported-only metadata.
+async fn apply_managed_provider_request(shared: &Shared, home: &str, params: &Value) -> Result<Value> {
+    let (configuration, config) = managed_provider::parse(params, home, &shared.instance_id)?;
+    {
+        let _admissions = super::lock(&shared.admissions);
+        ensure!(shared.is_accepting_work(), "owner_draining");
+        let current = shared.provider();
+        if configuration == provider_identity(&current, &shared.instance_id) {
+            current.validate()?;
+            return Ok(json!({"configured":true}));
+        }
+    }
+    crate::provider::apply_managed(shared, config).await
+        .map_err(|error| anyhow::anyhow!("{}", error.message))
+}
+
 async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value, bool) {
     let id = &req["id"];
     let instance = &shared.instance_id;
@@ -867,7 +884,7 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                 }
             }
             Some("rust.apply-managed-provider") => {
-                managed_provider::apply(shared, home, params).await
+                apply_managed_provider_request(shared, home, params).await
             }
             Some("rust.configure-provider") => {
                 stop = configure_provider_restart(shared, home, params).await?;
