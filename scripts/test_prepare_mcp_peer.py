@@ -140,6 +140,31 @@ class Fixture(unittest.TestCase):
         self.assertEqual([call.args for call in make.call_args_list], [(root,), (root / "test-tmp",)])
         self.assertEqual(events[:4], ["private-create", "private-create", "private-verify:test-tmp", "compiler"])
 
+    def test_acl_rejection_identifies_the_stage_without_exporting(self):
+        error = ValueError("Fixture owner/DACL is not current-user-only")
+        for stage in ("root", "test-tmp", "executable"):
+            with self.subTest(stage=stage):
+                plan = peer.make_plan(self.repo, self.home / ("private-" + stage), self.envfile)
+
+                def create(path):
+                    if stage == ("test-tmp" if path.name == "test-tmp" else "root"):
+                        raise error
+                    path.mkdir()
+                    return "mock"
+                def verify(path, **options):
+                    if path == Path(plan["executable"]):
+                        raise error
+                    return "mock"
+                def compile_fake(*args, **options):
+                    Path(plan["executable"]).write_bytes(b"dummy")
+                with patch.object(peer, "create_private_directory", create), \
+                     patch.object(peer, "verify_private", verify), \
+                     patch.object(peer, "msvc_environment", return_value=({}, "C:/MOCK/link.exe")), \
+                     patch.object(peer.subprocess, "run", compile_fake):
+                    with self.assertRaisesRegex(ValueError, stage + ": Fixture owner/DACL"):
+                        peer.prepare(plan)
+                self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
+
     def test_rejected_test_tmp_never_compiles_or_exports(self):
         plan = self.plan()
         root = Path(plan["output_root"])
@@ -210,6 +235,27 @@ class WindowsParserTests(unittest.TestCase):
         self.assertEqual(peer.validate_acl_sddl(root, self.SID, directory=True, protected=True), root)
         child = f"O:{self.SID}D:AI(A;ID;FA;;;{self.SID})"
         self.assertEqual(peer.validate_acl_sddl(child, self.SID, directory=False, protected=False), child)
+
+    def test_owner_dacl_diagnostics_are_bounded_and_do_not_disclose_principals(self):
+        directory = f"O:{self.SID}D:P(A;OICI;FA;;;{self.SID})"
+        for sddl, expected in (
+            (directory.replace("O:" + self.SID, "O:BA"), "owner=administrators"),
+            (directory.replace("O:" + self.SID, "O:LA"), "owner=alias"),
+            (directory.replace("O:" + self.SID, "O:S-1-5-99"), "owner=other"),
+            (directory + "(A;;FA;;;WD)", "aces=2"),
+            (directory.replace("FA", "FR"), "full=False"),
+            (directory.replace(";;;" + self.SID, ";;;BA"), "trustee=administrators"),
+            (directory.replace(";;;" + self.SID, ";;;LA"), "trustee=alias"),
+            ("not a descriptor", "owner=unknown"),
+        ):
+            with self.subTest(expected=expected):
+                with self.assertRaisesRegex(ValueError, "owner/DACL") as failure:
+                    peer.validate_acl_sddl(sddl, self.SID, directory=True, protected=True)
+                message = str(failure.exception)
+                self.assertNotIn("S-1-", message)
+                self.assertNotIn(sddl, message)
+                self.assertLess(len(message), 200)
+                self.assertIn(expected, message)
 
     def test_extra_principal_wrong_owner_null_unprotected_or_inherit_only_acl_rejected(self):
         accepted = f"O:{self.SID}D:P(A;OICI;FA;;;{self.SID})"
