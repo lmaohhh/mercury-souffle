@@ -169,13 +169,21 @@ class WinAPI:
             C.byref(user)),"process creation identity")
         return dict(image=str(Path(image.value).resolve()),created=created.value)
     def snapshot(self,h):
+        # A positive signal is stable. Never cache counters/status from before
+        # that signal as final, or turn WAIT_FAILED into a live observation.
+        status=self.k.WaitForSingleObject(h,0)
+        require(status in (0,258),"process wait failed")
+        exited=status==0
         cycles=U64();self.check(self.k.QueryProcessCycleTime(h,C.byref(cycles)),"process cycles")
         mem=MEMORY();mem.cb=C.sizeof(mem)
         self.check(self.p.GetProcessMemoryInfo(h,C.byref(mem),mem.cb),"process memory")
-        exit_code=DWORD();self.check(self.k.GetExitCodeProcess(h,C.byref(exit_code)),"exit code")
+        exit_code=DWORD(259)
+        if exited:
+            self.check(self.k.GetExitCodeProcess(h,C.byref(exit_code)),"exit code")
+            require(exit_code.value!=259,"signalled process still active")
         return dict(cycles=cycles.value,rss=mem.WorkingSetSize,peak_rss=mem.PeakWorkingSetSize,
             commit=mem.PrivateUsage,peak_commit=mem.PeakPagefileUsage,
-            exited=self.k.WaitForSingleObject(h,0)==0,exit_code=exit_code.value)
+            exited=exited,exit_code=exit_code.value)
     def job_peak(self,job):
         info=EXTENDED();self.check(self.k.QueryInformationJobObject(job,9,C.byref(info),
             C.sizeof(info),None),"Job peak accounting")
@@ -192,55 +200,75 @@ class WinAPI:
         self.check(self.k.ContinueDebugEvent(event.dwProcessId,event.dwThreadId,status),"ContinueDebugEvent")
     def debug_kill_on_exit(self):
         self.check(self.k.DebugSetProcessKillOnExit(True),"private debugger kill-on-exit")
-    def spawn_suspended(self,argv,env,cwd,job,debug=False):
-        """STARTUPINFOEX whitelists only stdio; assign before ResumeThread."""
+    def spawn_suspended(self,argv,env,cwd,job,*,debug,check,prepare):
+        """Check cancellation across every transfer. Only stdio is inherited."""
+        from contextlib import ExitStack
         import msvcrt
-        inherit=SA(C.sizeof(SA),None,True); handles=[];child=[];parent=[];pi=PI()
-        attrs=None;assigned=False
-        try:
-            for index in range(3):
-                read=H();write=H();self.check(self.k.CreatePipe(C.byref(read),C.byref(write),
-                    C.byref(inherit),65536),"CreatePipe")
-                handles.extend((read.value,write.value))
-                ch,pa=(read.value,write.value) if index==0 else (write.value,read.value)
-                self.check(self.k.SetHandleInformation(pa,1,0),"private parent pipe")
-                child.append(ch);parent.append(pa)
-            length=SZ();self.k.InitializeProcThreadAttributeList(None,1,0,C.byref(length))
-            attrs=C.create_string_buffer(length.value)
-            self.check(self.k.InitializeProcThreadAttributeList(attrs,1,0,C.byref(length)),"attribute list")
-            inherited=(H*3)(*child)
-            self.check(self.k.UpdateProcThreadAttribute(attrs,0,0x20002,inherited,C.sizeof(inherited),None,None),
-                       "stdio handle whitelist")
-            si=STARTUPEX();si.StartupInfo.cb=C.sizeof(si);si.StartupInfo.dwFlags=0x100
-            si.StartupInfo.hStdInput,si.StartupInfo.hStdOutput,si.StartupInfo.hStdError=child
-            si.lpAttributeList=C.cast(attrs,H)
-            command=C.create_unicode_buffer(subprocess.list2cmdline([str(a) for a in argv]))
-            block=C.create_unicode_buffer("\0".join(k+"="+v for k,v in sorted(env.items(),
-                key=lambda item:item[0].upper()))+"\0\0")
-            self.check(self.k.CreateProcessW(str(argv[0]),command,None,None,True,
-                0x4|0x80000|0x8000000|0x400|(1 if debug else 0),block,str(cwd),C.byref(si),C.byref(pi)),"CreateProcess suspended")
-            self.assign(job,pi.hProcess);assigned=True
-            require(self.k.ResumeThread(pi.hThread)!=0xffffffff,"ResumeThread failed")
-            self.close(pi.hThread);pi.hThread=None
-            for h in child:self.close(h);handles.remove(h)
-            streams=[]
-            for index,h in enumerate(parent):
-                fd=msvcrt.open_osfhandle(h,os.O_BINARY|(os.O_WRONLY if index==0 else os.O_RDONLY))
-                handles.remove(h);streams.append(os.fdopen(fd,"wb" if index==0 else "rb",buffering=0))
+        inherit=SA(C.sizeof(SA),None,True)
+        child=[];parent=[];streams=[];pi=PI();assigned=False
+
+        def rollback():
+            if assigned:
+                self.terminate(job)
+            else:
+                # A one-shot Job termination cannot reach this suspended child.
+                self._bind(self.k,"TerminateProcess",[H,W.UINT],W.BOOL)
+                self.check(self.k.TerminateProcess(pi.hProcess,125),"terminate unassigned suspended child")
+
+        # A failed close must neither skip other resources nor cause a second
+        # close of a possibly recycled value. Move each pipe HANDLE -> fd -> file.
+        with ExitStack() as transfer:
+            with ExitStack() as temporary:
+                for index in range(3):
+                    read=H();write=H()
+                    self.check(self.k.CreatePipe(C.byref(read),C.byref(write),
+                        C.byref(inherit),65536),"CreatePipe")
+                    ch,pa=(read.value,write.value) if index==0 else (write.value,read.value)
+                    temporary.callback(self.close,ch)
+                    raw=temporary.enter_context(ExitStack())
+                    raw.callback(self.close,pa)
+                    self.check(self.k.SetHandleInformation(pa,1,0),"private parent pipe")
+                    child.append(ch);parent.append((pa,raw))
+                length=SZ();self.k.InitializeProcThreadAttributeList(None,1,0,C.byref(length))
+                attrs=C.create_string_buffer(length.value)
+                self.check(self.k.InitializeProcThreadAttributeList(attrs,1,0,C.byref(length)),"attribute list")
+                temporary.callback(self.k.DeleteProcThreadAttributeList,attrs)
+                inherited=(H*3)(*child)
+                self.check(self.k.UpdateProcThreadAttribute(attrs,0,0x20002,inherited,C.sizeof(inherited),None,None),
+                           "stdio handle whitelist")
+                si=STARTUPEX();si.StartupInfo.cb=C.sizeof(si);si.StartupInfo.dwFlags=0x100
+                si.StartupInfo.hStdInput,si.StartupInfo.hStdOutput,si.StartupInfo.hStdError=child
+                si.lpAttributeList=C.cast(attrs,H)
+                command=C.create_unicode_buffer(subprocess.list2cmdline([str(a) for a in argv]))
+                block=C.create_unicode_buffer("\0".join(k+"="+v for k,v in sorted(env.items(),
+                    key=lambda item:item[0].upper()))+"\0\0")
+                check()
+                self.check(self.k.CreateProcessW(str(argv[0]),command,None,None,True,
+                    0x4|0x80000|0x8000000|0x400|(1 if debug else 0),block,str(cwd),C.byref(si),C.byref(pi)),"CreateProcess suspended")
+                transfer.callback(self.close,pi.hProcess)
+                transfer.callback(rollback)
+                temporary.callback(self.close,pi.hThread)
+                check()
+                self.assign(job,pi.hProcess);assigned=True
+                check()
+                prepare(pi.hProcess,pi.dwProcessId)
+                for index,(h,raw) in enumerate(parent):
+                    fd=msvcrt.open_osfhandle(h,os.O_BINARY|(os.O_WRONLY if index==0 else os.O_RDONLY))
+                    raw.pop_all()
+                    try:stream=os.fdopen(fd,"wb" if index==0 else "rb",buffering=0)
+                    except BaseException:
+                        os.close(fd)
+                        raise
+                    transfer.callback(stream.close)
+                    streams.append(stream)
+                # The deadline never waits for this call. Assignment precedes
+                # the final check, so expiry racing ResumeThread owns the child.
+                check()
+                require(self.k.ResumeThread(pi.hThread)==1,"unexpected ResumeThread result")
+                check()
+            check()
+            transfer.pop_all()
             return pi.hProcess,pi.dwProcessId,streams
-        except BaseException:
-            if pi.hProcess:
-                # Never resumed on assignment failure; exact handle, not global PID kill.
-                if not assigned:
-                    self._bind(self.k,"TerminateProcess",[H,W.UINT],W.BOOL)
-                    self.check(self.k.TerminateProcess(pi.hProcess,125),"terminate unassigned suspended child")
-                else:self.terminate(job)
-                self.close(pi.hProcess)
-            if pi.hThread:self.close(pi.hThread)
-            raise
-        finally:
-            if attrs:self.k.DeleteProcThreadAttributeList(attrs)
-            for h in handles:self.close(h)
 
 
 def private_directory(path):
@@ -315,65 +343,150 @@ class DebugBroker:
     All arms use this same supervision; it is disclosed in the run scope.
     """
     def __init__(self,owner,start=True):
-        self.owner=owner;self.api=owner.api;self.requests=queue.Queue();self.roots=set()
-        self.active=set();self.awaiting_roots=set();self.initial_breakpoint=set();self.error=None
+        self.owner=owner;self.api=owner.api;self.requests=queue.Queue()
+        self.active=set();self.awaiting_roots={};self.initial_breakpoint=set()
+        self.error=None;self.errors=[]
         self.stop=threading.Event();self.thread=threading.Thread(target=self._run,daemon=True)
-        if start:self.thread.start()
-    def spawn(self,argv,env,cwd):
-        reply=queue.Queue(maxsize=1);self.requests.put((argv,env,cwd,reply))
+        # Serializes queue admission and ownership handoff only, never I/O,
+        # callbacks or deadline termination. Dispatch-only probes borrow a Job.
+        self.gate=threading.Lock()
+        self.job=owner.job
+        if start:
+            self.job=self.api.duplicate(owner.job)
+            try:self.thread.start()
+            except BaseException:
+                self.api.close(self.job)
+                raise
+
+    def check(self):
+        require(self.error is None,"debug creation broker failed")
+        require(not self.stop.is_set() and self.thread.is_alive(),"debug broker stopped")
+        self.owner.check_admission()
+
+    def spawn(self,argv,env,cwd,role="worker"):
+        # Reply carries only a PID. Even an abandoned reply cannot strand
+        # handles: the broker has already transferred them into Job custody.
+        reply=queue.Queue(maxsize=1)
+        with self.gate:
+            self.check()
+            self.requests.put_nowait((argv,env,cwd,role,reply))
         while True:
-            if self.error:raise Invalid("debug creation broker failed: "+type(self.error).__name__)
-            try:
-                value=reply.get(timeout=.01)
-                if isinstance(value,BaseException):raise value
-                return value
+            self.check()
+            try:pid=reply.get(timeout=.01)
             except queue.Empty:continue
-    def _dispatch(self,event):
-        pid=event.dwProcessId;kind=event.dwDebugEventCode;status=0x10002
+            self.check()
+            return pid
+
+    def _create(self,argv,env,cwd,role,reply):
+        def prepare(handle,pid):
+            self.api.debug_kill_on_exit()
+            self.check()
+            ident=self.api.identity(handle)
+            image=ident["image"].casefold()
+            require(image in self.owner.images and file_hash(ident["image"])==self.owner.images[image],
+                    "root image binding")
+            require(pid in self.api.members(self.job),"root Job membership mismatch")
+            require(pid not in self.active and pid not in self.awaiting_roots,"duplicate root")
+            self.awaiting_roots[pid]=ident
+
+        self.check()
+        h,pid,streams=self.api.spawn_suspended(argv,env,cwd,self.job,debug=True,
+                                               check=self.check,prepare=prepare)
         try:
-            if kind==3:
-                info=event.u.CreateProcessInfo
-                self.active.add(pid);self.awaiting_roots.discard(pid)
-                if pid not in self.roots:
-                    self.owner.gate_peer_before_execution(pid,info.hProcess)
-                if info.hFile:self.api.close(info.hFile)
-            elif kind==6: # LOAD_DLL: do not retain the loader's image-file handle
-                if event.u.LoadDllFile:self.api.close(event.u.LoadDllFile)
-            elif kind==5:self.active.discard(pid)
-            elif kind==1:
-                code=event.u.Exception.ExceptionRecord.ExceptionCode
-                initial=(code==0x80000003 and event.u.Exception.dwFirstChance and
-                    pid not in self.initial_breakpoint)
-                if initial:self.initial_breakpoint.add(pid)
-                else:status=0x80010001 # preserve normal exception handling/failure
-        except BaseException as exc:
+            ident=self.awaiting_roots[pid]
+            public=self.owner.public_identity(ident,self.owner.images[ident["image"].casefold()])
+            self.owner.publish(pid,dict(handle=h,role=role,identity=public,peer_job=None,streams=streams))
+        except BaseException:
+            self.owner.release(h,streams=streams)
+            raise
+        reply.put_nowait(pid)
+
+    def _exit(self,pid):
+        require(pid in self.active,"unknown debug exit")
+        self.active.remove(pid)
+
+    def _event(self,event):
+        pid=event.dwProcessId;kind=event.dwDebugEventCode
+        if kind==3:
+            info=event.u.CreateProcessInfo
+            root=self.awaiting_roots.pop(pid,None)
+            duplicate=pid in self.active
+            self.active.add(pid)
+            if info.hFile:self.api.close(info.hFile)
+            require(not duplicate,"duplicate debug creation")
+            if root is None:
+                self.owner.gate_peer_before_execution(pid,info.hProcess)
+            else:
+                require(self.api.identity(info.hProcess)==root,"root debug identity mismatch")
+                self.check()
+        elif kind==6:
+            if event.u.LoadDllFile:self.api.close(event.u.LoadDllFile)
+        elif kind==5:self._exit(pid)
+        elif kind==1:
+            code=event.u.Exception.ExceptionRecord.ExceptionCode
+            initial=(code==0x80000003 and event.u.Exception.dwFirstChance and
+                pid not in self.initial_breakpoint)
+            if not initial:return 0x80010001  # preserve application exceptions
+            self.initial_breakpoint.add(pid)
+        return 0x10002
+
+    def _fault(self,exc,pid=None,kind=None):
+        self.errors.append(type(exc).__name__)
+        if self.error is None:
             self.error=exc
-            # Capture only bounded metadata, then terminate the exact private Job.
             self.owner.debug_failure=dict(pid=pid,event=kind,error_class=type(exc).__name__)
-            self.api.terminate(self.owner.job)
-        finally:self.api.debug_continue(event,status)
+
+    def _dispatch(self,event):
+        try:status=self._event(event)
+        except BaseException as exc:
+            self._fault(exc,event.dwProcessId,event.dwDebugEventCode)
+            # No finally-continue: failure of the exact kill must leave the
+            # debuggee stopped until debugger thread exit (kill-on-exit).
+            try:self.api.terminate(self.job)
+            except BaseException as kill:
+                self.owner.debug_failure["terminate_error"]=type(kill).__name__
+                raise
+            status=0x10002
+        self.api.debug_continue(event,status)
+
+    def _stop(self):
+        with self.gate:
+            self.stop.set()
+            while True:
+                try:self.requests.get_nowait()
+                except queue.Empty:break
+            if threading.current_thread() is not self.thread and self.thread.is_alive():
+                self.requests.put_nowait(None)  # wake an idle creator
+
     def _run(self):
         try:
             while not self.stop.is_set() or self.active or self.awaiting_roots:
-                try:argv,env,cwd,reply=self.requests.get_nowait()
-                except queue.Empty:reply=None
-                if reply is not None:
-                    try:
-                        value=self.api.spawn_suspended(argv,env,cwd,self.owner.job,debug=True)
-                        self.roots.add(value[1]);self.awaiting_roots.add(value[1])
-                        self.api.debug_kill_on_exit();reply.put_nowait(value)
-                    except BaseException as exc:reply.put_nowait(exc)
-                # WaitForDebugEvent is called only on the CreateProcess thread.
+                busy=bool(self.active or self.awaiting_roots)
+                try:request=self.requests.get(block=not busy)
+                except queue.Empty:request=None
+                if request is not None:
+                    self._create(*request)
+                    request=None
                 if self.active or self.awaiting_roots:
                     event=self.api.debug_event(5)
                     if event is not None:self._dispatch(event)
-                else:self.stop.wait(.002)
         except BaseException as exc:
-            self.error=exc
-            try:self.api.terminate(self.owner.job)
-            except BaseException:pass
+            failed=self.error is not None
+            self._fault(exc)
+            if not failed:
+                try:self.api.terminate(self.job)
+                except BaseException as kill:
+                    self.owner.debug_failure["terminate_error"]=type(kill).__name__
+                    self._fault(kill)
+        finally:
+            self._stop()
+            # This is the last use of the duplicate, even after a join timeout.
+            try:self.api.close(self.job)
+            except BaseException as exc:self._fault(exc)
+
     def close(self):
-        self.stop.set();self.thread.join(timeout=1)
+        self._stop()
+        self.thread.join(timeout=1)
         require(not self.thread.is_alive(),"debug broker did not drain owned process exits")
         require(self.error is None,"debug broker fault")
 
@@ -385,24 +498,11 @@ class OwnedJob:
         Never acquire the observation/reap or Guard lock on this thread. The
         caller's independently duplicated Job termination path stays separate.
         """
-        def _dispatch(self,event):
-            pid=event.dwProcessId
-            if event.dwDebugEventCode==5 and pid in self.owner.registered:
+        def _exit(self,pid):
+            super()._exit(pid)
+            if pid in self.owner.registered:
                 try:self.owner.on_exit(self.owner,pid)
-                except BaseException as exc:
-                    self.error=exc
-                    self.owner.debug_failure=dict(pid=pid,event=5,error_class=type(exc).__name__)
-                    try:self.api.terminate(self.owner.job)
-                    finally:super()._dispatch(event)
-                    return
-            if event.dwDebugEventCode==3:
-                # DebugBroker normally closes hFile after admission. Take it
-                # here so a rejected registration cannot leak a loader handle.
-                handle=event.u.CreateProcessInfo.hFile
-                if handle:
-                    event.u.CreateProcessInfo.hFile=None
-                    self.api.close(handle)
-            super()._dispatch(event)
+                finally:self.owner.registered.remove(pid)
 
     def __init__(self,images,affinity=None,api=None,process_bytes=None,peer_bytes=None,
                  peer_root=None,peer_sha256=None,on_create=None,on_exit=None):
@@ -413,72 +513,103 @@ class OwnedJob:
         self.affinity=affinity or self.api.affinity()
         self.process_bytes=process_bytes or LIMITS["process_bytes"]
         self.peer_bytes=peer_bytes or LIMITS["peer_bytes"]
-        self.job=self.api.job(self.affinity,self.process_bytes,LIMITS["job_bytes"])
         self.images={str(Path(p).resolve()).casefold():v for p,v in images.items()}
         self.peer_root=Path(peer_root).resolve() if peer_root else None
         self.peer_sha256=peer_sha256
-        self.processes={};self.peer_jobs=[];self.events=[];self.lock=threading.RLock()
-        self.peak=0;self.closed=False;self.pending_peers=queue.Queue();self.stopping=False
-        self.debug_failure=None
-        self.debugger=self.ReceiptBroker(self) if on_create else DebugBroker(self)
+        self.processes={};self.events=[];self.lock=threading.RLock()
+        self.peak=0;self.closed=False;self.stopping=False;self._guard=None
+        self.pending=queue.SimpleQueue();self.claimed=set();self.debug_failure=None
+        self.job=self.api.job(self.affinity,self.process_bytes,LIMITS["job_bytes"])
+        try:self.debugger=self.ReceiptBroker(self) if on_create else DebugBroker(self)
+        except BaseException:
+            self.api.close(self.job)
+            raise
     def public_identity(self,ident,image_hash):
         if self.on_create is None:return ident
         return dict(created=ident["created"],image_sha256=image_hash,
                     path_sha256=digest(ident["image"].encode("utf8")))
+    def check_admission(self):
+        # Read-only. Guard.check() can enter fail/reap and must NOT run here.
+        g=self._guard
+        if g is not None:
+            now=g.clock()
+            require(not g.hard_fired and now<g.deadline,"hard-deadline")
+            require(now<g.phase_deadline,"phase-deadline")
+            require(not g.reason and not g.stop.is_set(),g.reason or "guard stopped")
+        require(not self.stopping and not self.closed,"Job stopped")
+
     def spawn(self,argv,env,cwd,role="worker"):
+        with self.lock:self.debugger.check()
+        pid=self.debugger.spawn(argv,env,cwd,role)
         with self.lock:
-            h,pid,streams=self.debugger.spawn(argv,env,cwd)
-            ident=self.api.identity(h)
-            image=ident["image"].casefold()
-            require(image in self.images and file_hash(ident["image"])==self.images[image],"root image binding")
-            ident=self.public_identity(ident,self.images[image])
-            self.processes[pid]=dict(handle=h,role=role,identity=ident,peer_job=None)
-            self.events.append(dict(event="assigned-before-resume",pid=pid,role=role,**ident))
-            return pid,streams
+            self.debugger.check()
+            self._adopt()
+            return pid,self.processes[pid]["streams"]
+
+    def release(self,h,nested=None,streams=()):
+        from contextlib import ExitStack
+        with ExitStack() as cleanup:
+            if nested is not None:cleanup.callback(self.api.close,nested)
+            cleanup.callback(self.api.close,h)
+            for stream in streams:
+                if not stream.closed:cleanup.callback(stream.close)
+
+    def publish(self,pid,process):
+        # Single producer (the broker). Seal the mailbox against teardown
+        # atomically, including a callback returning after a failed join.
+        with self.debugger.gate:
+            self.debugger.check()
+            require(pid not in self.claimed,"duplicate debug-owned process identity")
+            self.claimed.add(pid)
+            if self.on_create and process["peer_job"] is not None:self.registered.add(pid)
+            self.pending.put((pid,process))
+
     def gate_peer_before_execution(self,pid,debug_handle):
-        # This callback does not acquire the observation/reap lock: a debug event
-        # must remain drainable even while the controller is waiting for exit.
-        if self.stopping:
-            require(self.on_create is None,"peer during Job teardown")
-            return
-        owned=self.api.owned(self.job,pid)
+        self.debugger.check()
+        require(pid not in self.claimed,"duplicate debug-owned peer")
+        owned=self.api.owned(self.debugger.job,pid)
         nested=None
         try:
-            ident=self.api.identity(owned);peer_path=Path(ident["image"]).resolve()
+            ident=self.api.identity(owned)
+            require(self.api.identity(debug_handle)==ident,"debug/owned handle identity mismatch")
+            peer_path=Path(ident["image"]).resolve()
             copied=(self.peer_root is not None and peer_path.is_relative_to(self.peer_root)
                 and self.peer_sha256 is not None)
             expected=self.images.get(str(peer_path).casefold(),self.peer_sha256 if copied else None)
             require(expected is not None and file_hash(peer_path)==expected,"debug-gated peer image mismatch")
             nested=self.api.job(self.affinity,self.peer_bytes,LIMITS["job_bytes"])
             self.api.assign(nested,owned)
+            require(self.api.members(nested)==[pid],"nested Job membership mismatch")
             snapshot=self.api.snapshot(owned)
-            require(max(snapshot["peak_rss"],snapshot["peak_commit"])<=self.peer_bytes,
-                "pre-execution peer memory cap")
+            require(not snapshot["exited"] and
+                    max(snapshot[k] for k in ("rss","peak_rss","commit","peak_commit"))<=self.peer_bytes,
+                    "pre-execution peer memory cap or early exit")
             if self.on_create is not None:
-                require(copied and self.api.identity(debug_handle)==ident and pid not in self.registered,
-                        "native debug/owned handle identity mismatch")
+                require(copied,"unowned peer path")
+                self.debugger.check()
                 self.on_create(self,pid,ident)
-                self.registered.add(pid)
                 ident=self.public_identity(ident,expected)
-            self.pending_peers.put((pid,dict(handle=owned,role="peer",identity=ident,
-                peer_job=nested,last=snapshot)))
+            self.publish(pid,dict(handle=owned,role="peer",identity=ident,peer_job=nested,last=snapshot))
         except BaseException:
-            self.api.close(owned)
-            if nested:self.api.close(nested)
+            self.release(owned,nested)
             raise
-    def _adopt_debug_peers(self):
+
+    def _adopt(self):
         while True:
-            try:pid,process=self.pending_peers.get_nowait()
+            try:pid,process=self.pending.get_nowait()
             except queue.Empty:break
-            require(pid not in self.processes,"duplicate debug-owned process identity")
-            self.processes[pid]=process;self.peer_jobs.append(process["peer_job"])
-            self.events.append(dict(event="peer-gated-before-execution",pid=pid,**process["identity"]))
+            self.processes[pid]=process
+            if process["peer_job"] is None:
+                self.events.append(dict(event="assigned-before-resume",pid=pid,
+                                        role=process["role"],**process["identity"]))
+            else:
+                self.events.append(dict(event="peer-gated-before-execution",pid=pid,**process["identity"]))
 
     def observe(self):
         with self.lock:
             if self.closed:return []
-            self._adopt_debug_peers()
-            if self.debugger:require(self.debugger.error is None,"debug creation/limit monitor fault")
+            self._adopt()
+            require(self.debugger.error is None,"debug creation/limit monitor fault")
             ids=self.api.members(self.job)
             # Unknown members are stopped at CREATE_PROCESS_DEBUG_EVENT. The
             # broker applies the nested hard limit and queues an owned handle
@@ -502,8 +633,11 @@ class OwnedJob:
             return sum(p["last"]["cycles"] for p in self.processes.values() if p["role"]=="peer")
     def retired_peer(self,pid,identity):
         with self.lock:
+            require(not self.closed and not self.stopping,"retired Job")
             process=self.processes[pid]
             require(process["role"]=="peer" and process["identity"]==identity,"unowned native process")
+            require(pid not in self.registered and self.debugger.error is None and
+                    self.api.members(process["peer_job"])==[],"nested peer not retired")
             last=process["last"]
             require(last["exited"] and last["exit_code"]==0 and last["cycles"]>0,
                     "native peer exit/cycles absent")
@@ -514,20 +648,38 @@ class OwnedJob:
             return p["last"] if self.closed else self.api.snapshot(p["handle"])
     def evidence(self):
         with self.lock:
-            self._adopt_debug_peers()
+            require(not self.closed,"Job closed")
+            self._adopt()
             return dict(affinity=self.affinity,peak_job_bytes=self.peak,events=list(self.events),
                 peer_creation_gating="debug-event-before-execution",
                 debug_failure=self.debug_failure,
                 processes=[dict(pid=pid,role=p["role"],identity=p["identity"],
                     last=p.get("last",{})) for pid,p in self.processes.items()],
                 members=self.api.members(self.job))
+    def _finalize(self,p,errors):
+        nested=p["peer_job"]
+        try:
+            p["last"]=self.api.snapshot(p["handle"])
+            require(p["last"]["exited"],"owned process not signalled")
+        except BaseException as exc:errors.append(type(exc).__name__)
+        if nested is not None:
+            try:require(self.api.members(nested)==[],"nested Job not empty")
+            except BaseException as exc:errors.append(type(exc).__name__)
+        try:self.release(p["handle"],nested,p.pop("streams",()))
+        except BaseException as exc:errors.append(type(exc).__name__)
+
     def reap(self,forced=False,grace=.15):
         with self.lock:
-            if self.closed:return self.last_reap
-            self.stopping=True
+            if self.closed:
+                require(self.last_reap["final_members"]==[] and not self.last_reap["errors"],
+                        "Job cleanup/accounting failure")
+                return self.last_reap
+            with self.debugger.gate:self.stopping=True
             errors=[];remaining=[];final=None
             try:before=self.evidence()
-            except BaseException as exc:before={"error_class":type(exc).__name__}
+            except BaseException as exc:
+                errors.append(type(exc).__name__)
+                before={"error_class":type(exc).__name__}
             try:
                 deadline=time.monotonic()+(0 if forced else grace)
                 while self.api.members(self.job) and time.monotonic()<deadline:time.sleep(.002)
@@ -541,18 +693,13 @@ class OwnedJob:
                 try:self.api.terminate(self.job)
                 except BaseException as inner:errors.append(type(inner).__name__)
             finally:
-                if self.debugger:
-                    try:self.debugger.close()
-                    except BaseException as exc:errors.append(type(exc).__name__)
-                self._adopt_debug_peers()
-                for p in self.processes.values():
-                    try:p["last"]=self.api.snapshot(p["handle"])
-                    except BaseException as exc:errors.append(type(exc).__name__)
-                    try:self.api.close(p["handle"])
-                    except BaseException as exc:errors.append(type(exc).__name__)
-                for nested in self.peer_jobs:
-                    try:self.api.close(nested)
-                    except BaseException as exc:errors.append(type(exc).__name__)
+                try:self.debugger.close()
+                except BaseException as exc:
+                    errors.append(type(exc).__name__)
+                    errors.extend(self.debugger.errors)
+                self._adopt()
+                if self.registered:errors.append("unretired-peer")
+                for p in self.processes.values():self._finalize(p,errors)
                 try:self.api.close(self.job)
                 except BaseException as exc:errors.append(type(exc).__name__)
                 self.closed=True
@@ -595,7 +742,16 @@ class Guard:
     def add(self,job):
         api = job.api
         try:
-            handle = api.duplicate(job.job)
+            if isinstance(job,OwnedJob):
+                # Bind cancellation before publication. Never take this lock
+                # under _fence or from the independent hard timer.
+                with job.lock:
+                    job.check_admission()
+                    require(job._guard is None,"Job already published")
+                    job._guard=self
+                    handle=api.duplicate(job.job)
+            else:
+                handle=api.duplicate(job.job)
         except BaseException:
             job.reap(forced=True)  # caller has not received this Job yet
             raise
@@ -682,6 +838,28 @@ class Guard:
     def phase_start(self,name,seconds):
         self.check()
         with self.lock:self.phase=name;self.phase_deadline=min(self.deadline,self.clock()+seconds)
+    @staticmethod
+    def _failure_job(evidence):
+        # Current membership + a commitment to the entire pre-reap snapshot.
+        # Do not duplicate retired peers' identity, event and counter tables.
+        if 'processes' not in evidence and 'events' not in evidence:
+            return evidence
+        return dict(members=evidence.get('members'), peak_job_bytes=evidence.get('peak_job_bytes'),
+                    process_count=len(evidence.get('processes', ())),
+                    event_count=len(evidence.get('events', ())), debug_failure=evidence.get('debug_failure'),
+                    sha256=digest(compact(evidence)))
+
+    @staticmethod
+    def _failure_cleanup(record, error):
+        before = record.get('before', {})
+        processes = record.get('final_processes', ())
+        return dict(forced=record.get('forced'), closed=record.get('closed'),
+                    orphans=record.get('orphans'), final_members=record.get('final_members'),
+                    process_count=len(processes), peers=sum(p['role']=='peer' for p in processes),
+                    errors=record.get('errors', []), reap_error=error,
+                    before_error=before.get('error_class'), debug_failure=before.get('debug_failure'),
+                    sha256=digest(compact(record)))
+
     def fail(self,reason):
         with self.lock:
             if self.failure is not None:return
@@ -691,18 +869,35 @@ class Guard:
             owned=[]
             for job in self.jobs:
                 if not job.closed:
-                    try:owned.append(job.evidence())
+                    try:owned.append(self._failure_job(job.evidence()))
                     except BaseException as exc:owned.append({"evidence_error":type(exc).__name__})
             self.failure=dict(schema=1,status="incomplete",reason=reason,phase=self.phase,
                 elapsed_s=self.clock()-self.started,monitor_ticks=self.ticks,jobs=owned,
                 active_request=dict(self.context))
             try:self.store.failure(self.failure)
             except BaseException as exc:self.failure["evidence_write_error"]=type(exc).__name__
+            # Finish every attempted reap before formatting its public summary.
+            records=[]
             for job in self.jobs:
-                if not job.closed:
-                    try:self.reaps.append(job.reap(forced=True))
-                    except BaseException as exc:self.failure["reap_error"]=type(exc).__name__
-            try:self.store.failure(dict(reason=reason,reaps=self.reaps),name="failure-cleanup.json")
+                if job.closed:
+                    last=getattr(job,'last_reap',None)
+                    if last and (last.get('errors') or last.get('final_members') != [] or last.get('orphans')):
+                        records.append((last,None))
+                    continue
+                try:
+                    record=job.reap(forced=True)
+                    self.reaps.append(record)  # complete private preflight evidence
+                    records.append((record,None))
+                except BaseException as exc:
+                    error=type(exc).__name__
+                    self.failure['reap_error']=error
+                    records.append((getattr(job,'last_reap',None) or {},error))
+            try:
+                value=dict(reason=reason,reaps=[self._failure_cleanup(r,e) for r,e in records],
+                           evidence_write_error=self.failure.get('evidence_write_error'),
+                           hard_write_error=self.hard_write_error,
+                           receipt_errors=dict(getattr(self.store,'failure_errors',{})))
+                self.store.failure(value,name="failure-cleanup.json")
             except BaseException as exc:self.failure["cleanup_evidence_error"]=type(exc).__name__
     def tick(self):
         if self.hard_fired or self.clock()>=self.deadline:
@@ -810,9 +1005,14 @@ def hosted_preflight(root):
             if guard.reason:
                 guard.fail(guard.reason);guard._stop_threads()
                 require(bool(guard.reaps),"preflight fault did not reap")
+                required={"failure.json","failure-cleanup.json"}
+                if mode=="tree":required.add("hard-deadline.json")
+                require(store.published==required and not store.failure_errors and not guard.hard_write_error
+                        and not guard.failure.get("reap_error"),"preflight failure evidence missing")
                 cleanup=guard.reaps[-1]
             else:
                 guard.finish();cleanup=job.reap()
+                store.finish()
             check=dict(reason=guard.reason,exit_code=exit_code,final_members=cleanup["final_members"],
                 monitor_ticks=guard.ticks,observed_grandchild=observed,
                 nested_observed=(store.root/"nested"/"growth.bin").is_file(),
@@ -833,11 +1033,7 @@ def hosted_preflight(root):
         finally:
             for stream in streams:
                 if not stream.closed:stream.close()
-        # Run-owned test payload only; retain public digests/receipt, not fixture bodies.
-        for p in sorted(store.root.rglob("*"),key=lambda p:len(p.parts),reverse=True):
-            require(not p.is_symlink() and not (getattr(p.lstat(),"st_file_attributes",0)&0x400),"preflight cleanup reparse")
-            if p.is_file():p.unlink()
-            elif p.is_dir():p.rmdir()
-        store.root.rmdir()
+        # Never enumerate past an unchecked reparse point or remove unknown files.
+        store.clean_probe(mode)
     root.rmdir()
     return dict(status="passed",checks=checks,scope="authored Win32 Job/monitor probes, not driver/performance")

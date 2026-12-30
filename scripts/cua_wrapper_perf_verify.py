@@ -27,12 +27,16 @@ def jsonl(path,cap=8*MIB):
     return values
 
 
-def verify_build(args):
-    output=Path(args.output);build=read_json(output/"build.json",cap=128*MIB)
+def verify_build(args, *, measuring=False):
+    from cua_wrapper_perf_common import OutputInventory, output_layout
+    output=Path(args.output)
+    complete=output_layout(output, False if measuring else None)
+    build=read_json(output/"build.json",cap=128*MIB)
+    inventory=OutputInventory(output,build,complete=complete)
     require(build.get("schema")==1 and build.get("base")==BASE==args.base and
             build.get("candidate")==args.candidate,"source identity mismatch")
     require(build["overlay_sha256"]==file_hash(args.overlay_manifest),"overlay identity mismatch")
-    from cua_wrapper_perf_build import load_overlay,inventory
+    from cua_wrapper_perf_build import load_overlay
     overlay=load_overlay(args.overlay_dir,args.overlay_manifest)
     require(overlay["manifest_sha256"]==build["overlay_sha256"],"overlay drift")
     exact(build["overlay"],overlay["manifest"],"overlay manifest drift")
@@ -65,10 +69,7 @@ def verify_build(args):
             "production overlay changed")
         for name,h in source["pristine"].items():
             if name not in source["changed"]:require(source["overlaid"].get(name)==h,"pristine production mismatch")
-    for name,h in build["static_inventory"].items():
-        p=confined(output/"static",name)
-        require(p.is_file() and file_hash(p)==h and p.stat().st_size==build["static_sizes"][name],
-            "static build input drift")
+    # The fresh inventory already checked every static path, length and hash.
     require(build.get("preflight",{}).get("status")=="passed" and
             set(build["preflight"].get("checks",{}))=={"normal","tree","memory","artifact","monitor"},
             "hosted supervisor preflight missing")
@@ -79,7 +80,7 @@ def verify_build(args):
         if name=="artifact":require(r["reason"]=="artifact-cap" and r["nested_observed"],"artifact preflight")
         if name=="monitor":require(r["reason"]=="monitor-fault:RuntimeError","monitor preflight")
         if name=="memory":require(r["exit_code"]==86 and r["attempt_bytes"]==70*MIB,"memory preflight")
-    return build
+    return (build,inventory) if measuring else build
 
 
 def verify_sources(output,build):
@@ -90,6 +91,11 @@ def verify_sources(output,build):
     for label,arm in (("baseline","B0"),("candidate","C")):
         root=output/"static"/"sources"/label
         record=build["sources"][label]
+        prefix="sources/"+label+"/"
+        files={k[len(prefix):]:v for k,v in build["static_inventory"].items() if k.startswith(prefix)}
+        require(files==record["overlaid"] and
+                build["static_inventory"].get(label+".tar")==record["archive_sha256"],
+                "static source/archive inventory mismatch")
         row=source_row(build,arm)
         for name in (MCP,MODULE):
             require(file_hash(confined(root,name))==record["overlaid"][name],"archive source drift")
@@ -289,32 +295,203 @@ def verify_lifecycles(sequences):
         exact(diagnostic_evidence(seq[-1])["lifecycle"],lifecycle,"close lifecycle mismatch")
 
 
-def check_processes(cleanup,affinity):
-    before=cleanup["before"]
-    require(cleanup["final_members"]==[] and cleanup["closed"] is True and
-            cleanup["forced"] is False and cleanup["orphans"]==[] and not cleanup["errors"],"owned cleanup failure")
-    require(before["peer_creation_gating"]=="debug-event-before-execution" and before["debug_failure"] is None
-            and before["affinity"]==affinity,"pre-execution peer gating evidence")
-    integer(before["peak_job_bytes"],0,LIMITS["job_bytes"])
-    final=cleanup["final_processes"];gates=before["events"]
-    require(len(final)==len(gates)==len(before["processes"]),"gate identity coverage")
-    roots=[];peers=[];seen=set()
-    for p,gate,initial in zip(final,gates,before["processes"]):
-        pid=integer(p["pid"],1);ident=p["identity"];last=p["last"];role=p["role"]
-        require(pid not in seen and role in ("worker","peer"),"duplicate or unknown gate identity")
-        seen.add(pid);integer(ident["created"],1);sha(ident["image_sha256"]);sha(ident["path_sha256"])
-        require(p["identity"]==initial["identity"] and pid==initial["pid"] and role==initial["role"],"gate identity drift")
-        if role=="worker":
-            roots.append(p);cap=LIMITS["process_bytes"]
-            expected=dict(event="assigned-before-resume",pid=pid,role=role,**ident)
+def fields(record, names, kind):
+    require(isinstance(record, dict) and set(record) == set(names.split()), kind + " fields")
+
+
+def seconds(value, maximum, reason):
+    # Bounded comparisons exclude infinities and NaNs. Reject booleans too.
+    require(type(value) in (float, int) and 0 <= value <= maximum, reason)
+    return value
+
+
+def run_contract(run):
+    fields(run, "schema status limits phases build_sha256 overlay_sha256 affinity monitor "
+                "claims supervision platform", "run")
+    require(type(run["schema"]) is int and run["schema"] == 1 and run["status"] == "complete",
+            "run status/limits")
+    exact(run["limits"], LIMITS, "run status/limits")
+    exact(run["claims"], dict(host_idle=False, real_driver=False, installer_or_pgo=False),
+          "unsupported run claims")
+    require(run["supervision"] == "private Job + debug-event-gated descendants; matched on all arms",
+            "supervision scope")
+    platform = run["platform"]
+    fields(platform, "os release version machine processor cpu_identifier logical_cpus cpu_flags power_state",
+           "platform")
+    require(platform["os"] == "Windows" and platform["cpu_flags"] == platform["power_state"] == "not queried"
+            and all(isinstance(platform[k], str) for k in platform if k != "logical_cpus"),
+            "Windows platform evidence")
+    if platform["logical_cpus"] is not None:
+        integer(platform["logical_cpus"], 1)
+    monitor = run["monitor"]
+    fields(monitor, "elapsed_s monitor_ticks artifact_peak_bytes reason", "monitor")
+    elapsed = seconds(monitor["elapsed_s"], LIMITS["deadline_s"], "deadline/monitor failure")
+    ticks = monitor["monitor_ticks"]
+    # _watch waits 5 ms before each successful tick. Allow a partial interval
+    # for clock granularity; never infer that every interval was sampled.
+    require(elapsed > 0 and monitor["reason"] is None and type(ticks) is int
+            and 1 <= ticks <= 1 + elapsed / .005, "deadline/monitor failure")
+    peak = monitor["artifact_peak_bytes"]
+    require(type(peak) is int and 0 < peak <= LIMITS["artifact_bytes"], "monitor artifact peak")
+
+
+def verify_clocks(events, run):
+    phases = run["phases"]
+    fields(phases, "calibration timing allocation diagnostics", "phase")
+    elapsed = run["monitor"]["elapsed_s"]
+    previous = earliest = 0
+    # Worker.call takes QPC samples in this order:
+    # previous end, wall start, start_s, inner work, wall stop, end_s.
+    # Wall and monotonic spans overlap; neither encloses the other.
+    epsilon = 1e-6  # seconds, for float subtraction vs integer ns only
+    for phase, group in itertools.groupby(events, key=lambda e: e["session"].split(":", 1)[0]):
+        duration = seconds(phases[phase], LIMITS[phase + "_s"], "phase budget exceeded")
+        require(duration > 0, "empty phase duration")
+        latest_start = None
+        for e in group:
+            start = seconds(e["start_s"], elapsed, "event clock outside monitor")
+            end = seconds(e["end_s"], elapsed, "event clock outside monitor")
+            require(previous <= start < end, "event deadline/order")
+            wall = e["request_wall_ns"] / 1_000_000_000
+            require(0 < wall <= end - previous + epsilon, "event wall outside clock bounds")
+            result = e["response"]
+            if result["op"] == "ping":
+                result = result["diagnostics"]["noop"]
+                require(result["worker_cycles"] <= e["worker_process_cycles_after"] -
+                        e["worker_process_cycles_before"], "no-op clock cycles")
+            inner = result["elapsed_ns"] / 1_000_000_000
+            require(inner <= wall and inner <= end - start + epsilon, "event inner clock bounds")
+            if latest_start is None:
+                latest_start = min(start, end - wall)
+            previous = end
+        # Earliest feasible placement of this entire phase. A later placement
+        # can never help the next phase; unused startup/finalization time is OK.
+        begin = max(earliest, previous - duration)
+        require(begin <= latest_start + epsilon, "phase interval/order mismatch")
+        earliest = begin + duration
+    require(earliest <= elapsed + epsilon, "phase total exceeds monitor elapsed")
+
+
+def verify_console(root, sequences):
+    import re
+    from cua_wrapper_perf_common import PREFIX, SELECTOR
+
+    footer = re.compile(r"test result: ok\. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                        r"[0-9]+ filtered out; finished in [0-9]+(?:\.[0-9]+)?s")
+    title = "test " + SELECTOR + " ..."
+    banners = defaultdict(list)
+    starts, finishes = [], []
+    stdout, stderr = Counter(), Counter()
+    for session, seq in sequences.items():
+        for event in seq:
+            size = len(PREFIX) + len(wire_bytes(event["response"]))
+            require(size <= 32768, "console response cap")
+            stdout[session] += size + 1
+    for row in jsonl(root / "console.jsonl"):
+        require(isinstance(row, dict) and isinstance(row.get("session"), str)
+                and row["session"] in sequences, "console session")
+        session = row["session"]
+        if row.get("kind") == "stderr-digest":
+            fields(row, "session kind bytes sha256", "console stderr")
+            sha(row["sha256"])
+            stderr[session] += integer(row["bytes"], 0, 32768) + 1
+            continue
+        fields(row, "session kind text", "console libtest")
+        text = row["text"]
+        require(row["kind"] == "libtest" and isinstance(text, str) and len(text) <= 32768,
+                "console libtest record")
+        stdout[session] += len(text) + 1
+        if not text:
+            continue
+        if text in ("running 1 test", "running 1 tests"):
+            starts.append(session)
+        elif footer.fullmatch(text):
+            finishes.append(session)
+            text = "footer"
         else:
-            peers.append(p);cap=LIMITS["peer_bytes"]
-            expected=dict(event="peer-gated-before-execution",pid=pid,**ident)
-        exact(gate,expected,"process gate identity")
-        require(last["exited"] is True and integer(last["exit_code"])==0,"process final exit code")
-        for key in ("peak_rss","peak_commit","rss","commit"):integer(last[key],0,cap)
-        integer(last["cycles"],1)
-    return roots,peers
+            require(text in (title, title + " ok", "ok"), "unexpected libtest line")
+        banners[session].append(text)
+    # Worker constructors wait for ping; close drains both pumps before
+    # closing the next worker. Blank lines and stderr can interleave.
+    require(starts == finishes == list(sequences), "libtest banner/footer coverage or order")
+    for session, lines in banners.items():
+        require(lines[0].startswith("running ") and lines[-1] == "footer" and
+                lines[1:-1] in ([title, "ok"], [title + " ok"]), "libtest footer sequence")
+        require(max(stdout[session], stderr[session]) <= MIB, "per-session console cap")
+
+
+def check_sample(sample, cap, role, final=None):
+    fields(sample, "cycles rss peak_rss commit peak_commit exited exit_code", "process sample")
+    for name in ("rss", "peak_rss", "commit", "peak_commit"):
+        value = sample[name]
+        require(type(value) is int and 0 <= value <= cap, "process sample memory cap")
+    require(sample["rss"] <= sample["peak_rss"] and sample["commit"] <= sample["peak_commit"],
+            "process sample peak")
+    cycles = integer(sample["cycles"])
+    code = integer(sample["exit_code"], 0, 2**32 - 1)
+    if final is None:
+        require(sample["exited"] is True and code == 0 and cycles > 0, "process final exit code/cycles")
+        return
+    require(cycles <= final["cycles"], "before sample cycle regression")
+    if role == "peer":
+        # retired_peer already required a signalled, clean, positive-cycle
+        # snapshot before completing this command. observe caches that sample.
+        require(sample["exited"] is True and code == 0 and cycles == final["cycles"],
+                "peer retirement sample")
+    else:
+        # The worker sample may be from before exit. Do not equate stale
+        # counters with final counters or a pending member with an orphan.
+        require((sample["exited"] is True and code == 0) or
+                (sample["exited"] is False and code in (0, 259)), "worker before sample exit")
+
+
+def check_processes(cleanup, affinity):
+    fields(cleanup, "sessions before forced orphans final_members closed errors final_processes", "cleanup")
+    before = cleanup["before"]
+    fields(before, "affinity peak_job_bytes events peer_creation_gating debug_failure processes members",
+           "before")
+    require(cleanup["final_members"] == [] and cleanup["closed"] is True and cleanup["forced"] is False
+            and cleanup["orphans"] == [] and cleanup["errors"] == [], "owned cleanup failure")
+    require(before["peer_creation_gating"] == "debug-event-before-execution" and before["debug_failure"] is None
+            and integer(before["affinity"], 1) == affinity, "pre-execution peer gating evidence")
+    peak = integer(before["peak_job_bytes"], 0, LIMITS["job_bytes"])
+    final, gates, samples = cleanup["final_processes"], before["events"], before["processes"]
+    require(all(isinstance(items, list) for items in (final, gates, samples, before["members"]))
+            and len(final) == len(gates) == len(samples), "gate identity coverage")
+    roots, peers, seen = [], [], set()
+    for p, gate, initial in zip(final, gates, samples):
+        fields(p, "pid role identity last", "final process")
+        fields(initial, "pid role identity last", "before process")
+        pid = integer(p["pid"], 1, 2**32 - 1)
+        ident, role = p["identity"], p["role"]
+        fields(ident, "created image_sha256 path_sha256", "process identity")
+        require(pid not in seen and role in ("worker", "peer"), "duplicate or unknown gate identity")
+        seen.add(pid)
+        integer(ident["created"], 1)
+        sha(ident["image_sha256"])
+        sha(ident["path_sha256"])
+        exact(initial["identity"], ident, "gate identity drift")
+        require(pid == integer(initial["pid"], 1) and role == initial["role"], "gate identity drift")
+        if role == "worker":
+            require(not peers, "worker gate order")
+            roots.append(p)
+            cap = LIMITS["process_bytes"]
+            expected = dict(event="assigned-before-resume", pid=pid, role=role, **ident)
+        else:
+            peers.append(p)
+            cap = LIMITS["peer_bytes"]
+            expected = dict(event="peer-gated-before-execution", pid=pid, **ident)
+        exact(gate, expected, "process gate identity")
+        check_sample(p["last"], cap, role)
+        sample = initial["last"]
+        check_sample(sample, cap, role, p["last"])
+        # observe samples different processes at different times, not one
+        # simultaneous total of all cached (including retired) processes.
+        require(max(sample["commit"], sample["rss"]) <= peak, "before sample exceeds Job peak")
+    members = before["members"]
+    require(all(type(pid) is int and pid in seen for pid in members)
+            and len(set(members)) == len(members), "unknown or duplicate before member")
+    return roots, peers
 
 
 def verify_jobs(root,events,seq,build,affinity):
@@ -323,10 +500,10 @@ def verify_jobs(root,events,seq,build,affinity):
     require(len(groups)==len(expected)==15,"owned Job block cleanup count")
     owned=[];seen=set()
     for group,sessions in zip(groups,expected):
-        require(group["sessions"]==sessions,"cleanup session order")
         workers,peers=check_processes(group,affinity)
+        require(group["sessions"]==sessions,"cleanup session order")
         require(len(workers)==len(sessions),"root worker count")
-        for worker,session in zip(workers,sessions):
+        for index, (worker, session) in enumerate(zip(workers, sessions)):
             records=seq[session];first=records[0];identity=worker["identity"]
             label={"B0":"baseline","B1":"control","C":"candidate"}[first["arm"]]
             exe=output/build["executables"][label+"-"+first["mode"]]["path"]
@@ -335,6 +512,11 @@ def verify_jobs(root,events,seq,build,affinity):
             require(all((e["worker_pid"],e["worker_created"])==(worker["pid"],identity["created"])
                         for e in records),"worker session identity drift")
             require(records[-1]["worker_process_cycles_after"]<=worker["last"]["cycles"],"worker cycle conservation")
+            sample = group["before"]["processes"][index]["last"]
+            # peer_cycles() samples this worker between the two close counters.
+            close = records[-1]
+            bound = "worker_process_cycles_after" if sample["exited"] else "worker_process_cycles_before"
+            require(close[bound] <= sample["cycles"], "worker before sample cycles")
         for process in workers+peers:
             key=process["pid"],process["identity"]["created"]
             require(key not in seen,"repeated process identity");seen.add(key)
@@ -350,8 +532,59 @@ def verify_jobs(root,events,seq,build,affinity):
     return owned
 
 
+def response_order(event, orders):
+    # Both crates use the same serde_json Value representation. perf_tests.rs
+    # dispatch constructs this envelope in source order; serde_json either
+    # preserves insertion order or uses a sorted map. Pin one per binary.
+    names = ("id op case ok iterations elapsed_ns worker_cycles tool_calls input_sha256 "
+             "result_sha256 oracle diagnostics").split()
+    if event["request"]["op"] == "alloc":
+        names.append("alloc")
+    keys = list(event["response"])
+    sorted_map = keys == sorted(names)
+    require((sorted_map or keys == names) and
+            orders.setdefault(event["exe_sha256"], sorted_map) == sorted_map,
+            "native wire serializer drift")
+
+
+def expected_wire(count, sorted_map):
+    # Both pinned workspaces: engine and gateway-core inherit version 0.5.6.
+    # mcp.rs initialize/notify/request + utilities.rs request; perf_peer.rs
+    # connects, refreshes, warms once, then measures count identical listings.
+    encode = compact if sorted_map else wire_bytes
+    hello = dict(protocolVersion="2025-06-18", capabilities={},
+                 clientInfo=dict(name="mercury", version="0.5.6"))
+    frames = [dict(jsonrpc="2.0", id=1, method="initialize", params=hello),
+              dict(jsonrpc="2.0", method="notifications/initialized")]
+    for index in range(2, 5 + count):
+        method = "tools/list" if index < 4 else "tools/call"
+        params = {} if index < 4 else dict(name="list_windows", arguments={})
+        frames.append(dict(jsonrpc="2.0", id=index, method=method, params=params))
+    return digest(b"".join(encode(frame) + b"\n" for frame in frames))
+
+
+def launch_digests(path, argv):
+    # native_peer.rs records current_dir and current_exe. Windows can retain
+    # the extended drive prefix on either. Never reopen a disposed directory.
+    def spellings(p):
+        yield str(p)
+        if p.drive.endswith(":") and len(p.drive) == 2:
+            yield "\\\\?\\" + str(p)
+
+    for home, exe in itertools.product(spellings(path.parent), spellings(path)):
+        # perf_fixture.rs hashes sorted UTF-8 JSON (not ASCII escapes).
+        yield digest(wire_bytes(dict(args=argv, cwd=home, environment_names=[], executable=exe)))
+
+
 def verify_native(root,build,events,native,owned):
-    peer=read_json(root/"peer-evidence.json");traces=peer["sessions"];inventory=peer["private_input_inventory"]
+    peer = read_json(root / "peer-evidence.json")
+    fields(peer, "sessions private_input_inventory peer_sha256 all_eof unexpected_files", "native evidence")
+    traces = peer["sessions"]
+    inventory = peer["private_input_inventory"]
+    require(isinstance(traces, list) and isinstance(inventory, list), "native evidence arrays")
+    orders, wires = {}, {}
+    for event in events:
+        response_order(event, orders)
     require(peer["peer_sha256"]==build["peer"]["sha256"] and peer["all_eof"] is True and
             peer["unexpected_files"]==[],"native trace/cleanup evidence")
     require(len(owned)==len(traces)==len(inventory)==len(native)==552,"native lifetime coverage")
@@ -371,10 +604,16 @@ def verify_native(root,build,events,native,owned):
         inputs=dict(native_inputs(build["goldens"][req["case"]]));inputs[PEER_NAME]=image
         exact(static,dict(peer_instance=instance,inputs=inputs),"static input inventory")
         count=1 if stage=="allocation_warmup" else req["iterations"]
+        key = count, orders[event["exe_sha256"]]
+        if key not in wires:
+            wires[key] = expected_wire(*key)
+        require(trace["wire_sha256"] == wires[key], "native command wire mismatch")
+        argv = source_row(build, event["arm"])["expected"]["native_argv"]
+        require(trace["launch_sha256"] in launch_digests(path, argv), "native command launch mismatch")
         methods=["initialize","notifications/initialized","tools/list","tools/list"]+["tools/call"]*(1+count)
         expected=dict(session=session,event_id=event["event_id"],case=req["case"],stage=stage,
             peer_instance=instance,pid=p["pid"],cycles=p["last"]["cycles"],identity_sha256=identity,
-            wire_sha256=trace["wire_sha256"],launch_sha256=trace["launch_sha256"],
+            wire_sha256=wires[key],launch_sha256=trace["launch_sha256"],
             request_ids=list(range(1,5+count)),method_codes="INLL"+"C"*(count+1),
             ordered_methods_sha256=digest(compact(methods)),tools_list=2,setup_tool_calls=1,
             all_tool_calls=1+count,eof=True,requests=5+count)
@@ -390,6 +629,8 @@ def verify_native(root,build,events,native,owned):
 
 def verify_results(root,build):
     root=Path(root)
+    from cua_wrapper_perf_common import verify_output
+    verify_output(root,build)
     expected_files={"run.json","events.jsonl","rows.jsonl","allocations.jsonl","calibration.json",
         "cleanup.jsonl","summary.json","console.jsonl","peer-evidence.json"}
     for path in (root,*root.iterdir()):
@@ -402,22 +643,24 @@ def verify_results(root,build):
     found={p.name for p in root.iterdir()}
     require(found==expected_files,"incomplete/unexpected result files")
     total=sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
-    require(total<=LIMITS["artifact_bytes"],"measurement artifact cap")
+    # Successful puts leave the failure reserve unused. The monitor peak
+    # may also include charged private inputs or preallocated emergency slots.
+    require(total <= LIMITS["artifact_bytes"] - 65536, "measurement artifact cap")
     run=read_json(root/"run.json")
-    require(run["schema"]==1 and run["status"]=="complete" and run["limits"]==LIMITS,"run status/limits")
+    run_contract(run)
     require(run["build_sha256"]==digest(compact(build)+b"\n"),"run build binding")
     require(run["overlay_sha256"]==build["overlay_sha256"],"run overlay binding")
-    require(run["platform"]["os"]=="Windows","Windows platform evidence")
-    integer(run["affinity"],1)
-    require(run["monitor"]["elapsed_s"]<=115 and run["monitor"]["monitor_ticks"]>0 and
-            run["monitor"]["reason"] is None and
-            run["monitor"]["artifact_peak_bytes"]<=LIMITS["artifact_bytes"],"deadline/monitor failure")
-    require(run["claims"]["host_idle"] is False,"unsupported idleness claim")
-    for phase,budget in (("calibration",5),("timing",80),("allocation",15),("diagnostics",10)):
-        require(0<=run["phases"][phase]<=budget,"phase budget exceeded")
+    integer(run["affinity"], 1)
     event_list=jsonl(root/"events.jsonl");events={}
     frozen={};observed_counts=Counter()
     for index,event in enumerate(event_list,1):
+        fields(event, "event_id session arm mode role request response exe_sha256 affinity "
+                      "peer_cycles_before peer_cycles_after worker_pid worker_created "
+                      "worker_process_cycles_before worker_process_cycles_after request_wall_ns start_s end_s",
+               "event")
+        integer(event["worker_pid"], 1, 2**32 - 1)
+        integer(event["worker_created"], 1)
+        integer(event["affinity"], 1)
         integer(event["event_id"],1)
         require(event["event_id"]==index and index not in events,"event sequence")
         events[index]=event
@@ -436,7 +679,6 @@ def verify_results(root,build):
         after=integer(event["worker_process_cycles_after"],before)
         require(result["worker_cycles"]<=after-before,"inner cycles exceed observed worker cycles")
         require(result["elapsed_ns"]<=integer(event["request_wall_ns"]),"inner elapsed exceeds request wall")
-        require(0<=event["start_s"]<=event["end_s"]<=115,"event deadline/order")
         observed_counts[(event["session"],request["op"])]+=1
         if request["op"] in ("time","warm","alloc","oracle"):
             hashes=(result["input_sha256"],result["result_sha256"])
@@ -454,6 +696,8 @@ def verify_results(root,build):
     cal=read_json(root/"calibration.json")
     require(set(cal)==set(CASES),"calibration cases")
     for case,value in cal.items():
+        fields(value, "event_id iterations", "calibration")
+        integer(value["event_id"], 1, len(events))
         event=events[value["event_id"]]
         require(event["arm"]=="B0" and event["role"]=="calibration" and
             event["request"]==dict(id=value["event_id"],op="time",case=case,iterations=1),"baseline-only calibration")
@@ -468,8 +712,12 @@ def verify_results(root,build):
     joint=Counter();used=set()
     timing_ids=iter(e["event_id"] for e in event_list if e["role"]=="timing")
     for row,planned in zip(rows,expected):
+        fields(row, "pass block case arm launch_order measurement_order order launch_position "
+                    "measurement_position event_id input_bytes result_bytes peer_cycles", "row")
+        integer(row["input_bytes"], 1)
+        integer(row["result_bytes"], 1)
         require(integer(row["event_id"],1)==next(timing_ids),"timing event order")
-        require(all(row.get(k)==v for k,v in planned.items()),"observed schedule mismatch")
+        exact({k: row[k] for k in planned}, planned, "observed schedule mismatch")
         golden=build["goldens"][row["case"]]
         require(row["input_bytes"]==golden["input_bytes"] and row["result_bytes"]==golden["result_bytes"],
                 "row fixture byte count")
@@ -489,6 +737,7 @@ def verify_results(root,build):
     keys=set();refs=set();alloc_events=[e["event_id"] for e in event_list if e["request"]["op"]=="alloc"]
     require(len(alloc_events)==72,"allocation event coverage")
     for index,row in enumerate(allocations):
+        fields(row, "event_id rep case arm", "allocation row")
         ref=integer(row["event_id"],1,len(event_list));integer(row["rep"],0,2)
         require(ref not in refs and ref==alloc_events[index] and row["rep"]==index//24,"allocation event reuse/order")
         refs.add(ref)
@@ -526,10 +775,16 @@ def verify_results(root,build):
     require({(e["arm"],e["request"]["case"]) for e in oracle_events}==set(itertools.product(ARMS,CASES)),
             "diagnostic oracle coverage")
     verify_lifecycles(sequences)
+    verify_clocks(event_list, run)
+    verify_console(root, sequences)
     owned=verify_jobs(root,event_list,sequences,build,run["affinity"])
     verify_native(root,build,event_list,native,owned)
     calculated=summarize(rows,events,allocations)
-    require(read_json(root/"summary.json")==calculated,"summary recomputation mismatch")
+    exact(read_json(root / "summary.json"), calculated, "summary recomputation mismatch")
+    # summary.put samples size BEFORE its write. Guard.finish may already
+    # have stopped the monitor by the next size check (inside run.put).
+    floor = total - (root / "run.json").stat().st_size - (root / "summary.json").stat().st_size
+    require(run["monitor"]["artifact_peak_bytes"] >= floor, "monitor artifact peak below sampled bytes")
     return dict(status="verified",timing_rows=len(rows),joint_cells=len(joint),allocation_rows=len(allocations),
         events=len(events),sessions=len(sessions),native_lifetimes=len(owned),unique_allocation_events=len(refs),
         artifact_bytes=total,summary_sha256=file_hash(root/"summary.json"),

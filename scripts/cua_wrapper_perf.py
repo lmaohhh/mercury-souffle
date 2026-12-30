@@ -181,15 +181,19 @@ class Worker:
 
 
 class Measurement:
-    def __init__(self,args,build,job_factory=None,guard_factory=None):
+    def __init__(self,args,build,job_factory=None,guard_factory=None,*,inventory=None):
         from cua_wrapper_perf_win import OwnedJob,Guard,WinAPI
+        from cua_wrapper_perf_common import OutputInventory
         self.args=args;self.output=Path(args.output);self.build=build
+        if inventory is None and "static_inventory" in build:
+            inventory=OutputInventory(self.output,build,complete=False)
+        self.inventory=inventory
         self.store=ArtifactStore(self.output/"results")
         self.store.public_names={"run.json","events.jsonl","rows.jsonl","allocations.jsonl","calibration.json",
-            "cleanup.jsonl","summary.json","console.jsonl","peer-evidence.json","failure.json",
-            "failure-event.json","failure-cleanup.json","hard-deadline.json"}
+            "cleanup.jsonl","summary.json","console.jsonl","peer-evidence.json"}
         self.private=self.output/"measure-private";self.private.mkdir(exist_ok=False)
         self.private_stat(self.private);self.private=self.private.resolve()
+        if self.inventory is not None:self.inventory.bind()
         self.store.external_size=self.private_output_bytes
         self.peer=self.output/build["peer"]["path"]
         self.inputs={};self.instances=set();self.active=None;self.home_sessions={};self.metadata={};self.frozen=False
@@ -199,9 +203,23 @@ class Measurement:
         self.event_id=0;self.events={};self.rows=[];self.allocations=[];self.calibration={};self.active_plan={}
         self.phases={};self.failed_request=None;self.sessions=[];self.cleanups=[]
         self.peer_traces=[];self.private_inventory=[]
-        # Create every public stream once, even on an early failure.
-        for name in ("events.jsonl","rows.jsonl","allocations.jsonl","cleanup.jsonl","console.jsonl"):
-            (self.store.root/name).touch(exist_ok=False)
+        # Stream setup still counts against the original watchdog deadline.
+        try:
+            for name in ("events.jsonl","rows.jsonl","allocations.jsonl","cleanup.jsonl","console.jsonl"):
+                (self.store.root/name).touch(exist_ok=False)
+        except BaseException as exc:
+            self.abort(exc)
+            raise
+
+    def abort(self,exc):
+        self.guard.abort("measurement-incomplete:"+type(exc).__name__)
+        errors=dict(self.store.failure_errors)
+        if self.guard.failure:
+            for key in ("reap_error","evidence_write_error","cleanup_evidence_error"):
+                if key in self.guard.failure:errors[key]=self.guard.failure[key]
+        if errors:
+            # Keep native exception bodies private and preserve the original cause.
+            raise Invalid("measurement cleanup/evidence fault: "+compact(errors).decode("ascii")) from exc
     def accept_ping(self,arm,mode,cases):
         previous=self.metadata.setdefault((arm,mode),cases)
         exact(cases,previous,"ping changed across workers")
@@ -229,6 +247,8 @@ class Measurement:
         return st
 
     def private_output_bytes(self):
+        inventory=getattr(self,"inventory",None)
+        if inventory is not None:inventory.sample()
         # Never follow a reparse point. D deletes its own command-local tree;
         # only its observed retirement may race the monitor's directory walk.
         self.private_stat(self.private)
@@ -452,6 +472,8 @@ class Measurement:
         self.close_group(job,workers)
     def execute(self):
         try:
+            require(self.inventory is not None,"missing static inventory")
+            self.store.check()
             self.phase("calibration",5,self.calibrate)
             self.phase("timing",80,self.timing)
             self.phase("allocation",15,self.allocate)
@@ -476,20 +498,24 @@ class Measurement:
                     logical_cpus=os.cpu_count(),cpu_flags="not queried",power_state="not queried"))
             self.store.put("run.json",run)
             require(time.monotonic()<=self.guard.deadline,"final artifact deadline")
+            self.store.finish()
+            require(time.monotonic()<=self.guard.deadline,"final artifact deadline")
+            # Cold inventory verification only after all workers and watchdogs stop.
+            self.inventory.unchanged()
             from cua_wrapper_perf_verify import verify_results
             return verify_results(self.store.root,self.build)
         except BaseException as exc:
-            self.guard.abort("measurement-incomplete:"+type(exc).__name__)
+            self.abort(exc)
             raise
 
 
 def measure(args):
     require(host_windows(),"measurement requires real hosted Windows; no synthetic fallback")
     from cua_wrapper_perf_verify import verify_build
-    build=verify_build(args) # static integrity hashing is outside measured execution
+    build,inventory=verify_build(args,measuring=True) # cold integrity pass before execution
     from cua_wrapper_perf_win import verify_private_directory
     verify_private_directory(args.output)
-    return Measurement(args,build).execute()
+    return Measurement(args,build,inventory=inventory).execute()
 
 
 def parser():
