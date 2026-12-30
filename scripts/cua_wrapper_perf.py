@@ -20,7 +20,18 @@ import time
 from cua_wrapper_perf_common import (ARMS,BASE,CASES,CALLS,LIMITS,MIB,PREFIX,SELECTOR,
     ArtifactStore,Invalid,calibration_iterations,compact,digest,file_hash,integer,
     read_json,require,response,schedule,strict_json,host_windows,wire_bytes,exact,
-    checked_traces,ping_cases,source_row,peer_instance,native_inputs,PEER_NAME)
+    checked_traces,ping_cases,source_row,peer_instance,native_inputs,PEER_NAME,launch_spellings)
+
+
+def bound_launch_path(value, expected):
+    # Admit only spellings derived from the registered path. A link or an
+    # alternate name resolving to the right object is not itself sufficient.
+    allowed = launch_spellings(expected)
+    if value not in allowed:
+        return False
+    path = Path(value)
+    return (str(path.resolve(strict=True)) in allowed and
+            (value == str(expected) or path.samefile(expected)))
 
 
 class LinePump:
@@ -371,10 +382,10 @@ class Measurement:
         launched=strict_json(bounded("launch.json",16384))
         arm=self.home_sessions[active["home"]].split(":")[-1]
         argv=source_row(self.build,arm)["expected"]["native_argv"]
-        require(set(launched)=={"args","cwd","executable","environment_names"} and
+        require(isinstance(launched,dict) and set(launched)=={"args","cwd","executable","environment_names"} and
                 launched["args"]==argv and launched["environment_names"]==[] and
-                Path(launched["cwd"]).resolve()==root and
-                Path(launched["executable"]).resolve()==root/PEER_NAME,"native launch binding")
+                bound_launch_path(launched["cwd"],root) and
+                bound_launch_path(launched["executable"],root/PEER_NAME),"native launch binding")
         raw=bounded("wire.jsonl",8*MIB);lines=raw.split(b"\n")
         require(lines.pop()==b"" and len(lines)==5+n,"native transcript framing")
         methods=[];ids=[]

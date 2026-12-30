@@ -122,7 +122,7 @@ def _resources(files):
     return cases, table
 
 
-def load_overlay(root, manifest):
+def load_overlay(root, manifest, *, for_measurement=False):
     root = Path(root).absolute()
     target = confined(root, OVERLAY_MANIFEST)
     require(root.is_dir() and Path(manifest).absolute().as_posix() == target.as_posix(),
@@ -162,6 +162,10 @@ def load_overlay(root, manifest):
              if p.name.casefold().startswith("perf_")}
     require(found == set(files) == PAYLOAD, "unexpected overlay namespace file")
     goldens, source_contracts = _resources(files)
+    # _resources authenticates both original and extended pairs, never a
+    # hybrid. Only the extended pair binds native inputs, MCP hashes and argv.
+    if for_measurement:
+        require("native_inputs" in goldens["T1"], "missing native measurement receipts")
     return dict(manifest=value, manifest_sha256=digest(raw), files=files, goldens=goldens,
                 source_contracts=source_contracts, attachment=attachment.encode("utf8"))
 
@@ -307,7 +311,7 @@ def build(args):
             "absolute repo/new output required")
     require(not output.resolve().is_relative_to(repo),"output must not mutate repo")
     require(revision(args.base)==BASE,"wrong baseline");revision(args.candidate)
-    overlay=load_overlay(args.overlay_dir,args.overlay_manifest)
+    overlay=load_overlay(args.overlay_dir,args.overlay_manifest,for_measurement=True)
     from cua_wrapper_perf_win import private_directory
     private_directory(output)
     static=output/"static";static.mkdir(); sources=static/"sources";sources.mkdir()

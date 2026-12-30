@@ -197,6 +197,16 @@ def exact(value,expected,message):
     require(compact(value)==compact(expected),message)
 
 
+def launch_spellings(path):
+    """Names the native peer may report for an owned absolute path."""
+    if not path.is_absolute():
+        return ()
+    text = str(path)
+    if len(path.drive) == 2 and path.drive.endswith(":"):
+        return text, "\\\\?\\" + text
+    return (text,)
+
+
 def peer_instance(name):
     require(isinstance(name,str) and re.fullmatch(
         r"mercury-cua-perf-[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}",name),
