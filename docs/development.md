@@ -123,6 +123,11 @@ normal/forced cleanup, output saturation and injected monitor failure, with
 stopped drains and zero final members. The small JSON receipt is separate from
 driver evidence; fake-boundary unit tests are not real Windows API acceptance.
 
+For a PR run, compare the commit, tree and both ordered parents in
+`source-identity.json` with the tested merge on GitHub. A shallow checkout can
+hide the parents even when the tree matches. The metadata job fetches two
+levels of history; an empty parent list is not merge evidence.
+
 By contrast, `scripts/smoke-windows.ps1 -Archive PATH -CheckOnly` validates the
 portable ZIP's receipt/layout without launching anything. The full smoke mode
 is a separate product check. Offline `scripts/test_cua_payload.py`,
@@ -134,6 +139,13 @@ processes. See [computer-use verification](verification.md#computer-use-verifica
 for its setup and the ordinary focused selectors.
 
 ### Compare CUA wrapper costs
+
+Before timing anything, the workflow checks the builder against the pinned
+baseline archive and exercises the protocol, deadline, output accounting,
+evidence verifier and Job ownership with synthetic processes. A pass means
+those checks ran, not that the wrapper got faster. For the comparison, inspect
+both passes and the identical-binary control. Receipt publication uses only
+the time left on the original 115-second clock, not another diagnostics window.
 
 Matched hosted measurements for PR55 are pending. Compare the exact PR54 baseline
 `aefd73e97b35ac14609ce793649243578d1956ba` and exact candidate using one identical,
