@@ -154,7 +154,9 @@ async fn native_managed_apply_keeps_loaded_stored_receipt_queue_and_drain_fences
     crate::lock(&session.view).running = true;
     assert_busy(root, &gateway, &before).await;
     crate::lock(&session.view).running = false;
-    let parked = gateway.shared.library.create_session(None, None).unwrap();
+    // Untitled creation reuses the loaded zero-turn chat; name this stored-only fixture.
+    let parked = gateway.shared.library.create_session(None, Some("Parked managed work")).unwrap();
+    assert_ne!(parked.id, loaded.id);
     assert!(!gateway.shared.sessions.lock().await.contains_key(&parked.id));
     for status in ["queued", "terminal"] {
         let (writer, _) = mercury_engine::ConversationWriter::open(&parked.directory).unwrap();
@@ -165,17 +167,20 @@ async fn native_managed_apply_keeps_loaded_stored_receipt_queue_and_drain_fences
         }]})).unwrap();
         drop(writer);
         if status == "queued" { assert_busy(root, &gateway, &before).await; }
+        assert!(!gateway.shared.sessions.lock().await.contains_key(&parked.id));
     }
     let queue = parked.directory.join("queued-prompts.json");
     for queued in [json!({"entries":[{"id":1,"text":"later","attachments":[]}],"in_flight":null}),
         json!({"entries":[],"in_flight":{"id":1,"text":"later","attachments":[]}})] {
         fs::write(&queue, serde_json::to_vec(&queued).unwrap()).unwrap();
         assert_busy(root, &gateway, &before).await;
+        assert!(!gateway.shared.sessions.lock().await.contains_key(&parked.id));
     }
     fs::write(&queue, br#"{"entries":[],"in_flight":null}"#).unwrap();
     // The same candidate reaches a successful native commit after work settles.
     apply_managed_provider(root, &managed()).await.unwrap();
     assert_eq!(gateway.shared.provider().kind, ProviderKind::CliProxyApi);
+    assert!(!gateway.shared.sessions.lock().await.contains_key(&parked.id));
     let after = active_bytes(root);
     gateway.shared.fence_admission();
     let error = owner.request("rust.apply-managed-provider", parameters(&owner, &managed())).await.unwrap_err();
