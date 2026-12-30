@@ -128,6 +128,36 @@ class Fixture(unittest.TestCase):
             return run(*args, **kwargs)
         return events, create, verify, compiler
 
+    def test_test_tmp_must_use_the_same_private_constructor_as_the_root(self):
+        plan = self.plan()
+        root = Path(plan["output_root"])
+        events, create, verify, compiler = self.mock_setup(lambda *a, **k: Path(plan["executable"]).write_bytes(b"dummy"))
+        with patch.object(peer, "create_private_directory", side_effect=create) as make, \
+             patch.object(peer, "verify_private", side_effect=verify), \
+             patch.object(peer, "msvc_environment", return_value=({}, "C:/MOCK/link.exe")), \
+             patch.object(peer.subprocess, "run", compiler):
+            peer.prepare(plan)
+        self.assertEqual([call.args for call in make.call_args_list], [(root,), (root / "test-tmp",)])
+        self.assertEqual(events[:4], ["private-create", "private-create", "private-verify:test-tmp", "compiler"])
+
+    def test_rejected_test_tmp_never_compiles_or_exports(self):
+        plan = self.plan()
+        root = Path(plan["output_root"])
+        def deny_child(path):
+            if path == root / "test-tmp":
+                raise ValueError("private test-tmp refused")
+            self.assertEqual(path, root)
+            path.mkdir()
+            return "mock-root"
+        with patch.object(peer, "create_private_directory", side_effect=deny_child), \
+             patch.object(peer, "verify_private", return_value="mock"), \
+             patch.object(peer, "msvc_environment", return_value=({}, "C:/MOCK/link.exe")), \
+             patch.object(peer.subprocess, "run", side_effect=AssertionError("compiler reached before protected test-tmp")) as compiler:
+            with self.assertRaisesRegex(ValueError, "private test-tmp refused"):
+                peer.prepare(plan)
+        compiler.assert_not_called()
+        self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
+
     def test_mocked_boundary_compiles_only_after_private_creation_and_exports_last(self):
         plan = self.plan()
         def compile_fake(command, **kwargs):
@@ -289,7 +319,9 @@ class WindowsApiBoundaryTests(unittest.TestCase):
              patch.object(peer.subprocess, "run", side_effect=[SimpleNamespace(stdout=str(installation) + "\n"), SimpleNamespace(stdout=environment)]) as run, \
              patch.object(peer.shutil, "which", return_value=str(linker)):
             actual, selected = peer.msvc_environment()
-        self.assertEqual(Path(selected), linker)
+        # A hosted TEMP entry can use an 8.3 alias; discovery returns the resolved path.
+        self.assertEqual(Path(selected), linker.resolve(strict=True))
+        self.assertTrue(Path(selected).samefile(linker))
         self.assertEqual(actual["VSCMD_ARG_TGT_ARCH"], "x64")
         self.assertEqual(run.call_args_list[0].args[0][0], str(vswhere))
         self.assertEqual(run.call_args_list[0].kwargs["timeout"], 30)
