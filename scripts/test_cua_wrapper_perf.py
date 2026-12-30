@@ -328,6 +328,75 @@ class NoThread:
 
 
 class SupervisorMechanisms(unittest.TestCase):
+    def test_monitor_origin_survives_a_cross_thread_failure_without_private_text(self):
+        for error in (c.Invalid("private-marker"), PermissionError(13, "private-marker")):
+            with self.subTest(kind=type(error).__name__), tempfile.TemporaryDirectory() as td:
+                store=c.ArtifactStore(Path(td)/"results")
+                with mock.patch.object(w.threading,"Thread",NoThread):
+                    guard=w.Guard(store)
+                guard.phase_start("timing",80)
+                guard.context={"event_id":17,"request":{"op":"time","case":"T1"}}
+                guard.stop.wait=mock.Mock(side_effect=[False,True])
+                with mock.patch.object(store,"external_size",side_effect=error):
+                    guard._watch()
+                guard.abort("already-failed")
+                reason="monitor-fault:"+type(error).__name__
+                with self.assertRaises(c.Invalid) as raised:
+                    guard.check()
+                self.assertEqual(str(raised.exception),reason)
+                saved=c.read_json(store.root/"failure.json")
+                self.assertEqual(saved["reason"],reason)
+                origin=saved.get("monitor_origin",{})
+                self.assertEqual(origin.get("phase"),"timing")
+                self.assertEqual(origin["event_id"],17)
+                self.assertEqual(origin["errno"],getattr(error,"errno",None))
+                self.assertRegex(origin["site"],r"^common:[0-9]+$")
+                notes="".join(getattr(raised.exception,"__notes__",()))
+                self.assertIn(origin["site"],notes)
+                self.assertNotIn("private-marker",notes+str(saved))
+                self.assertNotIn(str(store.root),notes+str(saved))
+
+    def test_failed_ping_drains_footer_before_artifact_cleanup(self):
+        with tempfile.TemporaryDirectory() as td:
+            home=Path(td).resolve();exe=home/"baseline-time.exe";exe.write_bytes(b"synthetic")
+            build=dict(peer=dict(path=exe.name,sha256=c.file_hash(exe)),
+                       executables={"baseline-time":dict(path=exe.name,sha256=c.file_hash(exe))})
+            api=fake.FakeAPI();args=types.SimpleNamespace(output=str(home))
+            pending=threading.Event();release=threading.Event();finished=threading.Event()
+            emit=runner.LinePump._emit;join=threading.Thread.join
+            pumps=[]
+            def delay(pump,line):
+                if line==b"ok":
+                    pumps.append(pump.thread);pending.set()
+                    if not release.wait(3):raise AssertionError("missing release")
+                    emit(pump,line);finished.set();return
+                emit(pump,line)
+            def tracked_join(thread,*args,**kwargs):
+                if thread in pumps:release.set()
+                return join(thread,*args,**kwargs)
+            def fail_ping(worker,*args):
+                # Deliver EOF and stall the real stdout reader before its final append.
+                worker.streams[0].close()
+                self.assertTrue(pending.wait(2))
+                raise c.Invalid("failed handshake")
+            with (mock.patch.object(w,"WinAPI",return_value=api),
+                  mock.patch.object(runner,"source_row",return_value={"expected":{}}),
+                  mock.patch.object(runner.Worker,"call",fail_ping),
+                  mock.patch.object(runner.LinePump,"_emit",delay),
+                  mock.patch.object(threading.Thread,"join",tracked_join)):
+                run=runner.Measurement(args,build)
+                try:
+                    with self.assertRaisesRegex(c.Invalid,"failed handshake") as failed:
+                        run.group(("B0",),"time","calibration")
+                    run.abort(failed.exception)
+                    self.assertTrue(finished.is_set(),"abort returned before the footer write")
+                    self.assertFalse(pumps[0].is_alive())
+                    self.assertFalse(any(j["members"] for j in api.jobs.values()))
+                finally:
+                    release.set()
+                    for thread in pumps:join(thread,timeout=2)
+                    if not run.guard.stop.is_set():run.guard.abort("test cleanup")
+
     def test_publication_uses_remaining_global_time_not_completed_diagnostics(self):
         # Drive the real phase transition and deadline checks; stop at the
         # first publication rather than inventing a successful result set.
