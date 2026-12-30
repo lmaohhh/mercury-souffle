@@ -24,7 +24,7 @@ SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 WORKSPACE = {"Workspace checks and tests (ubuntu-24.04)", "Workspace checks and tests (windows-2022)"}
 # Frozen owner-required job names, not a prefix/matrix inference or server-policy substitute.
-# PR54's nine workflows / 25 substantive jobs are mandatory for BOTH reviewed PRs.
+# PR54's nine workflows / 25 substantive jobs are mandatory for ALL required PRs.
 CHECK_WORKFLOWS = {
     "Workspace checks and tests (ubuntu-24.04)": ".github/workflows/pr-check-tests.yml",
     "Workspace checks and tests (windows-2022)": ".github/workflows/pr-check-tests.yml",
@@ -281,18 +281,52 @@ def excluded_checks(api, rows, actual, pr, selected, policy_names):
     return excluded
 
 
-def validate_gate(api, proof, context):
-    require(context == dict(repository=REPOSITORY, repository_id=REPOSITORY_ID, event="workflow_dispatch",
-                            ref="refs/heads/main", sha=proof["source"]), "Production requires exact trusted main dispatch")
-    require(type(proof["migration_pr"]) is int and proof["migration_pr"] > 54, "Expected actual migration PR number")
-    require(proof["migration_pr"] != 54, "Migration PR and dependency PR must differ")
-    repository = api.get(API_ROOT)
-    require(repository["id"] == REPOSITORY_ID and repository["full_name"] == REPOSITORY
-            and repository["default_branch"] == "main", "Wrong repository identity")
-    source = commit(api, proof["source"])
-    require(source["tree"]["sha"] == proof["tree"], "Release source tree mismatch")
-    main = api.get(f"{API_ROOT}/git/ref/heads/main")
-    require(main["object"]["type"] == "commit" and main["object"]["sha"] == proof["source"], "Main moved from exact release revision")
+def reviewed_dependencies(proof):
+    """Roles are supplied reviewed identities, never task labels or PR-number order."""
+    require(isinstance(proof, dict), "Expected release proof object")
+    roles = (("pr54", 54, proof.get("pr54_head")),
+             ("migration", proof.get("migration_pr"), proof.get("migration_head")),
+             ("compaction", proof.get("compaction_pr"), proof.get("compaction_head")))
+    for role, number, reviewed in roles:
+        # Preserve the historical PR54 floor, never order the two new roles against one another.
+        require(type(number) is int and (role == "pr54" or number > 54),
+                f"Expected actual distinct {role} PR number")
+        require(isinstance(reviewed, str) and SHA.fullmatch(reviewed) is not None,
+                f"Expected exact {role} reviewed head")
+    require(len({number for _, number, _ in roles}) == 3, "Distinct required PR roles are mandatory")
+    require(len({reviewed for _, _, reviewed in roles}) == 3, "Distinct reviewed role heads are mandatory")
+    return roles
+
+
+def merged_dependencies(api, proof, roles):
+    """Bind every required merge; only a checked required integration may ship."""
+    dependencies = []
+    for role, number, reviewed in roles:
+        pr = api.get(f"{API_ROOT}/pulls/{number}")
+        require(type(pr["number"]) is int and pr["number"] == number and pr["state"] == "closed"
+                and pr["merged"] is True and pr["merged_at"]
+                and pr["base"]["ref"] == "main" and pr["base"]["repo"]["id"] == REPOSITORY_ID
+                and pr["head"]["repo"]["id"] == REPOSITORY_ID and pr["head"]["sha"] == reviewed,
+                "PR is not the reviewed trusted merged source")
+        merge = commit(api, pr["merge_commit_sha"])
+        ancestry = api.get(f"{API_ROOT}/compare/{merge['sha']}...{proof['source']}")
+        require(ancestry["status"] in ("ahead", "identical")
+                and ancestry["merge_base_commit"]["sha"] == merge["sha"], f"{role} merge is not integrated")
+        dependencies.append((role, pr, merge))
+    require(len({merge["sha"] for _, _, merge in dependencies}) == 3, "Distinct merged PR identities are mandatory")
+    require(any(role != "pr54" and merge["sha"] == proof["source"] and merge["tree"]["sha"] == proof["tree"]
+                for role, _, merge in dependencies), "Release is not exact checked final integration")
+    for role, pr, merge in dependencies:
+        # A single-parent integration still has to match the tested base and tree below.
+        # A real merge must not contradict the reviewed second parent.
+        parents = [p["sha"] for p in merge["parents"]]
+        base = pr["base"]["sha"]
+        require(isinstance(base, str) and SHA.fullmatch(base) is not None
+                and parents in ([base], [base, pr["head"]["sha"]]), "Unexpected integration merge parents")
+    return dependencies
+
+
+def main_policy(api, proof):
     # Applicable server-side requirements must be represented. Permission failures remain blocking.
     rules = api.get(f"{API_ROOT}/rules/branches/main")
     branch = api.get(f"{API_ROOT}/branches/main")
@@ -306,26 +340,52 @@ def validate_gate(api, proof, context):
     for rule in rules:
         if rule["type"] == "required_status_checks":
             policy_names.update(c["context"] for c in rule["parameters"]["required_status_checks"])
-    dependency = api.get(f"{API_ROOT}/pulls/54")
-    ancestry = api.get(f"{API_ROOT}/compare/{dependency['merge_commit_sha']}...{proof['source']}")
-    require(ancestry["status"] in ("ahead", "identical")
-            and ancestry["merge_base_commit"]["sha"] == dependency["merge_commit_sha"], "PR54 merge is not integrated")
+    return policy_names
+
+
+def validate_selected_check(api, row, actual, pr, merge):
+    reviewed, expected_tree = pr["head"]["sha"], merge["tree"]["sha"]
+    workflow = expected_workflow(row["name"])
+    require(workflow is None or row["workflow"] == workflow, "Wrong required-check workflow path")
+    found = [c for c in actual if c["id"] == row["check_id"] and c["name"] == row["name"]]
+    require(len(found) == 1, "Check ID/name is not current head's latest check")
+    check = found[0]
+    require(check["head_sha"] == reviewed and check["status"] == "completed" and check["conclusion"] == "success"
+            and check["app"]["slug"] == "github-actions", "Selected check is not substantive success")
+    run = api.get(f"{API_ROOT}/actions/runs/{row['run_id']}")
+    event = row.get("event", "pull_request")
+    require(event == "pull_request" or
+            (event == "workflow_dispatch" and workflow == ".github/workflows/discord-delivery.yml"),
+            "Untrusted selected check event")
+    check_run_identity(run, row, check, pr, conclusion="success", event=event)
+    job = check_job(api, row, run, conclusion="success")
+    # Every native focused/payload/perf job needs actual checkout/tree proof, not run.head_sha inference.
+    if row["name"] in NATIVE_TESTS:
+        test_identity(api, row, run, pr, expected_tree, merge, job)
+
+
+def validate_gate(api, proof, context, *, include_dependencies=False):
+    roles = reviewed_dependencies(proof)
+    require(context == dict(repository=REPOSITORY, repository_id=REPOSITORY_ID, event="workflow_dispatch",
+                            ref="refs/heads/main", sha=proof["source"]), "Production requires exact trusted main dispatch")
+    repository = api.get(API_ROOT)
+    require(repository["id"] == REPOSITORY_ID and repository["full_name"] == REPOSITORY
+            and repository["default_branch"] == "main", "Wrong repository identity")
+    source = commit(api, proof["source"])
+    require(source["tree"]["sha"] == proof["tree"], "Release source tree mismatch")
+    main = api.get(f"{API_ROOT}/git/ref/heads/main")
+    require(main["object"]["type"] == "commit" and main["object"]["sha"] == proof["source"], "Main moved from exact release revision")
+    policy_names = main_policy(api, proof)
+    dependencies = merged_dependencies(api, proof, roles)
     checks = proof["checks"]
     require(isinstance(checks, list) and 0 < len(checks) <= 200, "Missing/bounded check inventory required")
     exclusions = proof.get("excluded_checks", [])
     require(isinstance(exclusions, list) and len(exclusions) <= 5, "Unbounded historical exclusions")
+    require(all(type(row["pr"]) is int for row in checks + exclusions), "Expected exact check PR numbers")
     seen_exclusions = set()
     seen = set()
-    for number, reviewed in ((54, proof["pr54_head"]), (proof["migration_pr"], proof["migration_head"])):
-        pr = api.get(f"{API_ROOT}/pulls/{number}")
-        require(pr["number"] == number and pr["state"] == "closed" and pr["merged"] is True and pr["merged_at"]
-                and pr["base"]["ref"] == "main" and pr["base"]["repo"]["id"] == REPOSITORY_ID
-                and pr["head"]["repo"]["id"] == REPOSITORY_ID and pr["head"]["sha"] == reviewed,
-                "PR is not the reviewed trusted merged source")
-        merge = commit(api, pr["merge_commit_sha"])
-        expected_tree = merge["tree"]["sha"]
-        if number != 54:
-            require(pr["merge_commit_sha"] == proof["source"] and expected_tree == proof["tree"], "Release is not exact migration merge")
+    for role, pr, merge in dependencies:
+        number, reviewed = pr["number"], pr["head"]["sha"]
         actual = api.pages(f"{API_ROOT}/commits/{reviewed}/check-runs?filter=latest", "check_runs")
         statuses = api.pages(f"{API_ROOT}/commits/{reviewed}/statuses")
         latest_status = {}
@@ -334,29 +394,13 @@ def validate_gate(api, proof, context):
         require(all(s["state"] == "success" for s in latest_status.values()), "Current head has failed/pending statuses")
         rows = [r for r in checks if r["pr"] == number]
         required = SUBSTANTIVE | policy_names
-        if number != 54:
+        if role == "migration":
             required |= MIGRATION_CHECKS
         require(required <= {r["name"] for r in rows}, "Missing substantive/applicable required check proof")
         for row in rows:
             require((number, row["name"]) not in seen, "Duplicate check proof")
             seen.add((number, row["name"]))
-            workflow = expected_workflow(row["name"])
-            require(workflow is None or row["workflow"] == workflow, "Wrong required-check workflow path")
-            found = [c for c in actual if c["id"] == row["check_id"] and c["name"] == row["name"]]
-            require(len(found) == 1, "Check ID/name is not current head's latest check")
-            check = found[0]
-            require(check["head_sha"] == reviewed and check["status"] == "completed" and check["conclusion"] == "success"
-                    and check["app"]["slug"] == "github-actions", "Selected check is not substantive success")
-            run = api.get(f"{API_ROOT}/actions/runs/{row['run_id']}")
-            event = row.get("event", "pull_request")
-            require(event == "pull_request" or
-                    (event == "workflow_dispatch" and workflow == ".github/workflows/discord-delivery.yml"),
-                    "Untrusted selected check event")
-            check_run_identity(run, row, check, pr, conclusion="success", event=event)
-            job = check_job(api, row, run, conclusion="success")
-            # Every native focused/payload/perf job needs actual checkout/tree proof, not run.head_sha inference.
-            if row["name"] in NATIVE_TESTS:
-                test_identity(api, row, run, pr, expected_tree, merge, job)
+            validate_selected_check(api, row, actual, pr, merge)
         omitted = [r for r in exclusions if r["pr"] == number]
         allowed = excluded_checks(api, omitted, actual, pr, rows, policy_names)
         seen_exclusions.update((number, check_id) for check_id in allowed)
@@ -365,7 +409,12 @@ def validate_gate(api, proof, context):
     require(len(seen) == len(checks), "Unrecognized PR/check proof rows")
     require(len(seen_exclusions) == len(exclusions), "Unrecognized/duplicate historical exclusion rows")
     require(api.get(f"{API_ROOT}/git/ref/heads/main")["object"]["sha"] == proof["source"], "Main changed during gate")
-    return {"commit": proof["source"], "tree": proof["tree"]}
+    result = {"commit": proof["source"], "tree": proof["tree"]}
+    if include_dependencies:
+        # Compatibility return remains commit/tree; publisher requests validated display data.
+        result["dependencies"] = {role: {"pr": pr["number"], "reviewed_head": pr["head"]["sha"], "merge": merge["sha"]}
+                                  for role, pr, merge in dependencies}
+    return result
 
 
 def main():
