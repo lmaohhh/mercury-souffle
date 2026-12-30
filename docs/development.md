@@ -175,8 +175,10 @@ a build manifest alone is not a measurement. The workflow excludes source
 archives, binaries, private peer traces and raw fixture bodies.
 
 The supervisor tests read real source files, not a replacement for the older
-wrapper. In a full checkout, prepare the two baseline files outside the
-measurement directory before running the tests. In PowerShell, use a new
+wrapper. Git checks out the overlay and common peer with LF line endings so
+that their hashes survive a Windows checkout. Keep the job’s Git override:
+the old baseline has no such attributes. In a full checkout, prepare the two
+baseline files outside the measurement directory. In PowerShell, use a new
 archive path in a private temporary directory:
 
 ```powershell
