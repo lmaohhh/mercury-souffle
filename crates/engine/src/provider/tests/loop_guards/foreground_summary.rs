@@ -50,7 +50,7 @@ async fn foreground_summary_watches_the_configured_chat_reasoning_carrier() {
     let messages=vec![json!({"role":"user","content":"summary carrier fixture"})];
     let error=provider.summarize_on_route(&messages,None).await.err().expect("custom readable summary reasoning must stop");
     let stopped=error.downcast_ref::<OutputLoop>().unwrap();
-    assert_eq!(stopped.receipt.channel,Some(crate::loop_guard::receipt::OutputChannel::Reasoning));
+    assert_eq!(stopped.receipt.channel,Some(crate::loop_guard::OutputChannel::Reasoning));
     assert_eq!(stopped.usage,Some(crate::usage::Usage{input:51,output:7,cache_read:0,cache_write:0}));
     assert!(!crate::provider::can_fallback(&error));assert_eq!(script.sends(),1);
     let (text,output)=provider.summarize_on_route(&messages,None).await.unwrap();

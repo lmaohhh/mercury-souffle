@@ -76,7 +76,7 @@ async fn preflight_summary_loop_records_its_route_bill_and_terminal_receipt_once
     let _owned_server=Stop(server);
     let root=tempfile::tempdir().unwrap();profile(root.path());
     let config=Config{base_url:format!("http://{address}/v1"),model:"preflight-route-fixture".into(),endpoint_protocol:Some(EndpointProtocol::ChatCompletions),..Default::default()};
-    let mut session=Session::open(root.path()).unwrap();let(events,_)=async_channel::unbounded();
+    let mut session=Session::open(root.path()).unwrap();let(events,_seed_inbox)=async_channel::unbounded();
     for index in 0..4 {session.turn(Config{model:"seed-large".into(),..config.clone()},format!("seed turn {index}: {}","independent history ".repeat(700)),events.clone(),CancellationToken::new()).await.unwrap();}
     assert_eq!(state.requests.lock().unwrap().len(),4);
     assert!(usage::read(root.path()).unwrap().is_empty());
@@ -99,5 +99,65 @@ async fn preflight_summary_loop_records_its_route_bill_and_terminal_receipt_once
     let requests=state.requests.lock().unwrap();assert_eq!(requests.len(),5);
     assert!(requests[4]["messages"][0]["content"].as_str().unwrap().starts_with("You compress"));
     assert_eq!(requests[4]["model"],"preflight-route-fixture");drop(requests);
+    let history=session.history().clone();drop(session);let reopened=Session::open(root.path()).unwrap();assert_eq!(reopened.history(),&history);assert_eq!(usage::read(root.path()).unwrap(),records);
+}
+
+#[tokio::test]
+async fn fallback_preflight_summary_loop_bills_the_physical_secondary_route_once() {
+    use axum::{Json,Router,extract::{State,OriginalUri},response::{IntoResponse,Response},routing::{get,post},http::{header,StatusCode}};
+    use std::sync::{Arc,Mutex};
+    type Requests=Arc<Mutex<Vec<serde_json::Value>>>;
+    async fn model(OriginalUri(uri):OriginalUri,State(requests):State<Requests>,Json(body):Json<serde_json::Value>)->Response {
+        let primary=uri.path().starts_with("/primary/");
+        let summary=body["messages"][0]["content"].as_str().is_some_and(|text|text.starts_with("You compress"));
+        let current=body["messages"].as_array().unwrap().iter().any(|row|row["content"]=="fallback summary marker");
+        requests.lock().unwrap().push(json!({"path":uri.path(),"body":body}));
+        if primary&&current {return (StatusCode::SERVICE_UNAVAILABLE,"Primary unavailable").into_response();}
+        let text=if summary {support::loops()} else {"healthy seed response".to_owned()};
+        let bill=if summary {format!("data: {}\n\n",json!({"choices":[],"usage":{"prompt_tokens":79,"completion_tokens":17}}))} else {String::new()};
+        ([(header::CONTENT_TYPE,"text/event-stream")],bill+&support::reply(Wire::Chat,&text,false,false)).into_response()
+    }
+    async fn models()->Json<serde_json::Value> {
+        Json(json!({"data":[{"id":"summary-primary","context_length":128000},{"id":"summary-secondary","context_length":12000}]}))
+    }
+    let requests=Requests::default();
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let address=listener.local_addr().unwrap();
+    let app=Router::new().route("/primary/v1/models",get(models)).route("/secondary/v1/models",get(models))
+        .route("/primary/v1/chat/completions",post(model)).route("/secondary/v1/chat/completions",post(model)).with_state(requests.clone());
+    let server=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
+    struct Stop(tokio::task::JoinHandle<()>);impl Drop for Stop{fn drop(&mut self){self.0.abort();}}
+    let _owned_server=Stop(server);
+    let root=tempfile::tempdir().unwrap();profile(root.path());
+    let primary=Config{base_url:format!("http://{address}/primary/v1"),model:"summary-primary".into(),endpoint_protocol:Some(EndpointProtocol::ChatCompletions),..Default::default()};
+    let secondary=Config{base_url:format!("http://{address}/secondary/v1"),model:"summary-secondary".into(),..primary.clone()};
+    let primary_scope=mercury_engine::credentials::scope_for(&primary.base_url,primary.kind).unwrap();
+    let secondary_scope=mercury_engine::credentials::scope_for(&secondary.base_url,secondary.kind).unwrap();assert_ne!(primary_scope,secondary_scope);
+    let mut session=Session::open(root.path()).unwrap();let(seed_events,_seed_inbox)=async_channel::unbounded();
+    for index in 0..4 {session.turn(primary.clone(),format!("seed turn {index}: {}","independent history ".repeat(700)),seed_events.clone(),CancellationToken::new()).await.unwrap();}
+    assert_eq!(requests.lock().unwrap().len(),4);assert!(usage::read(root.path()).unwrap().is_empty());
+    assert_eq!(session.effective_route().unwrap().provider,primary_scope);
+    let prior=session.history().clone();drop(session);
+    let endpoint=mercury_engine::credentials::EndpointStore::open(&root.path().join("providers")).unwrap()
+        .save(Some("summary-secondary"),"Summary secondary",&secondary).unwrap();
+    mercury_engine::settings::ProfileSettings::update(root.path(),json!({
+        "compression":{"enabled":true,"rolling_summary":false},"subscription_compaction":false,
+        "fallback_providers":[{"provider":format!("endpoint:{}",endpoint.id),"model":"summary-secondary"}]
+    }).as_object().unwrap()).unwrap();
+    let mut session=Session::open(root.path()).unwrap();let(events,inbox)=async_channel::unbounded();
+    tokio::time::timeout(std::time::Duration::from_secs(30),session.turn(primary,"fallback summary marker".into(),events,CancellationToken::new())).await.expect("fallback summary deadline").unwrap();
+    let turn=&session.history().turns[4];
+    assert!(matches!(&turn.status,Status::Failed(reason) if reason.contains(mercury_engine::loop_guard::OUTPUT_NOTICE)));
+    assert!(turn.guards.guard_output.is_some());assert_eq!(&session.history().turns[..4],prior.turns.as_slice());assert_eq!(session.history().summary,prior.summary);
+    let records=usage::read(root.path()).unwrap();assert_eq!(records.len(),1);assert_eq!(records[0].turn,4);
+    assert_eq!(records[0].model,"summary-secondary");assert_eq!(records[0].route,secondary_scope);assert_ne!(records[0].route,primary_scope);
+    assert_eq!(records[0].usage,usage::Usage{input:79,output:17,cache_read:0,cache_write:0});
+    assert_eq!(session.effective_route().unwrap().provider,secondary_scope);assert_eq!(session.effective_route().unwrap().model,"summary-secondary");
+    let emitted:Vec<_>=std::iter::from_fn(||inbox.try_recv().ok()).collect();
+    let bills:Vec<_>=emitted.iter().filter_map(|event|if let Event::Usage(record)=event{Some(record.clone())}else{None}).collect();assert_eq!(bills,records);
+    assert_eq!(emitted.iter().filter(|event|matches!(event,Event::LoopGuard(_))).count(),1);
+    let sent=requests.lock().unwrap();let current=&sent[4..];
+    assert!(current.iter().any(|row|row["path"]=="/primary/v1/chat/completions"&&row["body"]["model"]=="summary-primary"));
+    let fallback:Vec<_>=current.iter().filter(|row|row["path"]=="/secondary/v1/chat/completions").collect();assert_eq!(fallback.len(),1,"one summary; no conversational retry after its typed stop");
+    assert_eq!(fallback[0]["body"]["model"],"summary-secondary");assert!(fallback[0]["body"]["messages"][0]["content"].as_str().unwrap().starts_with("You compress"));drop(sent);
     let history=session.history().clone();drop(session);let reopened=Session::open(root.path()).unwrap();assert_eq!(reopened.history(),&history);assert_eq!(usage::read(root.path()).unwrap(),records);
 }
