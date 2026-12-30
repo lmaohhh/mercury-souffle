@@ -85,3 +85,240 @@ async fn cancelled_partial_is_safe_and_next_turn_is_fresh() {
         assert_eq!(sent.contains("same repeated tail"),false);assert!(sent.contains("Useful prefix"));
     }
 }
+
+
+fn single_delta_text() -> (String, String) {
+    let prefix = (0..180).map(|i| format!("Useful distinct observation {i:04} 🧭: this earlier work remains available.\n")).collect::<String>();
+    let unit = (0..80).map(|i| format!("recurring-unit-{i:03}🧭 ")).collect::<String>();
+    let text = format!("{prefix}{}REJECTED_SINGLE_DELTA_END_🧭", format!("{unit}\n").repeat(120));
+    (prefix, text)
+}
+
+fn single_delta_frame(wire: Wire, text: &str, reasoning: bool, final_only: bool) -> Frame {
+    if matches!(wire, Wire::Chat) {
+        // Usage is parsed on the very event whose emit is rejected, not a later unread trailer.
+        let delta = if reasoning { json!({"reasoning_content":text}) } else { json!({"content":text}) };
+        Frame::sse(format!("data: {}\n\ndata: [DONE]\n\n", json!({"choices":[{"index":0,"delta":delta,"finish_reason":"stop"}],"usage":{"prompt_tokens":37,"completion_tokens":11}})))
+    } else {
+        Frame::sse(reply(wire, text, reasoning, final_only))
+    }
+}
+
+#[tokio::test]
+async fn single_delta_retains_exact_raw_entry_without_rejected_live_text() {
+    use mercury_engine::{loop_guard::{GuardAction, GuardCode, OutputChannel, OUTPUT_NOTICE}, usage};
+    for wire in Wire::ALL {
+        for reasoning in [false, true] {
+            for final_only in [false, true] {
+                let (prefix, text) = single_delta_text();
+                let script = Script::new(vec![
+                    Frame::sse(tool_reply(wire, &[("landed", "write_file", json!({"path":"delta-entry.txt","content":"landed-once"}))])),
+                    single_delta_frame(wire, &text, reasoning, final_only),
+                    Frame::sse(reply(wire, "fresh response", false, false)),
+                ]);
+                let peer = Peer::start(script.clone()).await;
+                let secondary = Script::new(vec![Frame::sse(reply(wire, "unexpected fallback", false, false))]);
+                let backup = Peer::start(secondary.clone()).await;
+                let root = tempfile::tempdir().unwrap(); profile(root.path()); fallback(root.path(), &backup, wire);
+                let mut session = Session::open(root.path()).unwrap();
+                session.record_turn(serde_json::from_value(json!({"prompt":"older prompt","model":"fixture","entries":[{"role":"assistant","text":"Prior raw quotation 🧭","calls":[]}],"status":{"state":"complete"}})).unwrap()).unwrap();
+                let prior = session.history().clone();
+                let events = run(&mut session, config(&peer, wire)).await;
+                assert_eq!(script.sends(), 2, "one tool round and one output; no automatic retry");
+                assert_eq!(secondary.sends(), 0);
+                assert_route(&script, wire, "guard-fixture", 2);
+                let turn = &session.history().turns[1];
+                assert_eq!(&session.history().turns[..1], prior.turns.as_slice());
+                assert!(matches!(&turn.status, Status::Failed(_)));
+                let receipt = turn.guards.guard_output.as_ref().expect("typed output receipt");
+                assert_eq!(receipt.code, GuardCode::OutputRepetition);
+                assert_eq!(receipt.action, GuardAction::StopOutput);
+                assert_eq!(receipt.entry_index, 2, "the failed piece belongs after the real tool result");
+                let channel = if !reasoning { OutputChannel::Visible } else if matches!(wire, Wire::Responses) { OutputChannel::ReasoningDetails } else { OutputChannel::Reasoning };
+                assert_eq!(receipt.channel, Some(channel));
+                let Entry::Assistant {text: raw, calls, continuation} = &turn.entries[2] else { panic!("missing bound raw assistant"); };
+                assert_eq!(raw, if reasoning { "" } else { &text });
+                assert!(calls.is_empty() && continuation.is_none());
+                assert!(matches!(&turn.entries[0], Entry::Assistant {text, calls, ..} if text.is_empty() && calls.len() == 1));
+                assert!(matches!(&turn.entries[1], Entry::Tool {..}));
+                let accepted = turn.accepted_view();
+                let Entry::Assistant {text: shown, ..} = &accepted.entries[2] else { panic!("missing accepted assistant"); };
+                let keep = receipt.replay_keep_bytes.unwrap();
+                assert!(raw.is_char_boundary(keep));
+                assert_eq!(shown, &format!("{}\n\n[{OUTPUT_NOTICE}]", &raw[..keep]));
+                if reasoning {
+                    assert_eq!(keep, 0);
+                } else {
+                    assert!(keep >= prefix.len() && keep < text.len());
+                    assert!(shown.starts_with(&prefix));
+                }
+                assert!(!shown.contains("REJECTED_SINGLE_DELTA_END_"));
+                assert!(!events.iter().any(|event| matches!(event, Event::Text(text) if !text.is_empty())), "the rejected single piece must never be sent before its guard");
+                let receipts: Vec<_> = events.iter().filter_map(|event| if let Event::LoopGuard(receipt) = event { Some(receipt) } else { None }).collect();
+                assert_eq!(receipts, vec![receipt]);
+                let expected_usage = match wire {
+                    Wire::Chat => Some(usage::Usage {input:37, output:11, cache_read:0, cache_write:0}),
+                    Wire::Messages => Some(usage::Usage {input:1, output:0, cache_read:0, cache_write:0}),
+                    Wire::Responses if final_only => Some(usage::Usage {input:1, output:1, cache_read:0, cache_write:0}),
+                    Wire::Responses => None, // The usage-bearing completion was never consumed.
+                };
+                let records = usage::read(root.path()).unwrap();
+                assert_eq!(records.len(), usize::from(expected_usage.is_some()));
+                if let Some(usage) = expected_usage {
+                    assert_eq!(records[0].usage, usage); assert_eq!(records[0].turn, 1);
+                    assert_eq!(records[0].model, "guard-fixture");
+                    assert_eq!(records[0].route, session.effective_route().unwrap().provider);
+                }
+                let bills: Vec<_> = events.iter().filter_map(|event| if let Event::Usage(record) = event { Some(record.clone()) } else { None }).collect();
+                assert_eq!(bills, records);
+                assert_eq!(std::fs::read_to_string(root.path().join("workspace/delta-entry.txt")).unwrap(), "landed-once");
+                let raw_history = session.history().clone(); drop(session);
+                let mut reopened = Session::open(root.path()).unwrap();
+                assert_eq!(reopened.history(), &raw_history);
+                assert_eq!(usage::read(root.path()).unwrap(), records);
+                run(&mut reopened, config(&peer, wire)).await;
+                assert_eq!(&reopened.history().turns[..2], raw_history.turns.as_slice(), "drain once, never rewrite the prior raw entry");
+                assert_eq!(reopened.history().turns[2].status, Status::Complete);
+                assert!(matches!(&reopened.history().turns[2].entries[0], Entry::Assistant {text, ..} if text.starts_with("fresh response") && !text.contains("REJECTED_SINGLE_DELTA_END_")));
+                let requests = script.requests.lock().unwrap();
+                let replay = requests[2]["body"].to_string();
+                assert!(replay.contains(OUTPUT_NOTICE));
+                assert_eq!(replay.contains("Useful distinct observation 0000"), !reasoning);
+                assert!(!replay.contains("REJECTED_SINGLE_DELTA_END_"));
+                drop(requests);
+                assert_eq!(script.sends(), 3); assert_eq!(secondary.sends(), 0);
+            }
+        }
+    }
+}
+
+
+fn partial_delta(wire: Wire, text: &str) -> String {
+    let events = match wire {
+        Wire::Chat => vec![json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]})],
+        Wire::Messages => vec![
+            json!({"type":"message_start","message":{"role":"assistant"}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":text}}),
+        ],
+        Wire::Responses => vec![json!({"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":text})],
+    };
+    events.into_iter().map(|event| format!("data: {event}\n\n")).collect()
+}
+
+#[tokio::test]
+async fn finalized_visible_delta_is_not_retained_twice() {
+    for wire in Wire::ALL {
+        // At 16k the distinct-line veto applies; degeneration is established only at EOF.
+        let prefix = support::prose(180);
+        let text = format!("{prefix}{}", "FINALIZE_🧭 repeated visible line.\n".repeat(500));
+        assert!((16_000..32_000).contains(&text.chars().count()));
+        let script = Script::new(vec![Frame::sse(reply(wire, &text, false, false))]);
+        let peer = Peer::start(script.clone()).await; let root = tempfile::tempdir().unwrap(); profile(root.path());
+        let mut session = Session::open(root.path()).unwrap();
+        let events = run(&mut session, config(&peer, wire)).await;
+        let turn = &session.history().turns[0];
+        assert!(matches!(&turn.status, Status::Failed(_)));
+        let receipt = turn.guards.guard_output.as_ref().expect("EOF output stop"); assert_eq!(receipt.entry_index, 0);
+        let expected = if matches!(wire, Wire::Responses) { text } else { text + "Done" };
+        assert!(matches!(&turn.entries[0], Entry::Assistant {text, ..} if text == &expected));
+        let delivered: String = events.iter().filter_map(|event| if let Event::Text(text) = event { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(delivered, expected, "each earlier guard-approved piece is already raw");
+        assert_eq!(events.iter().filter(|event| matches!(event, Event::LoopGuard(_))).count(), 1);
+        assert_eq!(script.sends(), 1);
+        let raw = session.history().clone(); drop(session);
+        assert_eq!(Session::open(root.path()).unwrap().history(), &raw);
+    }
+}
+
+#[tokio::test]
+async fn cancelled_visible_delta_is_not_retained_twice_or_leaked_to_next_turn() {
+    for wire in Wire::ALL {
+        let text = format!("Useful partial UTF-8 🧭 prefix.\n{}", "cancel repeated visible line.\n".repeat(80));
+        assert!((400..16_000).contains(&text.chars().count()));
+        let (frame, witness) = Frame::sse(partial_delta(wire, &text)).held_with_witness();
+        let script = Script::new(vec![frame, Frame::sse(reply(wire, "fresh after cancel", false, false))]);
+        let peer = Peer::start(script.clone()).await; let root = tempfile::tempdir().unwrap(); profile(root.path());
+        let mut session = Session::open(root.path()).unwrap();
+        let cancel = CancellationToken::new(); let stop = cancel.clone();
+        let (events, inbox) = async_channel::unbounded();
+        let controller = async {
+            let mut received = Vec::new();
+            while let Ok(event) = inbox.recv().await {
+                let delivered = matches!(&event, Event::Text(value) if value == &text);
+                received.push(event);
+                if delivered { stop.cancel(); break; }
+            }
+            received
+        };
+        let (result, mut received) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::join!(session.turn(config(&peer, wire), "cancel after physical delta".into(), events, cancel), controller)
+        }).await.expect("partial cancellation deadline"); result.unwrap();
+        received.extend(std::iter::from_fn(|| inbox.try_recv().ok()));
+        let turn = &session.history().turns[0];
+        assert_eq!(turn.status, Status::Interrupted);
+        assert_eq!(turn.guards.guard_output.as_ref().expect("interrupted output stop").entry_index, 0);
+        assert!(matches!(&turn.entries[0], Entry::Assistant {text: raw, ..} if raw == &text));
+        assert_eq!(received.iter().filter(|event| matches!(event, Event::LoopGuard(_))).count(), 1);
+        assert!(mercury_engine::usage::read(root.path()).unwrap().is_empty());
+        tokio::time::timeout(std::time::Duration::from_secs(5), witness.dropped.acquire()).await.expect("cancelled response dropped").unwrap().forget();
+        assert_eq!(witness.drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(witness.tail_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+        let raw = session.history().clone(); drop(session);
+        let mut reopened = Session::open(root.path()).unwrap(); assert_eq!(reopened.history(), &raw);
+        run(&mut reopened, config(&peer, wire)).await;
+        assert_eq!(reopened.history().turns[0], raw.turns[0]);
+        assert_eq!(reopened.history().turns[1].status, Status::Complete);
+        assert!(matches!(&reopened.history().turns[1].entries[0], Entry::Assistant {text, ..} if text.starts_with("fresh after cancel") && !text.contains("cancel repeated")));
+        assert_eq!(script.sends(), 2);
+    }
+}
+
+#[tokio::test]
+async fn redirected_request_retains_failed_piece_on_its_original_entry_only() {
+    let prefix = "Accepted before redirect 🧭.\n";
+    let (_, text) = single_delta_text();
+    let (held, witness) = Frame::sse(partial_delta(Wire::Chat, prefix)).held_with_witness();
+    let script = Script::new(vec![held, single_delta_frame(Wire::Chat, &text, false, false), Frame::sse(reply(Wire::Chat, "fresh after redirect", false, false))]);
+    let peer = Peer::start(script.clone()).await; let root = tempfile::tempdir().unwrap(); profile(root.path());
+    let mut session = Session::open(root.path()).unwrap();
+    let (events, inbox) = async_channel::unbounded(); let (corrections, correction_inbox) = async_channel::unbounded();
+    let controls = mercury_engine::TurnControls {corrections:Some(correction_inbox), ..Default::default()};
+    let controller = async {
+        let mut received = Vec::new();
+        while let Ok(event) = inbox.recv().await {
+            let delivered = matches!(&event, Event::Text(text) if text == prefix);
+            received.push(event);
+            if delivered { corrections.send(mercury_engine::TurnCorrection::Redirect("Redirect to the new request".into())).await.unwrap(); break; }
+        }
+        received
+    };
+    let (result, mut received) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        tokio::join!(session.run_controlled_turn(config(&peer, Wire::Chat), Default::default(), "redirect fixture".into(), vec![], events, CancellationToken::new(), controls), controller)
+    }).await.expect("redirect deadline"); result.unwrap();
+    received.extend(std::iter::from_fn(|| inbox.try_recv().ok()));
+    let turn = &session.history().turns[0];
+    assert!(matches!(&turn.status, Status::Failed(_)));
+    assert_eq!(turn.guards.guard_output.as_ref().expect("redirected request stop").entry_index, 2);
+    assert!(matches!(&turn.entries[0], Entry::Assistant {text, ..} if text == prefix));
+    assert!(matches!(&turn.entries[1], Entry::User {text} if text == "Redirect to the new request"));
+    assert!(matches!(&turn.entries[2], Entry::Assistant {text: raw, ..} if raw == &text));
+    let live: String = received.iter().filter_map(|event| if let Event::Text(text) = event { Some(text.as_str()) } else { None }).collect();
+    assert_eq!(live, prefix);
+    assert_eq!(received.iter().filter(|event| matches!(event, Event::LoopGuard(_))).count(), 1);
+    let records = mercury_engine::usage::read(root.path()).unwrap(); assert_eq!(records.len(), 1);
+    let emitted: Vec<_> = received.iter().filter_map(|event| if let Event::Usage(record) = event { Some(record.clone()) } else { None }).collect(); assert_eq!(emitted, records);
+    assert_eq!(script.sends(), 2);
+    tokio::time::timeout(std::time::Duration::from_secs(5), witness.dropped.acquire()).await.expect("redirected response dropped").unwrap().forget();
+    assert_eq!(witness.drops.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(witness.tail_reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let raw_turn = turn.clone();
+    // The admitted-turn caller owns terminal commit. A following ordinary turn publishes both.
+    run(&mut session, config(&peer, Wire::Chat)).await;
+    assert_eq!(session.history().turns[0], raw_turn);
+    assert_eq!(session.history().turns[1].status, Status::Complete);
+    assert_eq!(script.sends(), 3);
+    assert_eq!(mercury_engine::usage::read(root.path()).unwrap(), records);
+    let raw = session.history().clone(); drop(session);
+    assert_eq!(Session::open(root.path()).unwrap().history(), &raw);
+}
