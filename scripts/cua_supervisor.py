@@ -18,6 +18,7 @@ PROCESS_MEMORY = 512 * 1024 * 1024
 JOB_MEMORY = 1024 * 1024 * 1024
 LIMIT_FLAGS = 0x2000 | 0x100 | 0x200  # kill-on-close, process memory, job memory
 BREAKAWAY_FLAGS = 0x800 | 0x1000
+DETACHED_PROCESS = 0x8  # No console host; unrelated to Job breakaway.
 CLEANUP_SECONDS = 5.0
 DRAIN_SECONDS = 2.0
 NORMAL_RETIRE_SECONDS = 1.0
@@ -390,11 +391,14 @@ def collect(process, close_job, seconds: float, maximum: int = MAX_OUTPUT, *, mo
     return bytes(buffers[0]), bytes(buffers[1])
 
 
-def run_owned(argv: list[str], seconds: float, *, engine: bool = False, observer=None, evidence=None):
+def run_owned(argv: list[str], seconds: float, *, engine: bool = False, fixture: bool = False, observer=None, evidence=None):
     if os.name != "nt" or os.environ.get("GITHUB_ACTIONS") != "true":
         raise ValueError("Real payload probing is hosted-Windows-only")
+    # CREATE_NO_WINDOW can allocate a console host for each Python fixture.
+    # Keep the real driver and engine launch policy unchanged.
+    console = DETACHED_PROCESS if fixture else 0x08000000
     process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        cwd=str(Path(argv[0]).parent), env={"GITHUB_ACTIONS": "true"} if engine else {}, creationflags=0x4 | 0x08000000)
+        cwd=str(Path(argv[0]).parent), env={"GITHUB_ACTIONS": "true"} if engine else {}, creationflags=0x4 | console)
     job, cleanup_started, started_drains, result, issues = None, False, False, None, []
     state = {} if evidence is None else evidence
     try:
@@ -546,7 +550,7 @@ def supervisor_self_test():
             argv = [str(Path(sys.executable).resolve(strict=True)), "-I", "-S", "-u", str(Path(__file__).resolve()),
                     "--supervisor-peer", mode, str(directory), nonce]
             try:
-                out, err = run_owned(argv, seconds, engine=True, evidence=state,
+                out, err = run_owned(argv, seconds, engine=True, fixture=True, evidence=state,
                     observer=selftest_observer(directory, nonce, mode, observed))
                 if out or err:
                     raise ValueError("Unexpected normal synthetic peer output")
@@ -602,7 +606,7 @@ def synthetic_peer(mode, directory, nonce):
         return
     child = subprocess.Popen([sys.executable, "-I", "-S", "-u", str(Path(__file__).resolve()),
         "--supervisor-grandchild", str(directory), nonce], stdin=subprocess.DEVNULL,
-        creationflags=0x08000000)  # inherits private job; never BREAKAWAY_FROM_JOB
+        creationflags=DETACHED_PROCESS)  # inherits private job; never BREAKAWAY_FROM_JOB
     marker(directory, "root-ready.json", dict(nonce=nonce, pid=os.getpid(), grandchild_pid=child.pid))
     while not (directory / "release").is_file():
         if child.poll() is not None:
