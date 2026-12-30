@@ -1,0 +1,101 @@
+name: CUA wrapper performance
+
+# Additive check-only work. Ordinary workspace/focused/security gates stay separate.
+on:
+  pull_request:
+    types: [labeled]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cua-wrapper-perf-${{ github.event.label.name == 'run-ci' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event.label.name == 'run-ci' }}
+
+jobs:
+  matched:
+    name: Matched CUA wrapper performance (windows-2022)
+    if: >-
+      github.repository == 'lmaohhh/mercury-souffle' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request' && github.event.label.name == 'run-ci' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # Ordinary portable hosted release builds, not tuned installer/PGO evidence.
+      RUSTFLAGS: -C target-cpu=x86-64
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
+      CARGO_HOME: ${{ runner.temp }}/c
+      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      PERF_OUTPUT: ${{ runner.temp }}/cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Configure stable Rust and pinned Python for portable checks
+        run: |
+          rustup update stable
+          if ($LASTEXITCODE -ne 0) { throw 'Stable Rust setup failed' }
+          $python = ./scripts/python-runtime.ps1
+          "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
+          Split-Path $python >> $env:GITHUB_PATH
+      - name: Compile a private portable native MCP peer for ordinary suites
+        run: |
+          & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer compilation/setup failed' }
+      - name: Check the native fixture and matched supervisor mechanisms
+        run: |
+          & $env:PYO3_PYTHON -B scripts/test_prepare_mcp_peer.py
+          if ($LASTEXITCODE -ne 0) { throw 'Native fixture setup mechanism tests failed' }
+          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf.py
+          if ($LASTEXITCODE -ne 0) { throw 'Matched supervisor mechanism tests failed' }
+      - name: Verify complete MCP and CUA selector inventories and run ordinary tests
+        run: |
+          $mcp = & cargo +stable test --locked -p mercury-engine --lib mcp:: -- --list --format=terse
+          if ($LASTEXITCODE -ne 0 -or !($mcp | Where-Object { $_ -match '^mcp::trusted_tests::.+: test$' })) { throw 'Trusted MCP ordinary inventory missing' }
+          $mcp | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/cua-mcp-inventory.txt"
+          & cargo +stable test --locked -p mercury-engine --lib mcp::
+          if ($LASTEXITCODE -ne 0) { throw 'Complete ordinary MCP suite failed' }
+          $cua = & cargo +stable test --locked -p mercury-gateway-core --lib cua:: -- --list --format=terse
+          if ($LASTEXITCODE -ne 0 -or !($cua | Where-Object { $_ -eq 'cua::perf_tests::matched_worker: test' })) { throw 'Ordinary wrapper worker smoke inventory missing' }
+          $cua | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/cua-wrapper-inventory.txt"
+          & cargo +stable test --locked -p mercury-gateway-core --lib cua::
+          if ($LASTEXITCODE -ne 0) { throw 'Complete ordinary CUA suite failed' }
+      - name: Build exact matched baseline and candidate archives with the shared overlay
+        run: |
+          & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --stage build --repo "$env:GITHUB_WORKSPACE" --base aefd73e97b35ac14609ce793649243578d1956ba --candidate "$env:CANDIDATE_SHA" --overlay-dir "$env:GITHUB_WORKSPACE" --overlay-manifest "$env:GITHUB_WORKSPACE/scripts/cua_wrapper_perf_overlay.json" --output "$env:PERF_OUTPUT"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact matched builds/overlay validation failed' }
+      - name: Measure under the independent owned-process deadline and caps
+        # E owns the independent 115s Job supervisor, phase budgets, normal/forced
+        # cleanup preflight and capped failure evidence. This is only an outer guard.
+        timeout-minutes: 2
+        run: |
+          & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --stage measure --repo "$env:GITHUB_WORKSPACE" --base aefd73e97b35ac14609ce793649243578d1956ba --candidate "$env:CANDIDATE_SHA" --overlay-dir "$env:GITHUB_WORKSPACE" --overlay-manifest "$env:GITHUB_WORKSPACE/scripts/cua_wrapper_perf_overlay.json" --output "$env:PERF_OUTPUT"
+          if ($LASTEXITCODE -ne 0) { throw 'Matched measurement failed/incomplete; retain evidence, no retry' }
+      - name: Independently verify all actual observed rows hashes balance and cleanup
+        run: |
+          & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --stage verify --repo "$env:GITHUB_WORKSPACE" --base aefd73e97b35ac14609ce793649243578d1956ba --candidate "$env:CANDIDATE_SHA" --overlay-dir "$env:GITHUB_WORKSPACE" --overlay-manifest "$env:GITHUB_WORKSPACE/scripts/cua_wrapper_perf_overlay.json" --output "$env:PERF_OUTPUT"
+          if ($LASTEXITCODE -ne 0) { throw 'Actual matched result verification failed' }
+      - name: Upload only top-level capped result and manifest files, never build or fixture trees
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.PERF_OUTPUT }}/*.json
+            ${{ env.PERF_OUTPUT }}/*.jsonl
+            ${{ runner.temp }}/cua-mcp-inventory.txt
+            ${{ runner.temp }}/cua-wrapper-inventory.txt
+          if-no-files-found: error
+          retention-days: 14

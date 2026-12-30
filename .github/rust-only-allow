@@ -22,3 +22,8 @@ scripts/release_gate.py # hosted exact merged-source PR/check/tree gate and test
 scripts/publish-windows-release.py # isolated hosted same-run draft-first Zen 4 publication/readback tooling
 scripts/test_release_publication.py # offline stateful gate/publication/idempotency negative regressions
 .github/workflows/cua-check.yml # hosted pinned payload and candidate-engine check-only workflow; no installer or input
+
+# PR55 hosted synthetic peer and matched wrapper measurement; no installer or publisher.
+scripts/prepare-mcp-peer.py # hosted standalone edition-2024 native fixture compiler with new current-user-only output
+scripts/test_prepare_mcp_peer.py # stdlib setup parser/plan and mocked native boundary regressions
+.github/workflows/cua-wrapper-perf.yml # read-only matched Windows wrapper/transport performance checks

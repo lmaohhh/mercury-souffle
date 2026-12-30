@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Compile the standalone synthetic MCP peer on a hosted runner, never a driver.
+
+A new user-private directory is required. No existing ACL is changed. --plan is
+read-only; it does not compile, create directories, or emit environment values.
+"""
+from __future__ import annotations
+
+import argparse
+import ctypes
+from ctypes import wintypes
+import hashlib
+import json
+import os
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+SOURCE = "crates/engine/src/mcp/native_peer.rs"
+ENVIRONMENT = "MERCURY_MCP_NATIVE_PEER"
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def absolute_path(value):
+    require(not any(ch in str(value) for ch in "\r\n\0"), "Path contains a control character")
+    path = Path(value)
+    require(path.is_absolute(), "An absolute native path is required (C:/ on Windows)")
+    return path
+
+
+def no_link(path):
+    metadata = path.lstat()
+    require(not stat.S_ISLNK(metadata.st_mode)
+            and not (getattr(metadata, "st_file_attributes", 0) & 0x400), "Symlink/reparse point is not allowed")
+
+
+def make_plan(repo, output_root, github_env, *, system=None, machine=None):
+    system = sys.platform if system is None else system
+    machine = platform.machine().lower() if machine is None else machine.lower()
+    require(system in ("win32", "linux", "darwin"), "Unsupported hosted platform")
+    repo = absolute_path(repo).resolve(strict=True)
+    require(repo.is_dir(), "Repository directory required")
+    root = absolute_path(output_root)
+    require(bool(root.name), "New output directory name required")
+    parent = root.parent.resolve(strict=True)
+    root = parent / root.name
+    require(not os.path.lexists(root), "Output directory must be NEW; refusing existing objects or ACL edits")
+    require(not root.is_relative_to(repo), "Private output must be outside the checkout")
+    envfile = absolute_path(github_env)
+    no_link(envfile)
+    envfile = envfile.resolve(strict=True)
+    require(envfile.is_file(), "Existing GitHub environment command file required")
+    source = repo / SOURCE
+    no_link(source)
+    require(source.is_file() and source.resolve(strict=True).is_relative_to(repo), "Exact standalone source required")
+    require(machine in ("amd64", "x86_64", "arm64", "aarch64"), "Unsupported portable hosted architecture")
+    if system == "win32":
+        require(machine in ("amd64", "x86_64"), "This MSVC setup supports hosted Windows x64 only")
+    binary = root / ("mercury-mcp-native-peer.exe" if system == "win32" else "mercury-mcp-native-peer")
+    cpu = "x86-64" if machine in ("amd64", "x86_64") else "generic"
+    command = ["rustc", "+stable", "--edition=2024", "--crate-type=bin", "--crate-name=mercury_mcp_native_peer",
+               "-C", "opt-level=2", "-C", f"target-cpu={cpu}", str(root / "native_peer.rs"), "-o", str(binary)]
+    return dict(schema=1, system=system, machine=machine, repo=str(repo), source=str(source),
+                source_sha256=sha256(source), output_root=str(root), executable=str(binary),
+                github_env=str(envfile), command=command, compiler_environment="vcvars64" if system == "win32" else "inherited",
+                environment={ENVIRONMENT: str(binary), **{key: str(root / "test-tmp") for key in ("TMP", "TEMP", "TMPDIR")}})
+
+
+def validate_acl_sddl(sddl, sid, *, directory, protected):
+    require(re.fullmatch(r"S-1-[0-9-]+", sid) is not None, "Invalid current-user SID")
+    # Owner + exactly one full-control allow ACE for that same current user. No
+    # inherited writable sandbox principals, Administrators/Everyone or null DACL.
+    match = re.fullmatch(r"O:" + re.escape(sid) + r"D:([A-Z]*)\(A;([A-Z]*);FA;;;" + re.escape(sid) + r"\)", sddl)
+    require(match is not None, "Fixture owner/DACL is not current-user-only")
+    dacl_flags, ace_flags = match.groups()
+    require(not protected or "P" in dacl_flags, "Fixture root DACL is not protected")
+    require(ace_flags in ("", "ID", "OICI", "OICIID"), "Unexpected/inherit-only fixture ACE flags")
+    require(not directory or "OICI" in ace_flags, "Private directory must propagate its user-only DACL")
+    return sddl
+
+
+def windows_api():
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    security = ctypes.WinDLL("advapi32", use_last_error=True)
+    pointer = ctypes.c_void_p
+    specifications = [
+        (kernel, "GetCurrentProcess", [], wintypes.HANDLE),
+        (kernel, "CloseHandle", [wintypes.HANDLE], wintypes.BOOL),
+        (kernel, "LocalFree", [pointer], pointer),
+        (kernel, "CreateDirectoryW", [wintypes.LPCWSTR, pointer], wintypes.BOOL),
+        (security, "OpenProcessToken", [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.HANDLE)], wintypes.BOOL),
+        (security, "GetTokenInformation", [wintypes.HANDLE, ctypes.c_int, pointer, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD)], wintypes.BOOL),
+        (security, "ConvertSidToStringSidW", [pointer, ctypes.POINTER(pointer)], wintypes.BOOL),
+        (security, "ConvertStringSecurityDescriptorToSecurityDescriptorW", [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(pointer), pointer], wintypes.BOOL),
+        (security, "GetNamedSecurityInfoW", [wintypes.LPWSTR, ctypes.c_int, wintypes.DWORD, pointer, pointer, pointer, pointer, ctypes.POINTER(pointer)], wintypes.DWORD),
+        (security, "ConvertSecurityDescriptorToStringSecurityDescriptorW", [pointer, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(pointer), pointer], wintypes.BOOL),
+    ]
+    for library, name, args, result in specifications:
+        function = getattr(library, name)
+        function.argtypes, function.restype = args, result
+    return kernel, security
+
+
+def wincheck(result):
+    if not result:
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def current_sid(kernel, security):
+    token = wintypes.HANDLE()
+    wincheck(security.OpenProcessToken(kernel.GetCurrentProcess(), 8, ctypes.byref(token)))
+    try:
+        size = wintypes.DWORD()
+        security.GetTokenInformation(token, 1, None, 0, ctypes.byref(size))
+        require(0 < size.value <= 65536, "Invalid TokenUser size")
+        buffer = ctypes.create_string_buffer(size.value)
+        wincheck(security.GetTokenInformation(token, 1, buffer, size, ctypes.byref(size)))
+        # TOKEN_USER starts with SID_AND_ATTRIBUTES, whose first field is PSID.
+        sid = ctypes.cast(buffer, ctypes.POINTER(ctypes.c_void_p))[0]
+        encoded = ctypes.c_void_p()
+        wincheck(security.ConvertSidToStringSidW(sid, ctypes.byref(encoded)))
+        try:
+            return ctypes.wstring_at(encoded)
+        finally:
+            kernel.LocalFree(encoded)
+    finally:
+        kernel.CloseHandle(token)
+
+
+def verify_private(path, *, directory=False, protected=False):
+    no_link(path)
+    if os.name != "nt":
+        metadata = path.stat()
+        require(metadata.st_uid == os.getuid() and metadata.st_mode & 0o077 == 0, "Fixture is not user-private")
+        return "mode-current-user-only"
+    kernel, security = windows_api()
+    sid = current_sid(kernel, security)
+    descriptor, encoded = ctypes.c_void_p(), ctypes.c_void_p()
+    status = security.GetNamedSecurityInfoW(str(path), 1, 5, None, None, None, None, ctypes.byref(descriptor))
+    if status:
+        raise ctypes.WinError(status)
+    try:
+        wincheck(security.ConvertSecurityDescriptorToStringSecurityDescriptorW(descriptor, 1, 5, ctypes.byref(encoded), None))
+        return validate_acl_sddl(ctypes.wstring_at(encoded), sid, directory=directory, protected=protected)
+    finally:
+        if encoded:
+            kernel.LocalFree(encoded)
+        kernel.LocalFree(descriptor)
+
+
+def create_private_directory(path):
+    require(not os.path.lexists(path), "Refusing existing fixture directory; no ACL edits")
+    if os.name != "nt":
+        path.mkdir(mode=0o700)
+    else:
+        kernel, security = windows_api()
+        sid = current_sid(kernel, security)
+        descriptor = ctypes.c_void_p()
+        wincheck(security.ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            f"O:{sid}D:P(A;OICI;FA;;;{sid})", 1, ctypes.byref(descriptor), None))
+        class Attributes(ctypes.Structure):
+            _fields_ = [("length", wintypes.DWORD), ("descriptor", ctypes.c_void_p), ("inherit", wintypes.BOOL)]
+        attributes = Attributes(ctypes.sizeof(Attributes), descriptor, False)
+        try:
+            # Atomic creation with the private protected DACL, before any compiler
+            # output exists. ERROR_ALREADY_EXISTS is fatal, including race winners.
+            wincheck(kernel.CreateDirectoryW(str(path), ctypes.byref(attributes)))
+        finally:
+            kernel.LocalFree(descriptor)
+    return verify_private(path, directory=True, protected=True)
+
+
+def parse_msvc_environment(output):
+    environment = {}
+    for line in output.splitlines():
+        if "=" in line and not line.startswith("="):
+            key, value = line.split("=", 1)
+            require(bool(key) and "\0" not in line, "Malformed MSVC environment")
+            environment[key] = value
+    upper = {key.upper(): value for key, value in environment.items()}
+    require(all(upper.get(key) for key in ("PATH", "LIB", "INCLUDE")), "Incomplete MSVC compiler environment")
+    require(upper.get("VSCMD_ARG_TGT_ARCH") == "x64", "Expected MSVC x64 compiler environment")
+    return environment
+
+
+def msvc_environment():
+    # Use the runner's installed VS toolchain, not Git-bash link.exe or a download.
+    vswhere = Path(os.environ["ProgramFiles(x86)"]) / "Microsoft Visual Studio/Installer/vswhere.exe"
+    require(vswhere.is_file(), "Hosted Visual Studio discovery tool is missing")
+    result = subprocess.run([str(vswhere), "-latest", "-products", "*", "-requires", "Microsoft.VisualStudio.Component.VC.Tools.x86.x64",
+                             "-property", "installationPath"], check=True, capture_output=True, text=True, timeout=30)
+    lines = result.stdout.strip().splitlines()
+    require(len(lines) == 1, "Missing/ambiguous installed MSVC toolchain")
+    installation = absolute_path(lines[0]).resolve(strict=True)
+    batch = installation / "VC/Auxiliary/Build/vcvars64.bat"
+    require(batch.is_file(), "MSVC vcvars64.bat is missing")
+    command = Path(os.environ["SystemRoot"]) / "System32/cmd.exe"
+    # Windows command-line string intentionally avoids list2cmdline escaping the
+    # nested cmd /s /c quotation. Both paths come from installed host components.
+    line = f'"{command}" /d /s /c ""{batch}" >nul && set"'
+    configured = subprocess.run(line, check=True, capture_output=True, text=True, timeout=60)
+    environment = parse_msvc_environment(configured.stdout)
+    path_value = next(value for key, value in environment.items() if key.upper() == "PATH")
+    linker = shutil.which("link.exe", path=path_value)
+    require(linker is not None, "MSVC linker is missing")
+    linker = Path(linker).resolve(strict=True)
+    require(linker.is_relative_to(installation / "VC/Tools/MSVC"), "Refusing non-MSVC linker")
+    return environment, str(linker)
+
+
+def publish_environment(path, values):
+    for key, value in values.items():
+        require(re.fullmatch(r"[A-Z][A-Z0-9_]*", key) is not None, "Invalid environment name")
+        absolute_path(value)
+    # Emit only after compiler success, output validation and private ACL readback.
+    with path.open("a", encoding="utf-8", newline="\n") as output:
+        output.writelines(f"{key}={value}\n" for key, value in values.items())
+
+
+def prepare(plan):
+    require(plan["system"] == sys.platform, "Plan platform differs from this host")
+    root, source, executable = (Path(plan[key]) for key in ("output_root", "source", "executable"))
+    require(sha256(source) == plan["source_sha256"], "Standalone source changed after planning")
+    acl = create_private_directory(root)
+    temporary = root / "test-tmp"
+    temporary.mkdir(mode=0o700)
+    verify_private(temporary, directory=True)
+    copied = root / "native_peer.rs"
+    shutil.copyfile(source, copied)
+    require(sha256(copied) == plan["source_sha256"], "Standalone source copy differs")
+    environment, command = os.environ.copy(), list(plan["command"])
+    if os.name == "nt":
+        environment, linker = msvc_environment()
+        command.extend(["-C", "linker=" + linker])
+    # rustc does not consume Cargo RUSTFLAGS. Explicit default-ISA flags here are
+    # independent of surrounding installer/target tuning, PGO and Cargo profiles.
+    subprocess.run(command, check=True, cwd=root, env=environment, timeout=120)
+    require(executable.is_file() and executable.stat().st_size > 0, "rustc produced no native fixture")
+    if os.name != "nt":
+        executable.chmod(0o700)
+    executable_acl = verify_private(executable)
+    require(sha256(source) == sha256(copied) == plan["source_sha256"], "Source changed during compilation")
+    receipt = {**plan, "command": command, "executable_sha256": sha256(executable), "executable_bytes": executable.stat().st_size,
+               "directory_acl": acl, "executable_acl": executable_acl, "native_compilation": "completed", "peer_execution": "not performed"}
+    with (root / "setup.json").open("x", encoding="utf-8", newline="\n") as output:
+        output.write(json.dumps(receipt, indent=2) + "\n")
+    publish_environment(Path(plan["github_env"]), plan["environment"])
+    return receipt
+
+
+def parser():
+    result = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    result.add_argument("--repo", required=True)
+    result.add_argument("--output-root", required=True)
+    result.add_argument("--github-env", required=True)
+    result.add_argument("--plan", action="store_true", help="Read-only parser/build-plan inspection, no compilation or writes")
+    return result
+
+
+def main(argv=None):
+    arguments = parser()
+    args = arguments.parse_args(argv)
+    try:
+        plan = make_plan(args.repo, args.output_root, args.github_env)
+        result = {**plan, "native_compilation": "NOT RUN (plan only)"} if args.plan else prepare(plan)
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        arguments.exit(1, f"Native MCP peer setup failed: {error}\n")
+    print(json.dumps(result, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

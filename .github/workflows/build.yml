@@ -9,7 +9,7 @@ permissions:
 env:
   MUTATION_WINDOWS_FILES: '**/*.windows.rs'
   MERCURY_CHINESE_PR: ${{ github.repository_id == '1468454330' && github.event.pull_request.number == 470 }}
-# Tag builds are the release path; CI checks and the manual Zen 4 workflow remain separate.
+# Tag events retain code checks only. Installer/publisher production is default-off in the gated CUA/Zen 4 workflows.
 concurrency:
   group: >-
     build-${{ ((github.event_name == 'push' && github.ref == 'refs/heads/main') ||
@@ -183,8 +183,8 @@ jobs:
     env:
       # Tag builds use the explicit Git tag as release identity; no scheduled prerelease counter is used.
       MERCURY_BUILD: '0'
-      # The owner is the release customer/machine; use Zen 4 until another target is requested.
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
+      # Ordinary checks execute on mixed hosted CPUs. Tuned production is manual and gated separately.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
     steps:
       - name: Configure Google sign-in when a desktop registration is available
         if: vars.MERCURY_GOOGLE_DESKTOP_CLIENT_ID != ''
@@ -238,6 +238,22 @@ jobs:
           bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
           MERCURY_TEST_WHISPER_MODEL="$RUNNER_TEMP/whisper-base-q8" RAYON_NUM_THREADS=2 \
             cargo test --locked --profile mutants -p mercury-native-speech --lib
+      - name: Check the standalone native MCP fixture setup parser
+        shell: bash
+        run: '"$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py'
+      - name: Compile a private portable native MCP peer on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: >-
+          "$PYO3_PYTHON" -B scripts/prepare-mcp-peer.py --repo "$GITHUB_WORKSPACE"
+          --output-root "$RUNNER_TEMP/mercury-mcp-native-peer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          --github-env "$GITHUB_ENV"
+      - name: Compile a private portable native MCP peer on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer compilation/setup failed' }
       - name: Verify the Warlock MCP test server
         shell: bash
         run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
@@ -399,9 +415,9 @@ jobs:
           print("::error::Herdr Zig dependency fetch failed after five attempts.", flush=True)
           sys.exit(1)
           PY
-      # Signing is optional: without these secrets (forks, pull requests) packages are unsigned.
+      # Legacy tag signing/installer production is disabled with its package steps below.
       - name: Import signing certificates
-        if: runner.os == 'Windows' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'push' && github.ref == 'refs/heads/main'))
+        if: ${{ false }}
         shell: bash
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
@@ -439,9 +455,11 @@ jobs:
         env:
           PACKAGE_PROFILE: dev
         run: scripts/package-linux.sh
-      - if: runner.os == 'Windows' && github.event_name != 'pull_request'
+      # Legacy tag installer production is disabled; use default-off merged-source-gated CUA/Zen 4 workflows.
+      - if: ${{ false }}
         run: ./scripts/package-windows.ps1
-      - if: runner.os == 'Windows' && github.event_name != 'pull_request'
+      # Legacy tag installer production is disabled; use default-off merged-source-gated CUA/Zen 4 workflows.
+      - if: ${{ false }}
         name: Stage versioned Windows downloads and provenance
         id: windows_release
         shell: pwsh
@@ -473,7 +491,8 @@ jobs:
           MERCURY_DATA_DIR="$RUNNER_TEMP/installed-profile" /usr/bin/mercury gateway --help
           grep -Fx 'MimeType=x-scheme-handler/mercury;' /usr/share/applications/io.github.itsflownium.mercury.desktop
           xvfb-run -a -s "-screen 0 1280x800x24" scripts/smoke-linux.sh dist/Mercury-linux-x86_64.tar.gz dist/smoke-linux.png
-      - if: runner.os == 'Windows' && github.event_name != 'pull_request'
+      # Legacy tag installer production is disabled; use default-off merged-source-gated CUA/Zen 4 workflows.
+      - if: ${{ false }}
         run: ./scripts/smoke-windows.ps1 dist/Mercury-windows-AMD64.zip dist/smoke-windows.png
       - if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -492,7 +511,8 @@ jobs:
             dist/*.deb
             dist/*-setup.exe
           if-no-files-found: error
-      - if: runner.os == 'Windows' && github.event_name != 'pull_request'
+      # Legacy tag installer production is disabled; use default-off merged-source-gated CUA/Zen 4 workflows.
+      - if: ${{ false }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.windows_release.outputs.artifact_name }}
@@ -566,6 +586,22 @@ jobs:
         run: |
           bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
           echo "MERCURY_TEST_WHISPER_MODEL=$RUNNER_TEMP/whisper-base-q8" >> "$GITHUB_ENV"
+      - name: Check the standalone native MCP fixture setup parser
+        shell: bash
+        run: '"$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py'
+      - name: Compile a private portable native MCP peer on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: >-
+          "$PYO3_PYTHON" -B scripts/prepare-mcp-peer.py --repo "$GITHUB_WORKSPACE"
+          --output-root "$RUNNER_TEMP/mercury-mcp-native-peer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          --github-env "$GITHUB_ENV"
+      - name: Compile a private portable native MCP peer on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer compilation/setup failed' }
       - name: Verify the Warlock MCP test server
         shell: bash
         run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"

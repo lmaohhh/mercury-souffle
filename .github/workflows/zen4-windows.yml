@@ -118,6 +118,22 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CUA payload consumer tests failed' }
           & $env:PYO3_PYTHON -B scripts/test_release_publication.py
           if ($LASTEXITCODE -ne 0) { throw 'Release publication consumer tests failed' }
+      - name: Check the standalone native MCP fixture setup parser
+        shell: bash
+        run: '"$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py'
+      - name: Compile a private portable native MCP peer on Unix
+        if: runner.os != 'Windows'
+        shell: bash
+        run: >-
+          "$PYO3_PYTHON" -B scripts/prepare-mcp-peer.py --repo "$GITHUB_WORKSPACE"
+          --output-root "$RUNNER_TEMP/mercury-mcp-native-peer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          --github-env "$GITHUB_ENV"
+      - name: Compile a private portable native MCP peer on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV
+          if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer compilation/setup failed' }
       - name: Verify the Warlock MCP test server
         shell: bash
         run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"

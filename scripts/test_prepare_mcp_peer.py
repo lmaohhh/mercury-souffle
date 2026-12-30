@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Stdlib mechanism tests: native compiler, WinAPI and subprocesses are NOT run."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import importlib.util
+import io
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location("mercury_prepare_mcp_peer", Path(__file__).with_name("prepare-mcp-peer.py"))
+peer = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(peer)
+
+
+class Fixture(unittest.TestCase):
+    def setUp(self):
+        # Callers set TMPDIR/TEMP/TMP to the private setup tree in hosted suites.
+        # These unit fixtures are retained, not presented as native build evidence.
+        self.home = Path(tempfile.mkdtemp(prefix="mercury-peer-unit-"))
+        self.repo = self.home / "repo"
+        self.source = self.repo / peer.SOURCE
+        self.source.parent.mkdir(parents=True)
+        self.source.write_text("// synthetic parser fixture\nfn main() {}\n", encoding="utf-8")
+        self.envfile = self.home / "github-env"
+        self.envfile.write_text("EXISTING=value\n", encoding="utf-8")
+        self.root = self.home / "new-private-build"
+
+    def plan(self, **kwargs):
+        return peer.make_plan(self.repo, self.root, self.envfile, **kwargs)
+
+    def test_portable_standalone_edition_and_exact_absolute_environment(self):
+        plan = self.plan()
+        self.assertEqual(plan["command"][:3], ["rustc", "+stable", "--edition=2024"])
+        self.assertIn("--crate-type=bin", plan["command"])
+        self.assertIn("target-cpu=x86-64", plan["command"])
+        self.assertNotIn("cargo", plan["command"])
+        self.assertEqual(set(plan["environment"]), {"MERCURY_MCP_NATIVE_PEER", "TMP", "TEMP", "TMPDIR"})
+        self.assertEqual(plan["environment"]["MERCURY_MCP_NATIVE_PEER"], plan["executable"])
+        self.assertTrue(all(Path(value).is_absolute() for value in plan["environment"].values()))
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
+
+    def test_windows_plan_is_exe_and_msvc_not_installer_cpu(self):
+        plan = self.plan(system="win32", machine="AMD64")
+        self.assertTrue(plan["executable"].endswith(".exe"))
+        self.assertEqual(plan["compiler_environment"], "vcvars64")
+        self.assertNotIn("znver4", " ".join(plan["command"]))
+        self.assertNotIn("native", " ".join(plan["command"]).split("target-cpu=")[-1].split()[0])
+
+    def test_posix_arm_plan_remains_portable(self):
+        plan = self.plan(system="darwin", machine="arm64")
+        self.assertIn("target-cpu=generic", plan["command"])
+        self.assertFalse(plan["executable"].endswith(".exe"))
+
+    def test_relative_paths_rejected_without_normalizing_them(self):
+        for args in [("repo", self.root, self.envfile), (self.repo, "out", self.envfile), (self.repo, self.root, "env")]:
+            with self.subTest(args=args), self.assertRaisesRegex(ValueError, "absolute native path"):
+                peer.make_plan(*args)
+
+    def test_existing_directory_or_file_refused_without_acl_edits(self):
+        self.root.mkdir()
+        with patch.object(peer, "create_private_directory") as create:
+            with self.assertRaisesRegex(ValueError, "must be NEW"):
+                self.plan()
+            create.assert_not_called()
+        other = self.home / "existing-file"
+        other.write_text("do not alter", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "must be NEW"):
+            peer.make_plan(self.repo, other, self.envfile)
+        self.assertEqual(other.read_text(), "do not alter")
+
+    def test_missing_source_is_failure_not_skip(self):
+        missing = self.home / "empty-repo"
+        missing.mkdir()
+        with self.assertRaises(FileNotFoundError):
+            peer.make_plan(missing, self.root, self.envfile)
+        self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
+
+    def test_control_character_and_checkout_output_rejected(self):
+        with self.assertRaisesRegex(ValueError, "control character"):
+            peer.absolute_path(str(self.root) + "\nINJECTED=value")
+        with self.assertRaisesRegex(ValueError, "outside the checkout"):
+            peer.make_plan(self.repo, self.repo / "private", self.envfile)
+
+    def test_unsupported_platform_or_cpu_is_failure(self):
+        for kwargs in [dict(system="unknown"), dict(machine="unknown"), dict(system="win32", machine="arm64")]:
+            with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
+                self.plan(**kwargs)
+
+    def test_read_only_cli_plan_never_builds_or_exports(self):
+        with patch.object(peer, "prepare", side_effect=AssertionError("must not build")), redirect_stdout(io.StringIO()) as output:
+            self.assertEqual(peer.main(["--repo", str(self.repo), "--output-root", str(self.root),
+                                        "--github-env", str(self.envfile), "--plan"]), 0)
+        self.assertIn("NOT RUN (plan only)", output.getvalue())
+        self.assertFalse(self.root.exists())
+        self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
+
+    def test_unknown_arguments_and_missing_env_parameter_fail(self):
+        with redirect_stdout(io.StringIO()), patch("sys.stderr", io.StringIO()):
+            with self.assertRaises(SystemExit) as caught:
+                peer.parser().parse_args(["--repo", str(self.repo), "--output-root", str(self.root)])
+            self.assertEqual(caught.exception.code, 2)
+            with self.assertRaises(SystemExit):
+                peer.parser().parse_args(["--repo", str(self.repo), "--output-root", str(self.root),
+                                          "--github-env", str(self.envfile), "--allow-untrusted"])
+
+    def mock_setup(self, run):
+        events = []
+        def create(path):
+            events.append("private-create")
+            path.mkdir(mode=0o700)
+            return "MOCK-CURRENT-USER-DACL"
+        def verify(path, **kwargs):
+            self.assertTrue(Path(path).exists())
+            events.append("private-verify:" + Path(path).name)
+            return "MOCK-CURRENT-USER-DACL"
+        def compiler(*args, **kwargs):
+            events.append("compiler")
+            self.assertEqual(events[0], "private-create")
+            self.assertIn("private-verify:test-tmp", events)
+            self.assertEqual(kwargs["timeout"], 120)
+            return run(*args, **kwargs)
+        return events, create, verify, compiler
+
+    def test_mocked_boundary_compiles_only_after_private_creation_and_exports_last(self):
+        plan = self.plan()
+        def compile_fake(command, **kwargs):
+            # Explicit synthetic output for setup plumbing, NOT a native fixture.
+            Path(plan["executable"]).write_bytes(b"synthetic-not-an-executable")
+        events, create, verify, compiler = self.mock_setup(compile_fake)
+        with patch.object(peer, "create_private_directory", create), patch.object(peer, "verify_private", verify), \
+             patch.object(peer, "msvc_environment", return_value=({"Path": "MOCK"}, "C:/MOCK/VC/Tools/MSVC/link.exe")), \
+             patch.object(peer.subprocess, "run", compiler):
+            receipt = peer.prepare(plan)
+        self.assertEqual(events[-1], "private-verify:" + Path(plan["executable"]).name)
+        text = self.envfile.read_text()
+        self.assertIn("MERCURY_MCP_NATIVE_PEER=" + plan["executable"] + "\n", text)
+        self.assertEqual(receipt["peer_execution"], "not performed")
+        self.assertEqual(Path(plan["output_root"], "native_peer.rs").read_bytes(), self.source.read_bytes())
+
+    def test_mocked_compiler_failure_never_exports(self):
+        def fail(command, **kwargs):
+            raise subprocess.CalledProcessError(9, command)
+        events, create, verify, compiler = self.mock_setup(fail)
+        with patch.object(peer, "create_private_directory", create), patch.object(peer, "verify_private", verify), \
+             patch.object(peer, "msvc_environment", return_value=({}, "C:/MOCK/link.exe")), patch.object(peer.subprocess, "run", compiler):
+            with self.assertRaises(subprocess.CalledProcessError):
+                peer.prepare(self.plan())
+        self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
+        self.assertTrue(self.root.exists(), "failed owned build evidence is retained")
+
+    def test_mocked_compiler_success_without_output_is_failure(self):
+        events, create, verify, compiler = self.mock_setup(lambda *args, **kwargs: None)
+        with patch.object(peer, "create_private_directory", create), patch.object(peer, "verify_private", verify), \
+             patch.object(peer, "msvc_environment", return_value=({}, "C:/MOCK/link.exe")), patch.object(peer.subprocess, "run", compiler):
+            with self.assertRaisesRegex(ValueError, "no native fixture"):
+                peer.prepare(self.plan())
+        self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
+
+    def test_source_drift_is_rejected_before_private_creation(self):
+        plan = self.plan()
+        self.source.write_text("// changed\n", encoding="utf-8")
+        with patch.object(peer, "create_private_directory") as create:
+            with self.assertRaisesRegex(ValueError, "source changed"):
+                peer.prepare(plan)
+            create.assert_not_called()
+
+
+class WindowsParserTests(unittest.TestCase):
+    SID = "S-1-5-21-101-202-303-1001"
+
+    def test_current_user_only_protected_acl_and_inherited_file_acl(self):
+        root = f"O:{self.SID}D:P(A;OICI;FA;;;{self.SID})"
+        self.assertEqual(peer.validate_acl_sddl(root, self.SID, directory=True, protected=True), root)
+        child = f"O:{self.SID}D:AI(A;ID;FA;;;{self.SID})"
+        self.assertEqual(peer.validate_acl_sddl(child, self.SID, directory=False, protected=False), child)
+
+    def test_extra_principal_wrong_owner_null_unprotected_or_inherit_only_acl_rejected(self):
+        accepted = f"O:{self.SID}D:P(A;OICI;FA;;;{self.SID})"
+        bad = [accepted + "(A;OICI;FA;;;WD)", accepted.replace("D:P", "D:"),
+               accepted.replace("OICI", "OICIIO"), accepted.replace("FA", "FR"),
+               accepted.replace("O:" + self.SID, "O:BA"), f"O:{self.SID}D:NO_ACCESS_CONTROL"]
+        for sddl in bad:
+            with self.subTest(sddl=sddl), self.assertRaises(ValueError):
+                peer.validate_acl_sddl(sddl, self.SID, directory=True, protected=True)
+
+    def test_msvc_environment_parser_keeps_equals_and_requires_x64_libs(self):
+        raw = "=C:=C:\\ignored\nPath=C:\\VS\\bin;C:\\Windows\nLIB=C:\\VS\\lib\nINCLUDE=C:\\VS\\include\nVSCMD_ARG_TGT_ARCH=x64\nA=x=y\n"
+        parsed = peer.parse_msvc_environment(raw)
+        self.assertEqual(parsed["A"], "x=y")
+        self.assertNotIn("", parsed)
+        for mutation in [raw.replace("x64", "x86"), raw.replace("LIB=", "OTHER=")]:
+            with self.assertRaises(ValueError):
+                peer.parse_msvc_environment(mutation)
+
+
+class WindowsApiBoundaryTests(unittest.TestCase):
+    setUp = Fixture.setUp
+
+    def test_atomic_creation_passes_protected_descriptor_before_compiler_or_readback(self):
+        from types import SimpleNamespace
+        events = []
+        sid = WindowsParserTests.SID
+        def descriptor(sddl, revision, output, size):
+            self.assertEqual(sddl, f"O:{sid}D:P(A;OICI;FA;;;{sid})")
+            output._obj.value = 1234
+            events.append("descriptor")
+            return True
+        def create(path, attributes):
+            self.assertEqual(path, str(self.root))
+            self.assertEqual(attributes._obj.descriptor, 1234)
+            self.assertFalse(attributes._obj.inherit)
+            events.append("create-with-private-dacl")
+            return True
+        kernel = SimpleNamespace(CreateDirectoryW=create, LocalFree=lambda value: events.append("free-descriptor"))
+        security = SimpleNamespace(ConvertStringSecurityDescriptorToSecurityDescriptorW=descriptor)
+        with patch.object(peer.os, "name", "nt"), patch.object(peer, "windows_api", return_value=(kernel, security)), \
+             patch.object(peer, "current_sid", return_value=sid), patch.object(peer, "verify_private", return_value="mock-readback") as verify:
+            self.assertEqual(peer.create_private_directory(self.root), "mock-readback")
+            verify.assert_called_once_with(self.root, directory=True, protected=True)
+        self.assertEqual(events, ["descriptor", "create-with-private-dacl", "free-descriptor"])
+
+    def test_atomic_creation_failure_never_reacls_or_reads_back_existing_race_winner(self):
+        from types import SimpleNamespace
+        events = []
+        def descriptor(sddl, revision, output, size):
+            output._obj.value = 1234
+            return True
+        def check(result):
+            if not result:
+                raise OSError("mock ERROR_ALREADY_EXISTS")
+        kernel = SimpleNamespace(CreateDirectoryW=lambda *args: False, LocalFree=lambda value: events.append("freed"))
+        security = SimpleNamespace(ConvertStringSecurityDescriptorToSecurityDescriptorW=descriptor)
+        with patch.object(peer.os, "name", "nt"), patch.object(peer, "windows_api", return_value=(kernel, security)), \
+             patch.object(peer, "current_sid", return_value=WindowsParserTests.SID), patch.object(peer, "wincheck", check), \
+             patch.object(peer, "verify_private") as verify:
+            with self.assertRaisesRegex(OSError, "ERROR_ALREADY_EXISTS"):
+                peer.create_private_directory(self.root)
+            verify.assert_not_called()
+        self.assertEqual(events, ["freed"])
+
+    def test_acl_readback_uses_actual_returned_descriptor_and_rejects_extra_principal(self):
+        import ctypes
+        from types import SimpleNamespace
+        sid = WindowsParserTests.SID
+        for extra in ("", "(A;OICI;FA;;;WD)"):
+            encoded = ctypes.create_unicode_buffer(f"O:{sid}D:P(A;OICI;FA;;;{sid})" + extra)
+            freed = []
+            def get_security(path, kind, fields, owner, group, dacl, sacl, output):
+                self.assertEqual(fields, 5)
+                output._obj.value = 1234
+                return 0
+            def convert(descriptor, revision, fields, output, length):
+                self.assertEqual(descriptor.value, 1234)
+                output._obj.value = ctypes.addressof(encoded)
+                return True
+            kernel = SimpleNamespace(LocalFree=lambda value: freed.append(value))
+            security = SimpleNamespace(GetNamedSecurityInfoW=get_security, ConvertSecurityDescriptorToStringSecurityDescriptorW=convert)
+            with self.subTest(extra=bool(extra)), patch.object(peer.os, "name", "nt"), \
+                 patch.object(peer, "windows_api", return_value=(kernel, security)), patch.object(peer, "current_sid", return_value=sid):
+                if extra:
+                    with self.assertRaisesRegex(ValueError, "owner/DACL"):
+                        peer.verify_private(self.envfile, directory=True, protected=True)
+                else:
+                    self.assertIn("D:P", peer.verify_private(self.envfile, directory=True, protected=True))
+            self.assertEqual(len(freed), 2)
+
+    def test_msvc_linker_discovery_uses_installed_toolchain_not_git_link(self):
+        from types import SimpleNamespace
+        programs = self.home / "Program Files (x86)"
+        vswhere = programs / "Microsoft Visual Studio/Installer/vswhere.exe"
+        vswhere.parent.mkdir(parents=True)
+        vswhere.write_bytes(b"synthetic-vswhere-not-executed")
+        installation = self.home / "VS"
+        batch = installation / "VC/Auxiliary/Build/vcvars64.bat"
+        batch.parent.mkdir(parents=True)
+        batch.write_text("synthetic-not-executed", encoding="utf-8")
+        linker = installation / "VC/Tools/MSVC/fixture/bin/Hostx64/x64/link.exe"
+        linker.parent.mkdir(parents=True)
+        linker.write_bytes(b"synthetic-linker-not-executed")
+        environment = "Path=C:\\VS\\bin\nLIB=C:\\VS\\lib\nINCLUDE=C:\\VS\\include\nVSCMD_ARG_TGT_ARCH=x64\n"
+        with patch.dict(peer.os.environ, {"ProgramFiles(x86)": str(programs), "SystemRoot": str(self.home / "Windows")}), \
+             patch.object(peer.subprocess, "run", side_effect=[SimpleNamespace(stdout=str(installation) + "\n"), SimpleNamespace(stdout=environment)]) as run, \
+             patch.object(peer.shutil, "which", return_value=str(linker)):
+            actual, selected = peer.msvc_environment()
+        self.assertEqual(Path(selected), linker)
+        self.assertEqual(actual["VSCMD_ARG_TGT_ARCH"], "x64")
+        self.assertEqual(run.call_args_list[0].args[0][0], str(vswhere))
+        self.assertEqual(run.call_args_list[0].kwargs["timeout"], 30)
+        self.assertIn('/d /s /c ""', run.call_args_list[1].args[0])
+        self.assertIn('vcvars64.bat" >nul && set"', run.call_args_list[1].args[0])
+        self.assertEqual(run.call_args_list[1].kwargs["timeout"], 60)
+
+    def test_msvc_discovery_rejects_git_bash_linker(self):
+        from types import SimpleNamespace
+        programs = self.home / "programs"
+        vswhere = programs / "Microsoft Visual Studio/Installer/vswhere.exe"
+        vswhere.parent.mkdir(parents=True)
+        vswhere.write_bytes(b"synthetic")
+        installation = self.home / "VS"
+        batch = installation / "VC/Auxiliary/Build/vcvars64.bat"
+        batch.parent.mkdir(parents=True)
+        batch.write_bytes(b"synthetic")
+        git_link = self.home / "Git/usr/bin/link.exe"
+        git_link.parent.mkdir(parents=True)
+        git_link.write_bytes(b"synthetic")
+        environment = "Path=fixture\nLIB=fixture\nINCLUDE=fixture\nVSCMD_ARG_TGT_ARCH=x64\n"
+        with patch.dict(peer.os.environ, {"ProgramFiles(x86)": str(programs), "SystemRoot": str(self.home / "Windows")}), \
+             patch.object(peer.subprocess, "run", side_effect=[SimpleNamespace(stdout=str(installation) + "\n"), SimpleNamespace(stdout=environment)]), \
+             patch.object(peer.shutil, "which", return_value=str(git_link)):
+            with self.assertRaisesRegex(ValueError, "non-MSVC linker"):
+                peer.msvc_environment()
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

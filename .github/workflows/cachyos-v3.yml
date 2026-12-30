@@ -185,7 +185,9 @@ jobs:
           test "$colors" -ge 20
           echo "Visible Mercury window $window; screenshot has $colors colors."
           CACHYOS
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Check builds retain the ELF/CPU/license/native GUI checks above, but export no production asset.
+      - if: ${{ false }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Mercury-CachyOS-x86_64-v3
           path: dist/Mercury-linux-x86_64-v3
@@ -194,13 +196,14 @@ jobs:
 
   publish-test-release:
     name: Publish the matched Windows and CachyOS test assets
-    if: ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'lmaohhh/mercury-souffle' && inputs.windows_run_id != '' }}
+    # Legacy paired publisher is disabled; only the default-off gated Zen 4 publisher owns Windows aliases.
+    if: ${{ false }}
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       actions: read
-      contents: write
+      contents: read
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
