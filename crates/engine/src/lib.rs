@@ -801,11 +801,21 @@ impl Session {
         defer_commit: bool,
     ) -> Result<()> {
         let redact = self.settings.redact_secrets;
-        if self.automatic_enabled() && context::compress_with_budget(
-            &mut self.history, index, provider, budget, redact, &self.directory,
-            self.optimization_plugin, dispatch_budget,
-        ).await? {
-            self.refresh_compacted_messages(index, messages, replay, events, defer_commit)?;
+        if self.automatic_enabled() {
+            let compressed = context::compress_with_budget(
+                &mut self.history, index, provider, budget, redact, &self.directory,
+                self.optimization_plugin, dispatch_budget,
+            ).await;
+            // A fallback's foreground summary can stop before that fallback is
+            // installed for chat inference. Its physical bill belongs here,
+            // not to the previous chat route. Non-dispatch/success keeps the
+            // ordinary inference owner unchanged.
+            if compressed.as_ref().err().is_some_and(loop_guard::output::is_loop) {
+                self.effective_route = Some(inference::effective_identity(provider));
+            }
+            if compressed? {
+                self.refresh_compacted_messages(index, messages, replay, events, defer_commit)?;
+            }
         }
         context::shorten_tool_results(messages, tools, budget);
         Ok(())
