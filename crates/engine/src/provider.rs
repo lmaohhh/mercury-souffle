@@ -1403,11 +1403,51 @@ pub(crate) fn is_context_overflow_text(message: &str) -> bool {
     limits::is_context_overflow(message)
 }
 
+// A correction lives inside one stream dispatch. Attach only its wire, never
+// the provider or a credential, and keep the original typed failure outermost.
+#[derive(Debug)]
+struct CorrectedLimit(Protocol);
+
+impl std::fmt::Display for CorrectedLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Command Code corrected the request to {}", self.0.path())
+    }
+}
+
+fn corrected_failure(error: anyhow::Error, protocol: Protocol) -> anyhow::Error {
+    if !error.downcast_ref::<ProviderFailure>().is_some_and(|failure| failure.turn_limit) {
+        return error;
+    }
+    match error.downcast::<ProviderFailure>() {
+        Ok(failure) => anyhow!(CorrectedLimit(protocol)).context(failure),
+        Err(error) => error,
+    }
+}
+
+// The marker is local to retry admission, not part of the saved failure text.
+pub(crate) fn terminal_turn_error(error: anyhow::Error) -> anyhow::Error {
+    if error.is::<CorrectedLimit>() {
+        return error.downcast::<ProviderFailure>().map_or_else(|error| error, Into::into);
+    }
+    error
+}
+
+/// Responses owns its exact limit exclusively. A corrected non-Responses
+/// limit is terminal too: neither generic path may resend on the stale wire.
+/// Direct Chat and Messages requests keep their ordinary error policy.
+pub(crate) fn exclusive_turn_limit(provider: &Provider, error: &anyhow::Error) -> Option<Protocol> {
+    let failure = error.downcast_ref::<ProviderFailure>()?;
+    if !failure.turn_limit || failure.committed || failure.status != Some(reqwest::StatusCode::BAD_REQUEST) {
+        return None;
+    }
+    if let Some(corrected) = error.downcast_ref::<CorrectedLimit>() {
+        return Some(corrected.0);
+    }
+    (provider.protocol == Protocol::Responses).then_some(Protocol::Responses)
+}
+
 pub(crate) fn is_response_turn_limit(provider: &Provider, error: &anyhow::Error) -> bool {
-    provider.protocol == Protocol::Responses
-        && error.downcast_ref::<ProviderFailure>().is_some_and(|failure| {
-            failure.turn_limit && failure.status == Some(reqwest::StatusCode::BAD_REQUEST) && !failure.committed
-        })
+    exclusive_turn_limit(provider, error) == Some(Protocol::Responses)
 }
 
 /// An error a provider sent inside its stream. `event` is the whole event: the error is its
@@ -1905,6 +1945,14 @@ struct ActiveKeys {
     previous: Vec<String>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamPolicy {
+    Normal,
+    // The compacted request already used the catalog correction for this dispatch.
+    Corrected,
+    Summary,
+}
+
 #[derive(Clone, Copy)]
 enum RequestFormat {
     Json { limit: usize },
@@ -2310,7 +2358,7 @@ impl Provider {
         checkpoint_required: bool,
         emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
-        self.stream_with_replay_policy(messages, tools, replay, checkpoint_required, true, emit).await
+        self.stream_with_replay_policy(messages, tools, replay, checkpoint_required, StreamPolicy::Normal, emit).await
     }
 
     /// A summary dispatch consumes exactly one unit from the caller's shared budget;
@@ -2318,18 +2366,19 @@ impl Provider {
     pub(crate) async fn stream_for_summary(
         &self, messages: Vec<Value>, emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
-        self.stream_with_replay_policy(messages, &[], None, false, false, emit).await
+        self.stream_with_replay_policy(messages, &[], None, false, StreamPolicy::Summary, emit).await
     }
 
-    async fn stream_with_replay_policy(
+    pub(crate) async fn stream_with_replay_policy(
         &self,
         mut messages: Vec<Value>,
         tools: &[Value],
         replay: Option<&str>,
         checkpoint_required: bool,
-        allow_retries: bool,
+        policy: StreamPolicy,
         mut emit: impl FnMut(&str) -> Result<()>,
     ) -> Result<ProviderOutput> {
+        let allow_retries = policy != StreamPolicy::Summary;
         self.normalize_stream_messages(&mut messages).await?;
         let mut body = self.stream_body(&messages, tools)?;
         self.prepare_generation(&mut body, tools)?;
@@ -2342,7 +2391,7 @@ impl Provider {
             .await
         {
             Ok(pair) => pair,
-            Err(error) if allow_retries && self.unsupported_model(&error) => {
+            Err(error) if policy == StreamPolicy::Normal && self.unsupported_model(&error) => {
                 return self
                     .retry_on_reresolved_protocol(error, &messages, tools, replay, checkpoint_required, allow_retries, &mut emit)
                     .await;
@@ -2403,9 +2452,18 @@ impl Provider {
         let Some(protocol) = self.commandcode_reresolved_protocol().await else {
             return Err(error);
         };
+        // Keep the caller's credential policy and redaction history on the
+        // corrected attempt. Pool membership is Auto-only and cannot be copied.
+        ensure!(self.pool_member.is_none(), "Cannot rebind a pooled credential");
         let mut retry_options = self.options.clone();
         retry_options.api_protocol = Some(commandcode_protocol_id(protocol).to_owned());
-        let retry = Provider::build(self.config.clone(), retry_options, true)?;
+        let mut retry = Provider::build(self.config.clone(), retry_options, true)?;
+        retry.renew.clone_from(&self.renew);
+        retry.unresolved.clone_from(&self.unresolved);
+        retry.keys = Mutex::new(self.keys.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone());
+        retry.fallback_credentials.clone_from(&self.fallback_credentials);
+        retry.fallback_lacks_pdf = self.fallback_lacks_pdf;
+        retry.clock.clone_from(&self.clock);
         let keep_items = retry.protocol == Protocol::Responses;
         let mut retry_body = retry.stream_body(messages, tools)?;
         retry.prepare_generation(&mut retry_body, tools)?;
@@ -2414,7 +2472,8 @@ impl Provider {
         }
         let (output, scope) = retry
             .request_stream(&mut retry_body, replay, keep_items, None, checkpoint_required, allow_retries, &mut emit)
-            .await?;
+            .await
+            .map_err(|error| corrected_failure(error, retry.protocol))?;
         let mut output = output;
         if keep_items {
             output.continuation =
@@ -2424,6 +2483,22 @@ impl Provider {
             output.replay_route = Some(scope);
         }
         Ok(output)
+    }
+
+    /// Adopt the validated correction on the turn-local owner. Keep its keys,
+    /// options, fallback protections and renewal checks, not a new profile route.
+    pub(crate) fn adopt_response_correction(&mut self, error: &anyhow::Error) -> Result<bool> {
+        if !matches!(error.downcast_ref::<CorrectedLimit>(), Some(CorrectedLimit(Protocol::Responses))) {
+            return Ok(false);
+        }
+        ensure!(self.config.kind.is_commandcode(), "Unexpected response wire correction");
+        self.set_protocol(Protocol::Responses)?;
+        ensure!(
+            failed_cooldown_identity(error) == Some(self.cooldown_identity()),
+            "The corrected request credential changed before recovery"
+        );
+        self.options.api_protocol = Some(commandcode_protocol_id(self.protocol).to_owned());
+        Ok(true)
     }
 
     /// Assemble the request body for the provider's selected protocol.
@@ -2486,7 +2561,8 @@ impl Provider {
         let Some(failure) = error.downcast_ref::<ProviderFailure>() else {
             return false;
         };
-        failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
+        !failure.committed
+            && failure.status == Some(reqwest::StatusCode::BAD_REQUEST)
             && matches!(failure.kind, FailureKind::Rejection | FailureKind::ModelNotFound)
     }
 
@@ -3011,11 +3087,6 @@ impl Provider {
                 Err(error) => error,
             };
             let mut failure = Self::request_failure(error)?;
-            // A display code must not turn an exact HTTP limit into a checkpoint refit.
-            if let Some(attempt) = &compact && !failure.turn_limit {
-                // Only the turn has the budget and readable history needed for a retry.
-                attempt.check_rejection(&failure)?;
-            }
             failure.cooldown_route = Some(cooldown_route);
             if self
                 .recover_request_failure(body, &mut compact, &mut credential, &mut failure, &mut transient_retry, &mut rejected_reasoning, format)
@@ -3127,6 +3198,11 @@ impl Provider {
         // Only the engine owns the readable-history compaction and its turn-scoped retry.
         if self.protocol == Protocol::Responses && failure.turn_limit {
             return Ok(false);
+        }
+        // An exact limit can also name a rejected checkpoint option. Only a
+        // non-limit rejection can send the turn back for a checkpoint refit.
+        if let Some(attempt) = compact.as_ref() {
+            attempt.check_rejection(failure)?;
         }
         if !failure.committed && !matches!(format, RequestFormat::Stream { cache_refresh: true, .. })
             && !matches!(format, RequestFormat::Stream { allow_retries: false, .. }) {
@@ -3717,9 +3793,10 @@ pub(crate) async fn http_error(mut response: Response, authenticated: bool, kind
         return failure.into();
     }
     if kind.is_commandcode()
-        && let Some(error) = commandcode_error(status, reason, value.as_ref())
+        && let Some(mut failure) = commandcode_error(status, reason, value.as_ref())
     {
-        return error;
+        failure.turn_limit = turn_limit;
+        return failure.into();
     }
     let kind = if invalid_bearer {
         FailureKind::Authentication
@@ -3786,7 +3863,7 @@ fn commandcode_error(
     status: reqwest::StatusCode,
     reason: Option<&str>,
     value: Option<&Value>,
-) -> Option<anyhow::Error> {
+) -> Option<ProviderFailure> {
     let code = value.and_then(|value| {
         value
             .pointer("/error/code")
@@ -3799,7 +3876,7 @@ fn commandcode_error(
     let failure = |kind: FailureKind, message: String| {
         let mut failure = ProviderFailure::new(kind, message);
         failure.status = Some(status);
-        Some(failure.into())
+        Some(failure)
     };
     if is("upgrade_required") {
         return failure(
