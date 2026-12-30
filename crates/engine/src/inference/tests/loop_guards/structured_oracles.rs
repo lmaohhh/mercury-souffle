@@ -87,7 +87,7 @@ async fn structured_outputloop_excludes_a_reachable_fallback_before_any_callback
         let tool = StructuredTool {name:"measure",schema:&schema,max_results:1,max_input_bytes:1_048_576};
         let error = inference.complete_json_with_tool("system", "input", "result", &schema, tool, &mut callback).await.unwrap_err();
         assert!(crate::loop_guard::output::is_loop(&error));
-        assert!(!can_fallback(&error));
+        assert!(!crate::provider::can_fallback(&error));
         assert_eq!(primary.sends(), 1);
         assert_eq!(secondary.sends(), 0);
         primary.push(Frame::json(json!({"error":{"type":"authentication_error","message":"synthetic pre-output rejection"}})).status(401));

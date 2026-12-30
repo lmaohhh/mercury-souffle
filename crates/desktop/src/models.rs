@@ -3224,7 +3224,7 @@ mod tests {
                 let _ = app.update(Message::BaseUrl("http://127.0.0.1:1/v1".into()));
                 let _ = app.update(Message::ApiKey("removed-key".into()));
                 let _ = app.update(Message::Model("qwen3".into()));
-                save_tests::commit_save(&mut app);
+                save_tests::commit_save(app);
                 assert!(app.models.error.is_none(), "{:?}", app.models.error);
                 app.models.selected_endpoint.clone().expect("saving selects the endpoint")
             };

@@ -21,7 +21,7 @@ fn endpoint_protocol_local_managed_proxy_save_and_selection_use_its_typed_owner(
         tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(async {
             let (mut app, _directory, store) = app_with_store();
             app.config.kind = ProviderKind::CliProxyApi;
-            app.config.cliproxyapi = Some(Box::new(mercury_engine::cliproxyapi::CliproxyApiOptions::default()));
+            app.config.cliproxyapi = Some(std::sync::Arc::new(mercury_engine::cliproxyapi::CliproxyApiOptions::default()));
             app.config.validate().unwrap();
             let original = app.config.cliproxyapi.clone();
             let host = local_owner(&mut app).await;
