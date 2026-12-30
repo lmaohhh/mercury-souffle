@@ -74,7 +74,8 @@ async fn cancelled_partial_is_safe_and_next_turn_is_fresh() {
         let peer=Peer::start(script.clone()).await;let root=tempfile::tempdir().unwrap();profile(root.path());
         let mut session=Session::open(root.path()).unwrap();let cancel=CancellationToken::new();let stop=cancel.clone();
         let (events,inbox)=async_channel::unbounded();
-        let controller=async move {while let Ok(event)=inbox.recv().await {if matches!(event,Event::Text(ref s) if s.contains(prefix)) {stop.cancel();break;}}};
+        // Borrow the receiver so completing this controller cannot close the turn's event sink.
+        let controller=async {while let Ok(event)=inbox.recv().await {if matches!(event,Event::Text(ref s) if s.contains(prefix)) {stop.cancel();break;}}};
         let (outcome,())=tokio::join!(session.turn(config(&peer,Wire::Chat),"cancel fixture".into(),events,cancel),controller);outcome.unwrap();
         assert_eq!(session.history().turns[0].status,Status::Interrupted);
         assert_eq!(session.history().turns[0].guards.guard_output.is_some(),repeated);

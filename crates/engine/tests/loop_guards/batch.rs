@@ -8,10 +8,12 @@ async fn batch_cancellation_preserves_only_confirmed_results() {
     frames.push(Frame::sse(tool_reply(Wire::Chat,&[("refused","mcp__effect",json!({"body":"same"})),("pending","mcp__blocked",json!({}))])));
     frames.push(Frame::sse(reply(Wire::Chat,"new generation",false,false)));
     let script=Script::new(frames);let peer=Peer::start(script.clone()).await;let root=tempfile::tempdir().unwrap();profile(root.path());mcp(root.path(),&peer,true);
-    let mut session=Session::open(root.path()).unwrap();let cancel=CancellationToken::new();let stop=cancel.clone();let(events,_)=async_channel::unbounded();
+    // Keep the event consumer alive through cancellation and terminal publication.
+    let mut session=Session::open(root.path()).unwrap();let cancel=CancellationToken::new();let stop=cancel.clone();let(events,_inbox)=async_channel::unbounded();
     let pending=script.started.notified();
-    let control=async {pending.await;stop.cancel();};
-    let(result,())=tokio::join!(session.turn(config(&peer,Wire::Chat),"retain confirmations".into(),events,cancel),control);result.unwrap();
+    let control=async {pending.await;stop.cancel();Ok::<(),anyhow::Error>(())};
+    // An early turn error must not leave the controller waiting for an unstarted peer.
+    tokio::try_join!(session.turn(config(&peer,Wire::Chat),"retain confirmations".into(),events,cancel),control).unwrap();
     let turn=&session.history().turns[0];assert_eq!(turn.status,Status::Interrupted);
     let results:Vec<_>=turn.entries.iter().filter_map(|e|if let Entry::Tool{id,approved,result,..}=e{Some((id,*approved,result))}else{None}).collect();
     for i in 0..5 {let id=format!("confirmed-{i}");assert!(results.iter().any(|(key,approved,text)|**key==id&&*approved&&text.contains("comment_id")));}

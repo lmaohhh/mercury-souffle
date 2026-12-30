@@ -594,7 +594,8 @@ mod tests {
             let script=Script::new(frames);let peer=Peer::start(script.clone()).await;let root=tempfile::tempdir().unwrap();let url=format!("{}/mcp",peer.url);
             crate::connector::save(root.path(),&url,"",false).unwrap();
             ProfileSettings::update(root.path(),json!({"approval_mode":"off","memory_provider":"off","compression":{"enabled":false},"mcp_server_settings":{(url):{"supports_parallel_tool_calls":parallel,"sampling":{"enabled":false},"elicitation":{"enabled":false}}}}).as_object().unwrap()).unwrap();
-            let mut session=Session::open(root.path()).unwrap();let(events,_)=async_channel::unbounded();
+            // The consumer must outlive the turn's terminal Snapshot publication.
+            let mut session=Session::open(root.path()).unwrap();let(events,_inbox)=async_channel::unbounded();
             tokio::time::timeout(Duration::from_secs(30),session.turn(crate::Config{base_url:format!("{}/v1",peer.url),model:"guard-fixture".into(),endpoint_protocol:Some(crate::EndpointProtocol::ChatCompletions),..Default::default()},"one progress credit".into(),events,crate::CancellationToken::new())).await.expect("progress fixture deadline").unwrap();
             let turn=&session.history().turns[0];assert_eq!(turn.status,Status::Complete);
             for id in ["a","c","again"] {assert!(turn.entries.iter().any(|entry|matches!(entry,Entry::Tool{id:key,approved:false,result,..} if key==id&&result.contains("tool_loop_refused"))));}
