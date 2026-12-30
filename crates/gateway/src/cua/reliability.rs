@@ -1,45 +1,5 @@
-//! Small fail-closed ownership and normalized-result checks for the CUA adapter.
-use super::{
-    CuaAuthority, CuaDiagnostic, CuaResult, CuaState, CuaTarget, ElementBinding,
-    invalidate_capture_state,
-};
+//! Stateless validation and redaction of normalized driver results.
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
-
-/// A pending read owns the old binding. Only a successful pure listing may restore it.
-/// Dropping this owner cannot publish a target, even if a late driver reply exists.
-pub(super) struct CaptureReservation {
-    target: Option<CuaTarget>,
-    authority: Option<CuaAuthority>,
-    serial: u64,
-    tokens: BTreeMap<String, ElementBinding>,
-}
-
-impl CaptureReservation {
-    pub(super) fn take(state: &mut CuaState) -> Self {
-        let saved = Self {
-            target: state.target.take(),
-            authority: state.capture_authority.take(),
-            serial: state.capture_serial,
-            tokens: std::mem::take(&mut state.tokens),
-        };
-        invalidate_capture_state(state);
-        saved
-    }
-
-    pub(super) fn restore_after_list(self, state: &mut CuaState) {
-        if self.target.is_some()
-            && self.authority.as_ref().is_some_and(|authority| {
-                authority.connection_generation == state.connection_generation
-            })
-        {
-            state.target = self.target;
-            state.capture_authority = self.authority;
-            state.capture_serial = self.serial;
-            state.tokens = self.tokens;
-        }
-    }
-}
 
 fn optional_field(object: &Value, name: &str, valid: impl FnOnce(&Value) -> bool) -> bool {
     object.get(name).is_none_or(valid)
@@ -74,14 +34,44 @@ pub(super) fn acknowledgement_valid(value: &Value) -> bool {
 
 /// Prefer structured rows when present; an explicitly malformed structured field
 /// cannot be hidden behind a top-level fallback. Missing is different from [].
-pub(super) fn capture_elements(value: &Value) -> CuaResult<&[Value]> {
+pub(super) fn capture_elements(value: &Value) -> Option<&[Value]> {
     let elements = value.get("structuredContent")
         .and_then(|structured| structured.get("elements"))
         .or_else(|| value.get("elements"));
-    elements.and_then(Value::as_array).map(Vec::as_slice).ok_or_else(|| {
-        CuaDiagnostic::new("driver_schema_invalid",
-            "The CUA capture has no valid structured elements array; capture fresh state")
-    })
+    elements.and_then(Value::as_array).map(Vec::as_slice)
+}
+
+pub(super) fn parse_driver_token(token: &str) -> Option<usize> {
+    let (handle, index) = token.split_once(':')?;
+    let hex = handle.strip_prefix('s')?;
+    if hex.len() != 8
+        || !hex
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    index.parse().ok()
+}
+
+pub(super) fn sanitize_driver_value(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.remove("element_token");
+            for value in object.values_mut() {
+                sanitize_driver_value(value);
+            }
+        }
+        Value::Array(values) => {
+            for value in values {
+                sanitize_driver_value(value);
+            }
+        }
+        _ => {}
+    }
 }
 
 pub(super) fn cancelled_outcome() -> (bool, Value) {

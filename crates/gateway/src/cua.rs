@@ -23,7 +23,10 @@ use tokio::sync::Mutex;
 
 mod contract;
 mod reliability;
-use reliability::{CaptureReservation, acknowledgement_valid, cancelled_outcome, capture_elements, normalized_object};
+use reliability::{
+    acknowledgement_valid, cancelled_outcome, capture_elements, normalized_object,
+    parse_driver_token, sanitize_driver_value,
+};
 use contract::{
     ACTION_FIELDS, BATCH_FIELDS, MAX_ACTIONS, MAX_KEY_BYTES, MAX_TEXT_BYTES, MAX_VALUE_BYTES,
     action_fields, batch_spec, tool_spec,
@@ -956,6 +959,41 @@ fn validate_live_schema(specs: &[Value]) -> CuaResult<BTreeSet<String>> {
     Ok(names)
 }
 
+/// A pending read owns the old binding. Only a successful pure listing may restore it.
+/// Dropping this owner cannot publish a target, even if a late driver reply exists.
+struct CaptureReservation {
+    target: Option<CuaTarget>,
+    authority: Option<CuaAuthority>,
+    serial: u64,
+    tokens: BTreeMap<String, ElementBinding>,
+}
+
+impl CaptureReservation {
+    fn take(state: &mut CuaState) -> Self {
+        let saved = Self {
+            target: state.target.take(),
+            authority: state.capture_authority.take(),
+            serial: state.capture_serial,
+            tokens: std::mem::take(&mut state.tokens),
+        };
+        invalidate_capture_state(state);
+        saved
+    }
+
+    fn restore_after_list(self, state: &mut CuaState) {
+        if self.target.is_some()
+            && self.authority.as_ref().is_some_and(|authority| {
+                authority.connection_generation == state.connection_generation
+            })
+        {
+            state.target = self.target;
+            state.capture_authority = self.authority;
+            state.capture_serial = self.serial;
+            state.tokens = self.tokens;
+        }
+    }
+}
+
 fn invalidate_capture_state(state: &mut CuaState) {
     state.capture_serial = state.capture_serial.saturating_add(1).max(1);
     state.target = None;
@@ -1090,39 +1128,6 @@ fn ensure_tokens(
     Ok(())
 }
 
-fn parse_driver_token(token: &str) -> Option<usize> {
-    let (handle, index) = token.split_once(':')?;
-    let hex = handle.strip_prefix('s')?;
-    if hex.len() != 8
-        || !hex
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-    {
-        return None;
-    }
-    if index.is_empty() || !index.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    index.parse().ok()
-}
-
-fn sanitize_driver_value(value: &mut Value) {
-    match value {
-        Value::Object(object) => {
-            object.remove("element_token");
-            for value in object.values_mut() {
-                sanitize_driver_value(value);
-            }
-        }
-        Value::Array(values) => {
-            for value in values {
-                sanitize_driver_value(value);
-            }
-        }
-        _ => {}
-    }
-}
-
 fn snapshot_value(
     mut value: Value,
     authority: &CuaAuthority,
@@ -1145,7 +1150,10 @@ fn snapshot_value(
     if !normalized_object(&value) {
         return Err(CuaDiagnostic::new("driver_schema_invalid", "The CUA capture result is malformed"));
     }
-    let elements = capture_elements(&value)?;
+    let elements = capture_elements(&value).ok_or_else(|| {
+        CuaDiagnostic::new("driver_schema_invalid",
+            "The CUA capture has no valid structured elements array; capture fresh state")
+    })?;
     let mut pending_tokens = BTreeMap::new();
     if elements.len() > MAX_ELEMENTS {
         return Err(CuaDiagnostic::new(
