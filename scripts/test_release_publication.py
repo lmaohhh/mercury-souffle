@@ -235,6 +235,12 @@ def gate_fixture(*, recorded54=False, exclusions=False, compaction_last=False):
             actual_checkout = head if event == "workflow_dispatch" or name == "commit-identity" else tested
             row = add_gate_check(api, number=number, head=head, head_ref=head_ref, name=name,
                 workflow=workflow, check_id=check_id, run_id=run_id, job_id=job_id, event=event)
+            if number != 54 and name in NATIVE_GATE_JOBS:
+                # Model the run response independently of the proof row and mutable PR readback.
+                run = api.objects[f"{gate.API_ROOT}/actions/runs/{run_id}"]
+                run["pull_requests"] = [dict(number=number,
+                    head=dict(sha=head, ref=head_ref, repo={"id": gate.REPOSITORY_ID}),
+                    base=dict(sha=base, ref="main", repo={"id": gate.REPOSITORY_ID}))]
             row.update(test_commit=actual_checkout, test_base=base)
             api.bytes[f"{gate.API_ROOT}/actions/jobs/{job_id}/logs"] = (
                 f'2026-12-30T01:00:00Z [command]"C:/Program Files/Git/bin/git.exe" log -1 --format=%H\n'
@@ -286,6 +292,126 @@ def gate_actual(api, row, head):
 def gate_job(api, row):
     return next(j for j in api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}/attempts/1/jobs"]
                 if j["check_run_url"].endswith(f"/check-runs/{row['check_id']}"))
+
+
+class ExplicitHeadGate(unittest.TestCase):
+    PERF = "Matched CUA wrapper performance (windows-2022)"
+
+    def head_log(self, api, row, head):
+        row["test_commit"] = head
+        job = gate_job(api, row)
+        api.bytes[f"{gate.API_ROOT}/actions/jobs/{job['id']}/logs"] = (
+            f"[command]git log -1 --format=%H\n{head}\n").encode()
+        return api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]
+
+    def perf_fixture(self, compaction_last=False):
+        api, proof, context = gate_fixture(recorded54=True, exclusions=True, compaction_last=compaction_last)
+        row = gate_row(proof, self.PERF)
+        # cua-wrapper-perf.yml checks out the candidate head, not refs/pull/.../merge.
+        run = self.head_log(api, row, H55)
+        return api, proof, context, row, run
+
+    def test_perf_row_cannot_relabel_an_earlier_run_base_in_either_order(self):
+        for compaction_last in (False, True):
+            with self.subTest(compaction_last=compaction_last):
+                api, proof, context, row, run = self.perf_fixture(compaction_last)
+                # B55 advances main without changing its tree. H55 descends from the earlier base.
+                commits = f"{gate.API_ROOT}/git/commits/"
+                earlier = "9" * 40
+                base = api.objects[commits + B55]
+                api.objects[commits + earlier] = dict(copy.deepcopy(base), sha=earlier)
+                base["parents"] = [{"sha": earlier}]
+                api.objects[commits + H55]["parents"] = [{"sha": earlier}]
+                # A matching PR run is valid even though the head's parent is not B55.
+                self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+                run["pull_requests"][0]["base"]["sha"] = earlier
+                row["test_base"] = earlier
+                with self.assertRaisesRegex(ValueError, "Integration changed the tested base"):
+                    gate.validate_gate(api, proof, context)
+                row["test_base"] = B55  # Change ONLY the assertion, not the log, run or tree.
+                with self.assertRaisesRegex(ValueError, "PR-head run association"):
+                    gate.validate_gate(api, proof, context)
+                self.assertEqual(api.writes, [])
+
+    def test_perf_requires_a_unique_complete_trusted_association_on_the_selected_run(self):
+        api, proof, context, row, run = self.perf_fixture()
+        good = run["pull_requests"][0]
+        other = dict(good, number=703)
+        # Neither caller input nor a check's association can repair this run's missing evidence.
+        row["pull_requests"] = copy.deepcopy(run["pull_requests"])
+        gate_actual(api, row, H55)["pull_requests"] = copy.deepcopy(run["pull_requests"])
+        cases = {"missing": None, "null": None, "empty": [], "object": good, "malformed": [None],
+                 "duplicate": [good, good], "extra": [good, other], "first": [other, good],
+                 "other PR": [other], "float PR": [dict(good, number=55.0)],
+                 "string PR": [dict(good, number="55")]}
+        for side in ("head", "base"):
+            for field, value in (("sha", H54), ("ref", "other"), ("repo", None), ("repo", {}),
+                                 ("repo", {"id": 1}), ("repo", {"id": float(gate.REPOSITORY_ID)})):
+                bad = copy.deepcopy(good)
+                bad[side][field] = value
+                cases[f"{side}.{field}={value}"] = [bad]
+            cases[side] = [dict(good, **{side: None})]
+        for case, associations in cases.items():
+            if case == "missing":
+                del run["pull_requests"]
+            else:
+                run["pull_requests"] = associations
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, "PR-head run association"):
+                gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+    def test_head_artifact_cannot_override_the_run_base(self):
+        api, proof, context, row, run = self.perf_fixture()
+        # Synthetic artifact branch, not a claim that perf emits a source identity.
+        identity = dict(repository_id=gate.REPOSITORY_ID, run_id=run["id"], run_attempt=1, event_head=H55,
+                        workflow_ref=f"{gate.REPOSITORY}/{row['workflow']}@refs/pull/55/merge", job="matched",
+                        commit=H55, tree=T, parents=[B55], base=B55)
+        with io.BytesIO() as buffer:
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("source-identity.json", json.dumps(identity))
+            raw = buffer.getvalue()
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        del row["test_commit"], row["test_base"]  # Log-only fields do not select this branch.
+        row.update(artifact_id=78, artifact_name="synthetic-head", artifact_digest=digest, job="matched")
+        api.objects[f"{gate.API_ROOT}/actions/artifacts/78"] = dict(id=78, expired=False,
+            workflow_run={"id": run["id"]}, digest=digest, name=row["artifact_name"])
+        api.bytes[f"{gate.API_ROOT}/actions/artifacts/78/zip"] = raw
+        self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+        run["pull_requests"][0]["base"]["sha"] = B54
+        with self.assertRaisesRegex(ValueError, "PR-head run association"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+    def test_discord_head_requires_association_only_for_pr_not_trusted_dispatch(self):
+        api, proof, context, _, _ = self.perf_fixture(compaction_last=True)
+        row = gate_row(proof, "Discord delivery regressions (windows-2022)", 703)
+        run = self.head_log(api, row, COMPACT_HEAD)
+        self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+        run["pull_requests"] = []
+        with self.assertRaisesRegex(ValueError, "PR-head run association"):
+            gate.validate_gate(api, proof, context)
+        row["event"] = run["event"] = "workflow_dispatch"
+        self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+        row["test_base"] = B55
+        with self.assertRaisesRegex(ValueError, "Integration changed the tested base"):
+            gate.validate_gate(api, proof, context)
+        row["test_base"] = COMPACT_BASE
+        self.head_log(api, row, COMPACT_TEST)
+        with self.assertRaisesRegex(ValueError, "Manual check did not test"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+    def test_merge_log_uses_the_exact_parent_pair_even_without_run_associations(self):
+        api, proof, context, _, _ = self.perf_fixture()
+        row = gate_row(proof, "turn-publication")
+        api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]["pull_requests"] = []
+        self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+        tested = api.objects[f"{gate.API_ROOT}/git/commits/{TEST55}"]
+        for parents in ([B54, H55], [H55, B55], [B55], [B55, H55, H54]):
+            tested["parents"] = [{"sha": p} for p in parents]
+            with self.subTest(parents=parents), self.assertRaisesRegex(ValueError, "Wrong tested merge parents"):
+                gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
 
 
 class MandatoryGateInventory(unittest.TestCase):
