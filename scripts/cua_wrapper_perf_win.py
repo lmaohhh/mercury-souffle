@@ -946,7 +946,10 @@ def preflight_child(mode,root):
         child=subprocess.Popen([sys.executable,"-B",str(Path(__file__).with_name("cua_wrapper_perf.py")),
             "--_preflight-child","grandchild",str(root)],stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
-        (root/"grandchild.pid").write_text(str(child.pid),encoding="ascii")
+        # LF commits the entire PID; no transient filename for the artifact scan to race.
+        data=f"{child.pid}\n".encode("ascii")
+        with (root/"grandchild.pid").open("xb") as f:
+            require(f.write(data)==len(data),"short grandchild marker")
         time.sleep(30);return 0
     if mode=="memory":
         (root/"memory-attempt.json").write_bytes(compact({"attempt_bytes":70*MIB}))
@@ -963,8 +966,62 @@ def preflight_child(mode,root):
     raise Invalid("unknown internal preflight mode")
 
 
+def _preflight_pid(store):
+    from cua_wrapper_perf_common import _ordinary
+    store._root()
+    marker=store.root/"grandchild.pid"
+    try:st=marker.lstat()
+    except FileNotFoundError:return None
+    _ordinary(st)
+    with marker.open("rb") as f:data=f.read(12)  # DWORD, LF and overflow byte
+    require(len(data)<=11,"oversized grandchild marker")
+    if not data.endswith(b"\n"):return None  # Not yet published, even if the prefix is numeric.
+    digits=data[:-1]
+    require(digits.isdigit() and not digits.startswith(b"0") and int(digits)<=0xffffffff,
+            "invalid grandchild marker")
+    return int(digits)
+
+
+def _preflight_sample(job,guard,pid,child,witness):
+    # Serialize adoption, snapshots and nested handle use with reap. The hard
+    # timer can still kill via its duplicate at any point in this sample.
+    with job.lock:
+        ids=job.observe()
+        if guard.reason is not None:return witness
+        root=job.processes[pid]
+        peer=job.processes.get(child)
+        if peer is None and witness is None:return None  # Broker may still be gating.
+        require(peer is not None and peer["role"]=="peer" and peer["peer_job"] is not None and
+                root["role"]=="worker" and root["peer_job"] is None and
+                root["identity"]["image"].casefold()==peer["identity"]["image"].casefold(),
+                "wrong preflight process identity")
+        nested=job.api.members(peer["peer_job"])
+        if guard.reason is not None:return witness
+        require(pid in ids and child in ids and nested==[child] and
+                not root["last"]["exited"] and not peer["last"]["exited"],
+                "preflight tree not live in owned Jobs")
+        live={pid:("worker",dict(root["identity"])),child:("peer",dict(peer["identity"]))}
+        if witness is None:
+            job.check_admission()  # Never establish first proof after expiry.
+            return live
+        require(witness==live,"preflight process identity changed")
+        return witness
+
+
+def _preflight_exits(cleanup,witness):
+    # A clean OwnedJob._finalize also proves the nested Job empty before close.
+    require(witness and cleanup["forced"] and cleanup["closed"] and not cleanup["errors"] and
+            cleanup["final_members"]==[],"missing live preflight tree or forced cleanup")
+    pending=witness.copy()
+    for process in cleanup["final_processes"]:
+        last=process["last"]
+        require(pending.pop(process["pid"],None)==(process["role"],process["identity"]) and
+                last["exited"] and last["exit_code"]==124,"preflight tree not terminated by watchdog")
+    require(not pending,"missing preflight exit")
+
+
 def hosted_preflight(root):
-    """Real hosted Win32 lifetime/cap probes. Never called by local mechanism tests."""
+    """Hosted Win32 lifetime/cap probes; mechanism tests substitute the API boundary."""
     from cua_wrapper_perf_common import ArtifactStore,read_json
     root=Path(root);root.mkdir(exist_ok=False)
     python=Path(sys.executable).resolve();images={str(python):file_hash(python)}
@@ -972,9 +1029,11 @@ def hosted_preflight(root):
     for mode in ("normal","tree","memory","artifact","monitor"):
         store=ArtifactStore(root/mode)
         class ProbeStore:
-            armed=False
+            armed=injected=False
             def check(self):
-                if mode=="monitor" and self.armed:raise RuntimeError("authored monitor failure")
+                if mode=="monitor" and self.armed:
+                    if guard.reason is None:self.injected=True
+                    raise RuntimeError("authored monitor failure")
                 store.check()
             def failure(self,value,**kw):store.failure(value,**kw)
             @property
@@ -990,18 +1049,22 @@ def hosted_preflight(root):
             pid,streams=job.spawn([str(python),"-B",str(Path(__file__).with_name("cua_wrapper_perf.py")),
                 "--_preflight-child",child_mode,str(store.root)],dict(os.environ),store.root)
             streams[0].close()
-            observed=False
+            child=witness=None
             while guard.reason is None:
                 state=job.exited(pid)
-                if (store.root/"grandchild.pid").exists():
-                    ids=job.observe();observed=len(ids)>=2
-                    if mode=="monitor" and observed:probe.armed=True
                 if state["exited"]:
+                    # Guard publishes the reason before terminating or reaping.
+                    if guard.reason is not None and state["exit_code"]==124:break
                     exit_code=state["exit_code"]
                     if mode in ("normal","memory"):
                         while guard.ticks==0:time.sleep(.005);guard.check()
                         break
                     raise Invalid("preflight child exited before intended fault")
+                if child_mode=="tree":
+                    if child is None:child=_preflight_pid(store)
+                    if child is not None:
+                        witness=_preflight_sample(job,guard,pid,child,witness)
+                        if mode=="monitor" and witness:probe.armed=True
                 time.sleep(.005)
             if guard.reason:
                 guard.fail(guard.reason);guard._stop_threads()
@@ -1014,6 +1077,10 @@ def hosted_preflight(root):
             else:
                 guard.finish();cleanup=job.reap()
                 store.finish()
+            observed=witness is not None
+            if child_mode=="tree":
+                _preflight_exits(cleanup,witness)
+                require(_preflight_pid(store)==child,"grandchild marker changed")
             check=dict(reason=guard.reason,exit_code=exit_code,final_members=cleanup["final_members"],
                 monitor_ticks=guard.ticks,observed_grandchild=observed,
                 nested_observed=(store.root/"nested"/"growth.bin").is_file(),
@@ -1025,7 +1092,8 @@ def hosted_preflight(root):
             if mode=="tree":require(guard.reason=="hard-deadline" and observed,"tree deadline not observed")
             if mode=="artifact":require(guard.reason=="artifact-cap" and check["nested_observed"] and
                 not guard.failure.get("evidence_write_error"),"artifact monitor not observed/capped")
-            if mode=="monitor":require(guard.reason=="monitor-fault:RuntimeError","monitor fault not observed")
+            if mode=="monitor":require(guard.reason=="monitor-fault:RuntimeError" and probe.injected and
+                observed,"monitor fault not observed")
             checks[mode]=check
         except BaseException:
             guard.abort("preflight-incomplete")
