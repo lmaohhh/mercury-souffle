@@ -147,6 +147,13 @@ those checks ran, not that the wrapper got faster. For the comparison, inspect
 both passes and the identical-binary control. Receipt publication uses only
 the time left on the original 115-second clock, not another diagnostics window.
 
+The loader can inspect an older overlay, but a matched run needs the peer
+input receipts and each arm’s MCP source hash and arguments. A missing pair
+stops the build before it creates the output tree. On Windows the peer may
+report the working directory and executable with independent `\\?\` drive
+prefixes. The supervisor checks both against the owned paths while they exist.
+Replay checks the original strings by digest, without reopening a retired peer.
+
 If the monitor stops a run, start with `monitor origin` in the traceback.
 Its source label and line identify the check that failed, rather than the
 worker that noticed it. The phase, event number and numeric OS error help
