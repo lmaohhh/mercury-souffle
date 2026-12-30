@@ -3,7 +3,7 @@
 //! this verb is deliberately absent from the remote/WebSocket RPC inventory.
 use super::{OwnerConnection, ensure_local, provider_identity};
 #[cfg(test)]
-use super::{discover, GatewayClient, fs};
+use super::{discover, ensure_configured, GatewayClient, fs};
 use anyhow::{Context, Result, ensure};
 use mercury_engine::Config;
 use serde_json::{Value, json};
