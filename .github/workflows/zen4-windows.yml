@@ -1,16 +1,86 @@
 name: Zen 4 Windows release artifact
 on:
   workflow_dispatch:
+    inputs:
+      production:
+        description: Build only after reviewed PR54 and migration PR are green and merged
+        type: boolean
+        required: true
+        default: false
+      release_gate_json:
+        description: Exact source/tree/PR/check-run/tested-tree proof, revalidated via API
+        type: string
+        required: true
+        default: '{}'
+      publish:
+        description: Publish the same-run verified six-file release (Zen 4 only)
+        type: boolean
+        required: true
+        default: false
+      release_notes:
+        description: Reviewed final release notes identifying Zen 4 only
+        type: string
+        required: true
+        default: ''
+      release_notes_sha256:
+        description: Reviewed final release notes UTF-8 SHA256
+        type: string
+        required: true
+        default: ''
 permissions:
   contents: read
+concurrency:
+  group: mercury-v0.5.6-zen4-production
+  cancel-in-progress: false
 jobs:
+  gate:
+    name: Exact merged-source release gate
+    if: github.event_name == 'workflow_dispatch' && inputs.production && github.repository == 'lmaohhh/mercury-souffle' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      commit: ${{ steps.gate.outputs.commit }}
+      tree: ${{ steps.gate.outputs.tree }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Revalidate trusted merged PR54 and migration PR exact checks/tree
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_GATE_JSON: ${{ inputs.release_gate_json }}
+        run: python3 -B scripts/release_gate.py gate --output "$RUNNER_TEMP/release-gate.json"
   build:
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      statuses: read
     name: Windows x64 Zen 4 release
+    needs: gate
+    if: needs.gate.result == 'success' && inputs.production
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+    env:
+      MERCURY_BUILD: '0'
+      MERCURY_DESKTOP_VERSION: '0.5.6'
+      MERCURY_DESKTOP_SOURCE_REVISION: ${{ needs.gate.outputs.commit }}
     runs-on: windows-2022
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          ref: ${{ needs.gate.outputs.commit }}
           persist-credentials: false
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
@@ -30,18 +100,24 @@ jobs:
       - name: Keep Cargo dependency checkout paths short
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
-      - name: Cache Cargo dev and release builds
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          shared-key: zen4-windows
-          cache-on-failure: true
-          cache-targets: true
+      # Production builds intentionally restore no PR/shared build cache.
       - name: Configure bundled Python for workspace tests
         shell: pwsh
         run: |
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - name: Verify exact checked-out source and release metadata
+        shell: pwsh
+        run: |
+          if ((git rev-parse HEAD).Trim() -ne '${{ needs.gate.outputs.commit }}') { throw 'Source moved' }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -ne '${{ needs.gate.outputs.tree }}') { throw 'Tree mismatch' }
+          & $env:PYO3_PYTHON -B scripts/test_windows_release.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release metadata tests failed' }
+          & $env:PYO3_PYTHON -B scripts/test_cua_payload.py
+          if ($LASTEXITCODE -ne 0) { throw 'CUA payload consumer tests failed' }
+          & $env:PYO3_PYTHON -B scripts/test_release_publication.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication consumer tests failed' }
       - name: Verify the Warlock MCP test server
         shell: bash
         run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
@@ -103,6 +179,14 @@ jobs:
         run: |
           cargo build --locked -p mercury-python-host
           if ($LASTEXITCODE -ne 0) { throw "Cargo build failed ($LASTEXITCODE)" }
+      - name: Re-read exact release source and gates immediately before production
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_GATE_JSON: ${{ inputs.release_gate_json }}
+        shell: pwsh
+        run: |
+          & $env:PYO3_PYTHON -B scripts/release_gate.py gate --output "$env:RUNNER_TEMP/preproduction-gate.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact merged-source release gate changed before production' }
       - name: Build the Zen 4 installer payload
         # package-windows.ps1 builds with an explicit --target, so the znver4 target
         # flags land on the shipped Mercury.exe and mercury-python-host.exe while
@@ -114,6 +198,10 @@ jobs:
           MERCURY_PYTHON_PROBE_HOST: ${{ github.workspace }}/target/debug/mercury-python-host.exe
         shell: pwsh
         run: ./scripts/package-windows.ps1
+      - name: Verify packaged CUA receipt and portable layout without launching tuned app
+        shell: pwsh
+        run: |
+          ./scripts/smoke-windows.ps1 -Archive dist/Mercury-windows-AMD64.zip -CheckOnly
       - name: Stage versioned Zen 4 downloads and provenance
         id: windows_release
         shell: pwsh
@@ -121,9 +209,44 @@ jobs:
           & $env:PYO3_PYTHON -B scripts/stage-windows-release.py --target-cpu znver4 --commit $env:GITHUB_SHA --run-id $env:GITHUB_RUN_ID --github-output $env:GITHUB_OUTPUT
           if ($LASTEXITCODE -ne 0) { throw "Windows release staging failed ($LASTEXITCODE)" }
       - name: Upload the Zen 4 Windows downloads
+        id: upload
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ${{ steps.windows_release.outputs.artifact_name }}
           path: dist/release/*
           if-no-files-found: error
           retention-days: 30
+
+  publish:
+    name: Publish verified same-run Zen 4 downloads
+    needs: [gate, build]
+    if: needs.build.result == 'success' && inputs.production && inputs.publish && github.event_name == 'workflow_dispatch' && github.repository == 'lmaohhh/mercury-souffle' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      actions: read
+      checks: read
+      pull-requests: read
+      statuses: read
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: ${{ needs.gate.outputs.commit }}
+          persist-credentials: false
+      - name: Revalidate gate, artifact bytes and draft-first publication
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_GATE_JSON: ${{ inputs.release_gate_json }}
+          RELEASE_NOTES: ${{ inputs.release_notes }}
+          RELEASE_NOTES_SHA256: ${{ inputs.release_notes_sha256 }}
+          ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.build.outputs.artifact_digest }}
+        run: python3 -B scripts/publish-windows-release.py --artifact-id "$ARTIFACT_ID" --artifact-digest "$ARTIFACT_DIGEST" --output "$RUNNER_TEMP/publication-receipt.json"
+      - name: Upload small publication readback receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Mercury-0.5.6-publication-receipt
+          path: ${{ runner.temp }}/publication-receipt.json
+          if-no-files-found: warn

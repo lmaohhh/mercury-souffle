@@ -192,5 +192,29 @@ class WindowsReleaseStaging(unittest.TestCase):
         self.assertIn("SHA256SUMS.txt", result.stdout)
 
 
+class CuaPackagingContract(unittest.TestCase):
+    def test_atomic_new_pin_and_preproduction_boundary(self):
+        package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
+        self.assertNotIn('"0.76.3"', package, "old payload pin must not reach production")
+        self.assertIn("CuaCheckOnly", package)
+        self.assertLess(package.index("if ($CuaCheckOnly)"), package.index("cargo build"))
+        self.assertIn("stage-cua-windows.ps1", package)
+
+    def test_production_is_opt_in_and_checkonly_is_independent(self):
+        for name in ("cua-installer.yml", "zen4-windows.yml"):
+            source = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            self.assertNotIn("  push:", source)
+            self.assertIn("default: false", source)
+            self.assertIn("needs: gate", source)
+            self.assertIn("inputs.production", source)
+            self.assertIn("release_gate.py", source)
+        source = (ROOT / ".github/workflows/cua-check.yml").read_text(encoding="utf-8")
+        self.assertIn("-CuaCheckOnly", source)
+        self.assertIn("--example cua_check", source)
+        self.assertNotIn("smoke-windows.ps1", source)
+        self.assertNotIn("contents: write", source)
+        self.assertNotIn("needs: gate", source)
+
+
 if __name__ == "__main__":
     unittest.main()

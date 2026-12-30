@@ -1,0 +1,93 @@
+name: CUA pinned check-only
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+    paths:
+      - 'crates/engine/**'
+      - 'crates/gateway/src/cua*'
+      - 'crates/gateway/src/cua/**'
+      - 'scripts/*cua*'
+      - 'scripts/*release*'
+      - 'scripts/package-windows.ps1'
+      - '.github/workflows/cua-check.yml'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Windows CUA 0.88.2 metadata only
+    if: github.repository == 'lmaohhh/mercury-souffle' && (github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: windows-2022
+    timeout-minutes: 45
+    env:
+      # Probe/test binaries execute on mixed hosted CPUs, never znver4/native.
+      RUSTFLAGS: -C target-cpu=x86-64
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
+      CARGO_HOME: ${{ runner.temp }}/c
+      CARGO_TARGET_DIR: ${{ runner.temp }}/cua-probe-target
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Freeze actual tested checkout identity
+        shell: pwsh
+        run: python -B scripts/release_gate.py identity --output "$env:RUNNER_TEMP/source-identity.json"
+      - name: Offline consumer and publication regressions
+        shell: pwsh
+        run: |
+          python -B scripts/test_windows_release.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release consumer tests failed' }
+          python -B scripts/test_cua_payload.py
+          if ($LASTEXITCODE -ne 0) { throw 'CUA consumer tests failed' }
+          python -B scripts/test_release_publication.py
+          if ($LASTEXITCODE -ne 0) { throw 'Publication tests failed' }
+      - name: Stage only pinned CUA archive/signatures/notices/receipt/exact version
+        shell: pwsh
+        timeout-minutes: 4
+        run: |
+          # The entry returns BEFORE Cargo Mercury, Inno or installer production.
+          ./scripts/package-windows.ps1 -CuaCheckOnly -StagingDirectory "$env:RUNNER_TEMP/cua-check-stage" -Destination "$env:RUNNER_TEMP/cua-check-unused-dist"
+      - name: Configure compiler for portable candidate-engine metadata probe only
+        shell: pwsh
+        run: |
+          rustup update stable
+          if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed' }
+      - name: Test the metadata-only catalog oracle
+        shell: pwsh
+        run: |
+          cargo +stable test --locked -p mercury-engine --example cua_check
+          if ($LASTEXITCODE -ne 0) { throw 'Probe catalog tests failed' }
+      - name: Build candidate engine using its real trusted-session public API
+        shell: pwsh
+        run: |
+          cargo +stable build --locked -p mercury-engine --example cua_check
+          if ($LASTEXITCODE -ne 0) { throw 'Candidate engine probe build failed' }
+      - name: Actual candidate-engine initialize list refresh close, no tool calls
+        shell: pwsh
+        timeout-minutes: 2
+        run: |
+          python -B scripts/probe-cua-windows.py --driver-root "$env:RUNNER_TEMP/cua-check-stage/Mercury/cua-driver" --engine-probe "$env:CARGO_TARGET_DIR/debug/examples/cua_check.exe" --output "$env:RUNNER_TEMP/cua-check-result.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Real candidate engine metadata-only CUA check failed' }
+      - name: Upload bounded small compatibility evidence, never executables
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CUA-0.88.2-check-only-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/source-identity.json
+            ${{ runner.temp }}/cua-check-result.json
+            ${{ runner.temp }}/cua-check-stage/Mercury/cua-driver/mercury-cua-driver.json
+            ${{ runner.temp }}/cua-check-stage/Mercury/cua-driver/mercury-cua-supplier.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload exact test-identity proof separately
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CUA-source-identity-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/source-identity.json
+          if-no-files-found: error
+          retention-days: 30

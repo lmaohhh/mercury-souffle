@@ -1,22 +1,16 @@
 # Start the packaged app and require its window.
-param([string]$Archive, [string]$Picture)
+param([string]$Archive, [string]$Picture, [switch]$CheckOnly)
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "stage-cua-windows.ps1")
+$python = Get-CuaPython
+# Inspect ZIP paths, exact immutable receipt pins and every required member hash BEFORE extraction.
+& $python -B (Join-Path $PSScriptRoot "cua_payload.py") portable $Archive
+if ($LASTEXITCODE -ne 0) { throw "Packaged CUA receipt/layout check failed ($LASTEXITCODE)" }
+if ($CheckOnly) { return } # No process, capture, installation or registry effects.
 $work = Join-Path ([System.IO.Path]::GetTempPath()) ([guid]::NewGuid().ToString())
 Expand-Archive $Archive $work
 $driverRoot = Join-Path $work "Mercury/cua-driver"
-$receiptPath = Join-Path $driverRoot "mercury-cua-driver.json"
-if (!(Test-Path -LiteralPath $receiptPath)) { throw "Missing packaged CUA driver receipt" }
-$receipt = Get-Content -LiteralPath $receiptPath -Raw | ConvertFrom-Json
-if ($receipt.package -ne "cua-driver" -or $receipt.version -ne "0.76.3") { throw "Wrong packaged CUA driver pin" }
-foreach ($entry in $receipt.files.PSObject.Properties) {
-    $file = Join-Path $driverRoot $entry.Name
-    if (!(Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing packaged CUA file: $($entry.Name)" }
-    if ((Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash.ToLowerInvariant() -ne $entry.Value) {
-        throw "Packaged CUA file checksum mismatch: $($entry.Name)"
-    }
-}
-$driverProbe = Start-Process (Join-Path $driverRoot "cua-driver.exe") -ArgumentList "--version" -WindowStyle Hidden -PassThru -Wait
-if ($driverProbe.ExitCode -ne 0) { throw "Packaged cua-driver --version probe failed" }
+Test-CuaDriver -DriverRoot $driverRoot
 $env:MERCURY_DATA_DIR = Join-Path $work "data"
 $env:ICED_BACKEND = "tiny-skia"
 Expand-Archive (Join-Path (Split-Path $Archive) "Hermes-windows-AMD64.zip") "$work/legacy"

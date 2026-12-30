@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Offline synthetic CUA consumer/staging tests. No driver, network or native execution."""
+from __future__ import annotations
+
+import base64
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+from unittest.mock import patch
+import warnings
+import zipfile
+
+import cua_payload as cua
+
+PROBE = runpy.run_path(str(Path(__file__).with_name("probe-cua-windows.py")))
+
+
+def blob(data):
+    return hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
+
+
+class PinAndPaths(unittest.TestCase):
+    def test_literal_reviewed_pin_and_layout(self):
+        self.assertEqual((cua.VERSION, cua.RELEASE_COMMIT, cua.ARCHIVE_BYTES, cua.ARCHIVE_SHA256),
+            ("0.88.2", "f5c4e1bfbe292157595242c554881ab4505c30e0", 26_227_837,
+             "e272d0aa91465354887c0b9c6091b972224910341482427486fff2c07d53895b"))
+        self.assertEqual(cua.MEMBERS, {"cua-driver.exe":28376912, "cua-driver-uia.exe":16990544,
+            "cua_driver_sdk.dll":21663056, "cua_driver_node_runtime.node":637776, "cua_driver_abi.h":7962})
+        self.assertEqual(set(cua.PE_FILES), {"cua-driver.exe", "cua-driver-uia.exe", "cua_driver_sdk.dll", "cua_driver_node_runtime.node"})
+
+    def test_unsafe_paths_duplicate_json_and_archive_aliases(self):
+        for name in ("../x", "/x", "C:/x", "x\\y", "a/./b", "a//b", "x.", "x/../z", "x\n", "CON", "a/LPT1.exe"):
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                cua.safe_name(name)
+        with self.assertRaisesRegex(ValueError, "Duplicate JSON"):
+            cua.strict_json(b'{"files":{},"files":{}}')
+        for names in (("x", "X"), ("x", "x"), ("../escape",)):
+            with self.subTest(names=names), io.BytesIO() as data:
+                with warnings.catch_warnings(), zipfile.ZipFile(data, "w") as archive:
+                    warnings.simplefilter("ignore", UserWarning)
+                    for name in names:
+                        archive.writestr(name, b"synthetic")
+                data.seek(0)
+                with zipfile.ZipFile(data) as archive, self.assertRaises(ValueError):
+                    cua.zip_members(archive)
+
+    def test_notice_metadata_is_pinned_and_content_addressed(self):
+        data = b"SYNTHETIC NOTICE FIXTURE, NEVER SHIPPED\n"
+        metadata = dict(type="file", path="LICENSE.md", encoding="base64", size=len(data),
+                        sha=blob(data), content=base64.b64encode(data).decode())
+        with patch.object(cua, "fetch", return_value=json.dumps(metadata).encode()) as fetch:
+            got, proof = cua.fetch_notice("LICENSE")
+        self.assertEqual(got, data)
+        self.assertIn("?ref=f5c4e1bfbe292157595242c554881ab4505c30e0", fetch.call_args.args[0])
+        self.assertEqual(proof["sha256"], hashlib.sha256(data).hexdigest())
+        for key, value in (("sha", "a" * 40), ("path", "other"), ("size", 0), ("type", "dir")):
+            bad = dict(metadata, **{key: value})
+            with self.subTest(key=key), patch.object(cua, "fetch", return_value=json.dumps(bad).encode()), self.assertRaises(ValueError):
+                cua.fetch_notice("LICENSE")
+
+    def test_fetch_is_bounded(self):
+        response = io.BytesIO(b"12345")
+        response.url = "https://example.invalid/synthetic"
+        with patch.object(cua, "urlopen", return_value=response), self.assertRaisesRegex(ValueError, "oversized"):
+            cua.fetch("https://example.invalid/synthetic", 4)
+
+
+class SyntheticPayload(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory(prefix="mercury-cua-test-")
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.pe = b"MZ" + b"\0" * 58 + (64).to_bytes(4, "little") + b"PE\0\0" + b"\0" * 60
+        self.members = {name: 128 for name in ("cua-driver.exe", "cua-driver-uia.exe", "cua_driver_sdk.dll", "cua_driver_node_runtime.node")}
+        self.members["cua_driver_abi.h"] = 20
+        self.stack = contextlib.ExitStack()
+        self.addCleanup(self.stack.close)
+        self.stack.enter_context(patch.object(cua, "MEMBERS", self.members))
+        self.notices = {"LICENSE": b"SYNTHETIC LICENSE FIXTURE, NEVER SHIPPED\n",
+                        "THIRD_PARTY_NOTICES.md": (b"SYNTHETIC NOTICE FIXTURE, NEVER SHIPPED\n" * 600)[:18277]}
+        self.stack.enter_context(patch.object(cua, "NOTICES_BLOB", blob(self.notices["THIRD_PARTY_NOTICES.md"])))
+        self.stack.enter_context(patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}))
+        self.archive = self.root / "synthetic.zip"
+        with zipfile.ZipFile(self.archive, "w") as archive:
+            for name in self.members:
+                archive.writestr(name, b"header fixture bytes" if name.endswith(".h") else self.pe)
+        self.stack.enter_context(patch.object(cua, "ARCHIVE_BYTES", self.archive.stat().st_size))
+        self.stack.enter_context(patch.object(cua, "ARCHIVE_SHA256", cua.file_hash(self.archive)))
+        self.stack.enter_context(patch.object(cua, "fetch", side_effect=self.fetch))
+
+    def fetch(self, url, maximum):
+        if url == cua.ARCHIVE_URL:
+            return self.archive.read_bytes()
+        for name, path in cua.NOTICE_PATHS.items():
+            if f"/contents/{path}?ref={cua.RELEASE_COMMIT}" in url:
+                data = self.notices[name]
+                return json.dumps(dict(type="file", path=path, encoding="base64", size=len(data),
+                    sha=blob(data), content=base64.b64encode(data).decode())).encode()
+        raise AssertionError(f"Unexpected synthetic transport URL {url}")
+
+    def stage(self):
+        # The tests exercise the production parser/stager with synthetic pins; no authentic payload claim.
+        if os.name != "nt":
+            self.skipTest("Atomic hosted stage test requires Windows filesystem semantics")
+        destination = self.root / "payload"
+        cua.stage(destination)
+        return destination
+
+    def test_complete_atomic_stage_receipt_covers_notices_and_header(self):
+        destination = self.stage()
+        receipt = cua.verify_directory(destination)
+        self.assertEqual(set(receipt["files"]), set(self.members) | {"LICENSE", "THIRD_PARTY_NOTICES.md", "mercury-cua-supplier.json"})
+        self.assertEqual((destination / "LICENSE").read_bytes(), self.notices["LICENSE"])
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"payload", "synthetic.zip"})
+
+    def test_receipt_schema_matches_gateway_deny_unknown_fields(self):
+        receipt = cua.verify_directory(self.stage())
+        self.assertEqual(set(receipt), {"package", "version", "binary", "archive_sha256", "release_commit", "files"})
+        self.assertIn("mercury-cua-supplier.json",receipt["files"])
+
+    def test_existing_destination_is_preserved(self):
+        destination = self.root / "payload"
+        destination.mkdir()
+        marker = destination / "owner.txt"
+        marker.write_bytes(b"keep")
+        with self.assertRaisesRegex(ValueError, "already exists"):
+            cua.stage(destination)
+        self.assertEqual(marker.read_bytes(), b"keep")
+
+    def test_failed_supplier_fetch_never_exposes_partial_payload(self):
+        if os.name != "nt":
+            self.skipTest("Windows filesystem contract")
+        with patch.object(cua, "fetch_notice", side_effect=ValueError("synthetic supplier metadata missing")):
+            with self.assertRaisesRegex(ValueError, "supplier metadata missing"):
+                cua.stage(self.root / "payload")
+        self.assertEqual({p.name for p in self.root.iterdir()}, {"synthetic.zip"})
+
+    def test_size_hash_layout_controls_before_extraction(self):
+        cua.verify_archive(self.archive)
+        with patch.object(cua, "ARCHIVE_BYTES", self.archive.stat().st_size + 1), self.assertRaisesRegex(ValueError, "byte size"):
+            cua.verify_archive(self.archive)
+        with patch.object(cua, "ARCHIVE_SHA256", "a" * 64), self.assertRaisesRegex(ValueError, "SHA256"):
+            cua.verify_archive(self.archive)
+        with patch.object(cua, "MEMBERS", dict(self.members, **{"cua-cursor-theme.exe": 1})), self.assertRaisesRegex(ValueError, "layout"):
+            cua.verify_archive(self.archive)
+
+    def test_exact_pin_file_map_and_notice_tampering_refused(self):
+        destination = self.stage()
+        original = (destination / cua.RECEIPT).read_bytes()
+        cases = [("release_commit", "a" * 40), ("archive_sha256", "b" * 64), ("archive_bytes", True),
+                 ("version", "0.76.3"), ("required_files", []), ("files", {}), ("notices", {})]
+        for key, value in cases:
+            bad = cua.strict_json(original)
+            bad[key] = value
+            (destination / cua.RECEIPT).write_text(json.dumps(bad), encoding="utf-8")
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                cua.verify_directory(destination)
+        (destination / cua.RECEIPT).write_bytes(original)
+        (destination / "LICENSE").write_bytes(b"changed")
+        with self.assertRaisesRegex(ValueError, "hash mismatch"):
+            cua.verify_directory(destination)
+
+    def test_hashed_supplier_metadata_missing_required_notice_size_or_provenance_refuses(self):
+        destination = self.stage()
+        supplier_path = destination/cua.SUPPLIER
+        original = supplier_path.read_bytes()
+        receipt_path = destination/cua.RECEIPT
+        for key,value in (("archive_bytes",1),("required_files",[]),("notices",{})):
+            bad = cua.strict_json(original)
+            bad[key] = value
+            supplier_path.write_text(json.dumps(bad),encoding="utf-8")
+            receipt_path.write_text(json.dumps(cua.receipt_for(destination)),encoding="utf-8")
+            with self.subTest(key=key),self.assertRaises(ValueError):
+                cua.verify_directory(destination)
+        supplier_path.write_bytes(original)
+        receipt_path.write_text(json.dumps(cua.receipt_for(destination)),encoding="utf-8")
+        self.assertEqual(cua.verify_directory(destination)["version"],"0.88.2")
+
+    def test_supplier_git_blob_checked_against_actual_notice_not_only_receipt_hash(self):
+        destination = self.stage()
+        notice = destination/"LICENSE"
+        notice.write_bytes(b"SYNTHETIC ALTERED NOTICE FIXTURE")
+        supplier_path = destination/cua.SUPPLIER
+        supplier = cua.strict_json(supplier_path.read_bytes())
+        supplier["notices"]["LICENSE"].update(bytes=notice.stat().st_size,sha256=cua.file_hash(notice))
+        supplier_path.write_text(json.dumps(supplier),encoding="utf-8")
+        (destination/cua.RECEIPT).write_text(json.dumps(cua.receipt_for(destination)),encoding="utf-8")
+        with self.assertRaisesRegex(ValueError,"Git blob"):
+            cua.verify_directory(destination)
+
+    def test_missing_extra_member_and_pe_corruption_refused(self):
+        destination = self.stage()
+        path = destination / "cua-driver-uia.exe"
+        data = path.read_bytes()
+        path.unlink()
+        with self.assertRaisesRegex(ValueError, "exactly"):
+            cua.verify_directory(destination)
+        path.write_bytes(data)
+        extra = destination / "extra.exe"
+        extra.write_bytes(b"not allowed")
+        with self.assertRaisesRegex(ValueError, "exactly"):
+            cua.verify_directory(destination)
+        extra.unlink()
+        path.write_bytes(b"NO" + data[2:])
+        receipt = cua.strict_json((destination / cua.RECEIPT).read_bytes())
+        receipt["files"][path.name] = cua.file_hash(path)
+        (destination / cua.RECEIPT).write_text(json.dumps(receipt), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "PE payload"):
+            cua.verify_directory(destination)
+
+    def portable(self, destination, omit=None, extra=None):
+        portable = self.root / "portable.zip"
+        with zipfile.ZipFile(portable, "w") as archive:
+            for name in ("Mercury/Mercury.exe", "Mercury/mercury-python-host.exe", "Mercury/python/Lib/os.py"):
+                archive.writestr(name, b"SYNTHETIC NONEXECUTABLE APP FIXTURE")
+            for path in destination.iterdir():
+                if path.name != omit:
+                    archive.write(path, "Mercury/cua-driver/" + path.name)
+            if extra:
+                archive.writestr(extra, b"unexpected")
+        return portable
+
+    def test_portable_consumer_binds_all_pins_bytes_layout_and_paths(self):
+        destination = self.stage()
+        self.assertEqual(cua.verify_portable(self.portable(destination))["version"], "0.88.2")
+        for omit, extra in (("cua_driver_abi.h", None), (None, "Mercury/cua-driver/extra.dll"),
+                            (None, "../outside"), (None, "Mercury/CUA-DRIVER/evil.exe")):
+            with self.subTest(omit=omit, extra=extra), self.assertRaises(ValueError):
+                cua.verify_portable(self.portable(destination, omit, extra))
+
+
+class BoundedProbe(unittest.TestCase):
+    def test_exact_version_not_a_substring_or_wrong_stderr(self):
+        PROBE["check_version"](b"cua-driver 0.88.2\r\n", b"")
+        for out, err in ((b"cua-driver 0.88.20\n", b""), (b"0.88.2\n", b""),
+                         (b"cua-driver 0.88.2\nextra\n", b""), (b"cua-driver 0.88.2\n", b"warning")):
+            with self.subTest(out=out, err=err), self.assertRaises(ValueError):
+                PROBE["check_version"](out, err)
+
+    def test_supervisor_limit_and_timeout_close_exact_job(self):
+        class Process:
+            def __init__(self, data, pending=False):
+                self.stdout, self.stderr = io.BytesIO(data), io.BytesIO()
+                self.returncode = None if pending else 0
+                self.killed = False
+            def poll(self): return self.returncode
+            def kill(self): self.killed, self.returncode = True, -1
+            def wait(self, timeout): return self.returncode
+        for data, seconds, expected in ((b"x" * 30, 1, ValueError), (b"", 0, TimeoutError)):
+            process = Process(data, pending=(seconds == 0))
+            closed = []
+            with self.assertRaises(expected):
+                PROBE["collect"](process, lambda: closed.append(True), seconds, maximum=10)
+            self.assertEqual(closed, [True])
+            if seconds == 0:
+                self.assertTrue(process.killed)
+
+
+if __name__ == "__main__":
+    unittest.main()

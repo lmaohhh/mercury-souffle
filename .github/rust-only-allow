@@ -12,3 +12,13 @@ scripts/*                              # CI, packaging and parity tooling, not s
 benchmarks/*                           # measurement harnesses
 .standards/*                           # documentation and architecture policy checks CI runs, not shipped app code
 clients/python/*                       # standalone Python SDK, tests and manifest for the public session API (#296)
+
+# PR55 narrowly reviewed packaging/check-only helpers.
+scripts/cua_payload.py # strict pinned Windows payload/notices/receipt staging and ZIP consumer; no product runtime
+scripts/stage-cua-windows.ps1 # Windows Authenticode and exact-version boundary for hosted pinned staging
+scripts/probe-cua-windows.py # bounded hosted Windows job-object supervisor for version and actual engine metadata-only probe
+scripts/test_cua_payload.py # offline synthetic tests for pinned staging/path/hash/receipt failures
+scripts/release_gate.py # hosted exact merged-source PR/check/tree gate and test identity emitter
+scripts/publish-windows-release.py # isolated hosted same-run draft-first Zen 4 publication/readback tooling
+scripts/test_release_publication.py # offline stateful gate/publication/idempotency negative regressions
+.github/workflows/cua-check.yml # hosted pinned payload and candidate-engine check-only workflow; no installer or input
