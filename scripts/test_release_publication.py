@@ -232,6 +232,22 @@ class TrustedArtifact(unittest.TestCase):
             PUBLISH["artifact_identity"](api,**arguments)
 
 
+    def test_action_digest_output_has_a_distinct_validated_api_boundary(self):
+        # The pinned upload action emits bare hex; the API/download gate stays prefixed.
+        boundary = PUBLISH.get("action_artifact_digest")
+        self.assertTrue(callable(boundary), "Pinned action output requires an explicit validated API-form boundary")
+        raw = "e" * 64
+        api_digest = boundary(raw)
+        self.assertEqual(api_digest, "sha256:" + raw)
+        arguments = dict(run_id=123, artifact_id=321, source=R)
+        self.assertEqual(PUBLISH["artifact_identity"](self.fixture(), artifact_digest=api_digest, **arguments)["id"], 321)
+        with self.assertRaisesRegex(ValueError, "Artifact source/id/digest"):
+            PUBLISH["artifact_identity"](self.fixture(), artifact_digest=raw, **arguments)
+        for malformed in ("", raw[:-1], raw+"0", "E"*64, "g"*64, "sha256:"+raw, raw+"\n", None):
+            with self.subTest(malformed=malformed), self.assertRaises(ValueError):
+                boundary(malformed)
+
+
 class SixFilePublication(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="mercury-publish-test-")

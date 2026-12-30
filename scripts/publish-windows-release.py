@@ -25,6 +25,13 @@ WORKFLOW = ".github/workflows/zen4-windows.yml"
 MAX_ARTIFACT = 2 * 1024 * 1024 * 1024  # Hosted only; never owner-PC download.
 
 
+def action_artifact_digest(digest):
+    """Validate the pinned upload action's BARE output, then construct API form."""
+    require(isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) is not None,
+            "Expected bare action artifact SHA256")
+    return "sha256:" + digest
+
+
 def artifact_identity(api, *, run_id, artifact_id, artifact_digest, source):
     run = api.get(f"{API_ROOT}/actions/runs/{run_id}")
     require(run["id"] == run_id and run["path"] == WORKFLOW and run["event"] == "workflow_dispatch"
@@ -214,7 +221,9 @@ def publish(api, directory, records, *, source, tree, body, release_guard):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--artifact-id", type=int, required=True)
-    parser.add_argument("--artifact-digest", required=True)
+    digests = parser.add_mutually_exclusive_group(required=True)
+    digests.add_argument("--artifact-digest", help="Exact API-form sha256: digest")
+    digests.add_argument("--action-artifact-digest", help="Pinned upload action bare hex output")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
@@ -229,8 +238,10 @@ def main():
         require("zen 4" in notes.lower() and not any(word in notes.lower() for word in ("hold /", "not authorization", "preparation only")),
                 "Final reviewed notes must identify Zen 4, not preparation/hold text")
         run_id = int(os.environ["GITHUB_RUN_ID"])
+        digest = (action_artifact_digest(args.action_artifact_digest)
+                  if args.action_artifact_digest is not None else args.artifact_digest)
         artifact = artifact_identity(api, run_id=run_id, artifact_id=args.artifact_id,
-                                     artifact_digest=args.artifact_digest, source=gate["commit"])
+                                     artifact_digest=digest, source=gate["commit"])
         with tempfile.TemporaryDirectory(prefix="mercury-publish-", dir=os.environ["RUNNER_TEMP"]) as temporary:
             directory = Path(temporary)
             extract_artifact(api, artifact, directory)
