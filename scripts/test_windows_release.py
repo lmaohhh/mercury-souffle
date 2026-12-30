@@ -122,6 +122,19 @@ class WorkflowContract(unittest.TestCase):
         self.assertNotIn("GIT_CONFIG_", steps, "checkout and both archives need the same Git settings")
         self.assertNotIn("git config --global", steps)
 
+    def test_release_gate_changes_select_all_path_filtered_native_proofs(self):
+        # Gate edits must run the native jobs whose checkout receipts they validate.
+        for name in ('discord-delivery.yml', 'native-catalog.yml', 'terminal-resolve.yml'):
+            with self.subTest(workflow=name):
+                text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+                paths = text.split("\n  pull_request:\n    paths:\n", 1)[1].splitlines()
+                patterns = []
+                for line in paths:
+                    if not line.startswith("      - "):
+                        break
+                    patterns.append(line.removeprefix("      - "))
+                self.assertIn("scripts/release_gate.py", patterns)
+
     def test_windows_notices_remain_advisory(self):
         package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
         self.assertIn('"$root/Mercury.exe" --no-verify', package)

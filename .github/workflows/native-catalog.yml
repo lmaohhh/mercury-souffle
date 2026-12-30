@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/native-catalog.yml
+      - scripts/release_gate.py
       - crates/library/src/lib.rs
       - crates/library/src/capability.rs
       - crates/library/src/capability/tests.rs
