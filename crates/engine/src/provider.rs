@@ -1,7 +1,7 @@
 use crate::{cliproxyapi, history::{Entry, History, Status, ToolCall}};
 use crate::{output_runtime::OutputSlot, loop_guard::OutputChannel};
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use eventsource_stream::{EventStreamError, Eventsource};
+use eventsource_stream::EventStreamError;
 use futures_util::StreamExt;
 use reqwest::{Client, RequestBuilder, Response, Url, header::HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -53,6 +53,7 @@ pub(crate) use responses_reasoning::{clear_opaque_replay, clear_replay};
 mod responses_reasoning;
 mod summary;
 mod summary_stream;
+mod sse_input;
 #[cfg(test)]
 mod summary_tests;
 
@@ -3216,7 +3217,7 @@ impl Provider {
         });
         let bytes = Box::pin(bytes);
         let bytes = timed_stream(bytes, first_substantive.clone(), first_deadline);
-        let mut events = Box::pin(bytes.eventsource());
+        let mut events = Box::pin(sse_input::events(bytes));
         // Paid maintenance must meter truncated responses. Ordinary turns
         // must still reject incomplete answers, including ones with usage.
         let guard = OutputSlot::current();

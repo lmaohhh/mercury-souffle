@@ -103,7 +103,7 @@ impl Pass {
             ensure!(size <= MAX_STREAM_BYTES, "Summary stream exceeded the maximum size");
             Ok(chunk)
         });
-        let mut events = Box::pin(bytes.eventsource());
+        let mut events = Box::pin(sse_input::events(bytes));
         while let Some(event) = clock.wait(events.next()).await? {
             let event = event.map_err(|_| anyhow!("Invalid or interrupted summary event stream"))?;
             let data = event.data.trim();
