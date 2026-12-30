@@ -23,20 +23,61 @@ API_ROOT = f"/repos/{REPOSITORY}"
 SHA = re.compile(r"[0-9a-f]{40}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 WORKSPACE = {"Workspace checks and tests (ubuntu-24.04)", "Workspace checks and tests (windows-2022)"}
-SUBSTANTIVE = WORKSPACE | {"Documentation and crate direction", "Rust source boundaries", "dependencies",
-                         "supply-chain", "secrets", "commit-identity", "workflows"}
+# Frozen owner-required job names, not a prefix/matrix inference or server-policy substitute.
+# PR54's nine workflows / 25 substantive jobs are mandatory for BOTH reviewed PRs.
+CHECK_WORKFLOWS = {
+    "Workspace checks and tests (ubuntu-24.04)": ".github/workflows/pr-check-tests.yml",
+    "Workspace checks and tests (windows-2022)": ".github/workflows/pr-check-tests.yml",
+    "Documentation and crate direction": ".github/workflows/standards.yml",
+    "Rust source boundaries": ".github/workflows/standards.yml",
+    "dependencies": ".github/workflows/security.yml",
+    "supply-chain": ".github/workflows/security.yml",
+    "secrets": ".github/workflows/security.yml",
+    "commit-identity": ".github/workflows/security.yml",
+    "workflows": ".github/workflows/security.yml",
+    "codeql (actions)": ".github/workflows/security.yml",
+    "codeql (javascript-typescript)": ".github/workflows/security.yml",
+    "codeql (python)": ".github/workflows/security.yml",
+    "codeql (rust)": ".github/workflows/security.yml",
+    "Desktop focused regressions (ubuntu-24.04)": ".github/workflows/desktop-regressions.yml",
+    "Desktop focused regressions (windows-2022 desktop)": ".github/workflows/desktop-regressions.yml",
+    "Desktop focused regressions (windows-2022 code execution)": ".github/workflows/desktop-regressions.yml",
+    "Discord delivery regressions (ubuntu-24.04)": ".github/workflows/discord-delivery.yml",
+    "Discord delivery regressions (windows-2022)": ".github/workflows/discord-delivery.yml",
+    "Native catalog (ubuntu-24.04)": ".github/workflows/native-catalog.yml",
+    "Native catalog (windows-2022)": ".github/workflows/native-catalog.yml",
+    "Responses deadline (ubuntu-24.04)": ".github/workflows/responses-deadline.yml",
+    "Responses deadline (windows-2022)": ".github/workflows/responses-deadline.yml",
+    "Terminal resolve regressions (ubuntu-24.04)": ".github/workflows/terminal-resolve.yml",
+    "Terminal resolve regressions (windows-2022)": ".github/workflows/terminal-resolve.yml",
+    "turn-publication": ".github/workflows/turn-publication.yml",
+    "Windows CUA 0.88.2 metadata only": ".github/workflows/cua-check.yml",
+    "Matched CUA wrapper performance (windows-2022)": ".github/workflows/cua-wrapper-perf.yml",
+}
+MIGRATION_CHECKS = {"Windows CUA 0.88.2 metadata only", "Matched CUA wrapper performance (windows-2022)"}
+SUBSTANTIVE = set(CHECK_WORKFLOWS) - MIGRATION_CHECKS
+NATIVE_TESTS = {name for name, path in CHECK_WORKFLOWS.items()
+                if path not in {".github/workflows/security.yml", ".github/workflows/standards.yml"}}
+
+# Only the already-recorded PR54 safety cancellations; never a general cancellation waiver.
+# Source receipts: parent-d66ac9f6-hosted-run-binding.json / hosted-launch-checkpoint.json.
+# Every use still needs explicit excluded_checks rows and current check/run/attempt/job readback.
+HISTORICAL_HEAD = "d66ac9f66b11067d4431d9acf73a61d99ffe5599"
+HISTORICAL_BASE = "5ecab718a83f4d8daafe37e7ac93b5d2ed2d19b6"
+HISTORICAL_MERGE = "aefd73e97b35ac14609ce793649243578d1956ba"
+HISTORICAL_REF = "feat/loop-guards-endpoint-protocol"
+HISTORICAL_EXCLUSIONS = {
+    52733230782: (".github/workflows/cachyos-v3.yml", "pull_request", {
+        "Build and smoke CachyOS x86-64-v3 standalone", "Publish the matched Windows and CachyOS test assets"}),
+    52733222704: (".github/workflows/desktop-regressions.yml", "push", {
+        "Desktop focused regressions (ubuntu-24.04)",
+        "Desktop focused regressions (windows-2022 desktop)",
+        "Desktop focused regressions (windows-2022 code execution)"}),
+}
 
 
 def expected_workflow(name):
-    if name in WORKSPACE:
-        return ".github/workflows/pr-check-tests.yml"
-    if name in {"Documentation and crate direction", "Rust source boundaries"}:
-        return ".github/workflows/standards.yml"
-    if name in {"dependencies", "supply-chain", "secrets", "commit-identity", "workflows"} or name.startswith("codeql ("):
-        return ".github/workflows/security.yml"
-    if name == "Windows CUA 0.88.2 metadata only":
-        return ".github/workflows/cua-check.yml"
-    return None  # Additional parent-reviewed focused checks retain explicit run/path/check IDs.
+    return CHECK_WORKFLOWS.get(name)  # Unknown policy checks remain additional, never replacements.
 
 
 def require(condition, message):
@@ -144,6 +185,8 @@ def checkout_from_log(data: bytes) -> str:
 
 
 def test_identity(api, row, run, pr, expected_tree, merge, job):
+    workflow_ref = (f"refs/pull/{pr['number']}/merge" if run["event"] == "pull_request"
+                    else f"refs/heads/{pr['head']['ref']}")
     if "artifact_id" in row:
         artifact = api.get(f"{API_ROOT}/actions/artifacts/{row['artifact_id']}")
         require(artifact["id"] == row["artifact_id"] and artifact["expired"] is False
@@ -159,7 +202,7 @@ def test_identity(api, row, run, pr, expected_tree, merge, job):
             proof = strict_json(archive.read("source-identity.json"))
         require(proof["repository_id"] == REPOSITORY_ID and proof["run_id"] == run["id"]
                 and proof["run_attempt"] == run["run_attempt"] and proof["event_head"] == pr["head"]["sha"]
-                and proof["workflow_ref"] == f"{REPOSITORY}/{row['workflow']}@refs/pull/{pr['number']}/merge"
+                and proof["workflow_ref"] == f"{REPOSITORY}/{row['workflow']}@{workflow_ref}"
                 and proof["job"] == row["job"], "Test source/run/job proof mismatch")
     else:
         # Existing completed checks need not be re-run merely to add an artifact emitter.
@@ -173,8 +216,69 @@ def test_identity(api, row, run, pr, expected_tree, merge, job):
     tested = commit(api, proof["commit"])
     require(proof["tree"] == tested["tree"]["sha"] == expected_tree, "Tests did not exercise exact integrated tree")
     parents = [p["sha"] for p in tested["parents"]]
-    require(proof["parents"] == parents == [proof["base"], pr["head"]["sha"]], "Wrong tested merge parents")
-    require(merge["parents"][0]["sha"] == proof["base"], "Integration changed the tested base")
+    require(proof["parents"] == parents, "Tested commit parent proof mismatch")
+    base = merge["parents"][0]["sha"]
+    require(proof["base"] == pr["base"]["sha"] == base, "Integration changed the tested base")
+    # Explicit head checkouts have their real parents, NOT synthetic PR-merge parents.
+    # Either identity must still have the exact integrated tree and unchanged tested base.
+    require(proof["commit"] == pr["head"]["sha"] or parents == [base, pr["head"]["sha"]],
+            "Wrong tested merge parents")
+    require(run["event"] != "workflow_dispatch" or proof["commit"] == pr["head"]["sha"],
+            "Manual check did not test the exact reviewed head")
+
+
+def check_run_identity(run, row, check, pr, *, conclusion, event):
+    require(run["id"] == row["run_id"] and run["run_attempt"] == row["attempt"]
+            and run["path"] == row["workflow"] and run["event"] == event
+            and run["head_sha"] == pr["head"]["sha"] and run["head_branch"] == pr["head"]["ref"]
+            and run["repository"]["id"] == REPOSITORY_ID and run["head_repository"]["id"] == REPOSITORY_ID
+            and run["status"] == "completed" and run["conclusion"] == conclusion
+            and run["check_suite_id"] == check["check_suite"]["id"], "Check workflow run identity mismatch")
+
+
+def check_job(api, row, run, *, conclusion):
+    jobs = api.pages(f"{API_ROOT}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
+    url = f"https://api.github.com{API_ROOT}/check-runs/{row['check_id']}"
+    jobs = [j for j in jobs if j["check_run_url"] == url]
+    require(len(jobs) == 1 and jobs[0]["name"] == row["name"] and jobs[0]["status"] == "completed"
+            and jobs[0]["conclusion"] == conclusion and jobs[0]["run_id"] == run["id"]
+            and jobs[0]["head_sha"] == run["head_sha"], "Wrong successful test job/check identity")
+    return jobs[0]
+
+
+def excluded_checks(api, rows, actual, pr, selected, policy_names):
+    """Allow only five historically excluded jobs, never a required PR check or unknown failure."""
+    excluded = set()
+    for row in rows:
+        require(pr["number"] == row["pr"] == 54 and pr["head"]["sha"] == row["head_sha"] == HISTORICAL_HEAD
+                and pr["base"]["sha"] == HISTORICAL_BASE and pr["merge_commit_sha"] == HISTORICAL_MERGE
+                and pr["head"]["ref"] == HISTORICAL_REF and row["attempt"] == 1
+                and row["run_id"] in HISTORICAL_EXCLUSIONS, "Unrecognized historical exclusion identity")
+        path, event, names = HISTORICAL_EXCLUSIONS[row["run_id"]]
+        require(row["workflow"] == path and row["event"] == event and row["name"] in names,
+                "Historical exclusion path/event/job mismatch")
+        require(row["check_id"] not in excluded and all(r["check_id"] != row["check_id"] for r in selected),
+                "Duplicate/selected check cannot be excluded")
+        if event == "push":
+            # The required PR Desktop check has independently passed ALL checks above, including checkout.
+            replacement = [r for r in selected if r["name"] == row["name"]]
+            require(len(replacement) == 1 and replacement[0]["run_id"] == 52733230754
+                    and replacement[0].get("event", "pull_request") == "pull_request",
+                    "Duplicate push exclusion needs exact successful required PR Desktop job")
+        else:
+            require(row["name"] not in policy_names and row["name"] not in SUBSTANTIVE | MIGRATION_CHECKS,
+                    "Applicable required check cannot be excluded")
+        found = [c for c in actual if c["id"] == row["check_id"] and c["name"] == row["name"]]
+        require(len(found) == 1, "Historical exclusion is not a current head check")
+        check = found[0]
+        require(check["head_sha"] == HISTORICAL_HEAD and check["status"] == "completed"
+                and check["conclusion"] == "cancelled" and check["app"]["slug"] == "github-actions",
+                "Historical exclusion is not the exact cancelled Actions check")
+        run = api.get(f"{API_ROOT}/actions/runs/{row['run_id']}")
+        check_run_identity(run, row, check, pr, conclusion="cancelled", event=event)
+        check_job(api, row, run, conclusion="cancelled")
+        excluded.add(row["check_id"])
+    return excluded
 
 
 def validate_gate(api, proof, context):
@@ -208,6 +312,9 @@ def validate_gate(api, proof, context):
             and ancestry["merge_base_commit"]["sha"] == dependency["merge_commit_sha"], "PR54 merge is not integrated")
     checks = proof["checks"]
     require(isinstance(checks, list) and 0 < len(checks) <= 200, "Missing/bounded check inventory required")
+    exclusions = proof.get("excluded_checks", [])
+    require(isinstance(exclusions, list) and len(exclusions) <= 5, "Unbounded historical exclusions")
+    seen_exclusions = set()
     seen = set()
     for number, reviewed in ((54, proof["pr54_head"]), (proof["migration_pr"], proof["migration_head"])):
         pr = api.get(f"{API_ROOT}/pulls/{number}")
@@ -221,8 +328,6 @@ def validate_gate(api, proof, context):
             require(pr["merge_commit_sha"] == proof["source"] and expected_tree == proof["tree"], "Release is not exact migration merge")
         actual = api.pages(f"{API_ROOT}/commits/{reviewed}/check-runs?filter=latest", "check_runs")
         statuses = api.pages(f"{API_ROOT}/commits/{reviewed}/statuses")
-        require(all(c["status"] == "completed" and c["conclusion"] in ("success", "skipped", "neutral") for c in actual),
-                "Current head has incomplete/failing checks")
         latest_status = {}
         for status in statuses:
             latest_status.setdefault(status["context"], status)
@@ -230,7 +335,7 @@ def validate_gate(api, proof, context):
         rows = [r for r in checks if r["pr"] == number]
         required = SUBSTANTIVE | policy_names
         if number != 54:
-            required |= {"Windows CUA 0.88.2 metadata only"}
+            required |= MIGRATION_CHECKS
         require(required <= {r["name"] for r in rows}, "Missing substantive/applicable required check proof")
         for row in rows:
             require((number, row["name"]) not in seen, "Duplicate check proof")
@@ -243,18 +348,22 @@ def validate_gate(api, proof, context):
             require(check["head_sha"] == reviewed and check["status"] == "completed" and check["conclusion"] == "success"
                     and check["app"]["slug"] == "github-actions", "Selected check is not substantive success")
             run = api.get(f"{API_ROOT}/actions/runs/{row['run_id']}")
-            require(run["id"] == row["run_id"] and run["run_attempt"] == row["attempt"]
-                    and run["path"] == row["workflow"] and run["event"] == "pull_request"
-                    and run["head_sha"] == reviewed and run["repository"]["id"] == REPOSITORY_ID
-                    and run["status"] == "completed" and run["conclusion"] == "success"
-                    and run["check_suite_id"] == check["check_suite"]["id"], "Check workflow run identity mismatch")
-            jobs = api.pages(f"{API_ROOT}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
-            job = [j for j in jobs if j["check_run_url"].endswith(f"/check-runs/{row['check_id']}")]
-            require(len(job) == 1 and job[0]["name"] == row["name"] and job[0]["conclusion"] == "success", "Wrong successful test job")
-            # Workspace and real-payload probes require native tested checkout/tree evidence, not run.head_sha inference.
-            if row["name"] in WORKSPACE | {"Windows CUA 0.88.2 metadata only"}:
-                test_identity(api, row, run, pr, expected_tree, merge, job[0])
+            event = row.get("event", "pull_request")
+            require(event == "pull_request" or
+                    (event == "workflow_dispatch" and workflow == ".github/workflows/discord-delivery.yml"),
+                    "Untrusted selected check event")
+            check_run_identity(run, row, check, pr, conclusion="success", event=event)
+            job = check_job(api, row, run, conclusion="success")
+            # Every native focused/payload/perf job needs actual checkout/tree proof, not run.head_sha inference.
+            if row["name"] in NATIVE_TESTS:
+                test_identity(api, row, run, pr, expected_tree, merge, job)
+        omitted = [r for r in exclusions if r["pr"] == number]
+        allowed = excluded_checks(api, omitted, actual, pr, rows, policy_names)
+        seen_exclusions.update((number, check_id) for check_id in allowed)
+        require(all(c["status"] == "completed" and (c["conclusion"] in ("success", "skipped", "neutral")
+                    or c["id"] in allowed) for c in actual), "Current head has incomplete/failing checks")
     require(len(seen) == len(checks), "Unrecognized PR/check proof rows")
+    require(len(seen_exclusions) == len(exclusions), "Unrecognized/duplicate historical exclusion rows")
     require(api.get(f"{API_ROOT}/git/ref/heads/main")["object"]["sha"] == proof["source"], "Main changed during gate")
     return {"commit": proof["source"], "tree": proof["tree"]}
 

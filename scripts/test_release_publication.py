@@ -101,43 +101,394 @@ class FakeGithub:
         return copy.deepcopy(asset)
 
 
-def gate_fixture():
+# Literal owner-required identities, deliberately independent of release_gate constants.
+GATE_JOBS = {
+    "Workspace checks and tests (ubuntu-24.04)": ".github/workflows/pr-check-tests.yml",
+    "Workspace checks and tests (windows-2022)": ".github/workflows/pr-check-tests.yml",
+    "Documentation and crate direction": ".github/workflows/standards.yml",
+    "Rust source boundaries": ".github/workflows/standards.yml",
+    "dependencies": ".github/workflows/security.yml",
+    "supply-chain": ".github/workflows/security.yml",
+    "secrets": ".github/workflows/security.yml",
+    "commit-identity": ".github/workflows/security.yml",
+    "workflows": ".github/workflows/security.yml",
+    "codeql (actions)": ".github/workflows/security.yml",
+    "codeql (javascript-typescript)": ".github/workflows/security.yml",
+    "codeql (python)": ".github/workflows/security.yml",
+    "codeql (rust)": ".github/workflows/security.yml",
+    "Desktop focused regressions (ubuntu-24.04)": ".github/workflows/desktop-regressions.yml",
+    "Desktop focused regressions (windows-2022 desktop)": ".github/workflows/desktop-regressions.yml",
+    "Desktop focused regressions (windows-2022 code execution)": ".github/workflows/desktop-regressions.yml",
+    "Discord delivery regressions (ubuntu-24.04)": ".github/workflows/discord-delivery.yml",
+    "Discord delivery regressions (windows-2022)": ".github/workflows/discord-delivery.yml",
+    "Native catalog (ubuntu-24.04)": ".github/workflows/native-catalog.yml",
+    "Native catalog (windows-2022)": ".github/workflows/native-catalog.yml",
+    "Responses deadline (ubuntu-24.04)": ".github/workflows/responses-deadline.yml",
+    "Responses deadline (windows-2022)": ".github/workflows/responses-deadline.yml",
+    "Terminal resolve regressions (ubuntu-24.04)": ".github/workflows/terminal-resolve.yml",
+    "Terminal resolve regressions (windows-2022)": ".github/workflows/terminal-resolve.yml",
+    "turn-publication": ".github/workflows/turn-publication.yml",
+}
+MIGRATION_JOBS = {
+    "Windows CUA 0.88.2 metadata only": ".github/workflows/cua-check.yml",
+    "Matched CUA wrapper performance (windows-2022)": ".github/workflows/cua-wrapper-perf.yml",
+}
+NATIVE_GATE_JOBS = {name for name, path in (GATE_JOBS | MIGRATION_JOBS).items()
+                    if path not in {".github/workflows/standards.yml", ".github/workflows/security.yml"}}
+RECORDED54_HEAD = "d66ac9f66b11067d4431d9acf73a61d99ffe5599"
+RECORDED54_BASE = "5ecab718a83f4d8daafe37e7ac93b5d2ed2d19b6"
+RECORDED54_MERGE = "aefd73e97b35ac14609ce793649243578d1956ba"
+RECORDED54_TEST = "4a1c643b05fbdbfa8a3d50a4b7739393a0935456"
+RECORDED54_TREE = "ed8216664a0224ed8920b4cdd9e9e3525b9eaa81"
+RECORDED54_REF = "feat/loop-guards-endpoint-protocol"
+# Original parent-d66ac9f6-final-ci.json run/job IDs, NOT invented check-run IDs.
+RECORDED54_RUNS = {
+    ".github/workflows/desktop-regressions.yml": (52733230754, "pull_request"),
+    ".github/workflows/discord-delivery.yml": (52733233198, "workflow_dispatch"),
+    ".github/workflows/native-catalog.yml": (52733230712, "pull_request"),
+    ".github/workflows/pr-check-tests.yml": (52733231813, "pull_request"),
+    ".github/workflows/responses-deadline.yml": (52733231072, "pull_request"),
+    ".github/workflows/security.yml": (52733231992, "pull_request"),
+    ".github/workflows/standards.yml": (52733231822, "pull_request"),
+    ".github/workflows/terminal-resolve.yml": (52733230654, "pull_request"),
+    ".github/workflows/turn-publication.yml": (52733230727, "pull_request"),
+}
+RECORDED54_JOBS = {
+    "Desktop focused regressions (windows-2022 desktop)": 163207767222,
+    "Desktop focused regressions (windows-2022 code execution)": 163207767573,
+    "Desktop focused regressions (ubuntu-24.04)": 163207768001,
+    "Discord delivery regressions (windows-2022)": 163207785330,
+    "Discord delivery regressions (ubuntu-24.04)": 163207785825,
+    "Native catalog (ubuntu-24.04)": 163207767416,
+    "Native catalog (windows-2022)": 163207767946,
+    "Workspace checks and tests (windows-2022)": 163207771201,
+    "Workspace checks and tests (ubuntu-24.04)": 163207771887,
+    "Responses deadline (ubuntu-24.04)": 163207767637,
+    "Responses deadline (windows-2022)": 163207767955,
+    "dependencies": 163207772447,
+    "workflows": 163207772939,
+    "secrets": 163207772984,
+    "supply-chain": 163207772988,
+    "codeql (python)": 163207773060,
+    "codeql (rust)": 163207773079,
+    "commit-identity": 163207773113,
+    "codeql (actions)": 163207773137,
+    "codeql (javascript-typescript)": 163207773390,
+    "Documentation and crate direction": 163207771369,
+    "Rust source boundaries": 163207771877,
+    "Terminal resolve regressions (windows-2022)": 163207767088,
+    "Terminal resolve regressions (ubuntu-24.04)": 163207767500,
+    "turn-publication": 163207766620,
+}
+
+
+def gate_fixture(*, recorded54=False, exclusions=False):
     api = FakeGithub()
     def obj(sha, tree, parents):
         api.objects[f"{gate.API_ROOT}/git/commits/{sha}"] = dict(sha=sha, tree={"sha": tree}, parents=[{"sha": p} for p in parents])
-    obj(R, T, [B55]); obj(M54, T54, [B54]); obj(TEST54, T54, [B54, H54]); obj(TEST55, T, [B55, H55])
+    head54, base54, merge54, test54, tree54 = ((RECORDED54_HEAD, RECORDED54_BASE, RECORDED54_MERGE,
+                                             RECORDED54_TEST, RECORDED54_TREE) if recorded54 else
+                                            (H54, B54, M54, TEST54, T54))
+    obj(R, T, [B55, H55]); obj(merge54, tree54, [base54, head54])
+    obj(test54, tree54, [base54, head54]); obj(TEST55, T, [B55, H55])
+    obj(head54, tree54, ['a06a43b57559604755c080bfcb29fb57e907f1dd'] if recorded54 else [base54]); obj(H55, T, [B55])
     api.objects[gate.API_ROOT] = dict(id=gate.REPOSITORY_ID, full_name=gate.REPOSITORY, default_branch="main")
     api.objects[f"{gate.API_ROOT}/git/ref/heads/main"] = {"object": {"type":"commit", "sha":R, "url":"synthetic"}}
     api.objects[f"{gate.API_ROOT}/rules/branches/main"] = []
     api.objects[f"{gate.API_ROOT}/branches/main"] = {"protected":False,"commit":{"sha":R}}
     api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = None
-    api.objects[f"{gate.API_ROOT}/compare/{M54}...{R}"] = {"status":"ahead", "merge_base_commit":{"sha":M54}}
-    proof = dict(source=R, tree=T, migration_pr=55, pr54_head=H54, migration_head=H55, checks=[])
-    for number, head, merge, tested, base in ((54,H54,M54,TEST54,B54), (55,H55,R,TEST55,B55)):
+    api.objects[f"{gate.API_ROOT}/compare/{merge54}...{R}"] = {"status":"ahead", "merge_base_commit":{"sha":merge54}}
+    proof = dict(source=R, tree=T, migration_pr=55, pr54_head=head54, migration_head=H55, checks=[])
+    for number, head, merge, tested, base in ((54,head54,merge54,test54,base54), (55,H55,R,TEST55,B55)):
+        head_ref = RECORDED54_REF if recorded54 and number == 54 else f"reviewed-{number}"
         api.objects[f"{gate.API_ROOT}/pulls/{number}"] = dict(number=number, state="closed", merged=True, merged_at="synthetic",
-            merge_commit_sha=merge, base={"ref":"main","repo":{"id":gate.REPOSITORY_ID}},
-            head={"sha":head,"repo":{"id":gate.REPOSITORY_ID}})
-        checks = []
-        for i, name in enumerate(sorted(gate.SUBSTANTIVE | ({"Windows CUA 0.88.2 metadata only"} if number == 55 else set()))):
-            check_id = number * 100 + i
-            run_id = number * 1000 + i
-            workflow = (".github/workflows/pr-check-tests.yml" if name in gate.WORKSPACE else
-                        ".github/workflows/cua-check.yml" if name.startswith("Windows CUA") else ".github/workflows/standards.yml" if name in {"Documentation and crate direction", "Rust source boundaries"} else ".github/workflows/security.yml")
-            checks.append(dict(id=check_id, name=name, head_sha=head, status="completed", conclusion="success",
-                               app={"slug":"github-actions"}, check_suite={"id":run_id+1}))
-            api.objects[f"{gate.API_ROOT}/actions/runs/{run_id}"] = dict(id=run_id, run_attempt=1, path=workflow,
-                event="pull_request", head_sha=head, repository={"id":gate.REPOSITORY_ID}, status="completed", conclusion="success", check_suite_id=run_id+1)
-            api.objects[f"{gate.API_ROOT}/actions/runs/{run_id}/attempts/1/jobs"] = [dict(id=run_id+2, name=name, conclusion="success",
-                check_run_url=f"https://api.github.com{gate.API_ROOT}/check-runs/{check_id}")]
-            api.bytes[f"{gate.API_ROOT}/actions/jobs/{run_id+2}/logs"] = (
-                f'2026-12-30T01:00:00Z [command]"C:/Program Files/Git/bin/git.exe" log -1 --format=%H\n'
-                f'2026-12-30T01:00:00Z {tested}\n').encode()
-            proof["checks"].append(dict(pr=number, name=name, check_id=check_id, run_id=run_id, attempt=1,
-                workflow=workflow, test_commit=tested, test_base=base))
-        api.objects[f"{gate.API_ROOT}/commits/{head}/check-runs?filter=latest"] = checks
+            merge_commit_sha=merge, base={"ref":"main","sha":base,"repo":{"id":gate.REPOSITORY_ID}},
+            head={"sha":head,"ref":head_ref,"repo":{"id":gate.REPOSITORY_ID}})
+        api.objects[f"{gate.API_ROOT}/commits/{head}/check-runs?filter=latest"] = []
         api.objects[f"{gate.API_ROOT}/commits/{head}/statuses"] = []
+        for i, (name, workflow) in enumerate(sorted((GATE_JOBS | (MIGRATION_JOBS if number == 55 else {})).items())):
+            # Deliberately synthetic check/suite IDs: those fields are absent from old local receipts.
+            check_id, run_id, job_id = number * 100 + i, number * 1000 + i, number * 10000 + i
+            event = "pull_request"
+            if recorded54 and number == 54:
+                run_id, event = RECORDED54_RUNS[workflow]
+                job_id = RECORDED54_JOBS[name]
+            actual_checkout = head if event == "workflow_dispatch" or name == "commit-identity" else tested
+            row = add_gate_check(api, number=number, head=head, head_ref=head_ref, name=name,
+                workflow=workflow, check_id=check_id, run_id=run_id, job_id=job_id, event=event)
+            row.update(test_commit=actual_checkout, test_base=base)
+            api.bytes[f"{gate.API_ROOT}/actions/jobs/{job_id}/logs"] = (
+                f'2026-12-30T01:00:00Z [command]"C:/Program Files/Git/bin/git.exe" log -1 --format=%H\n'
+                f'2026-12-30T01:00:00Z {actual_checkout}\n').encode()
+            proof["checks"].append(row)
+    if exclusions:
+        assert recorded54
+        proof["excluded_checks"] = []
+        for run_id, workflow, event, names in (
+            (52733230782, ".github/workflows/cachyos-v3.yml", "pull_request",
+             ("Build and smoke CachyOS x86-64-v3 standalone", "Publish the matched Windows and CachyOS test assets")),
+            (52733222704, ".github/workflows/desktop-regressions.yml", "push",
+             ("Desktop focused regressions (ubuntu-24.04)", "Desktop focused regressions (windows-2022 desktop)",
+              "Desktop focused regressions (windows-2022 code execution)")),
+        ):
+            for name in names:
+                i = len(proof["excluded_checks"])
+                # These canceled check/job/suite IDs are synthetic; only exact run identities were retained.
+                row = add_gate_check(api, number=54, head=head54, head_ref=RECORDED54_REF, name=name,
+                    workflow=workflow, check_id=90000+i, run_id=run_id, job_id=91000+i, event=event, conclusion="cancelled")
+                row["head_sha"] = head54
+                proof["excluded_checks"].append(row)
     context = dict(repository=gate.REPOSITORY, repository_id=gate.REPOSITORY_ID, event="workflow_dispatch", ref="refs/heads/main", sha=R)
     return api, proof, context
+
+
+def add_gate_check(api, *, number, head, head_ref, name, workflow, check_id, run_id, job_id,
+                   event, conclusion="success"):
+    api.objects[f"{gate.API_ROOT}/commits/{head}/check-runs?filter=latest"].append(
+        dict(id=check_id, name=name, head_sha=head, status="completed", conclusion=conclusion,
+             app={"slug":"github-actions"}, check_suite={"id":run_id+1}))
+    api.objects[f"{gate.API_ROOT}/actions/runs/{run_id}"] = dict(id=run_id, run_attempt=1, path=workflow,
+        event=event, head_sha=head, head_branch=head_ref, repository={"id":gate.REPOSITORY_ID},
+        head_repository={"id":gate.REPOSITORY_ID}, status="completed", conclusion=conclusion, check_suite_id=run_id+1)
+    api.objects.setdefault(f"{gate.API_ROOT}/actions/runs/{run_id}/attempts/1/jobs", []).append(
+        dict(id=job_id, name=name, status="completed", conclusion=conclusion, run_id=run_id, head_sha=head,
+             check_run_url=f"https://api.github.com{gate.API_ROOT}/check-runs/{check_id}"))
+    return dict(pr=number, name=name, check_id=check_id, run_id=run_id, attempt=1, workflow=workflow, event=event)
+
+
+def gate_row(proof, name, number=55):
+    return next(r for r in proof["checks"] if r["pr"] == number and r["name"] == name)
+
+
+def gate_actual(api, row, head):
+    return next(c for c in api.objects[f"{gate.API_ROOT}/commits/{head}/check-runs?filter=latest"] if c["id"] == row["check_id"])
+
+
+def gate_job(api, row):
+    return next(j for j in api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}/attempts/1/jobs"]
+                if j["check_run_url"].endswith(f"/check-runs/{row['check_id']}"))
+
+
+class MandatoryGateInventory(unittest.TestCase):
+    def test_all_literal_25_identities_and_two_migration_jobs_are_mandatory(self):
+        self.assertEqual(len(GATE_JOBS), 25)
+        self.assertEqual(gate.SUBSTANTIVE, set(GATE_JOBS))
+        for name, workflow in (GATE_JOBS | MIGRATION_JOBS).items():
+            with self.subTest(name=name):
+                self.assertEqual(gate.expected_workflow(name), workflow)
+
+    def test_each_literal_missing_proof_even_with_successful_current_check_refuses(self):
+        for number, names in ((54,GATE_JOBS), (55,GATE_JOBS | MIGRATION_JOBS)):
+            for name in names:
+                api, proof, context = gate_fixture()
+                proof["checks"].remove(gate_row(proof, name, number))
+                with self.subTest(pr=number,name=name), self.assertRaisesRegex(ValueError, "Missing substantive"):
+                    gate.validate_gate(api, proof, context)
+
+    def test_each_literal_omitted_entirely_from_proof_and_api_refuses(self):
+        for name in GATE_JOBS | MIGRATION_JOBS:
+            api, proof, context = gate_fixture()
+            row = gate_row(proof,name)
+            proof["checks"].remove(row)
+            api.objects[f"{gate.API_ROOT}/commits/{H55}/check-runs?filter=latest"].remove(gate_actual(api,row,H55))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "Missing substantive"):
+                gate.validate_gate(api,proof,context)
+
+    def test_each_literal_skipped_and_neutral_refuses(self):
+        for name in GATE_JOBS | MIGRATION_JOBS:
+            for conclusion in ("skipped", "neutral"):
+                api, proof, context = gate_fixture()
+                gate_actual(api,gate_row(proof,name),H55)["conclusion"] = conclusion
+                with self.subTest(name=name,conclusion=conclusion), self.assertRaisesRegex(ValueError, "Selected check"):
+                    gate.validate_gate(api,proof,context)
+
+    def test_each_literal_wrong_workflow_run_attempt_and_head_refuses(self):
+        for name in GATE_JOBS | MIGRATION_JOBS:
+            for field in ("workflow", "run", "attempt", "check_head", "run_head", "job_status", "check_url"):
+                api, proof, context = gate_fixture()
+                row = gate_row(proof,name)
+                run = api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]
+                if field == "workflow":
+                    row["workflow"] = run["path"] = ".github/workflows/unrelated.yml"
+                elif field == "run": run["id"] += 1
+                elif field == "attempt": row["attempt"] = 2
+                elif field == "check_head": gate_actual(api,row,H55)["head_sha"] = H54
+                elif field == "run_head": run["head_sha"] = H54
+                elif field == "job_status": gate_job(api,row)["status"] = "queued"
+                else: gate_job(api,row)["check_run_url"] = "https://untrusted.invalid/check-runs/"+str(row["check_id"])
+                with self.subTest(name=name,field=field), self.assertRaises(ValueError):
+                    gate.validate_gate(api,proof,context)
+
+    def test_each_native_focused_payload_and_perf_job_needs_actual_checkout(self):
+        for name in NATIVE_GATE_JOBS:
+            api, proof, context = gate_fixture()
+            row = gate_row(proof,name)
+            api.bytes[f"{gate.API_ROOT}/actions/jobs/{gate_job(api,row)['id']}/logs"] = (
+                f"[command]git log -1 --format=%H\n{H54}\n").encode()
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "checkout log"):
+                gate.validate_gate(api,proof,context)
+
+    def test_non_substantive_idle_skip_remains_allowed_but_unknown_failures_never_are(self):
+        for conclusion in ("skipped", "neutral", "failure", "cancelled", "timed_out", "action_required"):
+            api, proof, context = gate_fixture()
+            api.objects[f"{gate.API_ROOT}/commits/{H55}/check-runs?filter=latest"].append(
+                dict(id=99000,name="Idle - workflows",status="completed",conclusion=conclusion))
+            if conclusion in ("skipped", "neutral"):
+                self.assertEqual(gate.validate_gate(api,proof,context),{"commit":R,"tree":T})
+            else:
+                with self.subTest(conclusion=conclusion), self.assertRaisesRegex(ValueError,"incomplete/failing"):
+                    gate.validate_gate(api,proof,context)
+
+
+class HistoricalGateIdentity(unittest.TestCase):
+    def test_recorded_25_run_job_checkout_identities_and_only_five_bounded_cancellations_are_usable(self):
+        api, proof, context = gate_fixture(recorded54=True,exclusions=True)
+        self.assertEqual(len([r for r in proof["checks"] if r["pr"] == 54]),25)
+        self.assertEqual(len(proof["excluded_checks"]),5)
+        self.assertEqual(gate.validate_gate(api,proof,context),{"commit":R,"tree":T})
+        self.assertEqual(api.writes,[])
+
+    def test_explicit_trusted_exact_head_discord_dispatch_is_usable(self):
+        api, proof, context = gate_fixture(recorded54=True)
+        self.assertEqual(gate.validate_gate(api,proof,context),{"commit":R,"tree":T})
+        for field in ("event", "head_branch", "head_sha", "head_repository", "repository", "path"):
+            api, proof, context = gate_fixture(recorded54=True)
+            run = api.objects[f"{gate.API_ROOT}/actions/runs/52733233198"]
+            run[field] = {"id":1} if field in ("repository","head_repository") else "wrong"
+            with self.subTest(field=field), self.assertRaises(ValueError): gate.validate_gate(api,proof,context)
+        api, proof, context = gate_fixture(recorded54=True)
+        for row in proof["checks"]:
+            if row["workflow"] == ".github/workflows/discord-delivery.yml" and row["pr"] == 54:
+                del row["event"]
+        with self.assertRaises(ValueError): gate.validate_gate(api,proof,context)
+
+    def test_dispatch_does_not_generalize_to_other_workflows(self):
+        api, proof, context = gate_fixture()
+        row = gate_row(proof,"Native catalog (windows-2022)")
+        row["event"] = api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]["event"] = "workflow_dispatch"
+        with self.assertRaises(ValueError): gate.validate_gate(api,proof,context)
+
+    def test_exact_head_native_checkout_requires_same_tree_and_unchanged_base(self):
+        for name in NATIVE_GATE_JOBS:
+            api, proof, context = gate_fixture()
+            row = gate_row(proof,name)
+            row["test_commit"] = H55
+            api.bytes[f"{gate.API_ROOT}/actions/jobs/{gate_job(api,row)['id']}/logs"] = (
+                f"[command]git log -1 --format=%H\n{H55}\n").encode()
+            self.assertEqual(gate.validate_gate(api,proof,context),{"commit":R,"tree":T})
+            for mutation in ("tree", "base", "pr_base", "unrelated_commit"):
+                bad_api, bad_proof = copy.deepcopy(api), copy.deepcopy(proof)
+                bad_row = gate_row(bad_proof,name)
+                if mutation == "tree": bad_api.objects[f"{gate.API_ROOT}/git/commits/{H55}"]["tree"]["sha"] = "9"*40
+                elif mutation == "base": bad_row["test_base"] = "9"*40
+                elif mutation == "pr_base": bad_api.objects[f"{gate.API_ROOT}/pulls/55"]["base"]["sha"] = "9"*40
+                else:
+                    bad_row["test_commit"] = B55
+                    bad_api.objects[f"{gate.API_ROOT}/git/commits/{B55}"] = dict(sha=B55,tree={"sha":T},parents=[])
+                    bad_api.bytes[f"{gate.API_ROOT}/actions/jobs/{gate_job(bad_api,bad_row)['id']}/logs"] = (
+                        f"[command]git log -1 --format=%H\n{B55}\n").encode()
+                with self.subTest(name=name,mutation=mutation), self.assertRaises(ValueError):
+                    gate.validate_gate(bad_api,bad_proof,context)
+
+    def test_historical_exception_is_exact_head_run_path_event_attempt_job_and_check_bound(self):
+        for index in range(5):
+            for field in ("head", "run", "path", "event", "attempt", "suite", "check", "name", "job", "app", "conclusion", "required_policy"):
+                api, proof, context = gate_fixture(recorded54=True,exclusions=True)
+                row = proof["excluded_checks"][index]
+                run = api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]
+                check = gate_actual(api,row,RECORDED54_HEAD)
+                if field == "head": row["head_sha"] = "9"*40
+                elif field == "run": row["run_id"] += 1
+                elif field == "path": row["workflow"] = run["path"] = ".github/workflows/unrelated.yml"
+                elif field == "event": row["event"] = run["event"] = "pull_request_target"
+                elif field == "attempt": row["attempt"] = run["run_attempt"] = 2
+                elif field == "suite": check["check_suite"]["id"] += 1
+                elif field == "check": row["check_id"] += 999
+                elif field == "name": row["name"] = check["name"] = "unknown cancelled check"
+                elif field == "job": gate_job(api,row)["status"] = "queued"
+                elif field == "app": check["app"]["slug"] = "foreign-app"
+                elif field == "conclusion": check["conclusion"] = "failure"
+                else:
+                    # Even the known packager may not bypass newly applicable policy.
+                    if index >= 2: continue
+                    api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts":[row["name"]]}
+                with self.subTest(index=index,field=field), self.assertRaises(ValueError):
+                    gate.validate_gate(api,proof,context)
+
+    def test_no_unproved_or_extra_exclusions_and_required_pr_desktop_cannot_be_cancelled(self):
+        for mutation in ("no_proof", "missing", "extra", "duplicate", "required_desktop", "unknown_cancelled", "failed_status"):
+            api, proof, context = gate_fixture(recorded54=True,exclusions=True)
+            if mutation == "no_proof": del proof["excluded_checks"]
+            elif mutation == "missing": proof["excluded_checks"].pop()
+            elif mutation == "extra": proof["excluded_checks"].append(dict(proof["excluded_checks"][0],check_id=99999))
+            elif mutation == "duplicate": proof["excluded_checks"].append(copy.deepcopy(proof["excluded_checks"][0]))
+            elif mutation == "required_desktop":
+                gate_actual(api,gate_row(proof,"Desktop focused regressions (ubuntu-24.04)",54),RECORDED54_HEAD)["conclusion"] = "cancelled"
+            elif mutation == "unknown_cancelled":
+                api.objects[f"{gate.API_ROOT}/commits/{RECORDED54_HEAD}/check-runs?filter=latest"].append(
+                    dict(id=99999,name="unknown cancelled",status="completed",conclusion="cancelled"))
+            else: api.objects[f"{gate.API_ROOT}/commits/{RECORDED54_HEAD}/statuses"] = [dict(context="unrelated status",state="failure")]
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError): gate.validate_gate(api,proof,context)
+
+    def test_selected_current_check_cannot_be_missing_even_when_proof_claims_success(self):
+        for name in GATE_JOBS | MIGRATION_JOBS:
+            api, proof, context = gate_fixture()
+            row = gate_row(proof,name)
+            api.objects[f"{gate.API_ROOT}/commits/{H55}/check-runs?filter=latest"].remove(gate_actual(api,row,H55))
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError,"current head"):
+                gate.validate_gate(api,proof,context)
+
+    def test_exact_head_identity_artifact_preserves_repository_attempt_ref_base_and_tree_fences(self):
+        for mutation in (None,"repository_id","run_id","run_attempt","event_head","workflow_ref","job","tree","base","parents"):
+            api, proof, context = gate_fixture()
+            row = gate_row(proof,"Matched CUA wrapper performance (windows-2022)")
+            run = api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]
+            identity = dict(repository_id=gate.REPOSITORY_ID,run_id=run["id"],run_attempt=1,event_head=H55,
+                workflow_ref=f"{gate.REPOSITORY}/{row['workflow']}@refs/pull/55/merge",job="perf",
+                commit=H55,tree=T,parents=[B55],base=B55)
+            if mutation in ("repository_id","run_id","run_attempt"): identity[mutation] += 1
+            elif mutation == "parents": identity[mutation] = ["9"*40]
+            elif mutation is not None: identity[mutation] = "9"*40
+            with io.BytesIO() as buffer:
+                with zipfile.ZipFile(buffer,"w") as archive: archive.writestr("source-identity.json",json.dumps(identity))
+                raw = buffer.getvalue()
+            digest = "sha256:"+hashlib.sha256(raw).hexdigest()
+            row.update(artifact_id=78,artifact_name="synthetic-perf-identity",artifact_digest=digest,job="perf")
+            api.objects[f"{gate.API_ROOT}/actions/artifacts/78"] = dict(id=78,expired=False,
+                workflow_run={"id":run["id"]},digest=digest,name=row["artifact_name"])
+            api.bytes[f"{gate.API_ROOT}/actions/artifacts/78/zip"] = raw
+            if mutation is None:
+                self.assertEqual(gate.validate_gate(api,proof,context),{"commit":R,"tree":T})
+            else:
+                with self.subTest(mutation=mutation), self.assertRaises(ValueError): gate.validate_gate(api,proof,context)
+
+    def test_historical_run_fork_ref_head_and_completion_are_not_inferred(self):
+        for field in ("head_sha","head_branch","repository","head_repository","status","conclusion"):
+            api, proof, context = gate_fixture(recorded54=True,exclusions=True)
+            run = api.objects[f"{gate.API_ROOT}/actions/runs/52733222704"]
+            run[field] = {"id":1} if field in ("repository","head_repository") else "wrong"
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError,"run identity"):
+                gate.validate_gate(api,proof,context)
+
+    def test_main_is_reread_and_unknown_protected_policy_still_blocks(self):
+        api, proof, context = gate_fixture()
+        original = api.get
+        reads = []
+        def moving_main(path, **kwargs):
+            result = original(path,**kwargs)
+            if path == f"{gate.API_ROOT}/git/ref/heads/main":
+                reads.append(path)
+                if len(reads) > 1: result["object"]["sha"] = "9"*40
+            return result
+        api.get = moving_main
+        with self.assertRaisesRegex(ValueError,"Main changed during gate"): gate.validate_gate(api,proof,context)
+        self.assertEqual(len(reads),2)
+        for protected, rules in ((True,[]),(True,[{"type":"other"}]),(False,[{"type":"other"}])):
+            api, proof, context = gate_fixture()
+            api.objects[f"{gate.API_ROOT}/branches/main"]["protected"] = protected
+            api.objects[f"{gate.API_ROOT}/rules/branches/main"] = rules
+            with self.subTest(protected=protected,rules=rules), self.assertRaisesRegex(ValueError,"unreadable/ambiguous"):
+                gate.validate_gate(api,proof,context)
 
 
 class ExactGate(unittest.TestCase):
