@@ -45,17 +45,17 @@ fn endpoint_protocol_generic_active_then_managed_save_selection_and_cancel_use_n
             let instance = connection.request("runtime.describe", serde_json::json!({})).await.unwrap()["instance_id"].clone();
             let sid = connection.request("session.create", serde_json::json!({"source":"gui"})).await.unwrap()["session_id"]
                 .as_str().unwrap().to_owned();
-            app.chat.sid = Some(sid.clone());
+            app.chat.set_session_id_for_test(Some(sid.clone()));
             app.current = Some(app.library.as_ref().unwrap().session(&sid).unwrap());
 
             managed_draft(&mut app);
             let desired = app.config.clone();
-            let revision = app.chat.settings_revision;
+            let revision = app.chat.settings_revision_for_test();
             let committed = app.models.committed_provider_revision;
             let preferences = std::fs::read(Preferences::path().unwrap()).unwrap();
             let saved_count = store.list().unwrap().len();
             let work = app.update(Message::Models(Action::SaveEndpoint));
-            assert_eq!(app.chat.settings_revision, revision);
+            assert_eq!(app.chat.settings_revision_for_test(), revision);
             let acknowledged = provider_reply(work).await;
             assert!(matches!(&acknowledged, Message::Models(Action::ProviderPushed(_, Ok(_)))),
                 "generic ACTIVE must not reboot the old provider or hit generic managed validation");
@@ -63,9 +63,9 @@ fn endpoint_protocol_generic_active_then_managed_save_selection_and_cancel_use_n
             assert_eq!(store.list().unwrap().len(), saved_count);
             assert_eq!(std::fs::read(Preferences::path().unwrap()).unwrap(), preferences);
             assert_eq!(app.models.committed_provider_revision, committed);
-            assert_eq!(app.chat.settings_revision, revision);
+            assert_eq!(app.chat.settings_revision_for_test(), revision);
             let synchronize = app.update(acknowledged);
-            assert_eq!(app.chat.settings_revision, revision.wrapping_add(1));
+            assert_eq!(app.chat.settings_revision_for_test(), revision.wrapping_add(1));
             let synchronized = session_reply(synchronize).await;
             assert!(matches!(&synchronized, Message::Gateway(_, remote::Update::Configured(_, Ok(_)))));
             let _ = app.update(synchronized);
@@ -75,7 +75,7 @@ fn endpoint_protocol_generic_active_then_managed_save_selection_and_cancel_use_n
             assert_eq!(connection.request("runtime.describe", serde_json::json!({})).await.unwrap()["instance_id"], instance);
 
             // Leave the selected chat before exercising saved-row selection.
-            app.chat.sid = None;
+            app.chat.set_session_id_for_test(None);
             app.current = None;
             let generic = provider_reply(app.update(Message::Models(Action::UseEndpoint(generic_id)))).await;
             assert!(matches!(&generic, Message::Models(Action::ProviderPushed(_, Ok(_)))));
@@ -92,7 +92,7 @@ fn endpoint_protocol_generic_active_then_managed_save_selection_and_cancel_use_n
             managed_draft(&mut app);
             app.config.model = "abandoned-managed-model".into();
             let committed = app.models.committed_provider_revision;
-            let revision = app.chat.settings_revision;
+            let revision = app.chat.settings_revision_for_test();
             let preferences = std::fs::read(Preferences::path().unwrap()).unwrap();
             let saved_count = store.list().unwrap().len();
             let late = provider_reply(app.update(Message::Models(Action::SaveEndpoint))).await;
@@ -104,7 +104,7 @@ fn endpoint_protocol_generic_active_then_managed_save_selection_and_cancel_use_n
             assert_eq!(store.list().unwrap().len(), saved_count);
             assert_eq!(std::fs::read(Preferences::path().unwrap()).unwrap(), preferences);
             assert_eq!(app.models.committed_provider_revision, committed);
-            assert_eq!(app.chat.settings_revision, revision);
+            assert_eq!(app.chat.settings_revision_for_test(), revision);
 
             // Retiring a not-yet-polled typed Save must refuse before its RPC.
             managed_draft(&mut app);

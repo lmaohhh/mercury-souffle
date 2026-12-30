@@ -202,6 +202,10 @@ impl View {
 }
 #[cfg(test)]
 impl View {
+    pub(super) fn settings_revision_for_test(&self) -> u64 {
+        self.settings_revision
+    }
+
     pub(super) fn pending_submission_for_test(&self) -> Option<(&str, &Value)> {
         self.pending.as_ref().map(|pending| (pending.id.as_str(), &pending.params))
     }

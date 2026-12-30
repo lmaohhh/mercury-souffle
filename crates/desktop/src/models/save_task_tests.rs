@@ -116,16 +116,16 @@ async fn busy_save_and_route_owned_replies() {
         "submission_id":"other-viewer-turn", "text":"hold this turn"})).await.unwrap();
     tokio::time::timeout(Duration::from_secs(15), peer.state.entered.notified()).await.unwrap();
     // Another viewer owns the running turn; this window has an actual selected local session.
-    app.chat.sid = Some(sid.clone());
+    app.chat.set_session_id_for_test(Some(sid.clone()));
     app.current = Some(app.library.as_ref().unwrap().session(&sid).unwrap());
     assert!(!app.running);
     let instance = connection.request("runtime.describe", json!({})).await.unwrap()["instance_id"].clone();
-    let revision = app.chat.settings_revision;
+    let revision = app.chat.settings_revision_for_test();
     let committed = app.models.committed_provider_revision;
     let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
     let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
     let task = app.update(Message::Models(Action::SaveEndpoint));
-    assert_eq!(app.chat.settings_revision, revision, "Save gesture cannot schedule configure_session before its ACK");
+    assert_eq!(app.chat.settings_revision_for_test(), revision, "Save gesture cannot schedule configure_session before its ACK");
     assert!(store.list().unwrap().is_empty());
     let failed = provider_reply(task).await;
     let error = busy_error(&failed);
@@ -134,7 +134,7 @@ async fn busy_save_and_route_owned_replies() {
     assert_eq!(rejected_work.units(), 0);
     assert_eq!(app.models.error.as_deref(), Some(error.as_str()));
     assert_eq!(app.models.committed_provider_revision, committed);
-    assert_eq!(app.chat.settings_revision, revision);
+    assert_eq!(app.chat.settings_revision_for_test(), revision);
     assert!(app.models.selected_endpoint.is_none());
     assert!(store.list().unwrap().is_empty());
     assert!(app.models.held.as_ref().unwrap().config == active);
@@ -163,7 +163,7 @@ async fn busy_save_and_route_owned_replies() {
     assert!(app.models.error.is_none(), "B's real successful catalog cannot resurrect A's failed Save");
     assert_eq!(app.models.catalog_scope.as_deref(), Some(other_base.as_str()));
     assert_eq!(peer.state.catalogs.load(Ordering::SeqCst), 3);
-    assert_eq!(app.chat.settings_revision, revision);
+    assert_eq!(app.chat.settings_revision_for_test(), revision);
     assert_eq!(std::fs::read(Preferences::path().unwrap()).unwrap(), preferences);
     assert!(store.list().unwrap().is_empty());
 
@@ -176,10 +176,10 @@ async fn busy_save_and_route_owned_replies() {
     let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
     let reply = provider_reply(app.update(Message::Models(Action::SaveEndpoint))).await;
     assert!(matches!(&reply, Message::Models(Action::ProviderPushed(_, Ok(_)))));
-    assert_eq!(app.chat.settings_revision, revision);
+    assert_eq!(app.chat.settings_revision_for_test(), revision);
     assert_eq!(std::fs::read(Preferences::path().unwrap()).unwrap(), preferences);
     let synchronization = app.update(reply);
-    assert_eq!(app.chat.settings_revision, revision.wrapping_add(1));
+    assert_eq!(app.chat.settings_revision_for_test(), revision.wrapping_add(1));
     let synchronized = configured_reply(synchronization).await;
     assert!(matches!(&synchronized, Message::Gateway(_, remote::Update::Configured(_, Ok(_)))));
     let _ = app.update(synchronized);

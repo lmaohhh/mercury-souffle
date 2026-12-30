@@ -2267,7 +2267,7 @@ mod tests {
             let active = app.config.clone();
             let prefs = || std::fs::read(Preferences::path().unwrap()).ok();
             let before = prefs();
-            let revision = app.chat.settings_revision;
+            let revision = app.chat.settings_revision_for_test();
             let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
             for protocol in EndpointProtocol::ALL {
                 let options = serde_json::json!(app.models.options);
@@ -2278,7 +2278,7 @@ mod tests {
                 assert_eq!(app.config.base_url, active.base_url);
                 assert_eq!(app.config.model, active.model);
                 assert_eq!(serde_json::json!(app.models.options), options);
-                assert_eq!(app.chat.settings_revision, revision);
+                assert_eq!(app.chat.settings_revision_for_test(), revision);
                 assert_eq!(prefs(), before);
                 assert!(vault.list().unwrap().is_empty());
                 let _ = app.update(Message::Models(Action::Loaded(owner, Err("stale catalog".into()))));
@@ -2329,10 +2329,10 @@ mod tests {
             let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
             let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
             app.models.vault = None;
-            let revision = app.chat.settings_revision;
+            let revision = app.chat.settings_revision_for_test();
             let _ = app.update(Message::Models(Action::SaveEndpoint));
             assert!(app.models.error.is_some());
-            assert_eq!(app.chat.settings_revision,revision);
+            assert_eq!(app.chat.settings_revision_for_test(),revision);
             let _ = app.update(Message::Models(Action::CancelEndpoint));
             assert!(app.config == active);
         });
@@ -2344,10 +2344,10 @@ mod tests {
             let (mut app, _) = Mercury::new();
             app.config = Config { base_url:mercury_engine::OPENAI.into(), model:"fixture".into(), api_key:"fixture-key".into(), ..Default::default() };
             let _ = app.update(Message::SettingsView(settings::View::ApiKeys));
-            let revision = app.chat.settings_revision;
+            let revision = app.chat.settings_revision_for_test();
             let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
             assert_eq!(app.config.endpoint_protocol,Some(EndpointProtocol::Responses));
-            assert_eq!(app.chat.settings_revision,revision);
+            assert_eq!(app.chat.settings_revision_for_test(),revision);
             let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
             assert!(app.config.endpoint_protocol.is_none());
         });

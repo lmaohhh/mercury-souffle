@@ -79,10 +79,10 @@ fn endpoint_protocol_real_save_task_waits_for_owned_ack_and_cancel_retires_it() 
             let active = app.config.clone();
             let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
             let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
-            let revision = app.chat.settings_revision;
+            let revision = app.chat.settings_revision_for_test();
             let preferences = std::fs::read(Preferences::path().unwrap()).ok();
             let work = app.update(Message::Models(Action::SaveEndpoint));
-            assert_eq!(app.chat.settings_revision, revision, "Save gesture must not start configure_session");
+            assert_eq!(app.chat.settings_revision_for_test(), revision, "Save gesture must not start configure_session");
             assert!(store.list().unwrap().is_empty());
             // Run the real native RPC, but deliberately delay delivery of its acknowledgement.
             let acknowledged = provider_reply(work).await;
@@ -93,7 +93,7 @@ fn endpoint_protocol_real_save_task_waits_for_owned_ack_and_cancel_retires_it() 
             assert_eq!(stale.units(), 0, "an abandoned ACK schedules no captured settings task");
             assert!(app.config == active);
             assert!(store.list().unwrap().is_empty());
-            assert_eq!(app.chat.settings_revision, revision);
+            assert_eq!(app.chat.settings_revision_for_test(), revision);
             let _ = app.update(Message::SettingsView(settings::View::CustomEndpoints));
             let _ = app.update(Message::Models(Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
             let reply = provider_reply(app.update(Message::Models(Action::SaveEndpoint))).await;

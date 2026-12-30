@@ -11,10 +11,10 @@ fn endpoint_protocol_current_agent_embedded_providers_obeys_draft_save_and_cance
         app.profiles.selected=Some(app.profiles.current_name().to_owned());
         let _=app.update(Message::Profile(Action::Settings(Some(Section::Providers))));
         assert!(current_provider_form(&app));
-        let revision=app.chat.settings_revision;
+        let revision=app.chat.settings_revision_for_test();
         let _=app.update(Message::Models(crate::models::Action::EndpointProtocol(Some(EndpointProtocol::Responses))));
         assert_eq!(app.config.endpoint_protocol,Some(EndpointProtocol::Responses));
-        assert_eq!(app.chat.settings_revision,revision);
+        assert_eq!(app.chat.settings_revision_for_test(),revision);
         let _=app.update(Message::Models(crate::models::Action::CancelEndpoint));
         assert!(app.config==baseline);
         assert!(!current_provider_form(&app));
