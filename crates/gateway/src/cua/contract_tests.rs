@@ -227,7 +227,7 @@ async fn batch_rejects_extra_envelope_fields_instead_of_ignoring_them() {
 async fn capture(tool: &ExternalTool, driver: &ScriptedDriver) -> Value {
     driver.expect(
         "get_window_state",
-        json!({"pid":7,"window_id":11,"capture_mode":"vision"}),
+        json!({"pid":7,"window_id":11,"include_screenshot":true,"include_accessibility_tree":true,"tree_format":"elements"}),
         json!({"structuredContent":{"elements":[{"element_token":"s0000002a:7","role":"button"}]}}),
     );
     let arguments = json!({"action":"capture","pid":7,"window_id":11});
