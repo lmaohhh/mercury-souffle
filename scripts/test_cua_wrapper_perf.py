@@ -275,6 +275,39 @@ class ProtocolMechanisms(unittest.TestCase):
             (home/"reply.template").write_bytes((root/"reply.template").read_bytes())
             with self.assertRaisesRegex(c.Invalid,"private"):m.store.size()
 
+    def test_retired_peer_unlink_does_not_hide_surviving_charge(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        def node(name,mode,size=0):
+            path=mock.Mock();path.name=name
+            path.lstat.return_value=types.SimpleNamespace(st_mode=mode,st_nlink=1,st_size=size)
+            return path
+        m=object.__new__(runner.Measurement)
+        m.private=node("private",0o040700);home=node("worker",0o040700)
+        root=node("mercury-cua-perf-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",0o040700)
+        gone=node("eof.seen",0o100600,3);live=node("peer.script",0o100600,7)
+        m.private.iterdir.return_value=[home];home.iterdir.return_value=[root]
+        m.home_sessions={home:"worker"};m.inputs={}
+        peer=dict(root=root,exit=dict(eof=True))
+        m.active=dict(home=home,request=dict(case="T1",op="time"),peers=[peer],observed=set())
+        gate=threading.Barrier(2,timeout=5)
+        def listing():
+            entries=[gone,live]
+            gate.wait();gate.wait()  # unlink after enumeration, before the first lstat
+            return iter(entries)
+        def dispose():
+            gate.wait();gone.lstat.side_effect=FileNotFoundError;gate.wait()
+        root.iterdir.side_effect=listing
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            done=pool.submit(dispose)
+            charge=m.private_output_bytes()
+            done.result()
+        self.assertEqual(charge,7)
+        root.iterdir.side_effect=None;root.iterdir.return_value=[gone,live]
+        del peer["exit"]
+        with self.assertRaisesRegex(c.Invalid,"unexpected private file disappearance"):
+            m.private_output_bytes()
+
     def test_reparse_even_when_privately_named(self):
         with tempfile.TemporaryDirectory() as td:
             m=object.__new__(runner.Measurement);m.private=Path(td);m.home_sessions={};m.inputs={};m.active=None
