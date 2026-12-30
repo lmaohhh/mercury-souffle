@@ -2,6 +2,14 @@ use super::*;
 use support::{Frame, tool_reply};
 use mercury_engine::{Entry, Status, usage};
 
+// Compare the complete retained History, including its private summary/version,
+// through native Clone/PartialEq. Only the newly appended turn is omitted.
+fn assert_prior_history_unchanged(actual: &mercury_engine::History, prior: &mercury_engine::History) {
+    let mut retained = actual.clone();
+    retained.turns.truncate(prior.turns.len());
+    assert_eq!(&retained, prior, "raw prior history and summary must remain unchanged");
+}
+
 fn accepted_tool_response(text: &str) -> String {
     let content = format!("data: {}\n\n", json!({"choices":[{"index":0,"delta":{"content":text},"finish_reason":null}]}));
     let tool = tool_reply(Wire::Chat, &[("pending-after-complete", "mcp__blocked", json!({"body":"gated-native-tool"}))]);
@@ -88,7 +96,7 @@ async fn preflight_summary_loop_records_its_route_bill_and_terminal_receipt_once
     let turn=&session.history().turns[4];
     assert!(matches!(&turn.status,Status::Failed(reason) if reason.contains(mercury_engine::loop_guard::OUTPUT_NOTICE)&&!reason.contains("route was chosen")));
     assert!(turn.guards.guard_output.is_some());assert!(turn.entries.is_empty(),"summary stop happens before chat inference");
-    assert_eq!(&session.history().turns[..4],prior.turns.as_slice());assert_eq!(session.history().summary,prior.summary);
+    assert_eq!(&session.history().turns[..4],prior.turns.as_slice());assert_prior_history_unchanged(session.history(),&prior);
     let records=usage::read(root.path()).unwrap();assert_eq!(records.len(),1);
     assert_eq!(records[0].turn,4);assert_eq!(records[0].model,"preflight-route-fixture");
     assert_eq!(records[0].route,session.effective_route().unwrap().provider);
@@ -147,7 +155,7 @@ async fn fallback_preflight_summary_loop_bills_the_physical_secondary_route_once
     tokio::time::timeout(std::time::Duration::from_secs(30),session.turn(primary,"fallback summary marker".into(),events,CancellationToken::new())).await.expect("fallback summary deadline").unwrap();
     let turn=&session.history().turns[4];
     assert!(matches!(&turn.status,Status::Failed(reason) if reason.contains(mercury_engine::loop_guard::OUTPUT_NOTICE)));
-    assert!(turn.guards.guard_output.is_some());assert_eq!(&session.history().turns[..4],prior.turns.as_slice());assert_eq!(session.history().summary,prior.summary);
+    assert!(turn.guards.guard_output.is_some());assert_eq!(&session.history().turns[..4],prior.turns.as_slice());assert_prior_history_unchanged(session.history(),&prior);
     let records=usage::read(root.path()).unwrap();assert_eq!(records.len(),1);assert_eq!(records[0].turn,4);
     assert_eq!(records[0].model,"summary-secondary");assert_eq!(records[0].route,secondary_scope);assert_ne!(records[0].route,primary_scope);
     assert_eq!(records[0].usage,usage::Usage{input:79,output:17,cache_read:0,cache_write:0});
