@@ -536,15 +536,7 @@ impl Session {
         }
         // A direct engine caller may supply only a Go endpoint and model. Recover the saved
         // native route so the base chat path does not silently use Chat Completions.
-        if needs_saved_native_route(&options, &config) {
-            let root = self.profile_root.join("providers");
-            if root.is_dir()
-                && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&root)
-                    .and_then(|store| store.native_route_for_config(&config))
-            {
-                options.fill_native_route(&route);
-            }
-        }
+        self.restore_saved_native_route(&config,&mut options);
         options.validate()?;
         Attachment::validate_set(&attachments)?;
         let input = if controls.restricted { SessionInput::TextOnly } else { self.input };
@@ -748,6 +740,27 @@ impl Session {
         }
         if save_terminal { self.publish(&events, controls.defer_history())?; }
         Ok(())
+    }
+
+    fn restore_saved_native_route(&self, config: &Config, options: &mut models::GenerationOptions) {
+        if needs_saved_native_route(options,config) {
+            let root = self.profile_root.join("providers");
+            if root.is_dir() && let Ok(Some(route)) = crate::credentials::EndpointStore::open(&root)
+                .and_then(|store|store.native_route_for_config(config)) {
+                options.fill_native_route(&route);
+            }
+        }
+    }
+
+    fn discard_rejected_reasoning(&mut self, rejected: bool, route: Option<&str>) {
+        if rejected && let Some(route) = route {
+            for entry in self.history.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
+                if let Entry::Assistant { continuation, .. } = entry
+                    && continuation.as_ref().is_some_and(|saved| saved.route == route) {
+                    history::ProviderContinuation::clear_reasoning(continuation,true);
+                }
+            }
+        }
     }
 
     fn settle_turn_guards(
@@ -1513,15 +1526,7 @@ impl Session {
             }
             self.summary_after_reply(&provider, budget, index, output.usage, sent_tokens,
                 controls, output.calls.is_empty(), cancel, events);
-            if output.rejected_reasoning && let Some(route) = continuation_route.as_deref() {
-                for entry in self.history.turns.iter_mut().flat_map(|turn| &mut turn.entries) {
-                    if let Entry::Assistant { continuation, .. } = entry
-                        && continuation.as_ref().is_some_and(|saved| saved.route == route)
-                    {
-                        history::ProviderContinuation::clear_reasoning(continuation, true);
-                    }
-                }
-            }
+            self.discard_rejected_reasoning(output.rejected_reasoning,continuation_route.as_deref());
             continuation_route = output.replay_route.clone();
             if let Some(Entry::Assistant { continuation, .. }) = self.history.turns[index].entries.last_mut() {
                 *continuation = output.continuation;
@@ -2439,8 +2444,13 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
             }else{local}
         },
     }.unwrap_or_else(|error| json!({"error":format!("{error:#}")}));
-    if call.name=="get_current_time" && let Some(utc)=value["utc"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
-        let (time,zone)=if let Ok(zone)=settings.timezone.parse::<chrono_tz::Tz>() {
+    localize_tool_time(&call.name,&settings.timezone,&mut value);
+    Ok((true, value))
+}
+
+fn localize_tool_time(name: &str, timezone: &str, value: &mut Value) {
+    if name=="get_current_time" && let Some(utc)=value["utc"].as_str().and_then(|s|chrono::DateTime::parse_from_rfc3339(s).ok()) {
+        let (time,zone)=if let Ok(zone)=timezone.parse::<chrono_tz::Tz>() {
             (utc.with_timezone(&zone).to_rfc3339(),zone.to_string())
         } else {
             let local=utc.with_timezone(&chrono::Local);
@@ -2448,7 +2458,6 @@ async fn handle_tool(call: &ToolCall, index: usize, events: &Sender<Event>, cont
         };
         value["local"]=json!(time); value["timezone"]=json!(zone);
     }
-    Ok((true, value))
 }
 
 use skill_catalog::merge_skills;
