@@ -127,6 +127,42 @@ class Overlay(unittest.TestCase):
         for row in result["goldens"].values():
             self.assertNotIn("prepared_input_bytes", row)
 
+    def test_unextended_overlay_stops_before_creating_the_build_tree(self):
+        self.resources(False)
+        self.assertNotIn("native_inputs", self.load()["goldens"]["T1"])
+        args = SimpleNamespace(repo=ROOT, base=BASE, candidate=CANDIDATE,
+                               output=self.directory / "run", overlay_dir=self.root,
+                               overlay_manifest=self.root / MANIFEST)
+        create = mock.Mock(side_effect=AssertionError("legacy overlay reached build setup"))
+        windows = SimpleNamespace(private_directory=create)
+        with mock.patch.dict(sys.modules, {"cua_wrapper_perf_win": windows}), \
+                mock.patch.object(build, "host_windows", return_value=True):
+            with self.assertRaisesRegex(Invalid, "native measurement receipts"):
+                build.build(args)
+        create.assert_not_called()
+        self.assertFalse(args.output.exists())
+
+    def test_unextended_overlay_stops_before_measurement_or_replay(self):
+        import cua_wrapper_perf_common as common
+        import cua_wrapper_perf_verify as verify
+
+        self.resources(False)
+        overlay = self.load()
+        args = SimpleNamespace(output=self.directory, base=BASE, candidate=CANDIDATE,
+                               overlay_dir=self.root, overlay_manifest=self.root / MANIFEST)
+        receipt = dict(schema=1, base=BASE, candidate=CANDIDATE, overlay=overlay["manifest"],
+                       goldens=overlay["goldens"], source_contracts=overlay["source_contracts"],
+                       overlay_sha256=overlay["manifest_sha256"], runner_files={})
+        (self.directory / "build.json").write_bytes(encoded(receipt))
+        # Inventory is independent of the authenticated overlay's resource shape.
+        with mock.patch.object(common, "output_layout"), mock.patch.object(common, "OutputInventory"):
+            for measuring in (True, False):
+                with self.subTest(measuring=measuring), self.assertRaisesRegex(Invalid, "native measurement receipts"):
+                    try:
+                        verify.verify_build(args, measuring=measuring)
+                    except KeyError as error:
+                        self.fail(f"legacy overlay reached worker validation: {error}")
+
     def test_both_resource_shapes_pass_through_unchanged(self):
         for extended in (False, True):
             with self.subTest(extended=extended):

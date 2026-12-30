@@ -10,7 +10,7 @@ import stat
 from pathlib import Path
 import statistics
 from cua_wrapper_perf_common import (ARMS,BASE,CASES,LIMITS,MIB,CALLS,PEER_NAME,PEER_SOURCE,
-    checked_traces,exact,native_inputs,ping_cases,source_row,wire_bytes,MCP,
+    checked_traces,exact,native_inputs,ping_cases,source_row,wire_bytes,MCP,launch_spellings,
     allocation,calibration_iterations,compact,digest,distribution,file_hash,integer,
     read_json,require,response,sha,strict_json,confined,noop)
 
@@ -37,7 +37,7 @@ def verify_build(args, *, measuring=False):
             build.get("candidate")==args.candidate,"source identity mismatch")
     require(build["overlay_sha256"]==file_hash(args.overlay_manifest),"overlay identity mismatch")
     from cua_wrapper_perf_build import load_overlay
-    overlay=load_overlay(args.overlay_dir,args.overlay_manifest)
+    overlay=load_overlay(args.overlay_dir,args.overlay_manifest,for_measurement=True)
     require(overlay["manifest_sha256"]==build["overlay_sha256"],"overlay drift")
     exact(build["overlay"],overlay["manifest"],"overlay manifest drift")
     exact(build["goldens"],overlay["goldens"],"frozen golden manifest drift")
@@ -566,12 +566,7 @@ def expected_wire(count, sorted_map):
 def launch_digests(path, argv):
     # native_peer.rs records current_dir and current_exe. Windows can retain
     # the extended drive prefix on either. Never reopen a disposed directory.
-    def spellings(p):
-        yield str(p)
-        if p.drive.endswith(":") and len(p.drive) == 2:
-            yield "\\\\?\\" + str(p)
-
-    for home, exe in itertools.product(spellings(path.parent), spellings(path)):
+    for home, exe in itertools.product(launch_spellings(path.parent), launch_spellings(path)):
         # perf_fixture.rs hashes sorted UTF-8 JSON (not ASCII escapes).
         yield digest(wire_bytes(dict(args=argv, cwd=home, environment_names=[], executable=exe)))
 

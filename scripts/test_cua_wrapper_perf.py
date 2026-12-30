@@ -151,6 +151,66 @@ class BuildMechanisms(unittest.TestCase):
 
 
 class ProtocolMechanisms(unittest.TestCase):
+    def test_live_and_replayed_launch_evidence_agree_on_exact_drive_spellings(self):
+        from pathlib import PureWindowsPath
+
+        prefix = "\\\\?\\"
+        files = {"eof.seen": b"EOF", "wire.jsonl": fake.requests(1)}
+        # A Windows resolver may preserve either field's extended prefix.
+        class Drive(PureWindowsPath):
+            def resolve(self, *, strict=False):
+                return self
+
+            def samefile(self, other):
+                return str(self).removeprefix(prefix) == str(other)
+
+            def open(self, mode):
+                return io.BytesIO(files[self.name])
+
+            def lstat(self):
+                return types.SimpleNamespace(st_size=len(files[self.name]), st_mode=0o100600, st_nlink=1)
+
+        root = Drive(r"C:\owned space\雪\mercury-cua-perf-00000000-0000-4000-8000-000000000001")
+        exe = root / c.PEER_NAME
+        _, table = fake.resources()
+        sources = {name: dict(pristine={c.MCP: c.digest(blobs[c.MCP])},
+                              overlaid={c.MCP: c.digest(blobs[c.MCP])})
+                   for name, blobs in fake.archive_sources().items()}
+        run = runner.Measurement.__new__(runner.Measurement)
+        run.build = dict(sources=sources, source_contracts=table)
+        active = dict(home=root.parent, request=dict(iterations=1))
+        def read(launch):
+            files["launch.json"] = fake.encoded(launch)
+            with mock.patch.object(runner, "Path", Drive):
+                return run.read_transcript(root, active)["launch_sha256"]
+
+        for arm in ("B0", "B1", "C"):
+            run.home_sessions = {root.parent: "timing:0:" + arm}
+            argv = ["mcp", "--legacy-mcp"] if arm == "C" else ["mcp"]
+            expected = set()
+            for left, right in itertools.product(("", prefix), repeat=2):
+                launch = dict(args=argv, cwd=left + str(root), executable=right + str(exe),
+                              environment_names=[])
+                digest = c.digest(fake.encoded(launch))
+                expected.add(digest)
+                with self.subTest(arm=arm, cwd=left, exe=right):
+                    try:
+                        self.assertEqual(read(launch), digest)
+                    except c.Invalid as error:
+                        self.fail(f"owned Windows spelling rejected: {error}")
+            self.assertEqual(set(v.launch_digests(exe, argv)), expected)
+            plain = dict(launch, cwd=str(root), executable=str(exe))
+            for key, value in (("args", []), ("environment_names", ["PATH"]), ("cwd", str(root.parent)),
+                               ("cwd", str(root).lower()), ("cwd", str(root) + "\\."),
+                               ("executable", str(root / "other.exe")), ("executable", prefix * 2 + str(exe)),
+                               ("executable", str(exe) + " ")):
+                with self.subTest(arm=arm, field=key, value=value), self.assertRaisesRegex(c.Invalid, "native launch binding"):
+                    read(dict(plain, **{key: value}))
+            with mock.patch.object(Drive, "samefile", return_value=False), self.assertRaises(c.Invalid):
+                read(launch)
+            with mock.patch.object(Drive, "resolve", return_value=root.parent), self.assertRaises(c.Invalid):
+                read(launch)
+
     def test_libtest_banners_and_exact_marker_are_separate(self):
         with tempfile.TemporaryDirectory() as td:
             store=c.ArtifactStore(Path(td)/"results")
