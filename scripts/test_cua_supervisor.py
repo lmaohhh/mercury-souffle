@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Stdlib boundary fakes for supervision. Never call WinAPI or spawn real children."""
+from __future__ import annotations
+import contextlib
+import io
+import os
+from pathlib import Path
+import runpy
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import cua_supervisor as supervisor
+
+
+class FakeApi:
+    def __init__(self):
+        self.events, self.active, self.total = [], 0, 0
+        self.bad_limits, self.bad_accounting, self.stuck, self.bad_close = False, False, False, None
+        self.not_signaled = set()
+    def create_job(self): self.events.append("create"); return 10
+    def duplicate_root(self, process): self.events.append("duplicate"); return 20
+    def set_limits(self, job): self.events.append("limits")
+    def limits(self, job):
+        self.events.append("query limits")
+        return dict(flags=supervisor.LIMIT_FLAGS, process_limit_bytes=1 if self.bad_limits else supervisor.PROCESS_MEMORY,
+                    job_limit_bytes=supervisor.JOB_MEMORY, peak_process_bytes=1024, peak_job_bytes=2048)
+    def accounting(self, job):
+        self.events.append("accounting")
+        if self.bad_accounting: raise OSError("synthetic accounting fault")
+        return dict(active_processes=self.active, total_processes=self.total, terminated_processes=0)
+    def assign(self, job, root): self.events.append("assign"); self.active = self.total = 1
+    def is_member(self, job, process): return process in (20, 30)
+    def resume(self, root): self.events.append("resume")
+    def terminate_job(self, job):
+        self.events.append("terminate exact job")
+        if not self.stuck: self.active = 0
+    def terminate_root(self, root): self.events.append("terminate exact root")
+    def wait(self, handle, seconds):
+        self.events.append(("wait", handle))
+        return self.active == 0 and handle not in self.not_signaled
+    def open_process(self, pid): self.events.append(("open", pid)); return 30
+    def close(self, handle):
+        self.events.append(("close", handle))
+        if handle == self.bad_close: raise OSError("synthetic handle close fault")
+
+
+class FakeProcess:
+    def __init__(self, data=b"", *, pending=False):
+        self.stdout, self.stderr = io.BytesIO(data), io.BytesIO()
+        self.returncode, self.killed, self.waited = (None if pending else 0), False, False
+    def poll(self): return self.returncode
+    def kill(self): self.killed, self.returncode = True, -1
+    def wait(self, timeout): self.waited = True; return self.returncode
+
+
+class JobAccounting(unittest.TestCase):
+    def owned(self):
+        api = FakeApi()
+        job = supervisor.OwnedJob(FakeProcess(), api=api)
+        return api, job
+
+    def test_normal_and_forced_cleanup_require_zero_and_both_owned_handles(self):
+        for force in (False, True):
+            api, job = self.owned()
+            api.active = api.total = 2
+            job.pin_member(123)
+            job.sample()
+            if not force: api.active = 0
+            receipt = job.cleanup(force=force)
+            self.assertEqual(receipt["final_members"], 0)
+            self.assertEqual(receipt["total_processes"], 2)
+            self.assertTrue(receipt["root_signaled"])
+            self.assertEqual(receipt["member_handles_signaled"], 1)
+            self.assertTrue(receipt["handles_closed"])
+            self.assertEqual("terminate exact job" in api.events, force)
+            self.assertEqual([e for e in api.events if isinstance(e, tuple) and e[0] == "close"],
+                             [("close", 30), ("close", 20), ("close", 10)])
+            self.assertEqual(job.cleanup(force=force), receipt)
+
+    def test_wrong_memory_readback_never_resumes_or_assigns(self):
+        api = FakeApi()
+        api.bad_limits = True
+        with self.assertRaisesRegex(supervisor.ProbeFailure, "read back exactly"):
+            supervisor.OwnedJob(FakeProcess(), api=api)
+        self.assertNotIn("resume", api.events)
+        self.assertNotIn("assign", api.events)
+        self.assertIn("terminate exact root", api.events)
+        self.assertIn(("close", 10), api.events)
+
+    def test_missing_job_accounting_cannot_be_success(self):
+        api, job = self.owned()
+        api.bad_accounting = True
+        with self.assertRaisesRegex(supervisor.ProbeFailure, "Cannot prove zero") as raised:
+            job.cleanup(force=True)
+        self.assertIsNone(raised.exception.evidence["final_members"])
+        self.assertIn("terminate exact job", api.events)
+        self.assertIn(("close", 10), api.events)
+        with self.assertRaises(supervisor.ProbeFailure): job.cleanup(force=True)
+
+    def test_surviving_members_cannot_be_success(self):
+        api, job = self.owned()
+        api.stuck = True
+        tick = iter(range(0, 1000, 10))
+        with patch.object(supervisor.time, "monotonic", lambda: next(tick)):
+            with self.assertRaisesRegex(supervisor.ProbeFailure, "zero final"):
+                job.cleanup(force=True)
+        self.assertIn(("close", 10), api.events)
+
+    def test_zero_accounting_does_not_replace_owned_handle_liveness(self):
+        for handle in (20, 30):
+            api, job = self.owned()
+            api.active = api.total = 2
+            job.pin_member(123)
+            api.not_signaled.add(handle)
+            with self.subTest(handle=handle), self.assertRaisesRegex(supervisor.ProbeFailure, "did not signal"):
+                job.cleanup(force=True)
+            self.assertIn(("close", 10), api.events)
+
+    def test_close_fault_still_attempts_other_owned_handle_closes(self):
+        api, job = self.owned()
+        api.bad_close = 20
+        with self.assertRaisesRegex(supervisor.ProbeFailure, "synthetic handle close fault"):
+            job.cleanup(force=True)
+        self.assertIn(("close", 10), api.events)
+        self.assertFalse(job.receipt["handles_closed"])
+        api.bad_close = None
+        with self.assertRaisesRegex(supervisor.ProbeFailure, "prior failed cleanup"):
+            job.cleanup(force=True)
+
+    def test_normal_orphan_is_reaped_but_not_reported_as_natural_success(self):
+        api, job = self.owned()
+        tick = iter(range(0, 1000, 10))
+        with patch.object(supervisor.time, "monotonic", lambda: next(tick)):
+            with self.assertRaisesRegex(supervisor.ProbeFailure, "retained descendants"):
+                job.cleanup(force=False)
+        self.assertEqual(job.receipt["final_members"], 0)
+        self.assertIn("terminate exact job", api.events)
+
+    def test_force_cleanup_does_not_take_normal_retirement_grace(self):
+        api, job = self.owned()
+        with patch.object(supervisor.time, "sleep", side_effect=AssertionError("No normal grace on forced path")):
+            receipt = job.cleanup(force=True)
+        self.assertEqual(receipt["final_members"], 0)
+
+
+class DrainAndInvocation(unittest.TestCase):
+    def test_all_four_read_and_close_faults_survive_aggregation(self):
+        class Broken(io.BytesIO):
+            def read(self, count): raise OSError("synthetic read")
+            def close(self): super().close(); raise OSError("synthetic close")
+        process = FakeProcess()
+        process.stdout, process.stderr = Broken(), Broken()
+        with self.assertRaises(supervisor.ProbeFailure) as raised:
+            supervisor.collect(process, lambda: None, 1)
+        self.assertEqual({p for p, _ in raised.exception.issues}, {"stdout.read", "stdout.close", "stderr.read", "stderr.close"})
+        self.assertTrue(raised.exception.evidence["drains_stopped"])
+        self.assertTrue(process.waited)
+
+    def test_monitor_error_is_not_mistaken_for_timeout(self):
+        process = FakeProcess(pending=True)
+        closed = []
+        def monitor(): raise OSError("synthetic monitor fault")
+        with self.assertRaises(supervisor.ProbeFailure) as raised:
+            supervisor.collect(process, lambda: closed.append(True), 1, monitor=monitor)
+        self.assertEqual(raised.exception.reason, "monitor")
+        self.assertEqual(closed, [True])
+        self.assertTrue(process.waited)
+        self.assertTrue(process.killed)
+
+    def test_combined_output_bound_covers_both_streams(self):
+        process, state = FakeProcess(b"a" * 20), {}
+        process.stderr = io.BytesIO(b"b" * 20)
+        with self.assertRaises(supervisor.ProbeFailure) as raised:
+            supervisor.collect(process, lambda: None, 1, maximum=30, evidence=state)
+        self.assertEqual(raised.exception.reason, "output")
+        self.assertEqual(state["captured_bytes"], 30)
+        self.assertTrue(state["drains_stopped"])
+
+    def test_unstopped_drain_is_a_cleanup_failure_not_timeout_proof(self):
+        class StuckThread:
+            def __init__(self, **kwargs): pass
+            def start(self): pass
+            def is_alive(self): return True
+            def join(self, timeout): pass
+        with patch.object(supervisor.threading, "Thread", StuckThread):
+            with self.assertRaisesRegex(supervisor.ProbeFailure, "drain threads did not stop") as raised:
+                supervisor.collect(FakeProcess(), lambda: None, 0)
+        self.assertEqual(raised.exception.reason, "cleanup")
+
+    def test_thread_start_failure_closes_unstarted_stream(self):
+        class Thread:
+            count = 0
+            def __init__(self, target, args, **kwargs): self.target, self.args = target, args
+            def start(self):
+                Thread.count += 1
+                if Thread.count == 2: raise OSError("synthetic thread start fault")
+                self.target(*self.args)
+            def is_alive(self): return False
+            def join(self, timeout): pass
+        process = FakeProcess()
+        with patch.object(supervisor.threading, "Thread", Thread):
+            with self.assertRaisesRegex(supervisor.ProbeFailure, "thread start fault"):
+                supervisor.collect(process, lambda: None, 1)
+        self.assertTrue(process.stderr.closed)
+        self.assertTrue(process.waited)
+
+    def test_public_probe_body_retains_receipts_deadlines_and_no_tool_calls(self):
+        probe = runpy.run_path(str(Path(__file__).with_name("probe-cua-windows.py")))
+        with tempfile.TemporaryDirectory(prefix="metadata-fake-") as temporary:
+            directory = Path(temporary)
+            (directory / "cua-driver.exe").write_bytes(b"SYNTHETIC NEVER EXECUTED")
+            engine = directory / "engine.exe"
+            engine.write_bytes(b"SYNTHETIC NEVER EXECUTED")
+            summary = dict(closed=True, refreshed=True, tools_call_count=0, required_tool_count=8)
+            calls = []
+            def run(argv, seconds, **kwargs):
+                calls.append((argv, seconds, kwargs))
+                return (b"cua-driver 0.88.2\n" if len(calls) == 1 else __import__("json").dumps(summary).encode(), b"")
+            with patch.dict(probe["probe"].__globals__, verify_directory=lambda p: {"verified": True}, run_owned=run):
+                result = probe["probe"](directory, engine)
+        self.assertTrue(result["version_exact"])
+        self.assertEqual([c[1] for c in calls], [15, 60])
+        self.assertEqual(calls[0][2], {})
+        self.assertEqual(calls[1][2], {"engine": True})
+        self.assertEqual(calls[0][0][1:], ["--version"])
+
+    def test_run_owned_preserves_suspended_creation_environment_cwd_and_reaps_handle(self):
+        class Handle:
+            closed = False
+            def Close(self): self.closed = True
+        for engine in (False, True):
+            process, api = FakeProcess(), FakeApi()
+            process._handle = Handle()
+            job = supervisor.OwnedJob(process, api=api)
+            api.active = 0
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}), patch.object(supervisor, "OwnedJob", return_value=job), patch.object(supervisor.subprocess, "Popen", return_value=process) as popen:
+                self.assertEqual(supervisor.run_owned(["C:/synthetic/probe.exe", "arg"], 1, engine=engine), (b"", b""))
+            kwargs = popen.call_args.kwargs
+            self.assertEqual(kwargs["env"], {"GITHUB_ACTIONS": "true"} if engine else {})
+            self.assertEqual(kwargs["cwd"], str(Path("C:/synthetic")))
+            self.assertEqual(kwargs["creationflags"], 0x4 | 0x08000000)
+            self.assertEqual(kwargs["stdin"], supervisor.subprocess.DEVNULL)
+            self.assertTrue(process._handle.closed)
+
+    def test_selftest_cli_does_not_require_or_touch_driver_root(self):
+        probe = runpy.run_path(str(Path(__file__).with_name("probe-cua-windows.py")))
+        def forbidden(*args): raise AssertionError("Must not enter driver probe")
+        with patch.dict(probe["main"].__globals__, supervisor_self_test=lambda: {"synthetic_cli": True}, probe=forbidden), patch.object(sys, "argv", ["probe-cua-windows.py", "--supervisor-self-test"]), contextlib.redirect_stdout(io.StringIO()) as output:
+            probe["main"]()
+        self.assertIn('"synthetic_cli": true', output.getvalue())
+
+
+class SelftestDecisionOracles(unittest.TestCase):
+    def fake_run(self, mutation=None):
+        def run(argv, seconds, *, evidence, observer, **kwargs):
+            mode, directory, nonce = argv[-3], Path(argv[-2]), argv[-1]
+            supervisor.marker(directory, "root-ready.json", dict(nonce=nonce, pid=101, grandchild_pid=102))
+            supervisor.marker(directory, "grandchild-ready.json", dict(nonce=nonce, pid=102))
+            class Job:
+                def sample(self): return dict(active_processes=2, total_processes=2)
+                def pin_member(self, pid):
+                    if pid != 102: raise AssertionError("Wrong synthetic member")
+            caught = None
+            try:
+                observer(Job(), dict(active_processes=2, total_processes=2))
+                if mode == "memory":
+                    supervisor.marker(directory, "memory-result.json", dict(nonce=nonce, denied=True, request_bytes=supervisor.PROCESS_MEMORY))
+                    observer(Job(), dict(active_processes=2, total_processes=2))
+            except supervisor.ProbeFailure as error: caught = error
+            except OSError as error: caught = supervisor.ProbeFailure("monitor", [("monitor", error)])
+            evidence.update(drains_stopped=True, popen_handle_closed=True, captured_bytes=supervisor.MAX_OUTPUT if mode == "output" else 0,
+                cleanup=dict(final_members=0, root_signaled=True, handles_closed=True, pinned_members=1,
+                    member_handles_signaled=1, total_processes=2, terminated=mode != "normal",
+                    flags=supervisor.LIMIT_FLAGS, process_limit_bytes=512 * 1024 * 1024,
+                    job_limit_bytes=1024 * 1024 * 1024, peak_process_bytes=1024, peak_job_bytes=2048))
+            if mutation: mutation(mode, evidence)
+            if caught: raise caught
+            if mode == "timeout": raise supervisor.ProbeDeadline("synthetic intended deadline")
+            if mode == "output": raise supervisor.ProbeFailure("output")
+            return b"", b""
+        return run
+
+    def exercise(self, fake):
+        with tempfile.TemporaryDirectory(prefix="selftest-fake-") as temporary:
+            with patch.dict(os.environ, {"GITHUB_ACTIONS": "true", "RUNNER_TEMP": temporary}), patch.object(supervisor, "run_owned", fake):
+                return supervisor.supervisor_self_test()
+
+    def test_all_hosted_selftest_decisions_with_fakes_only(self):
+        result = self.exercise(self.fake_run())
+        self.assertEqual(result["supervisor_self_test"], "PASS")
+        self.assertEqual([row["mode"] for row in result["cases"]], ["normal", "timeout", "output", "memory", "monitor"])
+        self.assertTrue(all(row["cleanup"]["final_members"] == 0 and row["artifact_bytes"] > 0 for row in result["cases"]))
+
+    def test_missing_zero_handle_or_drain_proof_refuses(self):
+        for target in ("final_members", "root_signaled", "handles_closed", "member_handles_signaled", "drains_stopped", "popen_handle_closed"):
+            def mutate(mode, state):
+                if target in state: state[target] = False
+                else: state["cleanup"][target] = 1 if target == "final_members" else False
+            with self.subTest(target=target), self.assertRaises(supervisor.ProbeFailure):
+                self.exercise(self.fake_run(mutate))
+
+    def test_memory_proof_and_output_saturation_cannot_be_omitted(self):
+        for field in ("process_limit_bytes", "job_limit_bytes", "peak_job_bytes", "captured_bytes"):
+            def mutate(mode, state):
+                if field == "captured_bytes":
+                    if mode == "output": state[field] = 0
+                else:
+                    state["cleanup"][field] = 0 if field != "peak_job_bytes" else 1024 * 1024 * 1024 + 1
+            with self.subTest(field=field), self.assertRaises((OSError, ValueError)):
+                self.exercise(self.fake_run(mutate))
+
+    def test_artifact_monitor_checks_real_nonempty_fixture_and_limit(self):
+        with tempfile.TemporaryDirectory(prefix="artifact-fake-") as temporary:
+            directory = Path(temporary)
+            supervisor.marker(directory, "root-ready.json", {"nonce": "a" * 32})
+            self.assertGreater(supervisor.check_artifacts(directory), 0)
+            with patch.object(supervisor, "MAX_SELFTEST_ARTIFACTS", 1), self.assertRaisesRegex(OSError, "byte limit"):
+                supervisor.check_artifacts(directory)
+            (directory / "unexpected").write_bytes(b"x")
+            with self.assertRaisesRegex(OSError, "Unexpected"):
+                supervisor.check_artifacts(directory)
+
+
+if __name__ == "__main__":
+    unittest.main()

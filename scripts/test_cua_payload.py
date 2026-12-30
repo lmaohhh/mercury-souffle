@@ -263,5 +263,101 @@ class BoundedProbe(unittest.TestCase):
                 self.assertTrue(process.killed)
 
 
+class SupervisorCorrections(unittest.TestCase):
+    """Boundary fakes only; this class never creates a process or calls Windows."""
+    def test_drain_read_and_close_errors_never_report_success(self):
+        import threading
+        class Broken(io.BytesIO):
+            def __init__(self, operation):
+                super().__init__(b"cua-driver 0.88.2\n")
+                self.operation = operation
+            def read(self, count):
+                if self.operation == "read":
+                    raise OSError("synthetic read fault")
+                return super().read(count)
+            def close(self):
+                super().close()
+                if self.operation == "close":
+                    raise OSError("synthetic close fault")
+        class Process:
+            returncode = 0
+            def poll(self): return self.returncode
+            def wait(self, timeout): return self.returncode
+        for index in (0, 1):
+            for operation in ("read", "close"):
+                process = Process()
+                streams = [io.BytesIO(), io.BytesIO()]
+                streams[index] = Broken(operation)
+                process.stdout, process.stderr = streams
+                closed = []
+                with self.subTest(index=index, operation=operation), patch.object(threading, "excepthook", lambda args: None):
+                    with self.assertRaisesRegex((OSError, ValueError), "synthetic .* fault"):
+                        PROBE["collect"](process, lambda: closed.append(True), 1)
+                self.assertEqual(closed, [True])
+
+    def test_job_memory_limits_are_applied_and_read_back_before_resume(self):
+        import ctypes
+        events, configured = [], []
+        class Call:
+            def __init__(self, function): self.function = function
+            def __call__(self, *args): return self.function(*args)
+        class Kernel:
+            def __init__(self):
+                def set_limits(handle, kind, ptr, size):
+                    configured.append(bytes(ptr._obj))
+                    events.append(("limits", ptr._obj.basic.flags, ptr._obj.process_memory, ptr._obj.job_memory))
+                    return 1
+                def query(handle, kind, ptr, size, returned):
+                    if kind == 9:
+                        ctypes.memmove(ptr, configured[-1], len(configured[-1]))
+                    elif kind == 1:
+                        ptr._obj.total_processes = 1
+                        ptr._obj.active_processes = 0
+                    events.append(("query", kind))
+                    return 1
+                def duplicate(*args):
+                    args[3]._obj.value = 55
+                    return 1
+                def membership(process, job, result):
+                    result._obj.value = 1
+                    return 1
+                functions = dict(CreateJobObjectW=lambda *a: 44, SetInformationJobObject=set_limits,
+                    QueryInformationJobObject=query, AssignProcessToJobObject=lambda *a: events.append(("assign",)) or 1,
+                    CloseHandle=lambda *a: 1, OpenProcess=lambda *a: 66, GetCurrentProcess=lambda: 99, DuplicateHandle=duplicate,
+                    IsProcessInJob=membership, WaitForSingleObject=lambda *a: 0,
+                    TerminateJobObject=lambda *a: 1, TerminateProcess=lambda *a: 1,
+                    NtResumeProcess=lambda *a: events.append(("resume",)) or 0)
+                for name, function in functions.items(): setattr(self, name, Call(function))
+        class Process:
+            _handle = 88
+        kernel = Kernel()
+        with patch.object(ctypes, "WinDLL", lambda *a, **k: kernel, create=True):
+            job = PROBE["OwnedJob"](Process())
+            try:
+                limits = next(row for row in events if row[0] == "limits")
+                self.assertEqual(limits[1] & (0x2000 | 0x100 | 0x200), 0x2000 | 0x100 | 0x200)
+                self.assertEqual(limits[1] & (0x800 | 0x1000), 0, "no breakaway flags")
+                self.assertEqual(limits[2:], (512 * 1024 * 1024, 1024 * 1024 * 1024))
+                self.assertLess(events.index(limits), events.index(("assign",)))
+                self.assertLess(events.index(("query", 9)), events.index(("resume",)))
+            finally:
+                job.close()
+
+    def test_cleanup_fault_does_not_skip_exact_root_reap(self):
+        class Process:
+            def __init__(self):
+                self.stdout, self.stderr = io.BytesIO(), io.BytesIO()
+                self.returncode, self.waited, self.killed = None, False, False
+            def poll(self): return self.returncode
+            def kill(self): self.killed, self.returncode = True, -1
+            def wait(self, timeout): self.waited = True; return self.returncode
+        def close_fault(): raise OSError("synthetic cleanup fault")
+        process = Process()
+        with self.assertRaisesRegex((OSError, ValueError), "synthetic cleanup fault"):
+            PROBE["collect"](process, close_fault, 0)
+        self.assertTrue(process.killed)
+        self.assertTrue(process.waited)
+
+
 if __name__ == "__main__":
     unittest.main()
