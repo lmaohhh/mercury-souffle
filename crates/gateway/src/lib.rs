@@ -4708,6 +4708,44 @@ impl Shared {
         !stream.hold.holding() && has_calls && has_text && stream.sealed.insert(index)
     }
 
+    fn handle_snapshot(self: &Arc<Self>, session: &Arc<LiveSession>, history: History, stream: &mut TurnStream) {
+        if let Some(turn) = history.turns.last() {
+            let turn = turn.accepted_view();
+            for (index, entry) in turn.entries.iter().enumerate() {
+                match entry {
+                    Entry::User { .. } => {}
+                    Entry::Assistant { text, calls, .. } => {
+                        if Self::should_publish_interim(stream, index, !calls.is_empty(), !text.is_empty())
+                        {
+                            self.emit(session,"message.interim",json!({"text":text,"already_streamed":true,"turn_id":stream.id,"segment":stream.segment}));
+                            stream.segment += 1;
+                            stream.offset = 0;
+                        }
+                        for call in calls {
+                            if stream.tools.insert(call.id.clone()) {
+                                if let Some((feedback, stop)) = stream.first_tool_feedback.take()
+                                    && !stop.is_cancelled()
+                                {
+                                    feedback(stop);
+                                }
+                                self.emit(session,"tool.start",json!({"tool_id":call.id,"name":call.name,"args":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null),"args_text":call.arguments}));
+                            }
+                        }
+                    }
+                    Entry::Tool {
+                        id, name, result, approved, ..
+                    } => {
+                        if stream.results.insert(id.clone()) {
+                            self.emit(session,"tool.complete",json!({"tool_id":id,"name":name,"approved":approved,"result":serde_json::from_str::<Value>(result).unwrap_or_else(|_|json!(result)),"result_text":result}));
+                        }
+                    }
+                }
+            }
+        }
+        self.settle_snapshot(session, stream, history.turns.last());
+        lock(&session.view).history = history;
+    }
+
     fn handle_event(
         self: &Arc<Self>,
         session: &Arc<LiveSession>,
@@ -4753,43 +4791,7 @@ impl Shared {
             Event::ReasoningSummary(text) => self.emit(session, "reasoning.available", json!({
                 "text":text,"turn_id":stream.id,"segment":stream.segment
             })),
-            Event::Snapshot(history) => {
-                if let Some(turn) = history.turns.last() {
-                    let turn = turn.accepted_view();
-                    for (index, entry) in turn.entries.iter().enumerate() {
-                        match entry {
-                            Entry::User { .. } => {}
-                            Entry::Assistant { text, calls, .. } => {
-                                if Self::should_publish_interim(stream, index, !calls.is_empty(), !text.is_empty())
-                                {
-                                    self.emit(session,"message.interim",json!({"text":text,"already_streamed":true,"turn_id":stream.id,"segment":stream.segment}));
-                                    stream.segment += 1;
-                                    stream.offset = 0;
-                                }
-                                for call in calls {
-                                    if stream.tools.insert(call.id.clone()) {
-                                        if let Some((feedback, stop)) = stream.first_tool_feedback.take()
-                                            && !stop.is_cancelled()
-                                        {
-                                            feedback(stop);
-                                        }
-                                        self.emit(session,"tool.start",json!({"tool_id":call.id,"name":call.name,"args":serde_json::from_str::<Value>(&call.arguments).unwrap_or(Value::Null),"args_text":call.arguments}));
-                                    }
-                                }
-                            }
-                            Entry::Tool {
-                                id, name, result, approved, ..
-                            } => {
-                                if stream.results.insert(id.clone()) {
-                                    self.emit(session,"tool.complete",json!({"tool_id":id,"name":name,"approved":approved,"result":serde_json::from_str::<Value>(result).unwrap_or_else(|_|json!(result)),"result_text":result}));
-                                }
-                            }
-                        }
-                    }
-                }
-                self.settle_snapshot(session, stream, history.turns.last());
-                lock(&session.view).history = history;
-            }
+            Event::Snapshot(history) => self.handle_snapshot(session, history, stream),
             Event::Approval { call, answer, expires_ms } => {
                 if stream.unattended { let _ = answer.try_send(false); return; }
                 let tool = messaging::tool_key(&call.name, &call.arguments).ok();
