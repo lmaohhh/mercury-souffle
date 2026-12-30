@@ -176,6 +176,7 @@ class WindowsApi:
 class OwnedJob:
     def __init__(self, process, *, api=None):
         self.api = WindowsApi() if api is None else api
+        self.root_pid = process.pid  # Popen identity for marker comparison only; never reopen the root
         self.handle, self.root, self.members = None, None, []
         self.assigned, self.closed, self.cleanup_error = False, False, None
         self.last, self.receipt, self.samples = {}, {}, 0
@@ -472,6 +473,37 @@ def read_marker(directory, name, nonce):
     return value
 
 
+def fixture_identity_error(root_pid, root, child):
+    reported, descendant = root.get("grandchild_pid"), child.get("pid")
+    pids = (root_pid, root.get("pid"), reported, descendant)
+    if not all(type(pid) is int and 0 < pid <= 0xFFFFFFFF for pid in pids):
+        return "invalid-pid"
+    if root["pid"] != root_pid:
+        return "root-pid"
+    if reported != descendant:
+        return "grandchild-pid"
+    if descendant == root_pid:
+        return "aliased-pid"
+    return None
+
+
+def check_fixture_inventory(stage, active, total, *, expected_active, reason=None):
+    # Only fixed labels and bounded DWORD counts may reach the hosted error line.
+    def count(value):
+        return value if type(value) is int and 0 <= value <= 0xFFFFFFFF else "invalid"
+
+    active, total = count(active), count(total)
+    if reason is None:
+        if active != expected_active:
+            reason = "active"
+        elif total != 2:
+            reason = "total"
+        else:
+            return
+    raise OSError("Synthetic child/grandchild private-job inventory mismatch "
+                  f"stage={stage} reason={reason} active={active} total={total}")
+
+
 def selftest_observer(directory, nonce, mode, observed):
     def observe(job, sample):
         observed["artifact_bytes"] = max(observed["artifact_bytes"], check_artifacts(directory))
@@ -480,8 +512,8 @@ def selftest_observer(directory, nonce, mode, observed):
             root = read_marker(directory, "root-ready.json", nonce)
             child = read_marker(directory, "grandchild-ready.json", nonce)
             current = job.sample()  # markers can appear after the earlier monitor snapshot
-            if root["grandchild_pid"] != child["pid"] or current["active_processes"] != 2 or current["total_processes"] != 2:
-                raise OSError("Synthetic child/grandchild private-job inventory mismatch")
+            check_fixture_inventory("ready", current.get("active_processes"), current.get("total_processes"),
+                                    expected_active=2, reason=fixture_identity_error(job.root_pid, root, child))
             job.pin_member(child["pid"])
             observed["ready"] = True
             marker(directory, "release", {"nonce": nonce})
@@ -526,14 +558,18 @@ def supervisor_self_test():
             cleanup = state.get("cleanup", {})
             try:
                 validate_limits(cleanup)
+                check_fixture_inventory("cleanup", cleanup.get("final_members"), cleanup.get("total_processes"),
+                                        expected_active=0)
             except OSError as error:
-                raise ProbeFailure("self-test", [(mode, error)], evidence=state) from error
+                issues = [] if caught is None else [(mode, caught)]
+                issues.append((mode, error))
+                raise ProbeFailure("self-test", issues, evidence=state) from error
             if (actual != expected or not observed["ready"] or not observed["artifact_bytes"]
                     or not observed["monitor_samples"] or state.get("drains_stopped") is not True
-                    or cleanup.get("final_members") != 0 or cleanup.get("root_signaled") is not True
+                    or cleanup.get("root_signaled") is not True
                     or cleanup.get("handles_closed") is not True or state.get("popen_handle_closed") is not True
                     or cleanup.get("pinned_members") != 1 or cleanup.get("member_handles_signaled") != 1
-                    or cleanup.get("total_processes") != 2 or cleanup["peak_process_bytes"] <= 0
+                    or cleanup["peak_process_bytes"] <= 0
                     or cleanup["peak_job_bytes"] <= 0):
                 raise ProbeFailure("self-test", [(mode, caught or ValueError("Missing exact cleanup/monitor proof"))], evidence=state)
             if mode == "normal" and cleanup.get("terminated"):
