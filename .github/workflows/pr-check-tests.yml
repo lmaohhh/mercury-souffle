@@ -160,6 +160,7 @@ jobs:
       - name: Observe exact output diagnostics without replacing ordinary results
         if: ${{ !cancelled() && steps.inventory.outcome == 'success' }}
         env:
+          MERCURY_OUTPUT_PROGRESS: "1"
           MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
         run: |
           "$PYO3_PYTHON" -B - <<'PY'

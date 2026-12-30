@@ -38,6 +38,8 @@ const TURN_LIMIT_MESSAGE: &str = "当前会话模型已回复 100 轮，达到�
 
 mod endpoint_protocol;
 mod output_guards;
+#[cfg(debug_assertions)]
+mod output_progress;
 use output_guards::{watch_details, watch_json};
 pub use endpoint_protocol::{EndpointProtocol, EndpointRoutePreview};
 mod audio;
@@ -3194,12 +3196,18 @@ impl Provider {
             "Provider did not return a server-sent event stream (it answered with {media}); check its endpoint and streaming support"
         );
         let retry_after = retry_after(&response);
+        #[cfg(debug_assertions)]
+        let progress = output_progress::Progress::new(self.protocol as u8);
+        #[cfg(debug_assertions)]
+        let byte_progress = progress.clone();
         let mut streamed_bytes = 0;
         let first_substantive = Arc::new(AtomicBool::new(self.protocol != Protocol::Responses));
         let first_deadline = tokio::time::Instant::now() + RESPONSES_FIRST_EVENT_GRACE;
         let bytes = response.bytes_stream().map(move |chunk| -> Result<_> {
             let chunk = chunk.map_err(|_| transient("Provider stream interrupted"))?;
             streamed_bytes += chunk.len();
+            #[cfg(debug_assertions)]
+            byte_progress.chunk(chunk.len());
             ensure!(
                 streamed_bytes <= MAX_STREAM_BYTES,
                 "Provider stream exceeded the maximum size"
@@ -3214,8 +3222,13 @@ impl Provider {
         let guard = OutputSlot::current();
         guard.begin()?;
         let mut watched_emit = |text: &str| -> Result<()> {
-            if cache_refresh { guard.push(OutputChannel::Visible, text)?; }
-            else { guard.push_visible(text)?; }
+            #[cfg(debug_assertions)]
+            let entered = progress.guard_enter(cache_refresh, text.len());
+            let accepted = if cache_refresh { guard.push(OutputChannel::Visible, text) }
+                else { guard.push_visible(text) };
+            #[cfg(debug_assertions)]
+            progress.guard_return(entered, accepted.is_err());
+            accepted?;
             emit(text)
         };
         let emit = &mut watched_emit;
@@ -3241,6 +3254,8 @@ impl Provider {
                     EventStreamError::Transport(error) => error,
                     _ => anyhow!("Provider stream interrupted or contained invalid event framing"),
                 })?;
+                #[cfg(debug_assertions)]
+                progress.event(event.data.len());
                 if event.data.trim().is_empty() {
                     continue;
                 }
