@@ -151,6 +151,12 @@ A reply's tool calls fold into one line above it, such as **Read system clock an
 
 ![A turn whose three tool calls fold into one summary line, opened to show each call and its result](../assets/docs/tool-run.png)
 
+## When Mercury stops repetitive work
+
+A repetition warning is advice, not a failed conversation. If the same failed tool action or unchanged eligible read keeps recurring, Mercury refuses that repeated action before running it again. The model can still choose a different approach. A refused call stays visible with its original identity and a did-not-run result; ordinary approval and cancellation rules still apply.
+
+If the model's answer itself degenerates into repetitive text or readable reasoning, Mercury stops that answer, retains useful partial output and reports a repetition-specific error. It does not silently retry, switch models or auto-continue the rejected fragment. Earlier conversation turns, attachments and completed tool work remain saved. Future prompts and the visible transcript use the accepted part of that answer; the raw stored entry is retained rather than deleted. Review the partial result before deciding what to ask next.
+
 ## Respond to a tool approval
 
 Choose **Manual**, **Smart**, or **Off** in **Settings → Safety → Approval mode** to set the local profile’s tool approval policy.

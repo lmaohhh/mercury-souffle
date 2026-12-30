@@ -46,6 +46,18 @@ The authored fixture suites cover the [saved endpoint setting](configuration-ref
 
 These selectors describe regression coverage, not an assertion that checks ran on a particular revision. Runtime compilation/execution and platform UI captures must be reported separately by the accepting check run.
 
+## Repetition-guard regression selectors
+
+The [user-facing notices](first-chat.md#when-mercury-stops-repetitive-work) and [engine ownership](architecture.md#send-run-and-save) have independent layers of regression fixtures:
+
+- `cargo test --locked -p mercury-engine --lib loop_guard` selects bounded canonical identity, Unicode output and pure tool-policy cases.
+- `cargo test --locked -p mercury-engine --lib provider::tests::loop_guards` selects authored native HTTP/SSE fixtures rather than detector-only mocks.
+- `cargo test --locked -p mercury-engine --test loop_guards` selects real Session, direct tools, MCP and authenticated nested-helper fixtures, including durable accepted/raw history and cancellation.
+- `cargo test --locked -p mercury-engine --lib mcp_batch::tests::batch_admission_and_observation_ignore_completion_schedule` selects the private batch admission owner as well as native sequential/parallel effect counts.
+- `cargo test --locked -p mercury-gateway --test websocket loop_guards` selects native warning/refusal/terminal payloads, physical MCP call counts, partial/raw transcript projection, reconnect/restart receipts and fresh session/profile isolation.
+
+These are synthetic deterministic local fixtures and executable selectors, not production-provider or performance measurements. Rustfmt parsing does not establish compilation or runtime success. Acceptance must report the exact source revision, compiled test inventory and actual hosted results while retaining the ordinary workspace, ignored/custom-harness and doctest obligations.
+
 ## Durable behavior
 
 For Chinese release testing, start with an empty library in each script. Select a language on the welcome screen, restart, and confirm the selection persists. In chat, Quick Entry and the terminal, use Pinyin and Zhuyin to choose a candidate with Enter. Check that it appears once and that a separate Enter submits it. Cancel a candidate with Escape. In the command palette, confirm that choosing a candidate leaves the palette open and that a separate Enter runs the selected command. Test with a narrow window, an approval request, a custom endpoint and a saved conversation containing mixed Chinese and code. Search the sidebar for part of the chat title. Use [`session.search`](../crates/gateway/README.md#search-saved-session-history) to find a Han character present only in the message body. Repeat on Windows, macOS and Linux with Fcitx or IBus. Test actual microphones, installed voices, offline setup and provider connectivity in the target region separately from headless tests.
