@@ -48,6 +48,10 @@ executable-trust checks remain meaningful. Do not use the real driver for this
 fixture or relax trust checks. A missing fixture is a failure, not a skip.
 The [setup helper](../scripts/prepare-mcp-peer.py) checks the private root,
 the test directory and the compiled executable before exporting the path.
+On Windows it creates the executable exclusively with a protected, current-user
+DACL and an explicit owner. `rustc -o -` writes the linked bytes to that open
+file. Inherited permissions alone do not establish the owner. The helper
+refuses an existing output and never changes another file's permissions.
 If Windows prints a short account alias, the helper compares the owner and
 sole allow-entry SIDs from the same security descriptor with the current user.
 Identical display names alone prove nothing.
