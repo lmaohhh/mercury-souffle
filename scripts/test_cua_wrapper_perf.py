@@ -611,6 +611,7 @@ class SyntheticFullPipeline(unittest.TestCase):
         # hostname and query the Windows registry in an otherwise fake run.
         with (
             mock.patch.object(w, "WinAPI", return_value=cls.api),
+            mock.patch.object(runner, "ArtifactStore", cls.api.open_store),
             mock.patch.object(w, "verify_private_directory", return_value={}),
             mock.patch.object(runner, "host_windows", return_value=True),
             mock.patch.multiple(runner.platform, system=lambda: "Windows",
