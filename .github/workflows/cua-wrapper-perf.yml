@@ -64,6 +64,14 @@ jobs:
         run: |
           & $env:PYO3_PYTHON -B scripts/test_prepare_mcp_peer.py
           if ($LASTEXITCODE -ne 0) { throw 'Native fixture setup mechanism tests failed' }
+          $env:MERCURY_CUA_TEST_BASE_ARCHIVE = "$env:RUNNER_TEMP/cua-mechanism-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.tar"
+          if (Test-Path -LiteralPath $env:MERCURY_CUA_TEST_BASE_ARCHIVE) { throw 'Baseline source fixture already exists' }
+          git --no-replace-objects archive --format=tar --output "$env:MERCURY_CUA_TEST_BASE_ARCHIVE" aefd73e97b35ac14609ce793649243578d1956ba -- crates/gateway/src/cua.rs crates/engine/src/mcp.rs
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot read the pinned baseline sources' }
+          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_build.py
+          if ($LASTEXITCODE -ne 0) { throw 'Matched builder mechanism tests failed' }
+          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_deadline.py
+          if ($LASTEXITCODE -ne 0) { throw 'Matched deadline mechanism tests failed' }
           & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf.py
           if ($LASTEXITCODE -ne 0) { throw 'Matched supervisor mechanism tests failed' }
       - name: Verify complete MCP and CUA selector inventories and run ordinary tests

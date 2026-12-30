@@ -29,7 +29,13 @@ impl Request {
 
 #[cfg(windows)]
 fn cycles() -> Result<u64> {
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, QueryProcessCycleTime};
+    use windows_sys::Win32::{Foundation::HANDLE, System::Threading::GetCurrentProcess};
+    // windows-sys gates this counter behind WindowsProgramming. Both benchmark
+    // arms use the same test-only system ABI without changing Cargo features.
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryProcessCycleTime(process: HANDLE, cycles: *mut u64) -> windows_sys::core::BOOL;
+    }
     let mut value = 0;
     ensure!(unsafe { QueryProcessCycleTime(GetCurrentProcess(), &mut value) } != 0, "QueryProcessCycleTime failed");
     Ok(value)
@@ -68,10 +74,17 @@ fn metadata(case: &str) -> Result<Value> {
     ensure!(golden["input_sha256"] == input_hash && golden["result_sha256"] == result_hash,
         "independent frozen fixture hashes differ");
     ensure!(pool_charge > 0 && pool_charge <= POOL_LIMIT, "single original-input fixture exceeds pool cap");
-    Ok(json!({"input_sha256":input_hash,"result_sha256":result_hash,"input_bytes":input_bytes.len(),
+    let mut meta = json!({"input_sha256":input_hash,"result_sha256":result_hash,"input_bytes":input_bytes.len(),
         "result_bytes":serde_json::to_vec(&expected)?.len(),"pool_charge_bytes":pool_charge,
         "max_iterations":(POOL_LIMIT / pool_charge).min(64),"fixture_sha256":fixture::hash(&golden),
-        "source_transition_model":source_contract::model()?}))
+        "source_transition_model":source_contract::model()?});
+    if matches!(case, "T1" | "T2") {
+        ensure!(golden["native_inputs"].is_object(), "missing frozen native inputs");
+        meta["native_inputs"] = golden["native_inputs"].clone();
+    } else {
+        ensure!(golden.get("native_inputs").is_none(), "unexpected scripted native inputs");
+    }
+    Ok(meta)
 }
 
 struct Script {
@@ -82,17 +95,33 @@ struct Script {
     expected_capture: Value,
     expected_input: Value,
 }
+#[derive(Clone, Copy)]
+enum ExpectedStep { Listing, Capture, Input }
+
 impl Script {
+    // Select the authored phase before looking at the observed method or arguments.
+    fn sequence(case: &str) -> &'static [ExpectedStep] {
+        use ExpectedStep::{Capture, Input, Listing};
+        match case {
+            "W1" => &[Listing],
+            "W2" | "W3" | "W4" => &[Capture],
+            "W5" => &[Capture, Input],
+            "W6" => &[Listing; 8],
+            _ => &[],
+        }
+    }
+
     fn call(&mut self, name: &str, args: &Value) -> Result<Value> {
+        let step = Self::sequence(&self.case).get(self.calls as usize).copied();
         self.calls += 1;
-        let capture = name == "get_window_state";
-        let accepted = if capture {
-            // Exact per-arm expected wire arguments are source-bound and prepared outside timers.
-            *args == self.expected_capture
-        } else if self.case == "W5" {
-            name == "type_text" && *args == self.expected_input
-        } else { name == "list_windows" && args.as_object().is_some_and(serde_json::Map::is_empty) };
+        let accepted = match step {
+            Some(ExpectedStep::Listing) => name == "list_windows" && args.as_object().is_some_and(serde_json::Map::is_empty),
+            Some(ExpectedStep::Capture) => name == "get_window_state" && *args == self.expected_capture,
+            Some(ExpectedStep::Input) => name == "type_text" && *args == self.expected_input,
+            None => false,
+        };
         self.valid &= accepted;
+        ensure!(self.valid, "unexpected scripted phase, method or arguments");
         self.pending.pop_front().context("scripted result was requested more than once")
     }
 }
@@ -131,6 +160,7 @@ impl Prepared {
     async fn new(case: &str) -> Result<Self> {
         let mut replies: VecDeque<_> = fixture::replies(case).into();
         if case == "W5" { replies.push_front(fixture::capture(1,false)); }
+        ensure!(Script::sequence(case).len() == replies.len(), "wrong number of scripted replies");
         let mode=if case=="W4" {"vision"} else {"ax"};
         let expected_capture=if source_contract::model()?["capture_wire_flags"]==true {
             json!({"pid":7,"window_id":11,"include_screenshot":mode=="vision",
@@ -158,6 +188,9 @@ impl Prepared {
             let (ok,output) = p.cua.invoke(COMPUTER_USE_TOOL,&capture_call,&p.context,p.events.clone(),p.cancel.clone()).await?;
             ensure!(ok && output == setup_expected(), "W5 real untimed capture oracle mismatch");
             check_capture_state(&p.cua,"W5",1).await?;
+            let setup = p.script.lock().map_err(|_| anyhow::anyhow!("script mutex poisoned"))?;
+            ensure!(setup.valid && setup.calls == 1 && setup.pending.len() == 1,
+                "W5 setup must consume only the capture before the measured input");
         }
         Ok(p)
     }
@@ -249,7 +282,8 @@ async fn execute(case: &str, iterations: u32, timed: bool, expected: &Value,
             worker_cycles=worker_cycles.checked_add(cy).context("cycle sum overflow")?;
             drop(output);
         }
-        let trace = native.close_checked(iterations).await?;
+        let expected_argv = &source_contract::model()?["native_argv"];
+        let trace = native.close_checked(iterations, expected_argv).await?;
         native.dispose()?;
         return Ok(Operation {elapsed,cycles:worker_cycles,trace});
     }

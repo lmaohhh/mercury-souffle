@@ -35,7 +35,11 @@
         "warm_batch_after_serial": 8,
         "warm_input_after_serial": 9,
         "cold_first_capture_serial": 1,
-        "capture_wire_flags": false
+        "capture_wire_flags": false,
+        "native_argv": [
+          "mcp"
+        ],
+        "mcp_source_sha256": "bcb6d775ba6b9ef8124ca217cd67375ab109c1bebc9904d2c41c4996b71b3165"
       }
     },
     {
@@ -53,7 +57,12 @@
         "warm_batch_after_serial": 16,
         "warm_input_after_serial": 10,
         "cold_first_capture_serial": 2,
-        "capture_wire_flags": true
+        "capture_wire_flags": true,
+        "native_argv": [
+          "mcp",
+          "--legacy-mcp"
+        ],
+        "mcp_source_sha256": "4973a8781050d385dbc162114c0fb31a6c5194e62a0f1b299afad6f39cb0ed3c"
       }
     }
   ]

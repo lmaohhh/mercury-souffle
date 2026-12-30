@@ -164,6 +164,24 @@ inventories, `build.json`, and the JSON and JSONL files directly under
 a build manifest alone is not a measurement. The workflow excludes source
 archives, binaries, private peer traces and raw fixture bodies.
 
+The supervisor tests read real source files, not a replacement for the older
+wrapper. In a full checkout, prepare the two baseline files outside the
+measurement directory before running the tests. In PowerShell, use a new
+archive path in a private temporary directory:
+
+```powershell
+$env:MERCURY_CUA_TEST_BASE_ARCHIVE = Join-Path $env:TEMP ("cua-" + [guid]::NewGuid() + ".tar")
+git --no-replace-objects -c core.autocrlf=false archive --format=tar --output "$env:MERCURY_CUA_TEST_BASE_ARCHIVE" aefd73e97b35ac14609ce793649243578d1956ba -- crates/gateway/src/cua.rs crates/engine/src/mcp.rs
+if ($LASTEXITCODE -ne 0) { throw 'Baseline archive failed' }
+python -B scripts/test_cua_wrapper_perf_build.py
+python -B scripts/test_cua_wrapper_perf_deadline.py
+python -B scripts/test_cua_wrapper_perf.py
+```
+
+The fixtures check the manifest, source identities and deadline handling with
+simulated processes. Only the hosted run exercises the Windows jobs and
+collects timings. A passing fixture run is not a speedup.
+
 The [CUA Windows installer](../.github/workflows/cua-installer.yml) is now a
 separate manual production path for 0.88.2, disabled by default and subject to
 the [exact-source release gate](#prepare-windows-release-attachments). A passing

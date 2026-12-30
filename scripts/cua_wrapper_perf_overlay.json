@@ -3,7 +3,7 @@
   "files": [
     {
       "path": "crates/gateway/src/cua/perf_tests.rs",
-      "sha256": "a26a92c08563c7a443611b014476d06f71c5bc74ae8dc46fa623fe3111729b25"
+      "sha256": "b8c01d3fa8c602e20403761d781d7554d1f9493c9b9c4d03799e5000cfc03319"
     },
     {
       "path": "crates/gateway/src/cua/perf_fixture.rs",
@@ -11,7 +11,7 @@
     },
     {
       "path": "crates/gateway/src/cua/perf_peer.rs",
-      "sha256": "f32c66ec133c4bc4439cdbdf932f5b69672178c629434d809b211f7613ad5eae"
+      "sha256": "45237baca7dee8ed85be2aa445c729b38e07971b83151fe23735eb78f3953b7e"
     },
     {
       "path": "crates/gateway/src/cua/perf_alloc.rs",
@@ -19,15 +19,15 @@
     },
     {
       "path": "crates/gateway/src/cua/perf_contract.rs",
-      "sha256": "0127c9a171e6874bf608aeb57934658482161b91064e15e78dfd9b312ee0b969"
+      "sha256": "58b955b46b67b066652c37167962db1582d64434efe38ba128905c184a6693fd"
     },
     {
       "path": "crates/gateway/src/cua/perf_goldens.json",
-      "sha256": "1b7208f3a3e00481c3c25414ad5704c0d1dcd795a84d13d2f1155a8f5cb69fca"
+      "sha256": "9a3d6343e260384ed8a6fd1d490bd43d17e1c8e9750b67e4908f2d4b9ff3d66d"
     },
     {
       "path": "crates/gateway/src/cua/perf_source_contracts.json",
-      "sha256": "30ed199fee898fbc19b4b6dcf669b44434a143a47db546aff27efdfb830b6c4a"
+      "sha256": "f87fe096e2b1d3ee0e41826a4c3715983cc46ece3c889a31f7b7656f0a2c90f3"
     }
   ],
   "feature_manifest": "crates/gateway/core/Cargo.toml",

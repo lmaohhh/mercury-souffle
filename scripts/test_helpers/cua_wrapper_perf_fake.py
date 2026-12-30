@@ -23,11 +23,9 @@ CANDIDATE="2"*40
 import hashlib
 from functools import lru_cache
 
-# In a checkout, use its curated, manifest-bound worker resources. The packet
-# replay supplies the SAME original resources and immutable archive slices.
+# CI prepares only the two immutable baseline files before entering this
+# synthetic pipeline. Read them as data, without subprocesses or extraction.
 REPO=Path(__file__).resolve().parents[2]
-ARCHIVES=None
-PEER_SOURCE=None
 PREFIX="crates/gateway/src/cua/"
 MCP="crates/engine/src/mcp.rs"
 MANIFEST="scripts/cua_wrapper_perf_overlay.json"
@@ -59,56 +57,56 @@ def static_inputs(case):
     return {"peer.script":script,"reply.template":reply}
 
 
-def archive_sources(table):
-    if ARCHIVES is not None:return ARCHIVES
-    # Standalone unit tests have no old Git checkout. Project only archive
-    # identities onto distinct tiny files with the original marker boundaries;
-    # no copied production algorithm, no changed oracle, argv or serial values.
-    sources={}
-    for row in table["models"]:
-        label="baseline" if row["source_revision"]==c.BASE else "candidate"
-        spans=table["spans"];chunks=[]
-        for i,span in enumerate(spans):
-            value=span["start"]+" // synthetic "+label+"\n"
-            chunks.append(value)
-            if i==len(spans)-1 or spans[i+1]["start"]!=span["end"]:chunks.append(span["end"]+"\n")
-        sources[label]={b.MODULE:"".join(chunks).encode(),MCP:("// synthetic MCP "+label+"\n").encode()}
-    return sources
+def archive_sources():
+    path = Path(os.environ["MERCURY_CUA_TEST_BASE_ARCHIVE"])
+    names = {b.MODULE, MCP}
+    baseline = {}
+    if not path.is_file() or path.stat().st_size > 1024 * 1024:
+        raise ValueError("Unexpected baseline source archive")
+    with tarfile.open(path, "r:") as stream:
+        for item in stream:
+            if item.isdir():
+                continue
+            if (not item.isfile() or item.name not in names or item.name in baseline
+                    or not 0 < item.size <= 512 * 1024):
+                raise ValueError("Unexpected baseline member")
+            with stream.extractfile(item) as source:
+                baseline[item.name] = source.read()
+    if set(baseline) != names:
+        raise ValueError("Incomplete baseline source archive")
+    candidate = {name: (REPO / name).read_bytes().replace(b"\r\n", b"\n") for name in names}
+    return {"baseline": baseline, "candidate": candidate}
 
 
-def resources(project=False):
-    gold=c.read_json(REPO/GOLD)["cases"];table=c.read_json(REPO/MODELS)
-    original={"T1","T2"}
-    for case in original:
-        required={k:receipt(raw) for k,raw in static_inputs(case).items()}
-        assert gold[case].setdefault("native_inputs",required)==required
-    sources=archive_sources(table)
+def resources():
+    gold = c.read_json(REPO / GOLD)["cases"]
+    table = c.read_json(REPO / MODELS)
+    for case in ("T1", "T2"):
+        required = {k: receipt(raw) for k, raw in static_inputs(case).items()}
+        assert gold[case]["native_inputs"] == required
     for row in table["models"]:
-        old=row["source_revision"]==c.BASE
-        expected=row["expected"]
-        argv=["mcp"] if old else ["mcp","--legacy-mcp"]
-        assert expected.setdefault("native_argv",argv)==argv
-        h=("bcb6d775ba6b9ef8124ca217cd67375ab109c1bebc9904d2c41c4996b71b3165" if old else
-           "4973a8781050d385dbc162114c0fb31a6c5194e62a0f1b299afad6f39cb0ed3c")
-        assert expected.setdefault("mcp_source_sha256",h)==h
-        if project and ARCHIVES is None:
-            label="baseline" if old else "candidate"
-            row["seam_sha256"]=[c.digest((s["start"]+" // synthetic "+label+"\n").encode()) for s in table["spans"]]
-            expected["mcp_source_sha256"]=c.digest(sources[label][MCP])
-    return gold,table
+        old = row["source_revision"] == c.BASE
+        expected = row["expected"]
+        assert expected["native_argv"] == (["mcp"] if old else ["mcp", "--legacy-mcp"])
+        assert expected["mcp_source_sha256"] == (
+            "bcb6d775ba6b9ef8124ca217cd67375ab109c1bebc9904d2c41c4996b71b3165" if old else
+            "4973a8781050d385dbc162114c0fb31a6c5194e62a0f1b299afad6f39cb0ed3c")
+    return gold, table
 
 
 def overlay(root):
-    root=Path(root);manifest=c.read_json(REPO/MANIFEST);gold,table=resources(True)
+    root = Path(root)
+    manifest = c.read_json(REPO / MANIFEST)
     for item in manifest["files"]:
-        name=item["path"];source=(REPO/name).read_bytes().replace(b"\r\n",b"\n")
-        assert item["sha256"]==c.digest(source)
-        if name==GOLD:
-            value=c.strict_json(source);value["cases"]=gold;source=encoded(value)+b"\n"
-        if name==MODELS:source=encoded(table)+b"\n"
-        file=root/name;file.parent.mkdir(exist_ok=True,parents=True);file.write_bytes(source)
-        item["sha256"]=c.digest(source)
-    target=root/MANIFEST;target.parent.mkdir();target.write_bytes(c.compact(manifest)+b"\n")
+        name = item["path"]
+        source = (REPO / name).read_bytes().replace(b"\r\n", b"\n")
+        assert item["sha256"] == c.digest(source)
+        file = root / name
+        file.parent.mkdir(exist_ok=True, parents=True)
+        file.write_bytes(source)
+    target = root / MANIFEST
+    target.parent.mkdir()
+    target.write_bytes((REPO / MANIFEST).read_bytes().replace(b"\r\n", b"\n"))
     return target
 
 
@@ -149,11 +147,11 @@ def fake_build(args):
             destination=Path(argv[argv.index("--output")+1])
             files={"Cargo.toml":b'[workspace]\n[profile.release]\nopt-level=3\nlto="fat"\ncodegen-units=1\npanic="unwind"\n',
                 "Cargo.lock":b"# SYNTHETIC LOCK FIXTURE\n",
-                **archive_sources(c.read_json(REPO/MODELS))["baseline" if argv[-1]==c.BASE else "candidate"],
+                **archive_sources()["baseline" if argv[-1]==c.BASE else "candidate"],
                 b.FEATURE_MANIFEST:b'[package]\nname="mercury-gateway-core"\n[features]\ndefault=[]\n',
             }
             if argv[-1]!=c.BASE:
-                files[b.PEER_SOURCE]=(PEER_SOURCE or (REPO/b.PEER_SOURCE)).read_bytes().replace(b"\r\n",b"\n")
+                files[b.PEER_SOURCE]=(REPO/b.PEER_SOURCE).read_bytes().replace(b"\r\n",b"\n")
             with tarfile.open(destination,"w") as tf:
                 for name,data in files.items():
                     info=tarfile.TarInfo(name);info.size=len(data);tf.addfile(info,io.BytesIO(data))
@@ -199,7 +197,7 @@ class FakeAPI:
     def __init__(self):
         self.n=100;self.jobs={};self.procs={};self.order=[];self.aliases={}
         self.debug_events=queue.Queue();self.continued={};self.retired={}
-        self.gold,table=resources(True)
+        self.gold,table=resources()
         self.models={row["source_revision"]==c.BASE:row["expected"] for row in table["models"]}
     def debug_kill_on_exit(self):self.order.append(("debug-kill-on-exit",))
     def debug_event(self,timeout_ms):

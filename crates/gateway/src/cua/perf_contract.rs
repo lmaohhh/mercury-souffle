@@ -3,7 +3,19 @@ use super::{fixture, Result};
 use anyhow::{ensure, Context};
 use serde_json::Value;
 
+// Pin the vector to the full normalized engine source, not to a run label or a launch observation.
+fn reviewed_argv(digest: &str) -> Result<Value> {
+    match digest {
+        "bcb6d775ba6b9ef8124ca217cd67375ab109c1bebc9904d2c41c4996b71b3165" => Ok(serde_json::json!(["mcp"])),
+        "4973a8781050d385dbc162114c0fb31a6c5194e62a0f1b299afad6f39cb0ed3c" => Ok(serde_json::json!(["mcp", "--legacy-mcp"])),
+        _ => anyhow::bail!("unreviewed trusted MCP source"),
+    }
+}
+
 fn derive() -> Result<Value> {
+    let mcp = include_str!("../../../engine/src/mcp.rs").replace("\r\n", "\n");
+    let mcp_hash = fixture::hash_bytes(mcp.as_bytes());
+    let argv = reviewed_argv(&mcp_hash)?;
     let source=include_str!("../cua.rs").replace("\r\n","\n");
     let table: Value=serde_json::from_str(include_str!("perf_source_contracts.json"))?;
     let mut identities=Vec::new();
@@ -21,7 +33,10 @@ fn derive() -> Result<Value> {
     for row in table["models"].as_array().context("missing source models")? {
         if row["seam_sha256"]==serde_json::json!(identities) {
             ensure!(selected.is_none(),"ambiguous source-bound transition model");
-            selected=Some(row["expected"].clone());
+            let expected = &row["expected"];
+            ensure!(expected["mcp_source_sha256"] == mcp_hash && expected["native_argv"] == argv,
+                "CUA seams and trusted MCP source/argv do not match the same reviewed model");
+            selected=Some(expected.clone());
         }
     }
     selected.context("production seams do not match a reviewed independent transition model")
