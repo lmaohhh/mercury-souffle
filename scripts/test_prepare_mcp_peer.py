@@ -46,6 +46,76 @@ class Fixture(unittest.TestCase):
         self.assertFalse(self.root.exists())
         self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
 
+    def test_windows_owns_link_output_instead_of_accepting_linker_defaults(self):
+        plan = self.plan(system="win32", machine="AMD64")
+        binary = Path(plan["executable"])
+        calls = []
+        payload = b"synthetic output\x00\x1a\n\xff"
+
+        def create(path):
+            path.mkdir()
+            return "mock"
+
+        def opener(name, flags):
+            self.assertEqual(Path(name), binary)
+            self.assertTrue(flags & os.O_EXCL)
+            calls.append("create")
+            return os.open(name, flags, 0o600)
+
+        def compile_fake(command, **options):
+            self.assertNotIn(str(binary), command, "linker must not create the exported path")
+            self.assertEqual(command[command.index("-o") + 1], "-")
+            self.assertIn("linker=C:/MOCK/link.exe", command)
+            self.assertTrue(options["check"])
+            self.assertEqual(options["timeout"], 120)
+            self.assertFalse(options.get("text"))
+            self.assertEqual(options["cwd"], Path(plan["output_root"]))
+            self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
+            self.assertTrue(binary.is_file())
+            calls.append(options["stdout"])
+            calls[-1].write(payload)
+
+        def verify(path, **options):
+            if path == binary:
+                self.assertTrue(calls[-1].closed)
+                self.assertTrue(options["protected"])
+                self.assertEqual(path.read_bytes(), payload)
+                calls.append("verified")
+            return "mock"
+
+        with patch.object(peer.sys, "platform", "win32"), \
+             patch.object(peer, "create_private_directory", create), patch.object(peer, "verify_private", verify), \
+             patch.object(peer, "_private_windows_opener", opener, create=True), \
+             patch.object(peer, "msvc_environment", return_value=({}, "C:/MOCK/link.exe")), \
+             patch.object(peer.subprocess, "run", compile_fake):
+            receipt = peer.prepare(plan)
+        self.assertEqual(calls[::2], ["create", "verified"])
+        self.assertEqual(receipt["executable_sha256"], peer.sha256(binary))
+        self.assertEqual(receipt["executable_bytes"], len(payload))
+        self.assertIn("MERCURY_MCP_NATIVE_PEER=" + str(binary) + "\n", self.envfile.read_text())
+
+    def test_windows_existing_output_is_never_compiled_over_or_exported(self):
+        plan = self.plan(system="win32", machine="AMD64")
+        binary = Path(plan["executable"])
+
+        def create(path):
+            path.mkdir()
+            if path.name == "test-tmp":
+                binary.write_bytes(b"race winner")
+            return "mock"
+
+        with patch.object(peer.sys, "platform", "win32"), \
+             patch.object(peer, "create_private_directory", create), patch.object(peer, "verify_private", return_value="mock"), \
+             patch.object(peer, "_private_windows_opener", os.open, create=True), \
+             patch.object(peer, "msvc_environment", return_value=({}, "C:/MOCK/link.exe")), \
+             patch.object(peer.subprocess, "run", side_effect=AssertionError("compiler could overwrite existing path")) as run:
+            with self.assertRaises(FileExistsError):
+                peer.prepare(plan)
+            run.assert_not_called()
+        self.assertEqual(binary.read_bytes(), b"race winner")
+        self.assertFalse((binary.parent / "setup.json").exists())
+        self.assertEqual(self.envfile.read_text(), "EXISTING=value\n")
+
     def test_windows_plan_is_exe_and_msvc_not_installer_cpu(self):
         plan = self.plan(system="win32", machine="AMD64")
         self.assertTrue(plan["executable"].endswith(".exe"))
@@ -110,7 +180,15 @@ class Fixture(unittest.TestCase):
                 peer.parser().parse_args(["--repo", str(self.repo), "--output-root", str(self.root),
                                           "--github-env", str(self.envfile), "--allow-untrusted"])
 
+    @staticmethod
+    def emit(plan, options, data):
+        if "stdout" in options:
+            options["stdout"].write(data)
+        else:
+            Path(plan["executable"]).write_bytes(data)
+
     def mock_setup(self, run):
+        self.enterContext(patch.object(peer, "_private_windows_opener", os.open, create=True))
         events = []
         def create(path):
             events.append("private-create")
@@ -131,7 +209,7 @@ class Fixture(unittest.TestCase):
     def test_test_tmp_must_use_the_same_private_constructor_as_the_root(self):
         plan = self.plan()
         root = Path(plan["output_root"])
-        events, create, verify, compiler = self.mock_setup(lambda *a, **k: Path(plan["executable"]).write_bytes(b"dummy"))
+        events, create, verify, compiler = self.mock_setup(lambda *a, **k: self.emit(plan, k, b"dummy"))
         with patch.object(peer, "create_private_directory", side_effect=create) as make, \
              patch.object(peer, "verify_private", side_effect=verify), \
              patch.object(peer, "msvc_environment", return_value=({}, "C:/MOCK/link.exe")), \
@@ -141,6 +219,7 @@ class Fixture(unittest.TestCase):
         self.assertEqual(events[:4], ["private-create", "private-create", "private-verify:test-tmp", "compiler"])
 
     def test_acl_rejection_identifies_the_stage_without_exporting(self):
+        self.enterContext(patch.object(peer, "_private_windows_opener", os.open, create=True))
         error = ValueError("Fixture owner/DACL is not current-user-only")
         for stage in ("root", "test-tmp", "executable"):
             with self.subTest(stage=stage):
@@ -156,7 +235,7 @@ class Fixture(unittest.TestCase):
                         raise error
                     return "mock"
                 def compile_fake(*args, **options):
-                    Path(plan["executable"]).write_bytes(b"dummy")
+                    self.emit(plan, options, b"dummy")
                 with patch.object(peer, "create_private_directory", create), \
                      patch.object(peer, "verify_private", verify), \
                      patch.object(peer, "msvc_environment", return_value=({}, "C:/MOCK/link.exe")), \
@@ -187,7 +266,7 @@ class Fixture(unittest.TestCase):
         plan = self.plan()
         def compile_fake(command, **kwargs):
             # Explicit synthetic output for setup plumbing, NOT a native fixture.
-            Path(plan["executable"]).write_bytes(b"synthetic-not-an-executable")
+            self.emit(plan, kwargs, b"synthetic-not-an-executable")
         events, create, verify, compiler = self.mock_setup(compile_fake)
         with patch.object(peer, "create_private_directory", create), patch.object(peer, "verify_private", verify), \
              patch.object(peer, "msvc_environment", return_value=({"Path": "MOCK"}, "C:/MOCK/VC/Tools/MSVC/link.exe")), \
