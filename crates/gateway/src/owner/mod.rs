@@ -705,6 +705,45 @@ fn profile_ticket(shared: &Shared, params: &Value) -> Result<String> {
     .context("too_many_tickets")
 }
 
+/// Reconcile a digest-only reconnect before deciding whether its owner must
+/// restart. This owns the admission/persistence checks; control_reply only
+/// renders the acknowledgement and carries its stop-after-reply decision.
+async fn configure_provider_restart(shared: &Shared, home: &str, params: &Value) -> Result<bool> {
+    let instance = &shared.instance_id;
+    ensure!(params["profile_id"] == home && params["instance_id"] == instance.as_str(), "owner_identity_mismatch");
+    let configuration = params["configuration"].as_str().context("Missing provider configuration")?;
+    ensure!(configuration.len() == 64 && configuration.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid provider configuration");
+    ensure!(shared.is_accepting_work(), "owner_draining");
+    if configuration == provider_identity(&shared.provider(), instance) {
+        return Ok(false);
+    }
+    let sessions = shared.sessions.lock().await;
+    let _admissions = super::lock(&shared.admissions);
+    ensure!(shared.is_accepting_work(), "owner_draining");
+    ensure!(shared.scheduler.gateway_claims()?.is_empty(), "Wait for scheduled gateway work to finish before changing providers");
+    ensure!(sessions.values().all(|session| {
+        let view = super::lock(&session.view);
+        !view.running && view.authority.receipts.iter().all(|receipt| receipt.status == "terminal")
+    }), "Stop or settle pending gateway work before changing providers");
+    for summary in shared.library.authority_sessions()? {
+        if sessions.contains_key(&summary.id) { continue; }
+        let (_, authority) = mercury_engine::read_conversation(&summary.directory)?;
+        ensure!(authority.unwrap_or_default()["receipts"].as_array().into_iter().flatten()
+            .all(|receipt| receipt["status"] == "terminal"),
+            "Stop or settle pending gateway work before changing providers");
+        if let Ok(file) = File::open(summary.directory.join("queued-prompts.json")) {
+            let saved: Value = serde_json::from_reader(file)?;
+            ensure!(saved["entries"].as_array().is_none_or(Vec::is_empty) && saved["in_flight"].is_null(),
+                "Stop or settle pending gateway work before changing providers");
+        }
+    }
+    // Fence new admissions before acknowledging the restart. The selected
+    // endpoint can never be applied to an old queued turn.
+    shared.admission_paused.cancel();
+    shared.shutdown.cancel();
+    Ok(true)
+}
+
 async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value, bool) {
     let id = &req["id"];
     let instance = &shared.instance_id;
@@ -831,39 +870,8 @@ async fn control_reply(req: &Value, home: &str, shared: &Arc<Shared>) -> (Value,
                 managed_provider::apply(shared, home, params).await
             }
             Some("rust.configure-provider") => {
-                ensure!(params["profile_id"] == home && params["instance_id"] == instance.as_str(), "owner_identity_mismatch");
-                let configuration = params["configuration"].as_str().context("Missing provider configuration")?;
-                ensure!(configuration.len() == 64 && configuration.bytes().all(|byte| byte.is_ascii_hexdigit()), "Invalid provider configuration");
-                ensure!(shared.is_accepting_work(), "owner_draining");
-                if configuration == provider_identity(&shared.provider(), instance) {
-                    return Ok(json!({"configured":true}));
-                }
-                let sessions = shared.sessions.lock().await;
-                let _admissions = super::lock(&shared.admissions);
-                ensure!(shared.is_accepting_work(), "owner_draining");
-                ensure!(shared.scheduler.gateway_claims()?.is_empty(), "Wait for scheduled gateway work to finish before changing providers");
-                ensure!(sessions.values().all(|session| {
-                    let view = super::lock(&session.view);
-                    !view.running && view.authority.receipts.iter().all(|receipt| receipt.status == "terminal")
-                }), "Stop or settle pending gateway work before changing providers");
-                for summary in shared.library.authority_sessions()? {
-                    if sessions.contains_key(&summary.id) { continue; }
-                    let (_, authority) = mercury_engine::read_conversation(&summary.directory)?;
-                    ensure!(authority.unwrap_or_default()["receipts"].as_array().into_iter().flatten()
-                        .all(|receipt| receipt["status"] == "terminal"),
-                        "Stop or settle pending gateway work before changing providers");
-                    if let Ok(file) = File::open(summary.directory.join("queued-prompts.json")) {
-                        let saved: Value = serde_json::from_reader(file)?;
-                        ensure!(saved["entries"].as_array().is_none_or(Vec::is_empty) && saved["in_flight"].is_null(),
-                            "Stop or settle pending gateway work before changing providers");
-                    }
-                }
-                // Fence new admissions before acknowledging the restart. The
-                // selected endpoint can never be applied to an old queued turn.
-                shared.admission_paused.cancel();
-                shared.shutdown.cancel();
-                stop = true;
-                Ok(json!({"stopping":true}))
+                stop = configure_provider_restart(shared, home, params).await?;
+                Ok(if stop { json!({"stopping":true}) } else { json!({"configured":true}) })
             }
             _ => bail!("unknown_verb"),
         }
