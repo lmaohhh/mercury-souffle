@@ -78,12 +78,35 @@ def make_plan(repo, output_root, github_env, *, system=None, machine=None):
                 environment={ENVIRONMENT: str(binary), **{key: str(root / "test-tmp") for key in ("TMP", "TEMP", "TMPDIR")}})
 
 
+def _principal_kind(value, sid):
+    if not value:
+        return "unknown"
+    if value == sid:
+        return "user"
+    if value in ("BA", "S-1-5-32-544"):
+        return "administrators"
+    return "alias" if re.fullmatch("[A-Z]{2}", value) else "other"
+
+
+def _acl_mismatch(sddl, sid):
+    # Diagnostics only: never treat a display alias as a verified principal,
+    # and never log raw SIDs, descriptor strings or paths on rejection.
+    owner = sddl.partition("D:")[0].removeprefix("O:") if sddl.startswith("O:") else ""
+    ace = sddl.partition("(")[2].partition(")")[0].split(";")
+    trustee = ace[-1] if len(ace) == 6 else ""
+    full = len(ace) == 6 and ace[2] == "FA"
+    return ("Fixture owner/DACL is not current-user-only: "
+            f"owner={_principal_kind(owner, sid)} aces={sddl.count('(')} "
+            f"trustee={_principal_kind(trustee, sid)} full={full}")
+
+
 def validate_acl_sddl(sddl, sid, *, directory, protected):
     require(re.fullmatch(r"S-1-[0-9-]+", sid) is not None, "Invalid current-user SID")
     # Owner + exactly one full-control allow ACE for that same current user. No
     # inherited writable sandbox principals, Administrators/Everyone or null DACL.
     match = re.fullmatch(r"O:" + re.escape(sid) + r"D:([A-Z]*)\(A;([A-Z]*);FA;;;" + re.escape(sid) + r"\)", sddl)
-    require(match is not None, "Fixture owner/DACL is not current-user-only")
+    if match is None:
+        raise ValueError(_acl_mismatch(sddl, sid))
     dacl_flags, ace_flags = match.groups()
     require(not protected or "P" in dacl_flags, "Fixture root DACL is not protected")
     require(ace_flags in ("", "ID", "OICI", "OICIID"), "Unexpected/inherit-only fixture ACE flags")
@@ -229,16 +252,23 @@ def publish_environment(path, values):
         output.writelines(f"{key}={value}\n" for key, value in values.items())
 
 
+def _private_step(stage, operation, path, **options):
+    try:
+        return operation(path, **options)
+    except ValueError as exc:
+        raise ValueError(f"{stage}: {exc}") from exc
+
+
 def prepare(plan):
     require(plan["system"] == sys.platform, "Plan platform differs from this host")
     root, source, executable = (Path(plan[key]) for key in ("output_root", "source", "executable"))
     require(sha256(source) == plan["source_sha256"], "Standalone source changed after planning")
-    acl = create_private_directory(root)
+    acl = _private_step("root", create_private_directory, root)
     temporary = root / "test-tmp"
     # Python 3.13 mkdir(0o700) on Windows admits Administrators too. Apply
     # the same atomic, protected, current-user-only policy as the root.
-    create_private_directory(temporary)
-    verify_private(temporary, directory=True, protected=True)
+    _private_step("test-tmp", create_private_directory, temporary)
+    _private_step("test-tmp", verify_private, temporary, directory=True, protected=True)
     copied = root / "native_peer.rs"
     shutil.copyfile(source, copied)
     require(sha256(copied) == plan["source_sha256"], "Standalone source copy differs")
@@ -252,7 +282,7 @@ def prepare(plan):
     require(executable.is_file() and executable.stat().st_size > 0, "rustc produced no native fixture")
     if os.name != "nt":
         executable.chmod(0o700)
-    executable_acl = verify_private(executable)
+    executable_acl = _private_step("executable", verify_private, executable)
     require(sha256(source) == sha256(copied) == plan["source_sha256"], "Source changed during compilation")
     receipt = {**plan, "command": command, "executable_sha256": sha256(executable), "executable_bytes": executable.stat().st_size,
                "directory_acl": acl, "executable_acl": executable_acl, "native_compilation": "completed", "peer_execution": "not performed"}
