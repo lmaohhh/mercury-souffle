@@ -295,6 +295,47 @@ class NoThread:
 
 
 class SupervisorMechanisms(unittest.TestCase):
+    def test_publication_uses_remaining_global_time_not_completed_diagnostics(self):
+        # Drive the real phase transition and deadline checks; stop at the
+        # first publication rather than inventing a successful result set.
+        class Published(Exception):
+            pass
+        for publication, expected in ((10.01, None), (115.01, "hard-deadline")):
+            with self.subTest(publication=publication):
+                now = [0.0]
+                store = mock.Mock()
+                with mock.patch.object(w.threading, "Thread", NoThread):
+                    guard = w.Guard(store, clock=lambda: now[0])
+                run = object.__new__(runner.Measurement)
+                run.guard, run.store, run.inventory = guard, store, object()
+                run.phases = {}
+                run.calibrate = run.timing = run.allocate = lambda: None
+                run.diagnose = lambda: now.__setitem__(0, 9.99)
+                run.peer_traces = run.instances = range(552)
+                run.private_inventory = []
+                run.build = {"peer": {"sha256": "1" * 64}}
+                run.abort = mock.Mock()
+                def write(name, value):
+                    self.assertEqual(name, "peer-evidence.json")
+                    now[0] = publication
+                    guard.check()
+                    raise Published()
+                store.put.side_effect = write
+                try:
+                    run.execute()
+                except Published:
+                    failure = None
+                except c.Invalid as exc:
+                    failure = str(exc)
+                else:
+                    self.fail("publication never exercised")
+                self.assertEqual(failure, expected)
+                self.assertEqual(guard.reason, expected)
+                self.assertEqual(guard.deadline, 115)
+                self.assertEqual(guard.phase, "finalize")
+                self.assertEqual(run.phases["diagnostics"], 9.99)
+                store.put.assert_called_once()
+
     def test_phase_uses_the_watchdog_clock_even_when_system_ticks_stand_still(self):
         # On Windows Python 3.12 the system tick can outlast a whole request.
         now = [10.0]
