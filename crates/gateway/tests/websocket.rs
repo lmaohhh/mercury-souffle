@@ -1017,6 +1017,8 @@ impl PortableGateway {
 
 #[path = "websocket/profile_notes.rs"]
 mod profile_notes;
+#[path = "websocket/loop_guards.rs"]
+mod loop_guards;
 
 #[tokio::test]
 async fn disabled_memory_ignores_broken_enrollment_and_profile_notes() {
