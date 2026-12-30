@@ -153,6 +153,14 @@ claimed before actual rows and receipts pass verification. An ordinary-release
 wrapper result does not establish final znver4 installer performance, PGO gains,
 real capture latency or Windows DPI behavior.
 
+For the [matched wrapper workflow](../.github/workflows/cua-wrapper-perf.yml),
+open the artifact for the run and attempt. Look for the MCP and CUA test
+inventories, `build.json`, and the JSON and JSONL files directly under
+`results/`. Check `run.json` and the verification step before interpreting
+`summary.json`. A failed job can still upload partial rows and diagnostics;
+a build manifest alone is not a measurement. The workflow excludes source
+archives, binaries, private peer traces and raw fixture bodies.
+
 The [CUA Windows installer](../.github/workflows/cua-installer.yml) is now a
 separate manual production path for 0.88.2, disabled by default and subject to
 the [exact-source release gate](#prepare-windows-release-attachments). A passing

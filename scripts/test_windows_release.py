@@ -92,6 +92,26 @@ class WorkflowContract(unittest.TestCase):
         self.assertIn("if-no-files-found: error", upload)
         self.assertIn("retention-days: 14", upload)
 
+    def test_cua_paths_are_bound_on_the_runner_before_use(self):
+        import re
+        for name in ("cua-check.yml", "cua-wrapper-perf.yml"):
+            with self.subTest(workflow=name):
+                source = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+                job, steps = source.split("\n    steps:\n", 1)
+                # The runner context is available in steps, not jobs.<job_id>.env.
+                self.assertNotRegex(job, r"\$\{\{\s*runner\.")
+                setup, _ = steps.split("rustup update stable", 1)
+                self.assertIn('"CARGO_HOME=$env:RUNNER_TEMP/c" >> $env:GITHUB_ENV', setup)
+                if name == "cua-check.yml":
+                    self.assertIn('"CARGO_TARGET_DIR=$env:RUNNER_TEMP/cua-probe-target" >> $env:GITHUB_ENV', setup)
+                    self.assertIn('$env:CARGO_TARGET_DIR/debug/examples/cua_check.exe', steps)
+                else:
+                    consumers = [step for step in re.split(r"(?m)^      - ", steps)
+                                 if "$env:PERF_OUTPUT" in step or "env.PERF_OUTPUT" in step]
+                    self.assertEqual(len(consumers), 4)  # Build, measure, verify, always-upload.
+                    for step in consumers:
+                        self.assertIn("\n        env:\n          PERF_OUTPUT: ${{ runner.temp }}/cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}\n", step)
+
     def test_windows_notices_remain_advisory(self):
         package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
         self.assertIn('"$root/Mercury.exe" --no-verify', package)

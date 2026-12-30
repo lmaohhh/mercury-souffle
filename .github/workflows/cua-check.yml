@@ -28,12 +28,15 @@ jobs:
       # Probe/test binaries execute on mixed hosted CPUs, never znver4/native.
       RUSTFLAGS: -C target-cpu=x86-64
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
-      CARGO_HOME: ${{ runner.temp }}/c
-      CARGO_TARGET_DIR: ${{ runner.temp }}/cua-probe-target
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
+      - name: Set runner-local Cargo paths
+        shell: pwsh
+        run: |
+          "CARGO_HOME=$env:RUNNER_TEMP/c" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP/cua-probe-target" >> $env:GITHUB_ENV
       - name: Freeze actual tested checkout identity
         shell: pwsh
         run: python -B scripts/release_gate.py identity --output "$env:RUNNER_TEMP/source-identity.json"
