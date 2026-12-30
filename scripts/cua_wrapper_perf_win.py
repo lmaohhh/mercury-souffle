@@ -700,4 +700,3 @@ def hosted_preflight(root):
         store.root.rmdir()
     root.rmdir()
     return dict(status="passed",checks=checks,scope="authored Win32 Job/monitor probes, not driver/performance")
-
