@@ -156,20 +156,32 @@ class WinAPI:
             return h
         except BaseException:self.close(h);raise
     def members(self,job):
+        # Enabled only for authored preflight Jobs, never measured workers.
+        samples=[] if getattr(self,"member_diagnostics",False) is True else None
         count=64
-        while count<=4096:
-            size=8+C.sizeof(SZ)*count;buf=C.create_string_buffer(size)
-            if self.k.QueryInformationJobObject(job,3,buf,size,None):
-                assigned=DWORD.from_buffer(buf,0).value;listed=DWORD.from_buffer(buf,4).value
-                require(listed<=count and listed<=assigned<=4096,"invalid Job membership counts")
-                # JobObjectBasicProcessIdList can succeed with a short list.
-                # Grow and sample afresh; never credit a partial or merged list.
-                if listed==assigned:
-                    return [SZ.from_buffer(buf,8+i*C.sizeof(SZ)).value for i in range(listed)]
-            else:
-                require(C.get_last_error()==234,"Job membership query failed")
-            count*=2
-        raise Invalid("Job member inventory cap")
+        try:
+            while count<=4096:
+                size=8+C.sizeof(SZ)*count;buf=C.create_string_buffer(size)
+                returned=DWORD() if samples is not None else None
+                ok=bool(self.k.QueryInformationJobObject(job,3,buf,size,
+                    C.byref(returned) if returned is not None else None))
+                error=None if ok else C.get_last_error()
+                assigned=DWORD.from_buffer(buf,0).value if ok else None
+                listed=DWORD.from_buffer(buf,4).value if ok else None
+                if samples is not None:
+                    samples.append((count,ok,error,assigned,listed,returned.value))
+                if ok:
+                    require(listed<=count and listed<=assigned<=4096,"invalid Job membership counts")
+                    # Never credit a partial or merged list, even on success.
+                    if listed==assigned:
+                        return [SZ.from_buffer(buf,8+i*C.sizeof(SZ)).value for i in range(listed)]
+                else:
+                    require(error==234,"Job membership query failed")
+                count*=2
+            raise Invalid("Job member inventory cap")
+        except Invalid as exc:
+            if samples is not None:exc.job_query=tuple(samples)
+            raise
     def owned(self,job,pid):
         h=self.k.OpenProcess(0x1000|0x400|0x10|0x100|1|0x100000,False,pid)
         self.check(h,"Open exact Job member")
@@ -979,8 +991,21 @@ class Guard:
         def number(value):
             return value if type(value) is int and 0<=value<2**63 else None
         phase=self.phase if self.phase in ("startup","calibration","timing","allocation","diagnostics","finalize") else "other"
-        return dict(site=site,phase=phase,event_id=number(self.context.get("event_id")),
+        origin=dict(site=site,phase=phase,event_id=number(self.context.get("event_id")),
                     errno=number(getattr(exc,"errno",None)),winerror=number(getattr(exc,"winerror",None)))
+        rows=getattr(exc,"job_query",None)
+        if type(rows) is tuple and 1<=len(rows)<=7:
+            for i,row in enumerate(rows):
+                if (type(row) is not tuple or len(row)!=6 or row[0]!=64*2**i
+                        or type(row[0]) is not int or type(row[1]) is not bool
+                        or type(row[5]) is not int or not all(v is None or
+                            type(v) is int and 0<=v<=0xffffffff for v in row[2:])):
+                    return origin
+                if row[1]:
+                    if row[2] is not None or any(type(v) is not int for v in row[3:5]):return origin
+                elif type(row[2]) is not int or row[3:5]!=(None,None):return origin
+            origin["job_query"]=[list(row) for row in rows]
+        return origin
 
     def _raise_failure(self):
         error=Invalid(self.reason)
@@ -1119,6 +1144,7 @@ def hosted_preflight(root):
             @property
             def root(self):return store.root
         probe=ProbeStore();job=OwnedJob(images,process_bytes=64*MIB if mode=="memory" else None)
+        job.api.member_diagnostics=True
         guard=Guard(probe,seconds=2 if mode=="tree" else 12)
         guard.add(job)
         streams=[];pid=None;exit_code=None

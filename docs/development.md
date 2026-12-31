@@ -179,7 +179,10 @@ paths, exception text or a performance result. If the early probe or a
 mechanism test fails before inventories exist, the upload contains only a
 fixed `preflight` or `mechanisms` failure marker, never the private fixture.
 Job membership checks discard short PID lists and increase the buffer up to
-4,096 entries. Only a complete snapshot can prove an empty Job. Final process
+4,096 entries. Only a complete snapshot can prove an empty Job. The authored
+preflight enables failure-only diagnostics: at most seven query statuses,
+capacities, assigned/listed counts and return lengths, never process IDs or
+paths. Those diagnostics do not add retries or change any deadline. Final process
 signals must arrive within the same drain window, not a new timeout per handle.
 The benchmark roots and Python
 probe grandchildren use explicit pipes or null handles without a console, so
