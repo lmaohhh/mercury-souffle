@@ -323,6 +323,28 @@ class CuaPackagingContract(unittest.TestCase):
         self.assertLess(package.index("if ($CuaCheckOnly)"), package.index("cargo build"))
         self.assertIn("stage-cua-windows.ps1", package)
 
+    def test_release_jobs_checkout_only_the_dispatch_sha(self):
+        for name, count in (("cua-installer.yml", 2), ("zen4-windows.yml", 3)):
+            source = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            jobs = source.split("\n    steps:\n")[1:]
+            with self.subTest(workflow=name):
+                self.assertEqual(len(jobs), count)
+                self.assertEqual(source.count("uses: actions/checkout@"), count)
+                self.assertIn("github.ref == 'refs/heads/main'", source)
+            for index, job in enumerate(jobs):
+                with self.subTest(workflow=name, checkout=index):
+                    checkout, _, following = job.partition("\n      - ")
+                    self.assertTrue(checkout.startswith("      - uses: actions/checkout@"))
+                    self.assertEqual([line.strip() for line in checkout.splitlines()[1:]],
+                                     ["with:", "ref: ${{ github.sha }}", "persist-credentials: false"])
+                    if index:
+                        check = following.split("\n      - ", 1)[0]
+                        self.assertIn("REVIEWED_COMMIT: ${{ needs.gate.outputs.commit }}", check)
+                        self.assertIn("REVIEWED_TREE: ${{ needs.gate.outputs.tree }}", check)
+                        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', check)
+                        self.assertIn('test "$GITHUB_SHA" = "$REVIEWED_COMMIT"', check)
+                        self.assertIn('test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"', check)
+
     def test_production_is_opt_in_and_checkonly_is_independent(self):
         for name in ("cua-installer.yml", "zen4-windows.yml"):
             source = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
