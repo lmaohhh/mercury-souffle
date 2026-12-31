@@ -884,6 +884,46 @@ class Ownership(unittest.TestCase):
         self.assert_resources()
 
 
+class Membership(unittest.TestCase):
+    def sample(self, replies, error=234):
+        self.sizes = []
+        def query(job, info, buf, size, returned):
+            self.assertEqual((job, info, returned), (17, 3, None))
+            width = w.C.sizeof(w.SZ)
+            self.sizes.append((size - 8) // width)
+            reply = replies[len(self.sizes) - 1]
+            if reply is None:
+                return False
+            assigned, ids = reply
+            w.DWORD.from_buffer(buf, 0).value = assigned
+            w.DWORD.from_buffer(buf, 4).value = len(ids)
+            for i, pid in enumerate(ids[:self.sizes[-1]]):
+                w.SZ.from_buffer(buf, 8 + i * width).value = pid
+            return True
+        with mock.patch.object(w.C, "get_last_error", create=True, return_value=error):
+            return w.WinAPI.members(NS(k=NS(QueryInformationJobObject=query)), 17)
+
+    def test_short_success_is_not_the_complete_job(self):
+        # A live Job can change between sizing and listing. Never combine
+        # entries from different observations or accept a partial empty list.
+        self.assertEqual(self.sample([(2, [7]), (1, [8])]), [8])
+        self.assertEqual(self.sizes, [64, 128])
+        self.assertEqual(self.sample([(1, []), (1, [7])]), [7])
+        self.assertEqual(self.sample([None, (2, [7]), (0, [])]), [])
+        self.assertEqual(self.sizes, [64, 128, 256])
+
+    def test_persistent_short_job_stays_bounded_and_fails_closed(self):
+        with self.assertRaises(w.Invalid):
+            self.sample([(2, [7])] * 7)
+        self.assertEqual(self.sizes, [64, 128, 256, 512, 1024, 2048, 4096])
+
+    def test_malformed_job_counts_and_query_faults_are_not_partial_success(self):
+        for reply in ((0, [8]), (65, list(range(65))), (4097, []), None):
+            with self.subTest(reply=reply), self.assertRaises(w.Invalid):
+                self.sample([reply, (0, [])], error=5)
+            self.assertEqual(self.sizes, [64])
+
+
 class Signal(unittest.TestCase):
     def setUp(self):
         self.api = Boundary()
