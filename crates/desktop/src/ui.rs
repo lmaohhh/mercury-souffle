@@ -1395,8 +1395,7 @@ impl Mercury {
         (self.attach_menu && !self.hud.on).then(|| self.attachment_menu())
     }
 
-    pub(super) fn composer_view(&self) -> Element<'_, Message> {
-        let p = palette(self.dark);
+    fn composer_editor(&self, p: Palette) -> Element<'_, Message> {
         let bindings = self.shortcuts.bindings();
         let picking = self.picking_file();
         let slash_open = !slash::items(self).is_empty();
@@ -1413,6 +1412,18 @@ impl Mercury {
             editor.height(Length::Shrink).min_height(appearance::chat_size(18.0).max(18.0))
                 .max_height(appearance::chat_size(150.0) - 8.0)
         } else { editor.height(height) };
+        let editor = if reading_composer {
+            crate::wayland::reading_composer_input(editor, crate::wayland::ReadingPresentation {
+                font: appearance::font(), size: appearance::chat_size(13.0), line_height: 1.38,
+                foreground: p.foreground, background: p.card, empty: self.composer.is_empty(),
+            })
+        } else { crate::wayland::composer_input(editor) };
+        mouse_area(editor).on_right_press(Message::ComposerMenu).into()
+    }
+
+    pub(super) fn composer_view(&self) -> Element<'_, Message> {
+        let p = palette(self.dark);
+        let editor = self.composer_editor(p);
         let has_payload = self.composer_has_payload();
         let show_stop = shows_stop(self.running, self.chat.submitting, has_payload);
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
@@ -1452,13 +1463,6 @@ impl Mercury {
             controls = controls.push(tooltip(action, text(if show_stop { tr("Stop") } else if self.running { tr("Queue message") } else { tr("Send") }).size(11), tooltip::Position::Top));
         }
         let has_selection = self.composer.selection().is_some();
-        let editor = if reading_composer {
-            crate::wayland::reading_composer_input(editor, crate::wayland::ReadingPresentation {
-                font: appearance::font(), size: appearance::chat_size(13.0), line_height: 1.38,
-                foreground: p.foreground, background: p.card, empty: self.composer.is_empty(),
-            })
-        } else { crate::wayland::composer_input(editor) };
-        let editor = mouse_area(editor).on_right_press(Message::ComposerMenu);
         let surface = self.composer_surface(editor.into(), controls.into(), options.into(), has_payload, show_stop, p);
         let mut dock = column![].spacing(6).extend(self.queue_stop(show_stop));
         if self.voice.conversation {
