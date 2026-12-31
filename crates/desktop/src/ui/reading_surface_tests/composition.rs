@@ -93,19 +93,28 @@ fn reading_ime_preedit_is_visible_and_does_not_leave_the_placeholder() {
         let _ = dispatch(&mut ui, &mut renderer, &[redraw()]);
         let idle = crop(&mut ui, &mut renderer, app.dark);
         let (ime, messages, _) = dispatch(&mut ui, &mut renderer, &[
-            Event::InputMethod(input_method::Event::Opened), preedit("tiếng", Some(0..7)), redraw(),
+            Event::InputMethod(input_method::Event::Opened), preedit("ế", Some(0..3)), redraw(),
         ]);
         assert!(messages.is_empty());
         let first = crop(&mut ui, &mut renderer, app.dark);
         assert_ne!(first, idle, "live composition must replace the empty-field paint");
-        let _ = dispatch(&mut ui, &mut renderer, &[preedit("chào", Some(0..5)), redraw()]);
+        let _ = dispatch(&mut ui, &mut renderer, &[preedit("à", Some(0..2)), redraw()]);
         let second = crop(&mut ui, &mut renderer, app.dark);
         assert_ne!(first, second, "hiding all text is not a composition fix");
-        // Beyond the short composing words, the old long placeholder must not remain.
+        // A single Vietnamese glyph cannot cover the remainder of the placeholder.
+        // Derive the flat field color from a visibly empty far-right pixel, not a theme guess.
+        let sample = (4 * idle.width + idle.width - 4) * 4;
+        let background = &idle.bytes[sample..sample + 4];
+        let mut idle_placeholder_pixels = 0;
         for y in 4..first.height.saturating_sub(4) {
-            let tail = (y * first.width + 70) * 4..((y + 1) * first.width - 3) * 4;
+            let tail = (y * first.width + 24) * 4..((y + 1) * first.width - 3) * 4;
+            idle_placeholder_pixels += idle.bytes[tail.clone()].chunks_exact(4)
+                .filter(|pixel| *pixel != background).count();
+            assert!(first.bytes[tail.clone()].chunks_exact(4).all(|pixel| pixel == background),
+                "placeholder paint leaked beside active composition");
             assert_eq!(first.bytes[tail.clone()], second.bytes[tail]);
         }
+        assert!(idle_placeholder_pixels > 0, "fixture must detect a leaked idle placeholder");
         assert_local_ime(&ime);
         assert!(app.composer.is_empty() && app.composer.selection().is_none());
     });

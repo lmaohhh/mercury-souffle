@@ -6,6 +6,9 @@ use iced::advanced::{
 };
 use iced::{Element, Event, Length, Rectangle, Renderer, Size, Theme, widget::TextEditor};
 
+mod reading;
+pub(super) use reading::Presentation as ReadingPresentation;
+
 type Editor<'a, M> = TextEditor<'a, PlainText, M>;
 
 fn plasma_wayland() -> bool {
@@ -60,7 +63,7 @@ fn configured_ime() -> bool {
         .is_ok_and(|output| output.status.success() && output.stdout.trim_ascii().is_empty())
 }
 
-pub(super) fn composer_input<'a, M: Clone + 'a>(editor: Editor<'a, M>) -> Element<'a, M> {
+fn composer_direct_input() -> bool {
     static DIRECT: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         direct_input(
             plasma_wayland(),
@@ -71,7 +74,20 @@ pub(super) fn composer_input<'a, M: Clone + 'a>(editor: Editor<'a, M>) -> Elemen
             configured_ime,
         )
     });
-    guarded(editor, *DIRECT, None)
+    *DIRECT
+}
+
+pub(super) fn composer_input<'a, M: Clone + 'a>(editor: Editor<'a, M>) -> Element<'a, M> {
+    guarded(editor, composer_direct_input(), None)
+}
+
+pub(super) fn reading_composer_input<'a, M: Clone + 'a>(
+    editor: Editor<'a, M>, presentation: ReadingPresentation,
+) -> Element<'a, M> {
+    Element::new(Input {
+        field: editor.into(), direct: composer_direct_input(), dismiss: None,
+        reading: Some(presentation),
+    })
 }
 
 pub(super) fn terminal_input<'a, M: Clone + 'a>(editor: Editor<'a, M>) -> Element<'a, M> {
@@ -94,6 +110,7 @@ fn guarded<'a, M: Clone + 'a>(
         field: field.into(),
         direct,
         dismiss,
+        reading: None,
     })
 }
 
@@ -101,10 +118,45 @@ struct Input<'a, M> {
     field: Element<'a, M>,
     direct: bool,
     dismiss: Option<M>,
+    reading: Option<ReadingPresentation>,
 }
 
-#[derive(Default)]
-struct Composing(bool);
+struct Composing {
+    active: bool,
+    window_focused: bool,
+    reading: reading::Composition,
+}
+
+impl Default for Composing {
+    fn default() -> Self {
+        Self { active: false, window_focused: true, reading: Default::default() }
+    }
+}
+
+impl Composing {
+    fn clear(&mut self) {
+        self.active = false;
+        self.reading.clear();
+    }
+
+    fn track(&mut self, event: &Event, focused: bool, reading: bool) {
+        use iced::advanced::input_method::Event as Ime;
+        match event {
+            Event::Window(iced::window::Event::Unfocused) => {
+                self.window_focused = false;
+                self.clear();
+            }
+            Event::Window(iced::window::Event::Focused) => self.window_focused = true,
+            Event::InputMethod(Ime::Preedit(value, range)) => {
+                self.active = !value.is_empty() && focused && (!reading || self.window_focused);
+                if reading && self.active { self.reading.set(value, range); }
+                else { self.reading.clear(); }
+            }
+            Event::InputMethod(_) => self.clear(),
+            _ => {}
+        }
+    }
+}
 
 impl<M: Clone> Widget<M, Theme, Renderer> for Input<'_, M> {
     fn tag(&self) -> tree::Tag {
@@ -142,6 +194,9 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Input<'_, M> {
         self.field
             .as_widget_mut()
             .operate(&mut tree.children[0], layout, renderer, operation);
+        if self.reading.is_some() && !focused(&tree.children[0]) {
+            tree.state.downcast_mut::<Composing>().clear();
+        }
     }
     fn update(
         &mut self,
@@ -154,21 +209,15 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Input<'_, M> {
         shell: &mut Shell<'_, M>,
         viewport: &Rectangle,
     ) {
-        use iced::advanced::input_method::Event as Ime;
         use iced::keyboard::{Event::KeyPressed, Key, key::Named};
         let child = &mut tree.children[0];
         // Iced calls submit and editor key bindings even during preedit. The OS already
         // received these keystrokes. Only the commit belongs in the draft or PTY.
-        let Composing(active) = tree.state.downcast_mut::<Composing>();
+        let state = tree.state.downcast_mut::<Composing>();
         if !self.direct {
+            state.track(event, focused(child), self.reading.is_some());
             match event {
-                Event::InputMethod(Ime::Preedit(value, _)) => {
-                    *active = !value.is_empty() && focused(child);
-                }
-                Event::InputMethod(_) | Event::Window(iced::window::Event::Unfocused) => {
-                    *active = false
-                }
-                Event::Keyboard(KeyPressed { .. }) if *active && focused(child) => {
+                Event::Keyboard(KeyPressed { .. }) if state.active && focused(child) => {
                     shell.capture_event();
                     return;
                 }
@@ -186,12 +235,21 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Input<'_, M> {
             }
         }
         let previously_enabled = shell.input_method().is_enabled();
-        self.field.as_widget_mut().update(
-            child, event, layout, cursor, renderer, clipboard, shell, viewport,
-        );
-        if *active && !focused(child) {
-            *active = false;
+        if self.reading.is_some() && !self.direct {
+            // Do not replace a different field's IME contribution in the shared Shell.
+            let mut messages = Vec::new();
+            let mut local = Shell::new(&mut messages);
+            self.field.as_widget_mut().update(
+                child, event, layout, cursor, renderer, clipboard, &mut local, viewport,
+            );
+            state.reading.capture(local.input_method_mut());
+            shell.merge(local, std::convert::identity);
+        } else {
+            self.field.as_widget_mut().update(
+                child, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
         }
+        if !focused(child) { state.clear(); }
         if self.direct && !previously_enabled {
             *shell.input_method_mut() = iced::advanced::InputMethod::Disabled;
         }
@@ -222,15 +280,17 @@ impl<M: Clone> Widget<M, Theme, Renderer> for Input<'_, M> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.field.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            style,
-            layout,
-            cursor,
-            viewport,
-        );
+        let state = tree.state.downcast_ref::<Composing>();
+        let presentation = self.reading.filter(|_| !self.direct && focused(&tree.children[0]));
+        let composing_empty = presentation.is_some_and(|paint| paint.empty && state.reading.is_active());
+        if !composing_empty {
+            self.field.as_widget().draw(
+                &tree.children[0], renderer, theme, style, layout, cursor, viewport,
+            );
+        }
+        if let Some(paint) = presentation {
+            state.reading.draw(renderer, paint, layout.bounds(), viewport);
+        }
     }
 }
 
