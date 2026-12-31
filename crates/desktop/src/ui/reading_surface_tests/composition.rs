@@ -252,3 +252,46 @@ fn reading_ime_presenter_is_scoped_to_the_reading_surface() {
         }
     });
 }
+
+#[derive(Default)]
+struct MemoryClipboard(Option<String>);
+impl iced::advanced::Clipboard for MemoryClipboard {
+    fn read(&self, _: clipboard::Kind) -> Option<String> { self.0.clone() }
+    fn write(&mut self, _: clipboard::Kind, value: String) { self.0 = Some(value); }
+}
+
+#[test]
+fn reading_ime_presenter_keeps_real_selection_paint_and_copy() {
+    isolated_ui_test(|| {
+        use iced::keyboard::{self, Key, key::{Code, Physical}};
+        let mut app = reading_app();
+        app.composer = text_editor::Content::with_text("giữ nguyên tiếng Việt");
+        let mut renderer = renderer();
+        let mut ui = build(&app, Cache::new(), &mut renderer);
+        let _ = dispatch(&mut ui, &mut renderer, &[redraw()]);
+        let plain = crop(&mut ui, &mut renderer, app.dark);
+        let cache = ui.into_cache();
+        let _ = app.update(Message::ComposerSelectAll);
+        let mut ui = build(&app, cache, &mut renderer);
+        let _ = dispatch(&mut ui, &mut renderer, &[redraw()]);
+        let selected = crop(&mut ui, &mut renderer, app.dark);
+        let changed_columns = (0..plain.width).filter(|x| {
+            (0..plain.height).any(|y| {
+                let at = (y * plain.width + x) * 4;
+                plain.bytes[at..at + 4] != selected.bytes[at..at + 4]
+            })
+        }).count();
+        assert!(changed_columns > 20, "real selection paint cannot be replaced by a caret-only change");
+        let mut clipboard = MemoryClipboard::default();
+        let mut messages = Vec::new();
+        let copy = Event::Keyboard(keyboard::Event::KeyPressed {
+            key: Key::Character("c".into()), modified_key: Key::Character("c".into()),
+            physical_key: Physical::Code(Code::KeyC), location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL, text: None, repeat: false,
+        });
+        let _ = ui.update(&[copy], mouse::Cursor::Unavailable, &mut renderer, &mut clipboard, &mut messages);
+        assert!(messages.is_empty());
+        assert_eq!(clipboard.0.as_deref(), Some("giữ nguyên tiếng Việt"));
+        assert_eq!(app.composer.selection().as_deref(), Some("giữ nguyên tiếng Việt"));
+    });
+}

@@ -4,6 +4,7 @@ use crate::{interaction_tests::isolated_ui_test, portal_shell::roles};
 use iced_core::renderer::Headless;
 
 mod composition;
+mod composer;
 
 fn pixels(element: Element<'_, Message>, app: &Mercury, renderer: &mut iced::Renderer) -> Vec<u8> {
     let size = iced::Size::new(800.0, 600.0);
