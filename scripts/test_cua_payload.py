@@ -72,6 +72,61 @@ class PinAndPaths(unittest.TestCase):
             cua.fetch("https://example.invalid/synthetic", 4)
 
 
+    def test_fetch_job_token_is_limited_to_the_two_exact_metadata_urls(self):
+        prefix = "https://api.github.com/repos/trycua/cua/contents/"
+        suffix = "?ref=f5c4e1bfbe292157595242c554881ab4505c30e0"
+        allowed = [prefix + p + suffix for p in
+                   ("LICENSE.md", "libs/cua-driver/rust/THIRD_PARTY_NOTICES.md")]
+        forbidden = [cua.ARCHIVE_URL, "https://example.invalid/metadata",
+                     prefix + "LICENSE.md?ref=main", allowed[0] + "&extra=true",
+                     allowed[0].replace("api.github.com", "api.github.com.evil.invalid"),
+                     allowed[0].replace("api.github.com", "api.github.com:443"),
+                     allowed[0].replace("https://", "http://"),
+                     allowed[0].replace("api.github.com", "api.github.com@evil.invalid")]
+        for token in ("synthetic-job-credential", ""):
+            for url in allowed + forbidden:
+                response = io.BytesIO(b"abc")
+                response.url = "https://example.invalid/synthetic-response"
+                with self.subTest(url=url, authenticated=bool(token)), patch.dict(
+                        os.environ, {"MERCURY_CUA_GITHUB_TOKEN": token}), patch.object(
+                        cua, "urlopen", return_value=response) as transport:
+                    self.assertEqual(cua.fetch(url, 3), b"abc")
+                    request = transport.call_args.args[0]
+                    self.assertEqual(request.get_header("Authorization"),
+                                     "Bearer " + token if token and url in allowed else None)
+                    self.assertEqual(transport.call_args.kwargs, {"timeout": 30})
+                    transport.assert_called_once()
+
+    def test_fetch_redirect_does_not_forward_the_supplier_job_token(self):
+        from urllib.request import HTTPRedirectHandler
+        url = ("https://api.github.com/repos/trycua/cua/contents/LICENSE.md"
+               "?ref=f5c4e1bfbe292157595242c554881ab4505c30e0")
+        response = io.BytesIO(b"abc")
+        response.url = url
+        with patch.dict(os.environ, {"MERCURY_CUA_GITHUB_TOKEN": "synthetic-job-credential"}), \
+                patch.object(cua, "urlopen", return_value=response) as transport:
+            cua.fetch(url, 3)
+        request = transport.call_args.args[0]
+        self.assertEqual(request.get_header("Authorization"), "Bearer synthetic-job-credential")
+        for location in ("https://example.invalid/redirect", "https://api.github.com/other"):
+            with self.subTest(location=location):
+                redirected = HTTPRedirectHandler().redirect_request(request, None, 302, "Found", {}, location)
+                self.assertIsNone(redirected.get_header("Authorization"))
+                self.assertNotIn("synthetic-job-credential", repr(redirected.header_items()))
+
+    def test_fetch_rate_limit_stays_a_single_failing_request(self):
+        from urllib.error import HTTPError
+        url = ("https://api.github.com/repos/trycua/cua/contents/LICENSE.md"
+               "?ref=f5c4e1bfbe292157595242c554881ab4505c30e0")
+        error = HTTPError(url, 403, "rate limit exceeded", {}, io.BytesIO(b"synthetic error"))
+        with patch.object(cua, "urlopen", side_effect=error) as transport:
+            with self.assertRaises(HTTPError) as raised:
+                cua.fetch(url, 3)
+        self.assertIs(raised.exception, error)
+        transport.assert_called_once()
+        error.close()
+
+
 class SyntheticPayload(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory(prefix="mercury-cua-test-")

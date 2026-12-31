@@ -118,7 +118,10 @@ staging directory. It stages and verifies the pinned archive, four signed PEs,
 ABI header, supplier notices, receipt and exact `--version`, then returns before
 Mercury/Python dependency setup, Cargo app builds, Inno or installer production.
 This mode executes the driver's bounded version probe; it is not a synthetic
-file-only test.
+file-only test. Hosted staging supplies its job token only to the two exact
+pinned-ref supplier metadata requests. The archive download stays unauthenticated,
+and supplier credentials are not forwarded on redirects or stored in receipts.
+A rate-limit response still fails the single request; staging does not retry it.
 
 The workflow separately builds the portable candidate-engine `cua_check`
 example and runs it through [the bounded probe](../scripts/probe-cua-windows.py).

@@ -75,6 +75,18 @@ class WorkflowContract(unittest.TestCase):
         self.assertEqual(len(depths), 1, "checkout must fetch the tested commit's parents")
         self.assertTrue(depths[0].isdecimal() and int(depths[0]) != 1, depths)
 
+    def test_cua_supplier_token_is_scoped_to_each_staging_step(self):
+        import re
+        for workflow in ("cua-check.yml", "cua-installer.yml", "zen4-windows.yml"):
+            with self.subTest(workflow=workflow):
+                source = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
+                steps = re.split(r"(?m)^      - ", source)[1:]
+                staging = [s for s in steps if "run: ./scripts/package-windows.ps1" in s
+                           or "./scripts/package-windows.ps1 -CuaCheckOnly" in s]
+                self.assertEqual(len(staging), 1)
+                self.assertIn("          MERCURY_CUA_GITHUB_TOKEN: ${{ github.token }}", staging[0])
+                self.assertEqual(source.count("MERCURY_CUA_GITHUB_TOKEN:"), 1)
+
     def test_matched_suite_uses_pinned_archive_and_all_mechanism_suites(self):
         text = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
         checks = text.split("- name: Check the native fixture and matched supervisor mechanisms", 1)[1].split("- name:", 1)[0]

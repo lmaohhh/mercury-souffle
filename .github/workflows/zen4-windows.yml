@@ -225,6 +225,7 @@ jobs:
         env:
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
           MERCURY_PYTHON_PROBE_HOST: ${{ github.workspace }}/target/debug/mercury-python-host.exe
+          MERCURY_CUA_GITHUB_TOKEN: ${{ github.token }}
         shell: pwsh
         run: ./scripts/package-windows.ps1
       - name: Verify packaged CUA receipt and portable layout without launching tuned app
