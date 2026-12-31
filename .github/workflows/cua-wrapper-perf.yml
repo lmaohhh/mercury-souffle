@@ -1,156 +1,204 @@
-name: CUA wrapper performance
+# Temporary branch-only definition for existing .github/workflows/cua-wrapper-perf.yml.
+# Do not merge over the historical full workflow on the default branch.
+name: CUA wrapper performance (focused manual, temporary)
 
-# Additive check-only work. Ordinary workspace/focused/security gates stay separate.
 on:
-  pull_request:
-    types: [labeled]
   workflow_dispatch:
+    inputs:
+      confirmation:
+        description: 'Type focused-W1-W2-W5 to authorize two optimized roots and one bounded timing run'
+        required: true
+        type: string
 
 permissions:
   contents: read
 
 concurrency:
-  group: cua-wrapper-perf-${{ github.event.label.name == 'run-ci' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event.label.name == 'run-ci' }}
+  group: focused-postmerge-cua-${{ github.run_id }}-${{ github.run_attempt }}
+  cancel-in-progress: false
 
 jobs:
-  matched:
-    name: Matched CUA wrapper performance (windows-2022)
+  focused:
     if: >-
       github.repository == 'lmaohhh/mercury-souffle' &&
-      (github.event_name == 'workflow_dispatch' ||
-       (github.event_name == 'pull_request' && github.event.label.name == 'run-ci' &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+      github.event_name == 'workflow_dispatch' &&
+      github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      inputs.confirmation == 'focused-W1-W2-W5'
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 27
     defaults:
       run:
         shell: pwsh
     env:
-      # Ordinary portable hosted release builds, not tuned installer/PGO evidence.
       RUSTFLAGS: -C target-cpu=x86-64
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
-      CANDIDATE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-      # Keep checkout and both git archives byte-identical to their source blobs.
       GIT_CONFIG_COUNT: '1'
       GIT_CONFIG_KEY_0: core.autocrlf
       GIT_CONFIG_VALUE_0: 'false'
     steps:
-      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
-      - name: Set runner-local Cargo paths
-        shell: pwsh
-        run: |
-          "CARGO_HOME=$env:RUNNER_TEMP/c" >> $env:GITHUB_ENV
-      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
         with:
           version: 0.16.0
           use-cache: false
-      - name: Configure stable Rust and pinned Python for portable checks
+      - name: Bind runner-local paths and the existing pinned Python
         run: |
-          rustup update stable
-          if ($LASTEXITCODE -ne 0) { throw 'Stable Rust setup failed' }
+          $ErrorActionPreference = 'Stop'
+          "CARGO_HOME=$env:RUNNER_TEMP/focused-cargo-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" >> $env:GITHUB_ENV
+          $global:LASTEXITCODE = 0
           $python = ./scripts/python-runtime.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Python provisioning failed; stop without retry' }
+          if (-not $python -or -not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Pinned Python path missing' }
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
-      - name: Exercise Windows Job supervision before compiling workers
+          # No stable update/install/fallback: hosted availability is UNVERIFIED.
+          # The immutable builder requires rustc 1.101.0 commit
+          # 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25 and cargo 1.101.0
+          # (6b5fa4792 2026-12-16) on +stable before compiling anything.
+      - name: Observe the required compiler before any optimized build
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustc +stable -vV
+          if ($LASTEXITCODE -ne 0) { throw 'Required rustc query failed; no install or fallback' }
+          cargo +stable -Vv
+          if ($LASTEXITCODE -ne 0) { throw 'Required cargo query failed; no install or fallback' }
+      - name: Compile two optimized roots against one shared graph
         env:
-          PROBE_ROOT: ${{ runner.temp }}/cua-probes-${{ github.run_id }}-${{ github.run_attempt }}
+          PERF_OUTPUT: ${{ runner.temp }}/focused-cua-${{ github.run_id }}-${{ github.run_attempt }}
+        timeout-minutes: 20
         run: |
-          try {
-            & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --_preflight-check "$env:PROBE_ROOT"
-            if ($LASTEXITCODE -ne 0) { throw 'Nonzero probe exit' }
-          } catch {
-            # A failed early probe has no inventories yet. Never export its private tree.
-            try {
-              $receipt = Join-Path $env:RUNNER_TEMP 'cua-preflight-failure.json'
-              $bytes = [Text.Encoding]::UTF8.GetBytes('{"stage":"preflight","status":"failed"}')
-              $file = [System.IO.File]::Open($receipt, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-              try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
-            } catch { Write-Warning 'Could not publish preflight failure receipt' }
-            throw 'Windows Job preflight failed before compilation'
-          }
-      - name: Compile a private portable native MCP peer for ordinary suites
-        run: |
-          & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV
-          if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer compilation/setup failed' }
-      - name: Check the native fixture and matched supervisor mechanisms
-        id: mechanisms
-        run: |
-          & $env:PYO3_PYTHON -B scripts/test_prepare_mcp_peer.py
-          if ($LASTEXITCODE -ne 0) { throw 'Native fixture setup mechanism tests failed' }
-          $env:MERCURY_CUA_TEST_BASE_ARCHIVE = "$env:RUNNER_TEMP/cua-mechanism-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.tar"
-          if (Test-Path -LiteralPath $env:MERCURY_CUA_TEST_BASE_ARCHIVE) { throw 'Baseline source fixture already exists' }
-          git --no-replace-objects archive --format=tar --output "$env:MERCURY_CUA_TEST_BASE_ARCHIVE" aefd73e97b35ac14609ce793649243578d1956ba -- crates/gateway/src/cua.rs crates/engine/src/mcp.rs
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot read the pinned baseline sources' }
-          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_build.py
-          if ($LASTEXITCODE -ne 0) { throw 'Matched builder mechanism tests failed' }
-          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_deadline.py
-          if ($LASTEXITCODE -ne 0) { throw 'Matched deadline mechanism tests failed' }
-          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf.py
-          if ($LASTEXITCODE -ne 0) { throw 'Matched supervisor mechanism tests failed' }
-          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_accounting.py
-          if ($LASTEXITCODE -ne 0) { throw 'Matched accounting regression tests failed' }
-          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_evidence.py
-          if ($LASTEXITCODE -ne 0) { throw 'Matched evidence regression tests failed' }
-          & $env:PYO3_PYTHON -B scripts/test_cua_wrapper_perf_ownership.py
-          if ($LASTEXITCODE -ne 0) { throw 'Matched ownership regression tests failed' }
-      - name: Verify complete MCP and CUA selector inventories and run ordinary tests
-        run: |
-          $mcp = & cargo +stable test --locked -p mercury-engine --lib mcp:: -- --list --format=terse
-          if ($LASTEXITCODE -ne 0 -or !($mcp | Where-Object { $_ -match '^mcp::trusted_tests::.+: test$' })) { throw 'Trusted MCP ordinary inventory missing' }
-          $mcp | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/cua-mcp-inventory.txt"
-          & cargo +stable test --locked -p mercury-engine --lib mcp::
-          if ($LASTEXITCODE -ne 0) { throw 'Complete ordinary MCP suite failed' }
-          $cua = & cargo +stable test --locked -p mercury-gateway-core --lib cua:: -- --list --format=terse
-          if ($LASTEXITCODE -ne 0 -or !($cua | Where-Object { $_ -eq 'cua::perf_tests::matched_worker: test' })) { throw 'Ordinary wrapper worker smoke inventory missing' }
-          $cua | Set-Content -Encoding utf8 "$env:RUNNER_TEMP/cua-wrapper-inventory.txt"
-          & cargo +stable test --locked -p mercury-gateway-core --lib cua::
-          if ($LASTEXITCODE -ne 0) { throw 'Complete ordinary CUA suite failed' }
-      - name: Build exact matched baseline and candidate archives with the shared overlay
+          $ErrorActionPreference = 'Stop'
+          ./scripts/cua-focused/run-focused.ps1 -Stage Build -Repo $env:GITHUB_WORKSPACE -Output $env:PERF_OUTPUT
+          if ($LASTEXITCODE -ne 0) { throw 'Focused build failed; no alternate builder or retry' }
+      - name: Measure once with unchanged 115s owned-Job limit and 5s calibration
         env:
-          PERF_OUTPUT: ${{ runner.temp }}/cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}
-        run: |
-          & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --stage build --repo "$env:GITHUB_WORKSPACE" --base aefd73e97b35ac14609ce793649243578d1956ba --candidate "$env:CANDIDATE_SHA" --overlay-dir "$env:GITHUB_WORKSPACE" --overlay-manifest "$env:GITHUB_WORKSPACE/scripts/cua_wrapper_perf_overlay.json" --output "$env:PERF_OUTPUT"
-          if ($LASTEXITCODE -ne 0) { throw 'Exact matched builds/overlay validation failed' }
-      - name: Measure under the independent owned-process deadline and caps
-        env:
-          PERF_OUTPUT: ${{ runner.temp }}/cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}
-        # E owns the independent 115s Job supervisor, phase budgets, normal/forced
-        # cleanup preflight and capped failure evidence. This is only an outer guard.
+          PERF_OUTPUT: ${{ runner.temp }}/focused-cua-${{ github.run_id }}-${{ github.run_attempt }}
         timeout-minutes: 2
         run: |
-          & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --stage measure --repo "$env:GITHUB_WORKSPACE" --base aefd73e97b35ac14609ce793649243578d1956ba --candidate "$env:CANDIDATE_SHA" --overlay-dir "$env:GITHUB_WORKSPACE" --overlay-manifest "$env:GITHUB_WORKSPACE/scripts/cua_wrapper_perf_overlay.json" --output "$env:PERF_OUTPUT"
-          if ($LASTEXITCODE -ne 0) { throw 'Matched measurement failed/incomplete; retain evidence, no retry' }
-      - name: Independently verify all actual observed rows hashes balance and cleanup
+          $ErrorActionPreference = 'Stop'
+          ./scripts/cua-focused/run-focused.ps1 -Stage Measure -Repo $env:GITHUB_WORKSPACE -Output $env:PERF_OUTPUT
+          if ($LASTEXITCODE -ne 0) { throw 'Focused measurement failed; no retry' }
+      - name: Verify the complete focused public evidence closure
         env:
-          PERF_OUTPUT: ${{ runner.temp }}/cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}
+          PERF_OUTPUT: ${{ runner.temp }}/focused-cua-${{ github.run_id }}-${{ github.run_attempt }}
+        timeout-minutes: 3
         run: |
-          & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --stage verify --repo "$env:GITHUB_WORKSPACE" --base aefd73e97b35ac14609ce793649243578d1956ba --candidate "$env:CANDIDATE_SHA" --overlay-dir "$env:GITHUB_WORKSPACE" --overlay-manifest "$env:GITHUB_WORKSPACE/scripts/cua_wrapper_perf_overlay.json" --output "$env:PERF_OUTPUT"
-          if ($LASTEXITCODE -ne 0) { throw 'Actual matched result verification failed' }
-      - name: Record a failed mechanism check without uploading the private fixture
-        if: failure() && steps.mechanisms.outcome == 'failure'
-        run: |
-          $receipt = Join-Path $env:RUNNER_TEMP 'cua-preflight-failure.json'
-          $bytes = [Text.Encoding]::UTF8.GetBytes('{"stage":"mechanisms","status":"failed"}')
-          $file = [System.IO.File]::Open($receipt, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
-          try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
-      - name: Upload only the capped public result closure and manifest, never private or build trees
+          $ErrorActionPreference = 'Stop'
+          ./scripts/cua-focused/run-focused.ps1 -Stage Verify -Repo $env:GITHUB_WORKSPACE -Output $env:PERF_OUTPUT
+          if ($LASTEXITCODE -ne 0) { throw 'Focused evidence verification failed' }
+      - name: Export only bounded public evidence, never builds or private inputs
         env:
-          PERF_OUTPUT: ${{ runner.temp }}/cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}
+          PERF_OUTPUT: ${{ runner.temp }}/focused-cua-${{ github.run_id }}-${{ github.run_attempt }}
         if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}
+          name: focused-postmerge-cua-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ env.PERF_OUTPUT }}/build.json
             ${{ env.PERF_OUTPUT }}/results/*.json
             ${{ env.PERF_OUTPUT }}/results/*.jsonl
-            ${{ runner.temp }}/cua-preflight-failure.json
-            ${{ runner.temp }}/cua-mcp-inventory.txt
-            ${{ runner.temp }}/cua-wrapper-inventory.txt
+          if-no-files-found: warn
+          retention-days: 14
+
+  release-contract:
+    # Independent Windows coverage for the locally audit-blocked staging CLI.
+    # This is NOT a replacement for a mandatory core gate or release authority.
+    if: >-
+      github.repository == 'lmaohhh/mercury-souffle' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref_type == 'branch' && github.ref != 'refs/heads/main' &&
+      inputs.confirmation == 'focused-W1-W2-W5'
+    runs-on: windows-2022
+    timeout-minutes: 8
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: release-source
+    env:
+      GIT_CONFIG_COUNT: '1'
+      GIT_CONFIG_KEY_0: core.autocrlf
+      GIT_CONFIG_VALUE_0: 'false'
+      GITHUB_TOKEN: ''
+      GH_TOKEN: ''
+      MERCURY_CUA_GITHUB_TOKEN: ''
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        id: checkout
+        with:
+          ref: 97f43b47b38083906613ad954753377562558e40
+          path: release-source
+          fetch-depth: 1
+          persist-credentials: false
+      - name: Bind exact release source and its actual pinned Python
+        id: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $commit = git --no-replace-objects rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify release fixture checkout' }
+          "commit=$commit" >> $env:GITHUB_OUTPUT
+          if ($commit -cne '97f43b47b38083906613ad954753377562558e40') { throw 'Wrong release fixture commit' }
+          $tree = git --no-replace-objects rev-parse 'HEAD^{tree}'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify release fixture tree' }
+          "tree=$tree" >> $env:GITHUB_OUTPUT
+          if ($tree -cne 'e8bc3733b8e8939a19d80168279d6e126f442331') { throw 'Wrong release fixture tree' }
+          $global:LASTEXITCODE = 0
+          $python = ./scripts/python-runtime.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Exact-source pinned Python provisioning failed' }
+          if (-not $python -or -not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Exact-source pinned Python path missing' }
+          $version = & $python -I -B -c 'import sys; print(sys.version.split()[0])'
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot identify pinned fixture Python' }
+          "python_version=$version" >> $env:GITHUB_OUTPUT
+          "RELEASE_PYTHON=$python" >> $env:GITHUB_ENV
+      - name: Full offline publication and gate contract fixtures
+        id: publication
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:RELEASE_PYTHON -B scripts/test_release_publication.py
+          if ($LASTEXITCODE -ne 0) { throw 'Release publication fixtures failed; stop without retry' }
+      - name: Full Windows release contract including the real synthetic staging CLI
+        id: windows_release
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:RELEASE_PYTHON -B scripts/test_windows_release.py
+          if ($LASTEXITCODE -ne 0) { throw 'Windows release fixtures failed; stop without retry' }
+      - name: Retain only public source and run identity with fixture outcomes
+        if: always()
+        working-directory: ${{ runner.temp }}
+        env:
+          WORKFLOW_SHA: ${{ github.workflow_sha }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+          SOURCE_COMMIT: ${{ steps.source.outputs.commit }}
+          SOURCE_TREE: ${{ steps.source.outputs.tree }}
+          PYTHON_VERSION: ${{ steps.source.outputs.python_version }}
+          CHECKOUT_OUTCOME: ${{ steps.checkout.outcome }}
+          SOURCE_OUTCOME: ${{ steps.source.outcome }}
+          PUBLICATION_OUTCOME: ${{ steps.publication.outcome }}
+          WINDOWS_RELEASE_OUTCOME: ${{ steps.windows_release.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $receipt = [ordered]@{
+            schema = 1; kind = 'independent-windows-release-contract'
+            repository = $env:GITHUB_REPOSITORY; run_id = $env:GITHUB_RUN_ID; run_attempt = $env:GITHUB_RUN_ATTEMPT
+            run_sha = $env:GITHUB_SHA; run_ref = $env:GITHUB_REF
+            workflow_sha = $env:WORKFLOW_SHA; workflow_ref = $env:WORKFLOW_REF
+            requested_source_sha = '97f43b47b38083906613ad954753377562558e40'
+            source_sha = $env:SOURCE_COMMIT; source_tree = $env:SOURCE_TREE; python_version = $env:PYTHON_VERSION
+            checkout = $env:CHECKOUT_OUTCOME; source = $env:SOURCE_OUTCOME
+            publication = $env:PUBLICATION_OUTCOME; windows_release = $env:WINDOWS_RELEASE_OUTCOME
+          }
+          $path = Join-Path $env:RUNNER_TEMP "release-contract-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT.json"
+          if (Test-Path -LiteralPath $path) { throw 'Refuse to replace an existing public receipt' }
+          $receipt | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $path -Encoding utf8
+      - name: Export only the small public release-contract receipt
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: release-contract-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/release-contract-${{ github.run_id }}-${{ github.run_attempt }}.json
           if-no-files-found: error
           retention-days: 14

@@ -1,0 +1,34 @@
+{
+  "schema": 1,
+  "kind": "focused-postmerge-cua-timing-v1",
+  "source_revision": "d4222982e3c8c19e5de6f81812d2bebe16e2ddd8",
+  "source_tree": "b050a8670e10d669306c40227f32990624bf205c",
+  "original_runner_sha256": {
+    "cua_wrapper_perf.py": "235f01d6c2c58272027e02c029be4d63345e579749ca8f52902cacc2fe89f00d",
+    "cua_wrapper_perf_build.py": "b04109e16b8bc7dd0f4253e054113af22ea3e9202bc2aefae88a65247e42836a",
+    "cua_wrapper_perf_common.py": "8ca14f70d231cad9cf89a9809596ebe22340b1187a0882bd0a0913ba1a39c654",
+    "cua_wrapper_perf_verify.py": "3010c10723f2d4b6139f9a23ae8bf750bc42ec6ca64d1a24c2b289f47b4bb419",
+    "cua_wrapper_perf_win.py": "85a40fb9d9775e6d2009b1eda63a4dad8deb37b2cdfd14e14942c59c8484452f"
+  },
+  "derived_runner_sha256": {
+    "cua_wrapper_perf.py": "ec9ad8f2cdea3f560df2d3c484ba99eea5a357e02c6d1c670473d1ba2d6a777c",
+    "cua_wrapper_perf_build.py": "27c8f157e52edf4fc605a146127fe7824f0272607de97cd772b495f41e1c5e17",
+    "cua_wrapper_perf_common.py": "c129a5714718687b0c34bff5e99b8ef4cc7de5fe4beef6f3ae2d42ff4cfc9c7e",
+    "cua_wrapper_perf_verify.py": "37985bb595504f28f3ac1935b71552cc822916759478a75944e76fe0e04e139f",
+    "cua_wrapper_perf_win.py": "85a40fb9d9775e6d2009b1eda63a4dad8deb37b2cdfd14e14942c59c8484452f"
+  },
+  "unmodified_native_supervisor": true,
+  "expected_inventory": {
+    "timing_rows": 648,
+    "joint_cells": 162,
+    "joint_count_values": [
+      4
+    ],
+    "sessions": 40,
+    "jobs": 14,
+    "events": 854,
+    "allocation_rows": 0,
+    "native_lifetimes": 0
+  },
+  "status": "AUTHORED root-sealing correction; AST/data checks only; all fixtures/build/preflight/benchmark UNRUN"
+}
