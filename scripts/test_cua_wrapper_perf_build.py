@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tarfile
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -410,9 +411,10 @@ class MatchedBuild(unittest.TestCase):
             # Executables stay feature-specific even on a dependency cache hit.
             exe = objects / (target.name + ".exe")
             if self.defect == "reused" and features:
-                exe = self.worker_dirs[-2][2] / (self.worker_dirs[-2][1].name + ".exe")
+                exe = objects / (objects.name + ".exe")
             if self.defect == "foreign" and target.name == "candidate-time":
-                exe = self.worker_dirs[0][2] / "foreign.exe"
+                exe = objects.parent / "baseline-time" / "foreign.exe"
+                exe.parent.mkdir(parents=True, exist_ok=True)
             exe.write_bytes(b"SYNTHETIC NON-EXECUTABLE " + target.name.encode())
             if target.name == "candidate-alloc":
                 if self.defect == "feature":
@@ -519,6 +521,78 @@ class MatchedBuild(unittest.TestCase):
                 self.assertEqual(self.compiles(), [])
                 if defect != "late_peer":
                     self.assertFalse(any(cmd[:3] == ["cargo", "+stable", "test"] for cmd in self.invocations))
+
+    def test_independent_archives_overlap_but_shared_objects_never_do(self):
+        original = self.process
+        meet = {mode: threading.Barrier(2) for mode in ("time", "alloc")}
+        finished = set()
+        lock = threading.Lock()
+
+        def observe(argv, **options):
+            if argv[:3] != ["cargo", "+stable", "test"]:
+                return original(argv, **options)
+            source = Path(options["cwd"]).name
+            mode = "alloc" if "--features" in argv else "time"
+            with lock:
+                if mode == "alloc":
+                    self.assertIn((source, "time"), finished)
+            try:
+                meet[mode].wait(timeout=3)
+            except threading.BrokenBarrierError:
+                self.fail(f"independent {mode} compilers did not overlap")
+            result = original(argv, **options)
+            with lock:
+                finished.add((source, mode))
+            return result
+
+        with mock.patch.object(self, "process", observe):
+            self.assertEqual(self.drive()["status"], "built")
+        self.assertEqual(finished, {(s, m) for s in ("baseline", "candidate") for m in meet})
+
+    def test_two_archive_compilers_split_the_runner_job_budget(self):
+        original = self.process
+        limits = []
+
+        def observe(argv, **options):
+            if argv[:3] == ["cargo", "+stable", "test"]:
+                limits.append(options["env"].get("CARGO_BUILD_JOBS"))
+            return original(argv, **options)
+
+        with mock.patch.object(self, "process", observe), mock.patch.object(build.os, "cpu_count", return_value=4), \
+                mock.patch.dict(build.os.environ, {"CARGO_BUILD_JOBS": "64"}):
+            self.drive()
+        self.assertEqual(limits, ["2"] * 4)
+        record = json.loads((self.output / "build.json").read_bytes())
+        self.assertEqual(record["environment"]["CARGO_BUILD_JOBS"], "2")
+
+    def test_failed_pair_drains_without_building_controls_or_publishing(self):
+        original = self.process
+        entered = threading.Barrier(2)
+        done = threading.Event()
+        attempted = []
+
+        def fail_candidate(argv, **options):
+            if argv[:3] != ["cargo", "+stable", "test"]:
+                return original(argv, **options)
+            key = Path(options["env"]["CARGO_TARGET_DIR"]).name
+            attempted.append(key)
+            try:
+                entered.wait(timeout=3)
+            except threading.BrokenBarrierError:
+                self.fail("missing sibling during the failed build")
+            if key == "candidate-time":
+                return SimpleNamespace(returncode=1)
+            result = original(argv, **options)
+            done.set()
+            return result
+
+        with mock.patch.object(self, "process", fail_candidate), self.assertRaisesRegex(Invalid, "build command failed"):
+            self.drive()
+        self.assertTrue(done.is_set())
+        self.assertCountEqual(attempted, ["baseline-time", "candidate-time"])
+        self.assertFalse((self.output / "build.json").exists())
+        self.assertFalse((self.output / "static/inputs/control-time.exe").exists())
+        self.assertEqual((self.compiles(), self.preflight), ([], []))
 
     def test_one_cold_dependency_tree_per_source_and_four_distinct_outputs(self):
         with mock.patch.dict(build.os.environ, {"CARGO_BUILD_BUILD_DIR": "foreign-cache"}):
