@@ -9,9 +9,9 @@ behavior covered by focused checks.
 
 ## Overview
 
-Mercury's current slice is a gateway-owned, fail-closed adapter for the pinned
-`cua-driver` `0.76.3` MCP server. The Windows package carries the exact x64
-payload, its pinned archive digest, a release receipt, and the runtime helpers.
+Mercury's gateway-owned, fail-closed adapter targets the pinned `cua-driver`
+`0.88.2` MCP server. The Windows packaging path stages the exact x64 payload,
+its pinned archive digest, a release receipt, and the runtime helpers.
 A packaged launch discovers the adjacent owned payload, verifies every recorded
 runtime file before enabling the tools, and makes computer use available by
 default in eligible attended local chats. A source/developer launch may provide
@@ -20,14 +20,17 @@ explicit metadata when no owned package receipt is present:
 ```text
 MERCURY_CUA_DRIVER_PATH=C:/path/to/cua-driver.exe
 MERCURY_CUA_DRIVER_PACKAGE=cua-driver
-MERCURY_CUA_DRIVER_VERSION=0.76.3
+MERCURY_CUA_DRIVER_VERSION=0.88.2
 ```
 
 Mercury does not search PATH, accept a different version, or silently switch
 away from an owned packaged driver. The stdio child receives a cleared
-environment and only explicit non-secret values. The fixed invocation is the
-MCP `mcp` verb. The gateway refreshes and validates the live tool schema before
-it dispatches computer use.
+environment and only explicit non-secret values. The fixed invocation is
+`mcp --legacy-mcp`, not the driver's newer default surface. Initialization
+performs a real `tools/list`; the gateway then performs a second real listing
+and validates the live schema before installing the session. Warm calls reuse
+that session, not a cross-connection schema cache. See the
+[driver configuration and receipt](configuration-reference.md#computer-use-driver).
 
 ## Authority and actions
 
@@ -54,7 +57,8 @@ more input. A capture result exposes only Mercury `som_...` element tokens,
 bound to the profile, session, actor, route and execution generations, MCP
 connection generation, target, and capture serial. The gateway keeps the
 validated driver token private. A stale, foreign, malformed, or post-input
-Mercury token is refused.
+Mercury token is refused. Coordinate-only input also requires the captured
+target and the same authority; omitting a token does not bypass that fence.
 
 `computer_use` advertises a closed schema variant for each `action`. Every
 variant except `list_windows` requires positive `pid` and `window_id`. The
@@ -101,10 +105,16 @@ An invalid step adds its zero-based `action_index`.
 ## Approval and execution
 
 There is no raw MCP `call_tool` passthrough. The adapter translates the public
-fields to the pinned 0.76.3 driver contract. For example, it sends `capture`
-and `state` as `get_window_state`, maps `type` and `key` to `type_text` and
-`press_key`, and uses the driver's singular `modifier` for click variants and
-`drag`. The public field is `modifiers`.
+fields to the pinned 0.88.2 legacy driver contract. It sends `capture` and
+`state` as `get_window_state` with `include_accessibility_tree: true` and
+`tree_format: "elements"`; `include_screenshot` is true for `vision` and false
+for `ax`. Capture reads `structuredContent.elements` when present, otherwise
+top-level `elements`. The selected value must be an array; an explicitly
+malformed structured field is not hidden by a top-level fallback. Public
+`double_click` becomes one driver `click` with `count: 2`, not two replayable
+calls. `count` is not a new public argument. The adapter maps `type` and `key`
+to `type_text` and `press_key`, and uses the driver's singular `modifier` for
+click variants and `drag`. The public field remains `modifiers`.
 
 Input is background-first. Foreground delivery is an explicit request field and
 requires the existing once/deny approval path. Mercury does not expose persistent
@@ -120,6 +130,19 @@ without an explicit refusal/effect is `unknown_effect`, never `applied`; an
 failed batch stops at that action. A transport timeout or disconnect after
 input is an `unknown_effect`; Mercury retires the session, clears token state,
 and never replays the input.
+
+Cancellation before dispatch sends no input. Once input takes ownership of
+the stream, the gateway clears the captured target and tokens before awaiting
+the acknowledgement. Cancellation, a lost reply, or a malformed acknowledgement
+cannot prove that the desktop is unchanged. A returned uncertain outcome is
+`unknown_effect`; dropping the future may return no outcome at all. Neither
+retiring the stream nor cancelling work rolls back input. Inspect the desktop
+and capture fresh state before deciding on a new action; do not resend the
+uncertain action automatically.
+
+A pending read also removes the old capture binding from shared state. A failed,
+cancelled, or dropped read cannot install a late capture. Only a successful pure
+window listing may restore the previous binding on the same connection.
 
 The profile gateway owns the driver lifetime. A desktop window closing invalidates
 its target and tokens without closing the profile gateway's CUA transport. Gateway
@@ -139,5 +162,8 @@ semantics, environment boundary, and existing MCP/process seams.
 
 ## Notes
 
-Focused tests exercise the in-process adapter and transport boundaries; no live
-driver installation or desktop action has been tested.
+The 0.88.2 migration (PR55) still needs hosted native checks, matched performance
+evidence, and release validation. Source integration is not native GREEN or a
+published installer. The [verification scopes](verification.md#computer-use-verification)
+separate adapter fixtures, the synthetic native peer, the actual-payload
+metadata-only check, and interactive Windows/DPI acceptance.

@@ -243,7 +243,9 @@ pub(super) fn tool_spec() -> Value {
             r#"After a fresh capture, {"action":"scroll","pid":7,"window_id":11,"direction":"down","amount":2} "#,
             r#"is valid; {"action":"capture","pid":7,"window_id":11,"amount":2} and {"action":"list_windows","amount":2} are invalid. "#,
             "Use only the selected action's fields. Input needs approval; delivery defaults to background. ",
-            "Capture again after input; old tokens no longer work."
+            "Capture again after input; old tokens no longer work. ",
+            "Capture/state mode vision returns image plus structured accessibility tokens; ",
+            "mode ax returns structured accessibility tokens without an image."
         ),
         action_schema(),
     )

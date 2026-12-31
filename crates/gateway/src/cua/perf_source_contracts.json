@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "scope": "immutable source-driven state model; seed serial8, warm scripted session connection5; cold metadata diagnostic only",
+  "spans": [
+    {
+      "start": "    async fn ensure_ready(",
+      "end": "    async fn execute_read("
+    },
+    {
+      "start": "    async fn execute_read(",
+      "end": "    async fn execute_input("
+    },
+    {
+      "start": "    async fn execute_input(",
+      "end": "fn input_outcome("
+    },
+    {
+      "start": "fn invalidate_capture_state(",
+      "end": "fn checked_read_value("
+    }
+  ],
+  "models": [
+    {
+      "name": "merged-pr54",
+      "source_revision": "aefd73e97b35ac14609ce793649243578d1956ba",
+      "seam_sha256": [
+        "a3be85e17cfee470c0f94af8b16a3fe262862f8cbea78ffd931d921f23277802",
+        "44ec9aab9d0a906f91cf174da1639389d1ccb2ad31a49ffdf321fc1760e03cf7",
+        "53e17cb393df8cd7ce329c2ef74489ee6bf9d3c1b8c6ee6d95ed0cd8fd56e691",
+        "e1a630cf8e9c1970e638f5bee0ad9f71699cae2b032cea3cebef1216ad3311df"
+      ],
+      "expected": {
+        "warm_capture_serial": 9,
+        "warm_listing_after_serial": 8,
+        "warm_batch_after_serial": 8,
+        "warm_input_after_serial": 9,
+        "cold_first_capture_serial": 1,
+        "capture_wire_flags": false,
+        "native_argv": [
+          "mcp"
+        ],
+        "mcp_source_sha256": "bcb6d775ba6b9ef8124ca217cd67375ab109c1bebc9904d2c41c4996b71b3165"
+      }
+    },
+    {
+      "name": "full-upgrade-correctness-P1-P3",
+      "source_revision": "223d220d3ef24199049581627b48c824f34cda90",
+      "seam_sha256": [
+        "98e821b8e958bfdf7b5ceb576789c6ad7bebf9b32a88e622301066f9b15ea98b",
+        "043d38be10f7a94159df3c91a2bb01757559619e0fa0d12490772da23054b074",
+        "8dfd3e4e2ebfc460e09c9ff65da96f49ef77e6ea26eae70bc435aa83a434153b",
+        "ebce91769ed4c4f473abd9e95f754de77713791783b422f211793f2334426580"
+      ],
+      "expected": {
+        "warm_capture_serial": 9,
+        "warm_listing_after_serial": 9,
+        "warm_batch_after_serial": 16,
+        "warm_input_after_serial": 10,
+        "cold_first_capture_serial": 2,
+        "capture_wire_flags": true,
+        "native_argv": [
+          "mcp",
+          "--legacy-mcp"
+        ],
+        "mcp_source_sha256": "4973a8781050d385dbc162114c0fb31a6c5194e62a0f1b299afad6f39cb0ed3c"
+      }
+    }
+  ]
+}

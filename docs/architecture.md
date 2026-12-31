@@ -74,6 +74,40 @@ An output stop remains a typed, nonretryable partial result through [provider fa
 
 The [gateway projection](../crates/gateway/src/lib.rs) applies accepted text to snapshots and paged transcripts and carries guard metadata through its existing warning/terminal lifecycle. It does not change row, admission or execution identity to disguise a stopped turn.
 
+## Computer-use ownership and cancellation
+
+The [gateway adapter](../crates/gateway/src/cua.rs) owns the pinned driver
+contract, attended-local eligibility, approval preview, exact target and capture
+bindings. The [engine's trusted stdio session](../crates/engine/src/mcp.rs) owns
+the generic MCP process and wire exchange; it does not expose a raw computer-use
+tool to the model. The profile gateway, not an individual desktop window, owns
+that transport's lifetime.
+
+The state mutex serializes actions. A fresh capture binds both coordinate-only
+and token input to the profile, session, actor, route/execution generations,
+connection, target and capture serial. Public `som_...` tokens map privately to
+the validated driver token. A reconnect invalidates the old binding before
+initialization can suspend. Initialization's first `tools/list` and the gateway's
+second real refresh remain separate observations; there is no cross-session
+schema shortcut.
+
+The [gateway’s pending-read reservation](../crates/gateway/src/cua.rs) removes
+the old target and tokens from shared state. Only a successful pure listing on
+the same connection can restore them; failure, cancellation or dropping the
+read cannot publish a late capture. Input takes the session and invalidates
+bindings before its first dispatch await. Cancellation/drop retires the owned
+stream. An uncertain or malformed acknowledgement is not proof of no effect:
+there is no rollback or automatic replay. A dropped future need not return a
+receipt. Recovery requires fresh state and a new decision, not reuse of the old
+coordinates or tokens.
+
+The gateway retains both compact serialized-byte checks for captures (8 MiB
+before raw-token redaction), the 4096-element cap, and unknown non-token payload
+fields. The engine's 2 MiB stdio-line bound is distinct and checked after reading
+the line; it is not a pre-read memory bound. The owned-value changes remove
+intermediate copies, not public result fields, approvals, limits or RPCs. See
+[the user contract](computer-use.md) and [verification](verification.md#computer-use-verification).
+
 ## Reconnect and recover
 
 - At startup, the [desktop](../crates/desktop/src/session_catalog.rs) uses one [catalog snapshot](../crates/library/src/catalog_snapshot.rs) for onboarding, project selection, local tabs, the active chat and the sidebar. An explicit window request takes priority over the saved tab and last active chat. Each refresh reads fresh metadata. Remote connections restore their own chat lists.

@@ -1,2 +1,7 @@
 # Cargo package names matched across two dependency lines in the original Discord lockfile.
 9fec5a6d0a044009f4fbc7dd58e7877887d1d57a:Cargo.lock:generic-api-key:4230
+
+# Deterministic element_token(profile, session, 3, 4, 5, 9, 0) test vectors.
+# Only these historical lines; future changes to either file are still scanned.
+3690852a9250056cd9bd796edf9e798bfff7aa7a:crates/gateway/src/cua/perf_goldens.json:generic-api-key:5
+865cb086ae40695e4036b66a7a5a6991d45861f2:crates/gateway/src/cua/owned_tests.rs:generic-api-key:32

@@ -43,6 +43,189 @@ class WorkflowContract(unittest.TestCase):
                 self.assertIn("path: dist/release/*", source)
                 self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4", source)
 
+    def test_tag_checks_override_tuned_default_with_portable_execution(self):
+        import re
+        source = (ROOT / ".github/workflows/build.yml").read_text(encoding="utf-8")
+        build = source.split("\n  build:\n", 1)[1].split("\n  mutants:\n", 1)[0]
+        steps = re.split(r"(?m)^      - ", build)[1:]
+        for signature in (
+            "cargo check --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
+            "cargo +stable build --locked -p mercury-desktop --bin mercury",
+            "cargo test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast",
+            "cargo build --locked -p mercury-gateway --bin mercury-gateway -p mercury-engine --example composer_classifier",
+        ):
+            with self.subTest(signature=signature):
+                selected = [step for step in steps if signature in step]
+                self.assertEqual(len(selected), 1)
+                self.assertIn("\n        env:\n", selected[0])
+                self.assertIn("          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64\n", selected[0])
+        self.assertIn("      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4\n", build)
+
+    def test_cua_identity_checkout_includes_merge_parents(self):
+        # A depth-one checkout makes git show --format=%P return no parents.
+        source = (ROOT / ".github/workflows/cua-check.yml").read_text(encoding="utf-8")
+        steps = source.split("\n    steps:\n", 1)[1].split("\n      - ")
+        checkouts = [step for step in steps if "uses: actions/checkout@" in step]
+        emitters = [step for step in steps if "scripts/release_gate.py identity --output" in step]
+        self.assertEqual((len(checkouts), len(emitters)), (1, 1))
+        self.assertLess(steps.index(checkouts[0]), steps.index(emitters[0]))
+        self.assertIn("          persist-credentials: false", checkouts[0].splitlines())
+        depths = [line.split(":", 1)[1].strip() for line in checkouts[0].splitlines()
+                  if line.startswith("          fetch-depth:")]
+        self.assertEqual(len(depths), 1, "checkout must fetch the tested commit's parents")
+        self.assertTrue(depths[0].isdecimal() and int(depths[0]) != 1, depths)
+
+    def test_cua_supplier_token_is_scoped_to_each_staging_step(self):
+        import re
+        for workflow in ("cua-check.yml", "cua-installer.yml", "zen4-windows.yml"):
+            with self.subTest(workflow=workflow):
+                source = (ROOT / ".github/workflows" / workflow).read_text(encoding="utf-8")
+                steps = re.split(r"(?m)^      - ", source)[1:]
+                staging = [s for s in steps if "run: ./scripts/package-windows.ps1" in s
+                           or "./scripts/package-windows.ps1 -CuaCheckOnly" in s]
+                self.assertEqual(len(staging), 1)
+                self.assertIn("          MERCURY_CUA_GITHUB_TOKEN: ${{ github.token }}", staging[0])
+                self.assertEqual(source.count("MERCURY_CUA_GITHUB_TOKEN:"), 1)
+
+    def test_matched_suite_uses_pinned_archive_and_all_mechanism_suites(self):
+        text = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        checks = text.split("- name: Check the native fixture and matched supervisor mechanisms", 1)[1].split("- name:", 1)[0]
+        self.assertIn("fetch-depth: 0", text)
+        self.assertIn("git --no-replace-objects archive --format=tar", checks)
+        self.assertIn("aefd73e97b35ac14609ce793649243578d1956ba -- crates/gateway/src/cua.rs crates/engine/src/mcp.rs", checks)
+        self.assertIn("$env:MERCURY_CUA_TEST_BASE_ARCHIVE", checks)
+        commands = [line.strip() for line in checks.splitlines() if line.strip()]
+        for script in ('scripts/test_prepare_mcp_peer.py', 'scripts/test_cua_wrapper_perf_build.py', 'scripts/test_cua_wrapper_perf_deadline.py', 'scripts/test_cua_wrapper_perf.py',
+                       'scripts/test_cua_wrapper_perf_accounting.py', 'scripts/test_cua_wrapper_perf_evidence.py', 'scripts/test_cua_wrapper_perf_ownership.py'):
+            with self.subTest(script=script):
+                command = "& $env:PYO3_PYTHON -B " + script
+                self.assertEqual(commands.count(command), 1)
+                self.assertIn("if ($LASTEXITCODE -ne 0) { throw", commands[commands.index(command) + 1])
+        self.assertLess(checks.index("git --no-replace-objects archive"), checks.index("scripts/test_cua_wrapper_perf.py"))
+        self.assertLess(text.index(checks), text.index("--stage build"))
+
+    def test_matched_native_probes_fail_fast_before_ordinary_compilation(self):
+        text = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        steps = [s.strip() for s in text.splitlines() if s.strip()]
+        probe = '& $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --_preflight-check "$env:PROBE_ROOT"'
+        self.assertEqual(steps.count(probe), 1)
+        self.assertIn("if ($LASTEXITCODE -ne 0) { throw", steps[steps.index(probe) + 1])
+        self.assertLess(text.index(probe), text.index("cargo +stable test"))
+        self.assertLess(text.index(probe), text.index("--stage build"))
+        self.assertLess(text.index("--stage build"), text.index("--stage measure"))
+        self.assertLess(text.index("--stage measure"), text.index("--stage verify"))
+
+    def test_failed_early_job_probe_has_a_public_receipt_without_private_files(self):
+        source = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        probe = source.split("- name: Exercise Windows Job supervision", 1)[1].split("- name:", 1)[0]
+        upload = source.split("uses: actions/upload-artifact@", 1)[1]
+        receipt = "cua-preflight-failure.json"
+        self.assertIn("${{ runner.temp }}/" + receipt, upload)
+        self.assertNotIn("PROBE_ROOT", upload)
+        self.assertNotIn("cua-probes-", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        self.assertIn("[System.IO.FileMode]::CreateNew", probe)
+        self.assertIn("Join-Path $env:RUNNER_TEMP '" + receipt + "'", probe)
+        self.assertIn('\'{"stage":"preflight","status":"failed"}\'', probe)
+        self.assertLess(probe.index("if ($LASTEXITCODE -ne 0)"), probe.index(receipt))
+        self.assertLess(probe.index(receipt), probe.index("throw 'Windows Job preflight failed"))
+
+    def test_failed_mechanisms_leave_a_fixed_public_marker_before_inventories(self):
+        source = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        checks = source.split("- name: Check the native fixture and matched supervisor mechanisms", 1)[1].split("- name:", 1)[0]
+        self.assertIn("id: mechanisms", checks)
+        self.assertNotIn("continue-on-error", checks)
+        condition = "if: failure() && steps.mechanisms.outcome == 'failure'"
+        self.assertEqual(source.count(condition), 1)
+        marker = source.split(condition, 1)[1].split("- name:", 1)[0]
+        self.assertLess(source.index(checks), source.index(condition))
+        self.assertLess(source.index(condition), source.index("uses: actions/upload-artifact@"))
+        receipt = "cua-preflight-failure.json"
+        self.assertIn("Join-Path $env:RUNNER_TEMP '" + receipt + "'", marker)
+        self.assertIn("[System.IO.FileMode]::CreateNew", marker)
+        self.assertIn('[Text.Encoding]::UTF8.GetBytes(\'{"stage":"mechanisms","status":"failed"}\')', marker)
+        self.assertIn("$file.Write($bytes, 0, $bytes.Length)", marker)
+        self.assertNotIn("PERF_OUTPUT", marker)
+        self.assertNotIn("PROBE_ROOT", marker)
+        self.assertNotIn("MERCURY_CUA_TEST_BASE_ARCHIVE", marker)
+        upload = source.split("uses: actions/upload-artifact@", 1)[1]
+        self.assertIn("${{ runner.temp }}/" + receipt, upload)
+        self.assertIn("if-no-files-found: error", upload)
+
+    def test_matched_perf_exports_the_complete_safe_results_layout(self):
+        import fnmatch
+        import re
+        source = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        self.assertEqual(source.count("uses: actions/upload-artifact@"), 1)
+        upload = source.split("uses: actions/upload-artifact@", 1)[1]
+        paths = re.search(r"(?m)^          path: \|\n((?:^            [^\n]*\n)+)", upload)
+        self.assertIsNotNone(paths)
+        marker = "${{ env.PERF_OUTPUT }}/"
+        patterns = [line.strip()[len(marker):] for line in paths.group(1).splitlines()
+                    if line.strip().startswith(marker)]
+        public = {"build.json", "results/run.json", "results/events.jsonl", "results/rows.jsonl",
+                  "results/allocations.jsonl", "results/calibration.json", "results/cleanup.jsonl",
+                  "results/summary.json", "results/console.jsonl", "results/peer-evidence.json"}
+        failures = {"results/failure.json", "results/failure-event.json", "results/hard-deadline.json"}
+        forbidden = {"untrusted.json", "static/inputs/native-peer.exe", "static/sources/raw.json",
+                     "measure-private/worker/reply.template", "measure-private/worker/wire.jsonl",
+                     "results/private/raw.json", "results/build/target/program.exe"}
+        def included(path):
+            parts = path.split("/")
+            return any(len(parts) == len(pattern.split("/"))
+                       and all(fnmatch.fnmatchcase(part, pat) for part, pat in zip(parts, pattern.split("/")))
+                       for pattern in patterns)
+        selected = {path for path in public | failures | forbidden if included(path)}
+        self.assertEqual(selected, public | failures)
+        self.assertEqual(set(patterns), {"build.json", "results/*.json", "results/*.jsonl"})
+        self.assertIn("${{ runner.temp }}/cua-mcp-inventory.txt", upload)
+        self.assertIn("${{ runner.temp }}/cua-wrapper-inventory.txt", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        self.assertIn("retention-days: 14", upload)
+
+    def test_cua_paths_are_bound_on_the_runner_before_use(self):
+        import re
+        for name in ("cua-check.yml", "cua-wrapper-perf.yml"):
+            with self.subTest(workflow=name):
+                source = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+                job, steps = source.split("\n    steps:\n", 1)
+                # The runner context is available in steps, not jobs.<job_id>.env.
+                self.assertNotRegex(job, r"\$\{\{\s*runner\.")
+                setup, _ = steps.split("rustup update stable", 1)
+                self.assertIn('"CARGO_HOME=$env:RUNNER_TEMP/c" >> $env:GITHUB_ENV', setup)
+                if name == "cua-check.yml":
+                    self.assertIn('"CARGO_TARGET_DIR=$env:RUNNER_TEMP/cua-probe-target" >> $env:GITHUB_ENV', setup)
+                    self.assertIn('$env:CARGO_TARGET_DIR/debug/examples/cua_check.exe', steps)
+                else:
+                    consumers = [step for step in re.split(r"(?m)^      - ", steps)
+                                 if "$env:PERF_OUTPUT" in step or "env.PERF_OUTPUT" in step]
+                    self.assertEqual(len(consumers), 4)  # Build, measure, verify, always-upload.
+                    for step in consumers:
+                        self.assertIn("\n        env:\n          PERF_OUTPUT: ${{ runner.temp }}/cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}\n", step)
+
+    def test_matched_checkout_and_archives_preserve_overlay_bytes(self):
+        source = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        job, steps = source.split("\n    steps:\n", 1)
+        # The manifest binds the original bytes. Do not adjust a hash after CRLF conversion.
+        settings = [line.strip() for line in job.splitlines() if line.startswith("      GIT_CONFIG_")]
+        self.assertEqual(settings, ["GIT_CONFIG_COUNT: '1'", "GIT_CONFIG_KEY_0: core.autocrlf",
+                                    "GIT_CONFIG_VALUE_0: 'false'"])
+        self.assertNotIn("GIT_CONFIG_", steps, "checkout and both archives need the same Git settings")
+        self.assertNotIn("git config --global", steps)
+
+    def test_release_gate_changes_select_all_path_filtered_native_proofs(self):
+        # Gate edits must run the native jobs whose checkout receipts they validate.
+        for name in ('discord-delivery.yml', 'native-catalog.yml', 'terminal-resolve.yml'):
+            with self.subTest(workflow=name):
+                text = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+                paths = text.split("\n  pull_request:\n    paths:\n", 1)[1].splitlines()
+                patterns = []
+                for line in paths:
+                    if not line.startswith("      - "):
+                        break
+                    patterns.append(line.removeprefix("      - "))
+                self.assertIn("scripts/release_gate.py", patterns)
+
     def test_windows_notices_remain_advisory(self):
         package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
         self.assertIn('"$root/Mercury.exe" --no-verify', package)
@@ -190,6 +373,52 @@ class WindowsReleaseStaging(unittest.TestCase):
         outputs = dict(line.split("=", 1) for line in github_output.read_text(encoding="utf-8").splitlines())
         self.assertEqual(outputs, {"version": "1.2.3", "artifact_name": "Mercury-1.2.3-windows-x86_64-znver4"})
         self.assertIn("SHA256SUMS.txt", result.stdout)
+
+
+class CuaPackagingContract(unittest.TestCase):
+    def test_atomic_new_pin_and_preproduction_boundary(self):
+        package = (ROOT / "scripts/package-windows.ps1").read_text(encoding="utf-8")
+        self.assertNotIn('"0.76.3"', package, "old payload pin must not reach production")
+        self.assertIn("CuaCheckOnly", package)
+        self.assertLess(package.index("if ($CuaCheckOnly)"), package.index("cargo build"))
+        self.assertIn("stage-cua-windows.ps1", package)
+
+    def test_release_jobs_checkout_only_the_dispatch_sha(self):
+        for name, count in (("cua-installer.yml", 2), ("zen4-windows.yml", 3)):
+            source = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            jobs = source.split("\n    steps:\n")[1:]
+            with self.subTest(workflow=name):
+                self.assertEqual(len(jobs), count)
+                self.assertEqual(source.count("uses: actions/checkout@"), count)
+                self.assertIn("github.ref == 'refs/heads/main'", source)
+            for index, job in enumerate(jobs):
+                with self.subTest(workflow=name, checkout=index):
+                    checkout, _, following = job.partition("\n      - ")
+                    self.assertTrue(checkout.startswith("      - uses: actions/checkout@"))
+                    self.assertEqual([line.strip() for line in checkout.splitlines()[1:]],
+                                     ["with:", "ref: ${{ github.sha }}", "persist-credentials: false"])
+                    if index:
+                        check = following.split("\n      - ", 1)[0]
+                        self.assertIn("REVIEWED_COMMIT: ${{ needs.gate.outputs.commit }}", check)
+                        self.assertIn("REVIEWED_TREE: ${{ needs.gate.outputs.tree }}", check)
+                        self.assertIn('test "$(git rev-parse HEAD)" = "$GITHUB_SHA"', check)
+                        self.assertIn('test "$GITHUB_SHA" = "$REVIEWED_COMMIT"', check)
+                        self.assertIn('test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"', check)
+
+    def test_production_is_opt_in_and_checkonly_is_independent(self):
+        for name in ("cua-installer.yml", "zen4-windows.yml"):
+            source = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+            self.assertNotIn("  push:", source)
+            self.assertIn("default: false", source)
+            self.assertIn("needs: gate", source)
+            self.assertIn("inputs.production", source)
+            self.assertIn("release_gate.py", source)
+        source = (ROOT / ".github/workflows/cua-check.yml").read_text(encoding="utf-8")
+        self.assertIn("-CuaCheckOnly", source)
+        self.assertIn("--example cua_check", source)
+        self.assertNotIn("smoke-windows.ps1", source)
+        self.assertNotIn("contents: write", source)
+        self.assertNotIn("needs: gate", source)
 
 
 if __name__ == "__main__":

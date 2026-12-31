@@ -1,42 +1,80 @@
 name: CUA Windows installer
 
 on:
-  push:
-    branches:
-      - feat/mercury-cua-driver
-    paths:
-      - .github/workflows/cua-installer.yml
-      - Cargo.toml
-      - Cargo.lock
-      - crates/gateway/src/cua.rs
-      - crates/gateway/src/cua/contract.rs
-      - crates/gateway/src/cua/contract_tests.rs
-      - crates/gateway/src/cua/followup_tests.rs
-      - scripts/package-windows.ps1
-      - scripts/prepare-herdr.ps1
-      - scripts/python-runtime.ps1
-      - scripts/reliquary-notices.py
-      - scripts/stage-whatsapp-bridge.py
-      - scripts/smoke-windows.ps1
-      - packaging/windows/mercury.iss
-      - docs/computer-use.md
   workflow_dispatch:
+    inputs:
+      production:
+        description: Build only after reviewed PR54 and migration PR are green and merged
+        type: boolean
+        required: true
+        default: false
+      release_gate_json:
+        description: Exact source/tree/PR/check-run/tested-tree proof, revalidated via API
+        type: string
+        required: true
+        default: '{}'
 
 permissions:
   contents: read
 
 jobs:
+  gate:
+    name: Exact merged-source release gate
+    if: github.event_name == 'workflow_dispatch' && inputs.production && github.repository == 'lmaohhh/mercury-souffle' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      statuses: read
+    outputs:
+      commit: ${{ steps.gate.outputs.commit }}
+      tree: ${{ steps.gate.outputs.tree }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Revalidate trusted merged PR54 and migration PR exact checks/tree
+        id: gate
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_GATE_JSON: ${{ inputs.release_gate_json }}
+        run: python3 -B scripts/release_gate.py gate --output "$RUNNER_TEMP/release-gate.json"
   windows-cua-installer:
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+      pull-requests: read
+      statuses: read
     name: Windows CUA installer and smoke
+    needs: gate
+    if: needs.gate.result == 'success' && inputs.production
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
+      MERCURY_BUILD: '0'
+      MERCURY_DESKTOP_VERSION: '0.5.6'
+      MERCURY_DESKTOP_SOURCE_REVISION: ${{ github.sha }}
     runs-on: windows-2022
     timeout-minutes: 120
-    env:
-      # The owner is the release customer/machine; keep the requested Zen 4 release target.
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify dispatch source against the reviewed commit and tree
+        shell: bash
+        env:
+          REVIEWED_COMMIT: ${{ needs.gate.outputs.commit }}
+          REVIEWED_TREE: ${{ needs.gate.outputs.tree }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_SHA" = "$REVIEWED_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.5
@@ -91,7 +129,17 @@ jobs:
           if (!(($paths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count)) {
             throw 'Inno Setup 6 ISCC.exe is not available on the runner'
           }
+      - name: Re-read exact release source and gates immediately before production
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_GATE_JSON: ${{ inputs.release_gate_json }}
+        shell: pwsh
+        run: |
+          & $env:PYO3_PYTHON -B scripts/release_gate.py gate --output "$env:RUNNER_TEMP/preproduction-gate.json"
+          if ($LASTEXITCODE -ne 0) { throw 'Exact merged-source release gate changed before production' }
       - name: Build the pinned CUA installer payload
+        env:
+          MERCURY_CUA_GITHUB_TOKEN: ${{ github.token }}
         shell: pwsh
         run: ./scripts/package-windows.ps1
       - name: Require the CUA installer and packaged driver receipt
@@ -105,10 +153,8 @@ jobs:
           $expanded = Join-Path $env:RUNNER_TEMP 'mercury-cua-package-check'
           if (Test-Path -LiteralPath $expanded) { Remove-Item -LiteralPath $expanded -Recurse -Force }
           Expand-Archive -LiteralPath $archive -DestinationPath $expanded
-          $receipt = Join-Path $expanded 'Mercury/cua-driver/mercury-cua-driver.json'
-          if (!(Test-Path -LiteralPath $receipt -PathType Leaf)) { throw 'Portable package has no CUA driver receipt' }
-          $value = Get-Content -LiteralPath $receipt -Raw | ConvertFrom-Json
-          if ($value.package -ne 'cua-driver' -or $value.version -ne '0.76.3') { throw 'Portable package has the wrong CUA pin' }
+          & (Get-Command python).Path -B scripts/cua_payload.py verify (Join-Path $expanded 'Mercury/cua-driver')
+          if ($LASTEXITCODE -ne 0) { throw 'Portable package has invalid CUA pin/receipt/layout' }
       - name: Smoke the portable app, installer, and CUA payload
         shell: pwsh
         run: ./scripts/smoke-windows.ps1 dist/Mercury-windows-AMD64.zip dist/smoke-windows.png

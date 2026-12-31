@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/discord-delivery.yml
+      - scripts/release_gate.py
       - Cargo.toml
       - Cargo.lock
       - crates/plugins/discord/Cargo.toml

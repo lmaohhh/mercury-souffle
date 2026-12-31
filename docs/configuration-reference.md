@@ -62,6 +62,50 @@ A chat pins its notes on the first request. Saving a note does not rewrite that 
 
 The [backend parity plan](../BACKEND_PARITY_PLAN.md) gives contributors the implementation order and acceptance checks for Mercury’s gateway, runtime, and clients.
 
+## Computer-use driver
+
+The [computer-use guide](computer-use.md) describes the attended local-chat
+surface and its approvals. Source builds target `cua-driver` **0.88.2**. With no
+owned packaged receipt, set all three values before starting the gateway:
+
+```text
+MERCURY_CUA_DRIVER_PATH=C:/path/to/cua-driver.exe
+MERCURY_CUA_DRIVER_PACKAGE=cua-driver
+MERCURY_CUA_DRIVER_VERSION=0.88.2
+```
+
+Use an absolute path to the existing executable. Mercury does not search PATH,
+accept arbitrary MCP arguments, or fall back to another version. The fixed
+argv is `mcp --legacy-mcp`; the child receives a cleared environment. An adjacent
+owned receipt takes precedence over inherited metadata, and an invalid receipt
+fails closed rather than selecting the environment's binary.
+
+The Windows package places these files in `Mercury/cua-driver/`, adjacent to the
+app. The [payload stager](../scripts/cua_payload.py) owns the exact archive
+SHA-256, release commit, member sizes, and notice provenance.
+
+| Files | Purpose |
+| --- | --- |
+| `cua-driver.exe`, `cua-driver-uia.exe` | Main driver and UI Automation helper; signed PE files |
+| `cua_driver_sdk.dll`, `cua_driver_node_runtime.node` | SDK and Node runtime; also signed PE files |
+| `cua_driver_abi.h` | Required archive ABI header |
+| `LICENSE`, `THIRD_PARTY_NOTICES.md` | Required supplier notices |
+| `mercury-cua-supplier.json` | Archive size, required-member inventory and notice source/blob/hash/size provenance |
+| `mercury-cua-driver.json` | Owned package receipt |
+
+Staging verifies the whole pinned archive, all four PEs' valid Cua AI, Inc.
+Authenticode signatures, the notices, and the exact version output. The receipt
+retains the six top-level fields `package`, `version`, `binary`,
+`archive_sha256`, `release_commit`, and `files`. Its file hashes cover the five
+archive members, both notices, and the supplier record. The gateway checks the
+pin, required coverage, safe relative paths and every recorded file hash before
+enabling the packaged driver; it does not repeat the stager's signature probe.
+The old cursor-theme directory is not part of the 0.88.2 required layout.
+
+These are the checked-in migration and packaging contracts, not evidence that a
+new installer is available. PR55 native, performance, and release checks remain
+pending. See [check-only versus release evidence](development.md#check-the-pinned-driver-without-building-an-installer).
+
 ## Local video previews
 
 Build Desktop with `cargo build --locked -p mercury-desktop --features video-frames`. For the desktop launcher use the same feature on `mercury-cliproxyapi-launcher`. Install FFmpeg on PATH. Both builds leave video support off by default.

@@ -38,8 +38,8 @@ Use the trigger and the job's actual selection, not its name, to decide what evi
 | --- | --- | --- |
 | Reviewed PR `run-ci` labeling event | [PR checks and tests](../.github/workflows/pr-check-tests.yml), [Standards](../.github/workflows/standards.yml), [Security](../.github/workflows/security.yml) | Ordinary workspace coverage, repository policy and security are separate obligations. Standards also has main-push/manual triggers; Security adds main-push, weekly and manual triggers. |
 | Path-selected regression or measurement run | [Desktop](../.github/workflows/desktop-regressions.yml), [Discord](../.github/workflows/discord-delivery.yml), [terminal](../.github/workflows/terminal-resolve.yml), [catalog](../.github/workflows/native-catalog.yml), [Responses](../.github/workflows/responses-deadline.yml), [publication](../.github/workflows/turn-publication.yml), [layout timings](../.github/workflows/desktop-layout-timings.yml) | Each keeps its own triggers, platforms and selectors; none supplies the full ordinary inventory. |
-| Matching release tag | [Build](../.github/workflows/build.yml) | Reachable tag path, Windows packaging and its dependent status jobs; not PR Build coverage or automatic Release publication. |
-| Product packaging/smoke | [CUA installer](../.github/workflows/cua-installer.yml), [Zen 4 Windows](../.github/workflows/zen4-windows.yml), [CachyOS](../.github/workflows/cachyos-v3.yml) | CUA branch/manual, Zen 4 manual, CachyOS matching PR/manual. A manual CachyOS run can additionally publish when its Windows-run input is supplied. |
+| Matching release tag | [Build](../.github/workflows/build.yml) | Tag-only code checks and dependent status jobs. Legacy Windows signing, packaging, staging, smoke and production upload are disabled; final packages use the gated manual paths. |
+| Product packaging/smoke | [CUA installer](../.github/workflows/cua-installer.yml), [Zen 4 Windows](../.github/workflows/zen4-windows.yml), [CachyOS](../.github/workflows/cachyos-v3.yml) | CUA and Zen 4 are manual, production-default-off and exact-source gated. CachyOS retains its native build/check path, but legacy production export and its paired publisher are disabled. See the [production hold](#prepare-windows-release-attachments). |
 | Explicit publisher | [Manual prerelease](../.github/workflows/daily-prerelease.yml), [tested ports](../.github/workflows/mercury-port-publish.yml) | Different inputs and write boundaries; neither follows from a passing check/test job. |
 | Activity and reports | [PR activity](../.github/workflows/pr-activity.yml), [triage](../.github/workflows/pr-triage.yml), [CI review](../.github/workflows/ci-review.yml), [main red](../.github/workflows/main-red.yml) | Routing and diagnostics, not application test coverage. The automatic main-red path is dormant while Build has no main-push trigger. |
 | Cache and upstream maintenance | [Warm cache](../.github/workflows/warm-cache.yml), [upstream sync](../.github/workflows/upstream-sync.yml) | Warm cache runs on main-push/manual triggers; upstream sync is a manual draft-port audit. Neither is a released payload. |
@@ -99,9 +99,156 @@ The [native layout timings workflow](../.github/workflows/desktop-layout-timings
 The local-search suite in [Desktop focused regressions](../.github/workflows/desktop-regressions.yml) runs the local search coalescing and semantic regressions on Ubuntu 24.04 and Windows 2022 when their source, tests or catalog dependencies change.
 The [Native catalog focused checks](../.github/workflows/native-catalog.yml) workflow runs catalog hot-path, snapshot and migration regressions on Ubuntu and Windows for matching pull requests. Look in the hot-path test log for [logical work counts](../crates/library/README.md#storage-and-concurrency), not disk I/O measurements.
 
-The [CUA Windows installer](../.github/workflows/cua-installer.yml) workflow is the focused product path for the pinned computer-use payload. A push to `feat/mercury-cua-driver` or a manual run builds the existing per-user Mercury installer with the exact x64 `cua-driver` `0.76.3` archive, verifies its archive digest and signed runtime files, writes the owned receipt, runs the Windows package smoke (including the driver's version probe), and uploads the installer plus portable archives. It is deliberately separate from the broad workspace Build suite.
+### Check the pinned driver without building an installer
 
-The [CachyOS x86-64-v3 standalone](../.github/workflows/cachyos-v3.yml) workflow builds one desktop ELF in the official digest-pinned CachyOS v3 image, applies Rust's x86-64-v3 target, and smoke-tests the visible window, version and embedded license notice. Pull requests upload a short-lived Actions artifact. A manual run with `windows_run_id` can publish the binary with the Windows installer into a fork-only `souffle-test-<version>` prerelease, deriving the tag and title from the checked-out workspace manifest. It checks the Windows run and refuses a mismatch in product or packaging inputs. Leaving that input empty is build-only. This existing opt-in publisher is not the manual Windows attachment path or a check/test job; dispatching it needs separate packaging/publication authorization.
+The [CUA pinned check-only workflow](../.github/workflows/cua-check.yml) is the
+actual 0.88.2 payload path for matching PRs or manual dispatch in the trusted
+repository. `scripts/package-windows.ps1 -CuaCheckOnly` requires a fresh explicit
+staging directory. It stages and verifies the pinned archive, four signed PEs,
+ABI header, supplier notices, receipt and exact `--version`, then returns before
+Mercury/Python dependency setup, Cargo app builds, Inno or installer production.
+This mode executes the driver's bounded version probe; it is not a synthetic
+file-only test. Hosted staging supplies its job token only to the two exact
+pinned-ref supplier metadata requests. The archive download stays unauthenticated,
+and supplier credentials are not forwarded on redirects or stored in receipts.
+A rate-limit response still fails the single request; staging does not retry it.
+
+The workflow separately builds the portable candidate-engine `cua_check`
+example and runs it through [the bounded probe](../scripts/probe-cua-windows.py).
+It uses the production `TrustedStdioSession` API and fixed `mcp --legacy-mcp`
+argv for actual initialization, first list, second real refresh and close,
+with zero `tools/call`. It does not capture a desktop, send input, install an
+app, or validate DPI. Inspect the exact checkout identity and small compatibility
+receipt, not just a workflow title. Before staging executes the driver, the
+workflow runs the independent `--supervisor-self-test` preflight. Its private
+child/grandchild checks exercise the 512 MiB process and 1 GiB Job caps,
+normal/forced cleanup, output saturation and injected monitor failure, with
+stopped drains and zero final members. The small JSON receipt is separate from
+driver evidence; fake-boundary unit tests are not real Windows API acceptance.
+
+For a PR run, compare the commit, tree and both ordered parents in
+`source-identity.json` with the tested merge on GitHub. A shallow checkout can
+hide the parents even when the tree matches. The metadata job fetches two
+levels of history; an empty parent list is not merge evidence.
+
+By contrast, `scripts/smoke-windows.ps1 -Archive PATH -CheckOnly` validates the
+portable ZIP's receipt/layout without launching anything. The full smoke mode
+is a separate product check. Offline `scripts/test_cua_payload.py`,
+`scripts/test_windows_release.py`, and `scripts/test_release_publication.py`
+exercise synthetic file/API fixtures; they cannot certify real signatures,
+Windows process cleanup, successful publication or an actual driver. The native
+MCP transcript peer also remains synthetic even though it uses real pipes and
+processes. See [computer-use verification](verification.md#computer-use-verification)
+for its setup and the ordinary focused selectors.
+
+### Compare CUA wrapper costs
+
+Before timing anything, the workflow checks the builder against the pinned
+baseline archive and exercises the protocol, deadline, output accounting,
+evidence verifier and Job ownership with synthetic processes. A pass means
+those checks ran, not that the wrapper got faster. For the comparison, inspect
+both passes and the identical-binary control. Receipt publication uses only
+the time left on the original 115-second clock, not another diagnostics window.
+
+The loader can inspect an older overlay, but a matched run needs the peer
+input receipts and each arm’s MCP source hash and arguments. A missing pair
+stops the build before it creates the output tree. On Windows the peer may
+report the working directory and executable with independent `\\?\` drive
+prefixes. The supervisor checks both against the owned paths while they exist.
+Replay checks the original strings by digest, without reopening a retired peer.
+
+If the monitor stops a run, start with `monitor origin` in the traceback.
+Its source label and line identify the check that failed, rather than the
+worker that noticed it. The phase, event number and numeric OS error help
+separate a directory walk from a Job failure without exposing paths or
+payloads. On abort the supervisor reaps the Job and drains the console readers
+before cleanup, even if the first worker handshake failed.
+
+Matched hosted measurements for PR55 are pending. Compare the exact PR54 baseline
+`aefd73e97b35ac14609ce793649243578d1956ba` and exact candidate using one identical,
+hash-bound test-only worker overlay. The baseline, one byte-identical control
+and the candidate use matched locked ordinary-release builds and portable CPU flags;
+the allocation diagnostic uses separate instrumented binaries. The baseline
+and candidate compile in parallel, with at most two Cargo jobs per archive.
+Both timing builds must finish successfully before the allocation builds start.
+Each archive reuses only its own intermediate dependencies. All four workers
+must be freshly compiled in separate target directories. A failed pair drains
+before the job exits, without publishing a build manifest. Compiler timings
+are logged separately and are not benchmark results. The five Windows
+Job probes run before compilation so a broken supervisor fails quickly. The
+build repeats them in its own private directory for the verified manifest. A
+failed probe reports code locations and numeric system errors, not private
+paths, exception text or a performance result. If the early probe or a
+mechanism test fails before inventories exist, the upload contains only a
+fixed `preflight` or `mechanisms` failure marker, never the private fixture.
+Job membership checks discard short PID lists and increase the buffer up to
+4,096 entries. Only a complete snapshot can prove an empty Job. The authored
+preflight enables failure-only diagnostics: at most seven query statuses,
+capacities, assigned/listed counts and return lengths, never process IDs or
+paths. Those diagnostics do not add retries or change any deadline. A query
+failure during outer-Job cleanup retains its original bounded diagnostic too.
+During the authored tree probe, the deliberate hard kill can interrupt an
+in-flight live-membership query. If that query exhausts its list attempts after
+the hard timer has fired, it establishes no new witness; only an earlier complete
+live-tree witness can proceed to the unchanged forced-cleanup assertions.
+Before the hard deadline, malformed counts and other query failures remain
+fatal. Complete final Job emptiness and both exact watchdog exit codes are still
+required. Final process signals must arrive within the same drain window, not a
+new timeout per handle.
+The benchmark roots and Python
+probe grandchildren use explicit pipes or null handles without a console, so
+an implicit console host cannot enter the set of expected images. Detaching
+from the console does not detach the process from its Job. Wrapper fixtures
+and native-peer payloads are synthetic, not captured user data or driver timing.
+The benchmark job disables Git line-ending conversion for checkout and both
+archives. A CRLF rewrite changes the files the overlay hashes; fix the checkout,
+not the expected hashes.
+
+The measurement contract retains both passes, all launch/measurement orders and
+all 1728 timing rows, checks independent output/call-count oracles, and reports
+per-case/per-pass medians, spread and paired differences against control health.
+Worker cycles exclude separately observed peer CPU. Requested Rust allocation
+bytes are not native allocator usage or RSS. The independent 115-second
+measurement deadline excludes builds; incomplete schedules, cap/monitor faults
+or unbalanced cleanup are failures, not smaller successful runs. No speedup is
+claimed before actual rows and receipts pass verification. An ordinary-release
+wrapper result does not establish final znver4 installer performance, PGO gains,
+real capture latency or Windows DPI behavior.
+
+For the [matched wrapper workflow](../.github/workflows/cua-wrapper-perf.yml),
+open the artifact for the run and attempt. Look for the MCP and CUA test
+inventories, `build.json`, and the JSON and JSONL files directly under
+`results/`. Check `run.json` and the verification step before interpreting
+`summary.json`. A failed job can still upload partial rows and diagnostics;
+a build manifest alone is not a measurement. The workflow excludes source
+archives, binaries, private peer traces and raw fixture bodies.
+
+The supervisor tests read real source files, not a replacement for the older
+wrapper. Git checks out the overlay and common peer with LF line endings so
+that their hashes survive a Windows checkout. Keep the job’s Git override:
+the old baseline has no such attributes. In a full checkout, prepare the two
+baseline files outside the measurement directory. In PowerShell, use a new
+archive path in a private temporary directory:
+
+```powershell
+$env:MERCURY_CUA_TEST_BASE_ARCHIVE = Join-Path $env:TEMP ("cua-" + [guid]::NewGuid() + ".tar")
+git --no-replace-objects -c core.autocrlf=false archive --format=tar --output "$env:MERCURY_CUA_TEST_BASE_ARCHIVE" aefd73e97b35ac14609ce793649243578d1956ba -- crates/gateway/src/cua.rs crates/engine/src/mcp.rs
+if ($LASTEXITCODE -ne 0) { throw 'Baseline archive failed' }
+python -B scripts/test_cua_wrapper_perf_build.py
+python -B scripts/test_cua_wrapper_perf_deadline.py
+python -B scripts/test_cua_wrapper_perf.py
+```
+
+The fixtures check the manifest, source identities and deadline handling with
+simulated processes. Only the hosted run exercises the Windows jobs and
+collects timings. A passing fixture run is not a speedup.
+
+The [CUA Windows installer](../.github/workflows/cua-installer.yml) is now a
+separate manual production path for 0.88.2, disabled by default and subject to
+the [exact-source release gate](#prepare-windows-release-attachments). A passing
+metadata check or benchmark does not enable it.
+
+The [CachyOS x86-64-v3 standalone](../.github/workflows/cachyos-v3.yml) workflow still builds one desktop ELF in the official digest-pinned CachyOS v3 image, applies Rust's x86-64-v3 target, and checks the visible window, version and embedded license notice. Its legacy production artifact export and paired Windows/CachyOS publisher are disabled, with publication write permission removed. The retained `windows_run_id` input and historical commands do not enable that publisher. This path supplies neither the final Windows stage nor an alternate updater publication route.
 
 The [Terminal unknown-admission recovery](../.github/workflows/terminal-resolve.yml) workflow runs focused interactive CLI chat regressions on Ubuntu 24.04 and Windows 2022 for matching pull requests and pushes, and on manual dispatch. It checks `:resolve ADMISSION` without running the full workspace suite.
 
@@ -152,6 +299,13 @@ Only the label added in that event starts the label-gated checks. GitHub may sho
 - [Upstream sync](../.github/workflows/upstream-sync.yml) runs manually and opens one draft PR at a time with up to 1,200 upstream mainline commits. In GitHub Actions, choose **Upstream sync**, **Run workflow**, the `main` branch and a batch size. You can also run `gh workflow run upstream-sync.yml --repo itsflownium/mercury-hermes-rust-rewrite -f batch=1200`. If the brief is too long for the PR description, the description links to the full file written by [the brief script](../scripts/upstream-brief.sh). The Rust-only check requires a Rust change or a line in the brief that starts with `Port: none needed` and gives a reason. The separate Hermes Cloud publisher, broker and porting schedule continue independently of this manual audit workflow.
 - The Build workflow's `bot-screen` job installs TigerVNC and the Xfce core on Linux and runs the bot Screen tests against a real screen: it starts one, takes its thumbnail, hides it while a viewer holds control, and stops it. Run `cargo test --locked -p mercury-engine bot_desktop -- --include-ignored` on a Linux host with those packages to reproduce it.
 - [Security](../.github/workflows/security.yml) checks dependency sources and licenses, credentials and workflows. CodeQL scans GitHub Actions, JavaScript and TypeScript, Python and Rust. The workflow pins `init` and `analyze` to the same commit for [CodeQL Action v4.39.7](https://github.com/github/codeql-action/releases/tag/v4.39.7). Update both pins together. The scans use `build-mode: none`, so they do not verify that Mercury compiles. See the [security policy](../SECURITY.md) for reporting.
+  If the secrets job fails, look for `scan-location` in the log. Its fingerprint
+  identifies the commit, file, rule and line. Inspect that revision locally;
+  don’t paste a suspected secret into a review. The log omits the matched text,
+  and the job keeps the scanner’s exit code.
+  A repeatable test vector is not a credential. Recompute it from the fixture
+  inputs at the flagged revision before classifying a false positive. Keep
+  the fingerprint specific to that commit, path, rule and line.
 - [CI review](../.github/workflows/ci-review.yml) keeps one comment on a pull request when a Build, Standards or Security job or workflow fails or is cancelled. For each failed job it lists what [the failure reader](../scripts/ci-failures.sh) finds in the log: failed tests and where they panicked, compiler and Clippy errors with their file and line, missed or timed-out mutants, Rust-only findings, and audit or secret findings. The comment updates as jobs finish and says so once everything passes. It runs from `main`, so a change to it takes effect after merging. Run `DRY_RUN=1 scripts/ci-review-comment.sh <owner/repo> <head-sha> <pr>` to print the comment. When a commit has pull requests in multiple repositories, the job reports only on an open pull request targeting the repository running the workflow and checks its current head.
 - [Main red tracker](../.github/workflows/main-red.yml) listens for completed Build runs on `main` and can also be dispatched manually with a run ID. Because Build currently has no `main`-push trigger, its automatic main-red path is dormant. Run `DRY_RUN=1 scripts/main-red-tracker.sh <owner/repo> <run-id>` to preview an update.
 - [Standards](../.github/workflows/standards.yml) checks documentation policy and PR impact, local links, heading anchors and orphan pages with Archivist, Cargo dependency direction, the [macOS notarization preflight](../scripts/test-notary-preflight.sh), Mercury naming, Rust dependencies and cyclomatic complexity. Both jobs use the same [checksum-verified Warlock release](../scripts/fetch-warlock.sh) as the MCP tests. See [documentation checks](documentation-procedure.md#verify-the-change) and [Pitlord operations](../tools/pitlord/README.md) for local commands.
@@ -195,7 +349,39 @@ After integration and release validation, a `v<version>` tag push starts Build a
 
 ### Prepare Windows Release attachments
 
-The manual [Zen 4 workflow](../.github/workflows/zen4-windows.yml) and tag Build both use `-C target-cpu=znver4` for `x86_64-pc-windows-msvc`. After the existing package script finishes, [the staging helper](../scripts/stage-windows-release.py) reads `[workspace.package].version` from `Cargo.toml`, checks that the installer and portable archive exist and are nonempty, and copies them into a fresh `dist/release/` directory. It neither builds nor launches the payload, and refuses to overwrite an existing stage. Their Actions artifact name is `Mercury-<version>-windows-x86_64-znver4`.
+The manual [Zen 4 workflow](../.github/workflows/zen4-windows.yml) and
+[CUA installer workflow](../.github/workflows/cua-installer.yml) keep
+`production: false` by default. Zen 4 also keeps `publish: false`. The existing
+[release gate](../scripts/release_gate.py) requires trusted `main`, reviewed
+PR54 and migration PR heads that are green and merged, exact source/tree and
+substantive check-run/workflow-attempt/tested-tree evidence. All 25 named
+substantive job/workflow identities, including the four CodeQL language jobs,
+remain mandatory; the migration adds the payload and matched-performance jobs.
+It revalidates immediately before production; the publisher revalidates again. A placeholder
+gate JSON is not proof. PR55 native/performance/release validation is pending,
+so source integration does not lift the production hold. Legacy tag Build
+Windows signing, installer, staging, smoke and production-upload steps are
+disabled. CachyOS retains its code/native checks but exports no production
+asset, and its paired publisher is disabled. None is an alternate release gate. Final 0.5.6 delivery
+also includes the model-turn-limit compaction sync tracked as PR56, developed
+in parallel with PR55; both must be integrated and verified before that final
+installer. The current gate/provenance contract still needs its PR56 extension
+before final publication.
+
+The dispatch commit selects the source. Gate outputs never select a checkout.
+Both Windows builds and the Zen 4 publisher compare the checked-out commit
+and tree with the reviewed pair before running any repository code.
+
+The gated Zen 4 production path targets `x86_64-pc-windows-msvc` with
+`-C target-cpu=znver4`. Tag Build retains that package-target identity, but its
+ordinary Cargo check, fixture-host build, workspace tests and optional composer
+fixture build explicitly override execution to portable `x86-64`; it produces
+no Windows package. After an authorized production build,
+[the staging helper](../scripts/stage-windows-release.py) reads
+`[workspace.package].version`, verifies nonempty installer/portable inputs and
+copies them into a fresh `dist/release/` directory. It does not build or launch
+the payload and refuses an existing stage. The Actions artifact name remains
+`Mercury-<version>-windows-x86_64-znver4`.
 
 For a 0.5.6 Zen 4 build, the staging contract is the following set of individual Release attachments. This table is an output contract, not a claim that those files have been built:
 
@@ -210,18 +396,18 @@ For a 0.5.6 Zen 4 build, the staging contract is the following set of individual
 
 Extract the Actions artifact first; its outer download ZIP is not the portable app ZIP. Inspect the overall workflow result and match the build-info commit to the reviewed source, then run `sha256sum --check Mercury-0.5.6-windows-x86_64-znver4-SHA256SUMS.txt` from the extracted directory. The checksum file uses UTF-8 without a BOM and hashes the actual staged filenames; it does not hash itself. A checksum proves byte identity, not runtime compatibility or test success.
 
-Include both compatibility installer aliases when manually publishing an updater-compatible release. Current and pre-rename updaters select their exact asset names and GitHub's SHA-256 asset digest, not the text checksum file. Do not relabel a Zen 4 build as generic x64 or attach different CPU builds under the same alias. `Mercury.exe`, the portable root, installer AppId, per-user install path and protocol handler remain unchanged. Package/smoke scripts retain their unversioned and legacy compatibility inputs. The CUA workflow and its CachyOS publisher keep the existing `Mercury-CUA-Windows-Installer` container and installer filename; the dormant daily publisher still requires historical cross-platform artifact names and is not redirected to this stage.
+Include both compatibility installer aliases when manually publishing an updater-compatible release. Current and pre-rename updaters select their exact asset names and GitHub's SHA-256 asset digest, not the text checksum file. Do not relabel a Zen 4 build as generic x64 or attach different CPU builds under the same alias. `Mercury.exe`, the portable root, installer AppId, per-user install path and protocol handler remain unchanged. Package/smoke scripts retain their unversioned and legacy compatibility inputs. The CUA workflow keeps the existing `Mercury-CUA-Windows-Installer` container and installer filename; the legacy CachyOS paired publisher is disabled. The dormant daily publisher still requires historical cross-platform artifact names and is not redirected to this stage.
 
-Run `python -B scripts/test_windows_release.py` for offline metadata and synthetic file/version/hash checks. These fixtures never execute their synthetic `.exe` bytes or build an app. Real packaging and `scripts/smoke-windows.ps1` need separate payload evidence. The manual Zen 4 workflow intentionally does not smoke tuned payloads on an unknown hosted CPU; tag/CUA smoke still requires a compatible CPU. A staging fixture or runner-safe dev-profile test is not that evidence. Windows notice staging stays advisory with `--no-verify`; Build does not add a blocking Windows license-verification step.
+Run `python -B scripts/test_windows_release.py` for offline metadata and synthetic file/version/hash checks. These fixtures never execute their synthetic `.exe` bytes or build an app. Real packaging and `scripts/smoke-windows.ps1` need separate payload evidence. The manual Zen 4 workflow intentionally does not smoke tuned payloads on an unknown hosted CPU; CUA production smoke still requires a compatible CPU; legacy tag smoke is disabled. A staging fixture, actual-driver metadata-only check or matched ordinary-release benchmark is not that evidence, nor Windows DPI or PGO acceptance. The separate CUA supplier-notice checks are required; general Windows notice staging stays advisory with `--no-verify`, and Build does not add a blocking Windows license-verification step.
 
 ### What a later push or dispatch would start
 
 Version edits and local commits alone start nothing. Workflow triggers remain independent of artifact naming:
 
 - **PR checks:** `run-ci` labeling starts Standards, Security and the ordinary workspace check/test matrix. Path-selected workflows follow their own push/PR/manual triggers. A passing focused check is not the label-gated matrix or a package result.
-- **Tag Build:** a `v*` or `souffle-build*` push starts the reachable Rust-only, lint, bot-screen, Windows workspace/package/smoke and status jobs, not PR mutation jobs. Build has no PR, main-push or manual trigger. The unrestricted focused push workflows—desktop, Discord, terminal and layout timings—also match tag pushes because [GitHub ignores path filters for tags](https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#onpushpull_requestpull_request_targetpathspaths-ignore). Branch-only push workflows do not.
-- **Windows artifact only:** manual `zen4-windows.yml` runs checks/tests, packages the tuned payload and uploads the stage. It does not publish a Release. CUA's branch/manual path retains the pinned `0.76.3` driver and its existing container/installer names; a proposed driver upgrade is not part of this contract.
-- **Separate publishers:** manual `daily-prerelease.yml` still requires an eligible historical main build and its cross-platform artifact names. Manual `cachyos-v3.yml` with `windows_run_id` can publish `souffle-test-<manifest version>` after validation; without that input it is build-only. Neither operation is performed by PR check/test CI.
+- **Tag Build:** a `v*` or `souffle-build*` push starts the reachable Rust-only, lint, bot-screen, portable Windows workspace and status checks, not PR mutation jobs or legacy Windows production/package/smoke steps. Build has no PR, main-push or manual trigger. The unrestricted focused push workflows—desktop, Discord, terminal and layout timings—also match tag pushes because [GitHub ignores path filters for tags](https://docs.github.com/en/actions/writing-workflows/workflow-syntax-for-github-actions#onpushpull_requestpull_request_targetpathspaths-ignore). Branch-only push workflows do not.
+- **Windows production:** manual `zen4-windows.yml` and `cua-installer.yml` default to no production. After the exact merged-source gate, Zen 4 can build/upload the six-file stage; CUA targets pinned `0.88.2` with its existing container/installer names and full smoke path. Zen 4 publishes only when its separate `publish` input is also true. None of these outcomes is established for PR55 yet.
+- **Separate publishers:** Zen 4's isolated publisher validates the same-run artifact ID/digest, source and six-file hashes, creates a draft first, and reads back both updater aliases before final publication. Inspect the final external release/feed and overall workflow result; the publisher cannot certify its own in-progress workflow as complete. Manual `daily-prerelease.yml` still needs an eligible historical main build and its cross-platform artifacts. The legacy CachyOS paired publisher is disabled. PR check/test CI performs none of these publications.
 
 ## Refresh the desktop guide captures
 

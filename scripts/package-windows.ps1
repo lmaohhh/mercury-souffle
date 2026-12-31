@@ -1,89 +1,13 @@
 param(
     [string]$Destination = "",
-    [string]$StagingDirectory = ""
+    [string]$StagingDirectory = "",
+    [switch]$CuaCheckOnly
 )
 $ErrorActionPreference = "Stop"
 $stage = $null
 $temporaryRoot = $null
 
-function Stage-CuaDriver {
-    param(
-        [Parameter(Mandatory = $true)][string]$DestinationRoot,
-        [Parameter(Mandatory = $true)][string]$StagingRoot
-    )
-    $version = "0.76.3"
-    $releaseCommit = "c41cbc0c629bcf7eafea959a6ed4919b9717eecf"
-    $url = "https://github.com/trycua/cua/releases/download/cua-driver-rs-v$version/cua-driver-rs-$version-windows-x86_64-binary.zip"
-    $archiveSha256 = "be2aee04a0cb2b9167910f1a34e5a42c7d01d6493dd3123de315cd63ad0899a4"
-    $archive = Join-Path $StagingRoot "cua-driver-$version.zip"
-    $unpacked = Join-Path $StagingRoot "cua-driver-$version-unpacked"
-
-    Write-Host "Fetching pinned cua-driver $version"
-    Invoke-WebRequest -Uri $url -OutFile $archive -UseBasicParsing
-    $actualArchiveSha256 = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
-    if ($actualArchiveSha256 -ne $archiveSha256) {
-        throw "Pinned cua-driver archive checksum mismatch: $actualArchiveSha256"
-    }
-    if (Test-Path -LiteralPath $unpacked) { Remove-Item -LiteralPath $unpacked -Recurse -Force }
-    Expand-Archive -LiteralPath $archive -DestinationPath $unpacked -Force
-
-    $driverCandidates = @(Get-ChildItem -LiteralPath $unpacked -Filter "cua-driver.exe" -File -Recurse)
-    if ($driverCandidates.Count -ne 1) { throw "Pinned cua-driver archive must contain exactly one cua-driver.exe" }
-    $payload = $driverCandidates[0].Directory.FullName
-    $required = @(
-        "cua-driver.exe",
-        "cua-driver-uia.exe",
-        "cua-cursor-theme.exe",
-        "cua_driver_sdk.dll",
-        "cua_driver_node_runtime.node"
-    )
-    foreach ($name in $required) {
-        $path = Join-Path $payload $name
-        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "Pinned cua-driver payload is missing $name" }
-    }
-
-    $signedFiles = @(Get-ChildItem -LiteralPath $payload -File -Recurse |
-        Where-Object { $_.Extension.ToLowerInvariant() -in @(".exe", ".dll", ".node") })
-    foreach ($file in $signedFiles) {
-        $signature = Get-AuthenticodeSignature -LiteralPath $file.FullName
-        if ($signature.Status -ne "Valid" -or !$signature.SignerCertificate -or
-            $signature.SignerCertificate.Subject -notmatch "Cua AI, Inc\.") {
-            throw "Pinned cua-driver file is not a valid Cua AI, Inc. signed payload: $($file.Name)"
-        }
-    }
-    $versionProbe = & $driverCandidates[0].FullName --version 2>&1
-    if ($LASTEXITCODE -ne 0) { throw "Pinned cua-driver --version probe failed: $versionProbe" }
-
-    $destination = Join-Path $DestinationRoot "cua-driver"
-    if (Test-Path -LiteralPath $destination) { Remove-Item -LiteralPath $destination -Recurse -Force }
-    $null = New-Item -ItemType Directory -Path $destination -Force
-    Copy-Item -Path (Join-Path $payload "*") -Destination $destination -Recurse -Force
-
-    $files = [ordered]@{}
-    foreach ($file in Get-ChildItem -LiteralPath $destination -File -Recurse) {
-        $relative = $file.FullName.Substring($destination.Length).TrimStart([char]92, [char]47)
-        $files[$relative] = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-    }
-    $receipt = [ordered]@{
-        package = "cua-driver"
-        version = $version
-        binary = "cua-driver.exe"
-        archive_sha256 = $archiveSha256
-        release_commit = $releaseCommit
-        files = $files
-    }
-    $receiptJson = $receipt | ConvertTo-Json -Depth 6
-    [System.IO.File]::WriteAllText(
-        (Join-Path $destination "mercury-cua-driver.json"),
-        $receiptJson,
-        [System.Text.UTF8Encoding]::new($false)
-    )
-
-    $noticeBase = "https://raw.githubusercontent.com/trycua/cua/$releaseCommit/libs/cua-driver/rust"
-    Invoke-WebRequest -Uri "$noticeBase/../../../LICENSE.md" -OutFile (Join-Path $destination "LICENSE") -UseBasicParsing
-    Invoke-WebRequest -Uri "$noticeBase/THIRD_PARTY_NOTICES.md" -OutFile (Join-Path $destination "THIRD_PARTY_NOTICES.md") -UseBasicParsing
-    Write-Host "Staged verified cua-driver payload and receipt under $destination"
-}
+. (Join-Path $PSScriptRoot "stage-cua-windows.ps1")
 
 Push-Location (Join-Path $PSScriptRoot "..")
 try {
@@ -101,6 +25,12 @@ try {
     $root = Join-Path $stage "Mercury"
     $null = New-Item -ItemType Directory -Path "$root/Notices" -Force
     $null = New-Item -ItemType Directory -Path $Destination -Force
+    # This branch returns before Python dependency setup, Cargo Mercury, Inno or installer production.
+    if ($CuaCheckOnly) {
+        if (!$StagingDirectory) { throw "Check-only requires an explicit fresh retained staging directory" }
+        Stage-CuaDriver -DestinationRoot $root -StagingRoot $stage
+        return
+    }
     # mercury-python-host embeds this exact CPython; it ships in python\ with its DLLs beside the host.
     # An explicit target keeps Zen 4 flags on the shipped binaries while Cargo leaves build scripts
     # and proc-macros at the runner-safe host target.

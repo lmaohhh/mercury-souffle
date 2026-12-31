@@ -24,6 +24,60 @@ A selector is a way to ask a question, not a passing result. Tie every result to
 
 The [inventory guard](../scripts/ci_inventory.py) rejects missing compiler binaries, filtered ordinary tests and missing, duplicate, skipped, failed or retried JUnit cases. Ignored tests are counted separately, not passed by omission. The two assertion-bearing custom harnesses must expose their ordinary cases; special ignored fixtures retain their explicit focused steps. Preserve those obligations when changing CI scheduling. See [development](development.md#what-ci-runs) for triggers and artifact names rather than inferring coverage from a workflow title.
 
+## Computer-use verification
+
+The [0.88.2 user contract](computer-use.md) and
+[driver configuration](configuration-reference.md#computer-use-driver) describe
+the checked-in migration. The gateway owns policy and bindings; the engine owns
+stdio. Keep these checks separate:
+
+| Evidence | Owning checks | Limit |
+| --- | --- | --- |
+| Adapter contract and lifetime fixtures | [Migration](../crates/gateway/src/cua/migration_tests.rs), [reliability](../crates/gateway/src/cua/reliability_tests.rs), [receipt](../crates/gateway/src/cua/receipt_tests.rs), and [owned-value parity](../crates/gateway/src/cua/owned_tests.rs), alongside the existing `cua::` tests | Authored responses and receipts are not real driver captures, signatures or native process proof. |
+| Native stdio fixture | [Trusted-session tests](../crates/engine/src/mcp/trusted_tests.rs) with the standalone [native peer](../crates/engine/src/mcp/native_peer.rs) | Real pipes/processes and production fixed argv against a synthetic transcript player, not the CUA driver or a desktop. |
+| Hosted supervisor boundary preflight | [Owned Windows supervisor](../scripts/cua_supervisor.py), its [boundary-fake tests](../scripts/test_cua_supervisor.py), and `probe-cua-windows.py --supervisor-self-test` | Real hosted Python child/grandchild checks for normal exit, intended timeout, memory refusal, output saturation, injected monitor failure and exact zero-member cleanup. No driver or desktop input; unit fakes alone do not establish WinAPI behavior. Hosted execution remains pending. |
+| Actual pinned payload, metadata only | [CUA check-only workflow](../.github/workflows/cua-check.yml), [bounded supervisor](../scripts/probe-cua-windows.py), and [candidate-engine probe](../crates/engine/examples/cua_check.rs) | Verifies archive/layout/receipt/signatures/version, then actual initialize, first list, second real refresh and close with zero `tools/call`. No capture, input, app/installer smoke or Windows DPI proof. |
+| Matched wrapper benchmark | Identical test-only overlay on the exact PR54 baseline, one byte-identical baseline control, and the candidate | Synthetic wrapper/transport costs in ordinary release builds; not final znver4, PGO, real-driver or installer performance. Hosted measurements remain pending. |
+| Final product acceptance | Compatible Windows hardware, actual packaged app/installer and attended desktop/DPI checks | Fixture, metadata and timing results do not establish installed-app, attended desktop or DPI behavior. |
+
+For the native fixture, compile `crates/engine/src/mcp/native_peer.rs` as a
+standalone edition-2024 executable in a new user-private directory, then set
+`MERCURY_MCP_NATIVE_PEER` to its absolute path in the test shell. On Windows the
+output must retain the current user's private ownership/DACL so the production
+executable-trust checks remain meaningful. Do not use the real driver for this
+fixture or relax trust checks. A missing fixture is a failure, not a skip.
+The [setup helper](../scripts/prepare-mcp-peer.py) checks the private root,
+the test directory and the compiled executable before exporting the path.
+On Windows it creates the executable exclusively with a protected, current-user
+DACL and an explicit owner. `rustc -o -` writes the linked bytes to that open
+file. Inherited permissions alone do not establish the owner. The helper
+refuses an existing output and never changes another file's permissions.
+If Windows prints a short account alias, the helper compares the owner and
+sole allow-entry SIDs from the same security descriptor with the current user.
+Identical display names alone prove nothing.
+The owning source tests check literal argv/environment, second-list refresh,
+wrong IDs/reverse requests, exact line limits, dropped futures, deadlines and
+owned-child close without replay.
+
+After that setup, discover and run the focused suites without replacing the
+ordinary workspace, ignored/custom-harness accounting or separate doctests:
+
+```sh
+cargo +stable test --locked -p mercury-gateway-core --lib cua:: -- --list --format=terse
+cargo +stable test --locked -p mercury-gateway-core --lib cua::
+cargo +stable test --locked -p mercury-engine --lib mcp:: -- --list --format=terse
+cargo +stable test --locked -p mercury-engine --lib mcp::
+```
+
+**Migration status:** PR54 was checked and merged at
+`aefd73e97b35ac14609ce793649243578d1956ba`: 9 workflows, 25 jobs, 4729 Windows
+and 4805 Linux ordinary tests, plus 67 focused commands. That evidence belongs
+to PR54, not PR55. The earlier 11 PNG frames contained 10 distinct images and
+started with Ideas already selected; they were not interactive Windows
+acceptance. PR55 native execution, matched performance, and release validation
+remain pending. No native GREEN, speedup or new published installer follows
+from the integrated source. See [the separate check and production paths](development.md#check-the-pinned-driver-without-building-an-installer).
+
 ## Implementation coverage
 
 | Surface | Current owner | Verification |
@@ -31,6 +85,7 @@ The [inventory guard](../scripts/ci_inventory.py) rejects missing compiler binar
 | Desktop windows, profile client, and settings | [Architecture](architecture.md) and [first chat](first-chat.md) | [Desktop interaction tests](../crates/desktop/src/interaction_tests.rs) and packaged startup checks in [Build](../.github/workflows/build.yml) |
 | Simplified and Traditional Chinese | [简体中文](first-chat.zh-CN.md), [繁體中文](first-chat.zh-TW.md) and [language selection](first-chat.md#choose-your-language) | [Catalog and preference tests](../crates/desktop/src/i18n.rs), [welcome screen](../crates/desktop/src/onboarding.rs), [input method](../crates/desktop/src/wayland.rs), [history search](../crates/engine/src/history_search.rs) |
 | Local Rust dictation, wake phrases and voice notes | [Native voice setup](native-voice.md) and [recorder](../crates/desktop/src/voice/recorder.rs) | [Model cache tests](../crates/engine/src/transcribe.rs), [speech crate tests](../crates/native-speech/src/lib.rs) and [wake probe](../crates/native-speech/examples/wake_probe.rs) |
+| Computer-use policy, capture authority and trusted stdio | [Computer-use ownership](architecture.md#computer-use-ownership-and-cancellation) and [user guide](computer-use.md) | [Fixture, actual-payload and release scopes](#computer-use-verification) |
 | Engine turns, tool approvals and model adapters | [Turn ownership](architecture.md#send-run-and-save) and [engine](../crates/engine/src/lib.rs) | [Turn fixtures](../crates/engine/tests/turn.rs) |
 | Native Exa web tools, profile key storage, and explicit workspace search roots | [Turn ownership](architecture.md#send-run-and-save) and [engine tools](../crates/engine/src/tools.rs) | Synthetic Exa pool/parser and native file-tool tests in [engine/tools](../crates/engine/src/tools/exa.rs) and [tools tests](../crates/engine/src/tools/tests.rs); archive exclusion in [profile archive tests](../crates/library/src/profiles/archive.rs) and [native backup tests](../crates/library/src/native_backup.rs) |
 | Skill access in running conversations | [Managed skills](../crates/gateway/README.md#managed-skills) and the [tool snapshot](../crates/engine/src/prompt_snapshot.rs) | [Live policy, plugin ownership, review and curation](../crates/engine/src/skill_usage_tests.rs) and [single-row descriptions](../crates/engine/src/skill_description.rs) |

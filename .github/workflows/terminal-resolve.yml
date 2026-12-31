@@ -4,6 +4,7 @@ on:
   pull_request:
     paths:
       - .github/workflows/terminal-resolve.yml
+      - scripts/release_gate.py
       - Cargo.toml
       - Cargo.lock
       - crates/gateway/Cargo.toml

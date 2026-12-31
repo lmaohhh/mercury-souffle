@@ -1,0 +1,396 @@
+#!/usr/bin/env python3
+"""Fail-closed exact merged-source release gate; identity emitter for hosted test jobs."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+from urllib.error import HTTPError
+from urllib.parse import urlencode
+from urllib.request import Request, HTTPRedirectHandler, build_opener
+import zipfile
+
+from cua_payload import strict_json, zip_members
+
+REPOSITORY = "lmaohhh/mercury-souffle"
+REPOSITORY_ID = 1503297397
+API_ROOT = f"/repos/{REPOSITORY}"
+SHA = re.compile(r"[0-9a-f]{40}")
+DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+WORKSPACE = {"Workspace checks and tests (ubuntu-24.04)", "Workspace checks and tests (windows-2022)"}
+# Frozen owner-required job names, not a prefix/matrix inference or server-policy substitute.
+# PR54's nine workflows / 25 substantive jobs are mandatory for BOTH reviewed PRs.
+CHECK_WORKFLOWS = {
+    "Workspace checks and tests (ubuntu-24.04)": ".github/workflows/pr-check-tests.yml",
+    "Workspace checks and tests (windows-2022)": ".github/workflows/pr-check-tests.yml",
+    "Documentation and crate direction": ".github/workflows/standards.yml",
+    "Rust source boundaries": ".github/workflows/standards.yml",
+    "dependencies": ".github/workflows/security.yml",
+    "supply-chain": ".github/workflows/security.yml",
+    "secrets": ".github/workflows/security.yml",
+    "commit-identity": ".github/workflows/security.yml",
+    "workflows": ".github/workflows/security.yml",
+    "codeql (actions)": ".github/workflows/security.yml",
+    "codeql (javascript-typescript)": ".github/workflows/security.yml",
+    "codeql (python)": ".github/workflows/security.yml",
+    "codeql (rust)": ".github/workflows/security.yml",
+    "Desktop focused regressions (ubuntu-24.04)": ".github/workflows/desktop-regressions.yml",
+    "Desktop focused regressions (windows-2022 desktop)": ".github/workflows/desktop-regressions.yml",
+    "Desktop focused regressions (windows-2022 code execution)": ".github/workflows/desktop-regressions.yml",
+    "Discord delivery regressions (ubuntu-24.04)": ".github/workflows/discord-delivery.yml",
+    "Discord delivery regressions (windows-2022)": ".github/workflows/discord-delivery.yml",
+    "Native catalog (ubuntu-24.04)": ".github/workflows/native-catalog.yml",
+    "Native catalog (windows-2022)": ".github/workflows/native-catalog.yml",
+    "Responses deadline (ubuntu-24.04)": ".github/workflows/responses-deadline.yml",
+    "Responses deadline (windows-2022)": ".github/workflows/responses-deadline.yml",
+    "Terminal resolve regressions (ubuntu-24.04)": ".github/workflows/terminal-resolve.yml",
+    "Terminal resolve regressions (windows-2022)": ".github/workflows/terminal-resolve.yml",
+    "turn-publication": ".github/workflows/turn-publication.yml",
+    "Windows CUA 0.88.2 metadata only": ".github/workflows/cua-check.yml",
+    "Matched CUA wrapper performance (windows-2022)": ".github/workflows/cua-wrapper-perf.yml",
+}
+MIGRATION_CHECKS = {"Windows CUA 0.88.2 metadata only", "Matched CUA wrapper performance (windows-2022)"}
+SUBSTANTIVE = set(CHECK_WORKFLOWS) - MIGRATION_CHECKS
+NATIVE_TESTS = {name for name, path in CHECK_WORKFLOWS.items()
+                if path not in {".github/workflows/security.yml", ".github/workflows/standards.yml"}}
+
+# Only the already-recorded PR54 safety cancellations; never a general cancellation waiver.
+# Source receipts: parent-d66ac9f6-hosted-run-binding.json / hosted-launch-checkpoint.json.
+# Every use still needs explicit excluded_checks rows and current check/run/attempt/job readback.
+HISTORICAL_HEAD = "d66ac9f66b11067d4431d9acf73a61d99ffe5599"
+HISTORICAL_BASE = "5ecab718a83f4d8daafe37e7ac93b5d2ed2d19b6"
+HISTORICAL_MERGE = "aefd73e97b35ac14609ce793649243578d1956ba"
+HISTORICAL_REF = "feat/loop-guards-endpoint-protocol"
+HISTORICAL_EXCLUSIONS = {
+    52733230782: (".github/workflows/cachyos-v3.yml", "pull_request", {
+        "Build and smoke CachyOS x86-64-v3 standalone", "Publish the matched Windows and CachyOS test assets"}),
+    52733222704: (".github/workflows/desktop-regressions.yml", "push", {
+        "Desktop focused regressions (ubuntu-24.04)",
+        "Desktop focused regressions (windows-2022 desktop)",
+        "Desktop focused regressions (windows-2022 code execution)"}),
+}
+
+
+def expected_workflow(name):
+    return CHECK_WORKFLOWS.get(name)  # Unknown policy checks remain additional, never replacements.
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+class NoTokenRedirect(HTTPRedirectHandler):
+    def redirect_request(self, request, fp, code, msg, headers, newurl):
+        require(newurl.startswith("https://"), "Non-HTTPS API redirect")
+        redirected = super().redirect_request(request, fp, code, msg, headers, newurl)
+        if redirected:
+            redirected.remove_header("Authorization")
+        return redirected
+
+
+class Api:
+    """Only the workflow's existing GITHUB_TOKEN. No retries or ambiguous-write replay."""
+    def __init__(self):
+        self.token = os.environ.get("GH_TOKEN", "")
+        require(bool(self.token) and os.environ.get("GITHUB_ACTIONS") == "true", "Hosted existing token required")
+        self.opener = build_opener(NoTokenRedirect())
+
+    def request(self, method, path, data=None, *, missing=False, maximum=4 * 1024 * 1024):
+        require(path == API_ROOT or path.startswith(API_ROOT + "/") or path.startswith("/repositories/1503297397/"), "API scope escape")
+        request = Request("https://api.github.com" + path, method=method,
+            data=None if data is None else json.dumps(data).encode(),
+            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/vnd.github+json",
+                     "Content-Type": "application/json", "X-GitHub-Api-Version": "2022-11-28"})
+        try:
+            with self.opener.open(request, timeout=30) as response:
+                raw = response.read(maximum + 1)
+        except HTTPError as error:
+            if missing and error.code == 404:
+                return None
+            raise RuntimeError(f"GitHub {method} failed ({error.code}); reconcile exact target before retry") from None
+        require(len(raw) <= maximum, "Oversized API response")
+        return strict_json(raw) if raw else None
+
+    def get(self, path, **kwargs):
+        return self.request("GET", path, **kwargs)
+
+    def pages(self, path, key=None):
+        rows = []
+        for page in range(1, 101):
+            data = self.get(path + ("&" if "?" in path else "?") + urlencode(dict(per_page=100, page=page)))
+            batch = data if key is None else data[key]
+            require(isinstance(batch, list), "Invalid paginated collection")
+            rows.extend(batch)
+            if len(batch) < 100:
+                if key and "total_count" in data:
+                    require(len(rows) == data["total_count"], "Incomplete paginated collection")
+                return rows
+        raise ValueError("Collection exceeded bounded complete pagination")
+
+    def download(self, path, *, maximum, expected=None):
+        require(path.startswith(API_ROOT + "/"), "Download API scope escape")
+        # Actions redirects require the API media type even for a ZIP or plain-text log.
+        media = "application/vnd.github+json" if path.startswith(API_ROOT + "/actions/") else "application/octet-stream"
+        request = Request("https://api.github.com" + path,
+            headers={"Authorization": f"Bearer {self.token}", "Accept": media})
+        with self.opener.open(request, timeout=60) as response:
+            data = response.read(maximum + 1)
+        require(0 < len(data) <= maximum, "Missing/oversized hosted download")
+        if expected:
+            require(DIGEST.fullmatch(expected) is not None and "sha256:" + hashlib.sha256(data).hexdigest() == expected,
+                    "Hosted download digest mismatch")
+        return data
+
+    def upload(self, release_id, name, data):
+        require(type(release_id) is int and release_id > 0 and "/" not in name, "Invalid upload identity")
+        request = Request(f"https://uploads.github.com{API_ROOT}/releases/{release_id}/assets?" + urlencode({"name": name}),
+            data=data, method="POST", headers={"Authorization": f"Bearer {self.token}",
+                                             "Content-Type": "application/octet-stream"})
+        with self.opener.open(request, timeout=120) as response:
+            raw = response.read(1024 * 1024 + 1)
+        require(len(raw) <= 1024 * 1024, "Oversized upload response")
+        return strict_json(raw)
+
+
+def commit(api, sha):
+    require(isinstance(sha, str) and SHA.fullmatch(sha) is not None, "Expected exact commit SHA")
+    obj = api.get(f"{API_ROOT}/git/commits/{sha}")
+    require(obj["sha"] == sha and SHA.fullmatch(obj["tree"]["sha"]) is not None, "Commit identity mismatch")
+    return obj
+
+
+def identity() -> dict:
+    def git(*args):
+        return subprocess.check_output(["git", *args], text=True).strip()
+    event = strict_json(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+    pr = event.get("pull_request", {})
+    return dict(commit=git("rev-parse", "HEAD"), tree=git("rev-parse", "HEAD^{tree}"),
+                parents=git("show", "-s", "--format=%P", "HEAD").split(),
+                event_head=pr.get("head", {}).get("sha", os.environ["GITHUB_SHA"]),
+                base=pr.get("base", {}).get("sha"), repository_id=int(os.environ["GITHUB_REPOSITORY_ID"]),
+                run_id=int(os.environ["GITHUB_RUN_ID"]), run_attempt=int(os.environ["GITHUB_RUN_ATTEMPT"]),
+                workflow_ref=os.environ["GITHUB_WORKFLOW_REF"], job=os.environ["GITHUB_JOB"])
+
+
+def checkout_from_log(data: bytes) -> str:
+    text = data.decode("utf-8", errors="strict")
+    pattern = r'(?m)^[^\r\n]*\[command\][^\r\n]*git(?:\.exe)?"? log -1 --format=%H\r?\n(?:[0-9TZ:.\-]+ )?([0-9a-f]{40})\r?$'
+    matches = re.findall(pattern, text)
+    require(len(matches) == 1, "Missing/ambiguous exact checkout commit in job log")
+    return matches[0]
+
+
+def test_identity(api, row, run, pr, expected_tree, merge, job):
+    workflow_ref = (f"refs/pull/{pr['number']}/merge" if run["event"] == "pull_request"
+                    else f"refs/heads/{pr['head']['ref']}")
+    if "artifact_id" in row:
+        artifact = api.get(f"{API_ROOT}/actions/artifacts/{row['artifact_id']}")
+        require(artifact["id"] == row["artifact_id"] and artifact["expired"] is False
+                and artifact["workflow_run"]["id"] == run["id"]
+                and artifact["digest"] == row["artifact_digest"]
+                and artifact["name"] == row["artifact_name"], "Test identity artifact mismatch")
+        raw = api.download(f"{API_ROOT}/actions/artifacts/{artifact['id']}/zip", maximum=1024 * 1024,
+                           expected=row["artifact_digest"])
+        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+            members = zip_members(archive)
+            require(set(members) == {"source-identity.json"} and members["source-identity.json"].file_size <= 65536,
+                    "Unexpected test identity artifact layout")
+            proof = strict_json(archive.read("source-identity.json"))
+        require(proof["repository_id"] == REPOSITORY_ID and proof["run_id"] == run["id"]
+                and proof["run_attempt"] == run["run_attempt"] and proof["event_head"] == pr["head"]["sha"]
+                and proof["workflow_ref"] == f"{REPOSITORY}/{row['workflow']}@{workflow_ref}"
+                and proof["job"] == row["job"], "Test source/run/job proof mismatch")
+    else:
+        # Existing completed checks need not be re-run merely to add an artifact emitter.
+        # Parse only the uniquely logged final checkout SHA from the exact successful check job.
+        raw = api.download(f"{API_ROOT}/actions/jobs/{job['id']}/logs", maximum=8 * 1024 * 1024)
+        actual = checkout_from_log(raw)
+        require(actual == row["test_commit"], "Actual checkout log differs from reviewed test commit")
+        tested = commit(api, actual)
+        proof = dict(commit=actual, tree=tested["tree"]["sha"], base=row["test_base"],
+                     parents=[p["sha"] for p in tested["parents"]])
+    tested = commit(api, proof["commit"])
+    require(proof["tree"] == tested["tree"]["sha"] == expected_tree, "Tests did not exercise exact integrated tree")
+    parents = [p["sha"] for p in tested["parents"]]
+    require(proof["parents"] == parents, "Tested commit parent proof mismatch")
+    base = merge["parents"][0]["sha"]
+    require(proof["base"] == pr["base"]["sha"] == base, "Integration changed the tested base")
+    # Explicit head checkouts have their real parents, NOT synthetic PR-merge parents.
+    # Either identity must still have the exact integrated tree and unchanged tested base.
+    require(proof["commit"] == pr["head"]["sha"] or parents == [base, pr["head"]["sha"]],
+            "Wrong tested merge parents")
+    require(run["event"] != "workflow_dispatch" or proof["commit"] == pr["head"]["sha"],
+            "Manual check did not test the exact reviewed head")
+
+
+def check_run_identity(run, row, check, pr, *, conclusion, event):
+    require(run["id"] == row["run_id"] and run["run_attempt"] == row["attempt"]
+            and run["path"] == row["workflow"] and run["event"] == event
+            and run["head_sha"] == pr["head"]["sha"] and run["head_branch"] == pr["head"]["ref"]
+            and run["repository"]["id"] == REPOSITORY_ID and run["head_repository"]["id"] == REPOSITORY_ID
+            and run["status"] == "completed" and run["conclusion"] == conclusion
+            and run["check_suite_id"] == check["check_suite"]["id"], "Check workflow run identity mismatch")
+
+
+def check_job(api, row, run, *, conclusion):
+    jobs = api.pages(f"{API_ROOT}/actions/runs/{run['id']}/attempts/{run['run_attempt']}/jobs", "jobs")
+    url = f"https://api.github.com{API_ROOT}/check-runs/{row['check_id']}"
+    jobs = [j for j in jobs if j["check_run_url"] == url]
+    require(len(jobs) == 1 and jobs[0]["name"] == row["name"] and jobs[0]["status"] == "completed"
+            and jobs[0]["conclusion"] == conclusion and jobs[0]["run_id"] == run["id"]
+            and jobs[0]["head_sha"] == run["head_sha"], "Wrong successful test job/check identity")
+    return jobs[0]
+
+
+def excluded_checks(api, rows, actual, pr, selected, policy_names):
+    """Allow only five historically excluded jobs, never a required PR check or unknown failure."""
+    excluded = set()
+    for row in rows:
+        require(pr["number"] == row["pr"] == 54 and pr["head"]["sha"] == row["head_sha"] == HISTORICAL_HEAD
+                and pr["base"]["sha"] == HISTORICAL_BASE and pr["merge_commit_sha"] == HISTORICAL_MERGE
+                and pr["head"]["ref"] == HISTORICAL_REF and row["attempt"] == 1
+                and row["run_id"] in HISTORICAL_EXCLUSIONS, "Unrecognized historical exclusion identity")
+        path, event, names = HISTORICAL_EXCLUSIONS[row["run_id"]]
+        require(row["workflow"] == path and row["event"] == event and row["name"] in names,
+                "Historical exclusion path/event/job mismatch")
+        require(row["check_id"] not in excluded and all(r["check_id"] != row["check_id"] for r in selected),
+                "Duplicate/selected check cannot be excluded")
+        if event == "push":
+            # The required PR Desktop check has independently passed ALL checks above, including checkout.
+            replacement = [r for r in selected if r["name"] == row["name"]]
+            require(len(replacement) == 1 and replacement[0]["run_id"] == 52733230754
+                    and replacement[0].get("event", "pull_request") == "pull_request",
+                    "Duplicate push exclusion needs exact successful required PR Desktop job")
+        else:
+            require(row["name"] not in policy_names and row["name"] not in SUBSTANTIVE | MIGRATION_CHECKS,
+                    "Applicable required check cannot be excluded")
+        found = [c for c in actual if c["id"] == row["check_id"] and c["name"] == row["name"]]
+        require(len(found) == 1, "Historical exclusion is not a current head check")
+        check = found[0]
+        require(check["head_sha"] == HISTORICAL_HEAD and check["status"] == "completed"
+                and check["conclusion"] == "cancelled" and check["app"]["slug"] == "github-actions",
+                "Historical exclusion is not the exact cancelled Actions check")
+        run = api.get(f"{API_ROOT}/actions/runs/{row['run_id']}")
+        check_run_identity(run, row, check, pr, conclusion="cancelled", event=event)
+        check_job(api, row, run, conclusion="cancelled")
+        excluded.add(row["check_id"])
+    return excluded
+
+
+def validate_gate(api, proof, context):
+    require(context == dict(repository=REPOSITORY, repository_id=REPOSITORY_ID, event="workflow_dispatch",
+                            ref="refs/heads/main", sha=proof["source"]), "Production requires exact trusted main dispatch")
+    require(type(proof["migration_pr"]) is int and proof["migration_pr"] > 54, "Expected actual migration PR number")
+    require(proof["migration_pr"] != 54, "Migration PR and dependency PR must differ")
+    repository = api.get(API_ROOT)
+    require(repository["id"] == REPOSITORY_ID and repository["full_name"] == REPOSITORY
+            and repository["default_branch"] == "main", "Wrong repository identity")
+    source = commit(api, proof["source"])
+    require(source["tree"]["sha"] == proof["tree"], "Release source tree mismatch")
+    main = api.get(f"{API_ROOT}/git/ref/heads/main")
+    require(main["object"]["type"] == "commit" and main["object"]["sha"] == proof["source"], "Main moved from exact release revision")
+    # Applicable server-side requirements must be represented. Permission failures remain blocking.
+    rules = api.get(f"{API_ROOT}/rules/branches/main")
+    branch = api.get(f"{API_ROOT}/branches/main")
+    require(type(branch.get("protected")) is bool and branch["commit"]["sha"] == proof["source"], "Unknown branch protection/source identity")
+    protection = api.get(f"{API_ROOT}/branches/main/protection/required_status_checks", missing=True)
+    # An ambiguous 404 on a protected branch is NOT evidence that no check policy exists.
+    require(protection is not None or (branch["protected"] is False and rules == []),
+            "Required-check policy unreadable/ambiguous; parent must resolve without new credentials")
+    policy_names = set((protection or {}).get("contexts", []))
+    policy_names.update(c["context"] for c in (protection or {}).get("checks", []))
+    for rule in rules:
+        if rule["type"] == "required_status_checks":
+            policy_names.update(c["context"] for c in rule["parameters"]["required_status_checks"])
+    dependency = api.get(f"{API_ROOT}/pulls/54")
+    ancestry = api.get(f"{API_ROOT}/compare/{dependency['merge_commit_sha']}...{proof['source']}")
+    require(ancestry["status"] in ("ahead", "identical")
+            and ancestry["merge_base_commit"]["sha"] == dependency["merge_commit_sha"], "PR54 merge is not integrated")
+    checks = proof["checks"]
+    require(isinstance(checks, list) and 0 < len(checks) <= 200, "Missing/bounded check inventory required")
+    exclusions = proof.get("excluded_checks", [])
+    require(isinstance(exclusions, list) and len(exclusions) <= 5, "Unbounded historical exclusions")
+    seen_exclusions = set()
+    seen = set()
+    for number, reviewed in ((54, proof["pr54_head"]), (proof["migration_pr"], proof["migration_head"])):
+        pr = api.get(f"{API_ROOT}/pulls/{number}")
+        require(pr["number"] == number and pr["state"] == "closed" and pr["merged"] is True and pr["merged_at"]
+                and pr["base"]["ref"] == "main" and pr["base"]["repo"]["id"] == REPOSITORY_ID
+                and pr["head"]["repo"]["id"] == REPOSITORY_ID and pr["head"]["sha"] == reviewed,
+                "PR is not the reviewed trusted merged source")
+        merge = commit(api, pr["merge_commit_sha"])
+        expected_tree = merge["tree"]["sha"]
+        if number != 54:
+            require(pr["merge_commit_sha"] == proof["source"] and expected_tree == proof["tree"], "Release is not exact migration merge")
+        actual = api.pages(f"{API_ROOT}/commits/{reviewed}/check-runs?filter=latest", "check_runs")
+        statuses = api.pages(f"{API_ROOT}/commits/{reviewed}/statuses")
+        latest_status = {}
+        for status in statuses:
+            latest_status.setdefault(status["context"], status)
+        require(all(s["state"] == "success" for s in latest_status.values()), "Current head has failed/pending statuses")
+        rows = [r for r in checks if r["pr"] == number]
+        required = SUBSTANTIVE | policy_names
+        if number != 54:
+            required |= MIGRATION_CHECKS
+        require(required <= {r["name"] for r in rows}, "Missing substantive/applicable required check proof")
+        for row in rows:
+            require((number, row["name"]) not in seen, "Duplicate check proof")
+            seen.add((number, row["name"]))
+            workflow = expected_workflow(row["name"])
+            require(workflow is None or row["workflow"] == workflow, "Wrong required-check workflow path")
+            found = [c for c in actual if c["id"] == row["check_id"] and c["name"] == row["name"]]
+            require(len(found) == 1, "Check ID/name is not current head's latest check")
+            check = found[0]
+            require(check["head_sha"] == reviewed and check["status"] == "completed" and check["conclusion"] == "success"
+                    and check["app"]["slug"] == "github-actions", "Selected check is not substantive success")
+            run = api.get(f"{API_ROOT}/actions/runs/{row['run_id']}")
+            event = row.get("event", "pull_request")
+            require(event == "pull_request" or
+                    (event == "workflow_dispatch" and workflow == ".github/workflows/discord-delivery.yml"),
+                    "Untrusted selected check event")
+            check_run_identity(run, row, check, pr, conclusion="success", event=event)
+            job = check_job(api, row, run, conclusion="success")
+            # Every native focused/payload/perf job needs actual checkout/tree proof, not run.head_sha inference.
+            if row["name"] in NATIVE_TESTS:
+                test_identity(api, row, run, pr, expected_tree, merge, job)
+        omitted = [r for r in exclusions if r["pr"] == number]
+        allowed = excluded_checks(api, omitted, actual, pr, rows, policy_names)
+        seen_exclusions.update((number, check_id) for check_id in allowed)
+        require(all(c["status"] == "completed" and (c["conclusion"] in ("success", "skipped", "neutral")
+                    or c["id"] in allowed) for c in actual), "Current head has incomplete/failing checks")
+    require(len(seen) == len(checks), "Unrecognized PR/check proof rows")
+    require(len(seen_exclusions) == len(exclusions), "Unrecognized/duplicate historical exclusion rows")
+    require(api.get(f"{API_ROOT}/git/ref/heads/main")["object"]["sha"] == proof["source"], "Main changed during gate")
+    return {"commit": proof["source"], "tree": proof["tree"]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=("identity", "gate"))
+    parser.add_argument("--output", type=Path, required=True)
+    args = parser.parse_args()
+    try:
+        if args.action == "identity":
+            result = identity()
+        else:
+            proof = strict_json(os.environ["RELEASE_GATE_JSON"].encode())
+            context = dict(repository=os.environ["GITHUB_REPOSITORY"], repository_id=int(os.environ["GITHUB_REPOSITORY_ID"]),
+                           event=os.environ["GITHUB_EVENT_NAME"], ref=os.environ["GITHUB_REF"], sha=os.environ["GITHUB_SHA"])
+            result = validate_gate(Api(), proof, context)
+            with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as output:
+                output.writelines(f"{key}={value}\n" for key, value in result.items())
+        with args.output.open("x", encoding="utf-8", newline="\n") as output:
+            output.write(json.dumps(result, indent=2) + "\n")
+    except (OSError, ValueError, KeyError, RuntimeError) as error:
+        parser.exit(1, f"Release gate failed closed: {error}\n")
+    print(json.dumps(result))
+
+
+if __name__ == "__main__":
+    main()

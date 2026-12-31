@@ -24,6 +24,7 @@ fn state_with_token(authority: CuaAuthority, target: CuaTarget) -> CuaState {
     CuaState {
         connection_generation: 5,
         target: Some(target.clone()),
+        capture_authority: Some(authority.clone()),
         capture_serial: 9,
         tokens: BTreeMap::from([(
             "som_public".into(),
@@ -49,7 +50,7 @@ fn read_errors_and_malformed_captures_clear_capture_state() {
         let error = checked_read_value(
             &mut state,
             operation,
-            &json!({"isError":true,"structuredContent":{"code":"window_target_not_found"}}),
+            json!({"isError":true,"structuredContent":{"code":"window_target_not_found"}}),
         )
         .unwrap_err();
         assert_eq!(error.code, "driver_read_failed");
@@ -60,7 +61,7 @@ fn read_errors_and_malformed_captures_clear_capture_state() {
 
     let mut candidate_tokens = BTreeMap::new();
     let error_snapshot = snapshot_value(
-        &json!({
+        json!({
             "isError": true,
             "structuredContent": {"elements": [{"element_token":"s0000002a:7"}]}
         }),
@@ -76,7 +77,7 @@ fn read_errors_and_malformed_captures_clear_capture_state() {
     let mut state = state_with_token(authority.clone(), target.clone());
     let error = install_snapshot(
         &mut state,
-        &json!({"structuredContent":{"elements":[
+        json!({"structuredContent":{"elements":[
             {"element_token":"s0000002a:7","role":"button"},
             {"element_token":"not-a-driver-token","role":"button"}
         ]}}),
@@ -307,8 +308,8 @@ fn pinned_action_names_and_argument_shapes_are_forwarded_exactly() {
     assert_eq!(
         double_click.driver_call(&target, &bindings).unwrap(),
         (
-            "double_click",
-            json!({"pid":7,"window_id":11,"element_token":driver_token,"modifier":["alt"],"delivery_mode":"background"})
+            "click",
+            json!({"pid":7,"window_id":11,"element_token":driver_token,"button":"left","count":2,"modifier":["alt"],"delivery_mode":"background"})
         )
     );
     let typed = ActionRequest::parse(
@@ -355,7 +356,7 @@ fn pinned_action_names_and_argument_shapes_are_forwarded_exactly() {
         capture.driver_call(&target, &bindings).unwrap(),
         (
             "get_window_state",
-            json!({"pid":7,"window_id":11,"capture_mode":"vision"})
+            json!({"pid":7,"window_id":11,"include_screenshot":true,"include_accessibility_tree":true,"tree_format":"elements"})
         )
     );
     let scroll = ActionRequest::parse(
