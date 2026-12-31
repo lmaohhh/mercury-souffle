@@ -173,7 +173,12 @@ start and elapsed build time separately from benchmark results. The five Windows
 Job probes run before compilation so a broken supervisor fails quickly. The
 build repeats them in its own private directory for the verified manifest. A
 failed probe reports code locations and numeric system errors, not private
-paths, exception text or a performance result. The benchmark roots and Python
+paths, exception text or a performance result. If the early probe fails, the
+upload includes a fixed failure marker instead of the private probe tree.
+Job membership checks discard short PID lists and increase the buffer up to
+4,096 entries. Only a complete snapshot can prove an empty Job. Final process
+signals must arrive within the same drain window, not a new timeout per handle.
+The benchmark roots and Python
 probe grandchildren use explicit pipes or null handles without a console, so
 an implicit console host cannot enter the set of expected images. Detaching
 from the console does not detach the process from its Job. Wrapper fixtures
