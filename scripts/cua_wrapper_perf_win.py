@@ -1089,7 +1089,15 @@ def _preflight_sample(job,guard,pid,child,witness):
     # Serialize adoption, snapshots and nested handle use with reap. The hard
     # timer can still kill via its duplicate at any point in this sample.
     with job.lock:
-        ids=job.observe()
+        if guard.reason is not None:return witness
+        try:ids=job.observe()
+        except Invalid as exc:
+            # The expected hard kill can retire members during this live sample.
+            # Do not credit it: only a prior live witness may reach strict cleanup.
+            if (guard.reason=="hard-deadline" and guard.hard_fired and
+                    str(exc)=="Job member inventory cap"):
+                return witness
+            raise
         if guard.reason is not None:return witness
         root=job.processes[pid]
         peer=job.processes.get(child)
