@@ -192,6 +192,7 @@ class Boundary(w.WinAPI):
 
     def CreateProcessW(self, *args):
         self.hit("create", 59)
+        self.process_flags = args[5]
         pi = args[-1]._obj
         pi.hProcess, pi.hThread, pi.dwProcessId = 59, 60, 7
         self.live.add(7)
@@ -465,6 +466,8 @@ class Ownership(unittest.TestCase):
         self.api.peer()
         self.wait(3, 8)
         self.assertEqual(job.observe(), [7, 8])
+        # Explicit stdio pipes; no implicit console or Job breakaway.
+        self.assertEqual(self.api.process_flags, 0x4 | 0x8 | 0x80000 | 0x400 | 1)
         self.api.finish(8)
         self.api.finish(7)
         self.wait(5, 7)
@@ -682,6 +685,7 @@ class Ownership(unittest.TestCase):
                                  subprocess=NS(Popen=spawn, DEVNULL=-3)):
             self.assertEqual(w.preflight_child("tree", "/work/probes/tree"), 0)
         spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.kwargs.get("creationflags"), 0x8)
         path.__truediv__.assert_called_once_with("grandchild.pid")
         path.open.assert_called_once_with("xb")
         self.assertEqual(sink.getvalue(), b"812\n")
