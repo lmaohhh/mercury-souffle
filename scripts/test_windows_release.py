@@ -103,6 +103,21 @@ class WorkflowContract(unittest.TestCase):
         self.assertLess(text.index("--stage build"), text.index("--stage measure"))
         self.assertLess(text.index("--stage measure"), text.index("--stage verify"))
 
+    def test_failed_early_job_probe_has_a_public_receipt_without_private_files(self):
+        source = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        probe = source.split("- name: Exercise Windows Job supervision", 1)[1].split("- name:", 1)[0]
+        upload = source.split("uses: actions/upload-artifact@", 1)[1]
+        receipt = "cua-preflight-failure.json"
+        self.assertIn("${{ runner.temp }}/" + receipt, upload)
+        self.assertNotIn("PROBE_ROOT", upload)
+        self.assertNotIn("cua-probes-", upload)
+        self.assertIn("if-no-files-found: error", upload)
+        self.assertIn("[System.IO.FileMode]::CreateNew", probe)
+        self.assertIn("Join-Path $env:RUNNER_TEMP '" + receipt + "'", probe)
+        self.assertIn('\'{"stage":"preflight","status":"failed"}\'', probe)
+        self.assertLess(probe.index("if ($LASTEXITCODE -ne 0)"), probe.index(receipt))
+        self.assertLess(probe.index(receipt), probe.index("throw 'Windows Job preflight failed"))
+
     def test_matched_perf_exports_the_complete_safe_results_layout(self):
         import fnmatch
         import re
