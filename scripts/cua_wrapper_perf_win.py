@@ -729,7 +729,7 @@ class OwnedJob:
             errors=[];remaining=[];final=None;until=0.0
             try:before=self.evidence()
             except BaseException as exc:
-                errors.append(type(exc).__name__)
+                self._cleanup_fault(errors,exc)
                 before={"error_class":type(exc).__name__}
             try:
                 deadline=time.monotonic()+(0 if forced else grace)
@@ -740,7 +740,7 @@ class OwnedJob:
                 while self.api.members(self.job) and time.monotonic()<until:time.sleep(.002)
                 final=self.api.members(self.job)
             except BaseException as exc:
-                errors.append(type(exc).__name__)
+                self._cleanup_fault(errors,exc)
                 try:self.api.terminate(self.job)
                 except BaseException as inner:errors.append(type(inner).__name__)
             finally:
