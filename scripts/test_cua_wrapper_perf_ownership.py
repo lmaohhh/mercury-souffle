@@ -906,23 +906,30 @@ class Ownership(unittest.TestCase):
 
 
 class Membership(unittest.TestCase):
-    def sample(self, replies, error=234):
+    def sample(self, replies, error=234, diagnostics=False):
         self.sizes = []
+        self.return_lengths = []
         def query(job, info, buf, size, returned):
-            self.assertEqual((job, info, returned), (17, 3, None))
+            self.assertEqual((job, info), (17, 3))
+            if not diagnostics:
+                self.assertIsNone(returned)
+            self.return_lengths.append(returned is not None)
             width = w.C.sizeof(w.SZ)
             self.sizes.append((size - 8) // width)
             reply = replies[len(self.sizes) - 1]
             if reply is None:
                 return False
             assigned, ids = reply
+            if returned is not None:
+                w.C.cast(returned, w.C.POINTER(w.DWORD))[0] = 8 + len(ids) * width
             w.DWORD.from_buffer(buf, 0).value = assigned
             w.DWORD.from_buffer(buf, 4).value = len(ids)
             for i, pid in enumerate(ids[:self.sizes[-1]]):
                 w.SZ.from_buffer(buf, 8 + i * width).value = pid
             return True
         with mock.patch.object(w.C, "get_last_error", create=True, return_value=error):
-            return w.WinAPI.members(NS(k=NS(QueryInformationJobObject=query)), 17)
+            api = NS(k=NS(QueryInformationJobObject=query), member_diagnostics=diagnostics)
+            return w.WinAPI.members(api, 17)
 
     def test_short_success_is_not_the_complete_job(self):
         # A live Job can change between sizing and listing. Never combine
@@ -932,6 +939,40 @@ class Membership(unittest.TestCase):
         self.assertEqual(self.sample([(1, []), (1, [7])]), [7])
         self.assertEqual(self.sample([None, (2, [7]), (0, [])]), [])
         self.assertEqual(self.sizes, [64, 128, 256])
+
+    def test_diagnostic_short_query_keeps_seven_numeric_samples_without_pids(self):
+        with self.assertRaisesRegex(w.Invalid, "Job member inventory cap") as caught:
+            self.sample([(2, [731])] * 7, diagnostics=True)
+        expected = tuple((capacity, True, None, 2, 1, 8 + w.C.sizeof(w.SZ))
+                         for capacity in (64, 128, 256, 512, 1024, 2048, 4096))
+        self.assertEqual(getattr(caught.exception, "job_query", None), expected)
+        self.assertEqual(self.return_lengths, [True] * 7)
+        self.assertNotIn("731", str(expected))
+
+    def test_diagnostic_query_fault_has_no_unwritten_counts_or_stale_error(self):
+        with self.assertRaisesRegex(w.Invalid, "Job membership query failed") as caught:
+            self.sample([None], error=5, diagnostics=True)
+        self.assertEqual(getattr(caught.exception, "job_query", None),
+                         ((64, False, 5, None, None, 0),))
+        with self.assertRaises(w.Invalid) as short:
+            self.sample([(2, [731])] * 7, error=5, diagnostics=True)
+        self.assertTrue(all(row[2] is None for row in short.exception.job_query))
+
+    def test_origin_only_publishes_bounded_typed_member_query_rows(self):
+        guard = object.__new__(w.Guard)
+        guard.phase = "startup"
+        guard._context = {}
+        error = w.Invalid("private-path-marker")
+        error.job_query = ((64, True, None, 2, 1, 16),)
+        self.assertEqual(guard._origin(error).get("job_query"), [[64, True, None, 2, 1, 16]])
+        for invalid in (((64, True, None, "private-path-marker", 1, 16),),
+                        ((64, True, None, 2, 1, 16),) * 8,
+                        ((65, True, None, 2, 1, 16),),
+                        ((64, True, 5, 2, 1, 16),)):
+            with self.subTest(invalid=invalid):
+                error.job_query = invalid
+                self.assertNotIn("job_query", guard._origin(error))
+                self.assertNotIn("private-path-marker", repr(guard._origin(error)))
 
     def test_persistent_short_job_stays_bounded_and_fails_closed(self):
         with self.assertRaises(w.Invalid):
