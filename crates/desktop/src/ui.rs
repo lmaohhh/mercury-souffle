@@ -1396,6 +1396,22 @@ impl Mercury {
         (self.attach_menu && !self.hud.on).then(|| self.attachment_menu())
     }
 
+    fn composer_editor(&self, p: Palette) -> Element<'_, Message> {
+        let bindings = self.shortcuts.bindings();
+        let picking = self.picking_file();
+        let slash_open = !slash::items(self).is_empty();
+        let capturing_shortcut = self.shortcuts.is_capturing();
+        let reading_composer = self.reading && !self.hud.on && self.artwork.is_none();
+        let editor = widget::text_editor(&self.composer).id(COMPOSER_ID).on_action(Message::Edit)
+            .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3])
+            .key_binding(move |press| composer_binding(press, slash_open, capturing_shortcut, picking, &bindings)).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
+        let editor = composer::editor(editor, reading_composer, self.composer.line_count(), crate::wayland::ReadingPresentation {
+            font: appearance::font(), size: appearance::chat_size(13.0), line_height: 1.38,
+            foreground: p.foreground, background: p.card, empty: self.composer.is_empty(),
+        });
+        mouse_area(editor).on_right_press(Message::ComposerMenu).into()
+    }
+
     pub(super) fn composer_view(&self) -> Element<'_, Message> {
         let p = palette(self.dark);
         let editor = self.composer_editor(p);
