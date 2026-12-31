@@ -79,6 +79,15 @@ fn crop(ui: &mut Ui<'_>, renderer: &mut iced::Renderer, dark: bool) -> Crop {
     Crop { width: right - left, height: bottom - top, bytes }
 }
 
+fn assert_glyph_body_visible(crop: &Crop) {
+    let sample = (4 * crop.width + crop.width - 4) * 4;
+    let background = &crop.bytes[sample..sample + 4];
+    let glyph_body_rows = 4..crop.height.saturating_sub(9);
+    assert!(glyph_body_rows.flat_map(|y| (3..crop.width - 3).map(move |x| (y * crop.width + x) * 4))
+        .any(|at| &crop.bytes[at..at + 4] != background),
+        "composing glyphs must paint above the underline, with no caret to satisfy the oracle");
+}
+
 fn assert_local_ime(ime: &iced::advanced::InputMethod) {
     assert!(matches!(ime, iced::advanced::InputMethod::Enabled { preedit: None, .. }),
         "Reading paints composition locally, without disabling IME: {ime:?}");
@@ -97,9 +106,11 @@ fn reading_ime_preedit_is_visible_and_does_not_leave_the_placeholder() {
         ]);
         assert!(messages.is_empty());
         let first = crop(&mut ui, &mut renderer, app.dark);
+        assert_glyph_body_visible(&first);
         assert_ne!(first, idle, "live composition must replace the empty-field paint");
         let _ = dispatch(&mut ui, &mut renderer, &[preedit("à", Some(0..2)), redraw()]);
         let second = crop(&mut ui, &mut renderer, app.dark);
+        assert_glyph_body_visible(&second);
         assert_ne!(first, second, "hiding all text is not a composition fix");
         // A single Vietnamese glyph cannot cover the remainder of the placeholder.
         // Derive the flat field color from a visibly empty far-right pixel, not a theme guess.
@@ -135,6 +146,7 @@ fn reading_ime_unicode_ranges_change_only_the_composition_decoration() {
                 Event::InputMethod(input_method::Event::Opened), preedit(text, Some(all)), redraw(),
             ]);
             let whole = crop(&mut ui, &mut renderer, app.dark);
+            assert_glyph_body_visible(&whole);
             let _ = dispatch(&mut ui, &mut renderer, &[preedit(text, Some(part)), redraw()]);
             let selected = crop(&mut ui, &mut renderer, app.dark);
             assert_eq!((whole.width, whole.height), (selected.width, selected.height));

@@ -58,6 +58,16 @@ impl Shape {
             self.selected_bounds = measured.span_bounds(1);
         }
     }
+
+    fn active_range(&self) -> Option<Range<f32>> {
+        if let Some(x) = self.caret { return Some(x..x + 1.); }
+        self.selected_bounds.iter().fold(None::<Range<f32>>, |range, bounds| {
+            Some(match range {
+                None => bounds.x..bounds.x + bounds.width,
+                Some(range) => range.start.min(bounds.x)..range.end.max(bounds.x + bounds.width),
+            })
+        })
+    }
 }
 
 impl Composition {
@@ -94,7 +104,7 @@ impl Composition {
         let mut shape = self.shape.borrow_mut();
         shape.update(value, paint);
         let size = shape.text.min_bounds();
-        let left = cursor.x.min(text_bounds.x + text_bounds.width - size.width).max(text_bounds.x);
+        let left = position_x(cursor.x, clip, size.width, shape.active_range());
         let position = Point::new(left, cursor.y);
         let overlay = Rectangle::new(position, size);
         renderer.with_layer(clip, |renderer| {
@@ -115,6 +125,21 @@ impl Composition {
     }
 }
 
+// Fit ordinary preedit near its insertion point; when it is wider than the
+// viewport, scroll its active end into view. The caret's own width is an extent.
+fn position_x(cursor: f32, clip: Rectangle, text_width: f32, active: Option<Range<f32>>) -> f32 {
+    let right = clip.x + clip.width;
+    let extent = active.as_ref().map_or(text_width, |range| text_width.max(range.end));
+    let mut left = cursor.min(right - extent).max(clip.x);
+    if let Some(range) = active {
+        left = left.min(right - range.end);
+        if range.end - range.start <= clip.width {
+            left = left.max(clip.x - range.start);
+        }
+    }
+    left
+}
+
 fn underline(renderer: &mut Renderer, bounds: Rectangle, height: f32, color: Color) {
     use renderer::Renderer as _;
     renderer.fill_quad(renderer::Quad {
@@ -122,4 +147,33 @@ fn underline(renderer: &mut Renderer, bounds: Rectangle, height: f32, color: Col
             Size::new(bounds.width, height)),
         ..Default::default()
     }, color);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn clip() -> Rectangle { Rectangle::new(Point::new(3., 4.), Size::new(100., 18.)) }
+
+    #[test]
+    fn reading_preedit_right_fit_reserves_the_end_caret_pixel() {
+        let x = position_x(98., clip(), 20., Some(20.0..21.0));
+        assert_eq!(x, 82.);
+        assert_eq!(x + 20., 102.);
+        assert!(x + 21. <= 103., "the one-pixel caret must remain wholly inside the clip");
+    }
+
+    #[test]
+    fn reading_preedit_overwide_caret_and_selected_suffix_stay_visible() {
+        for (active, expected) in [(300.0..301.0, -198.), (260.0..300.0, -197.),
+            (100.0..110.0, -7.), (0.0..1.0, 3.)] {
+            let x = position_x(98., clip(), 300., Some(active.clone()));
+            assert_eq!(x, expected);
+            assert!(x + active.start >= 3.);
+            assert!(x + active.end <= 103.);
+        }
+        let x = position_x(98., clip(), 300., Some(0.0..300.0));
+        assert_eq!(x + 300., 103., "an overwide selection keeps its active end visible");
+        assert_eq!(position_x(98., clip(), 300., None), 3., "a hidden cursor is not a cancellation");
+    }
 }
