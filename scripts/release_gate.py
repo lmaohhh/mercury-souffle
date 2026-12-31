@@ -135,8 +135,10 @@ class Api:
 
     def download(self, path, *, maximum, expected=None):
         require(path.startswith(API_ROOT + "/"), "Download API scope escape")
+        # Actions redirects require the API media type even for a ZIP or plain-text log.
+        media = "application/vnd.github+json" if path.startswith(API_ROOT + "/actions/") else "application/octet-stream"
         request = Request("https://api.github.com" + path,
-            headers={"Authorization": f"Bearer {self.token}", "Accept": "application/octet-stream"})
+            headers={"Authorization": f"Bearer {self.token}", "Accept": media})
         with self.opener.open(request, timeout=60) as response:
             data = response.read(maximum + 1)
         require(0 < len(data) <= maximum, "Missing/oversized hosted download")
