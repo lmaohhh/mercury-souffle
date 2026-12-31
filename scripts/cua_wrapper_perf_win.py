@@ -15,6 +15,9 @@ import threading
 import time
 from cua_wrapper_perf_common import (Invalid,LIMITS,MIB,compact,digest,file_hash,require)
 
+# Benchmark workers own explicit pipes. CREATE_NO_WINDOW can still start a
+# console host, an unbound descendant which the debug gate must reject.
+DETACHED_PROCESS=0x8  # Not CREATE_BREAKAWAY_FROM_JOB.
 H=C.c_void_p; SZ=C.c_size_t; U64=C.c_uint64; DWORD=C.c_uint32
 class SA(C.Structure):
     _fields_=[("nLength",DWORD),("lpSecurityDescriptor",H),("bInheritHandle",W.BOOL)]
@@ -248,7 +251,7 @@ class WinAPI:
                     key=lambda item:item[0].upper()))+"\0\0")
                 check()
                 self.check(self.k.CreateProcessW(str(argv[0]),command,None,None,True,
-                    0x4|0x80000|0x8000000|0x400|(1 if debug else 0),block,str(cwd),C.byref(si),C.byref(pi)),"CreateProcess suspended")
+                    0x4|0x80000|DETACHED_PROCESS|0x400|(1 if debug else 0),block,str(cwd),C.byref(si),C.byref(pi)),"CreateProcess suspended")
                 transfer.callback(self.close,pi.hProcess)
                 transfer.callback(rollback)
                 temporary.callback(self.close,pi.hThread)
@@ -983,7 +986,7 @@ def preflight_child(mode,root):
     if mode=="tree":
         child=subprocess.Popen([sys.executable,"-B",str(Path(__file__).with_name("cua_wrapper_perf.py")),
             "--_preflight-child","grandchild",str(root)],stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=DETACHED_PROCESS)
         # LF commits the entire PID; no transient filename for the artifact scan to race.
         data=f"{child.pid}\n".encode("ascii")
         with (root/"grandchild.pid").open("xb") as f:
