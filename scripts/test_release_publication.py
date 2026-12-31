@@ -6,6 +6,9 @@ import copy
 import hashlib
 import io
 import json
+import os
+import sys
+from unittest import mock
 from pathlib import Path
 import runpy
 import tempfile
@@ -17,6 +20,8 @@ import release_gate as gate
 PUBLISH = runpy.run_path(str(Path(__file__).with_name("publish-windows-release.py")))
 STAGE = runpy.run_path(str(Path(__file__).with_name("stage-windows-release.py")))
 R, T, H54, H55, M54, T54, B54, B55, TEST54, TEST55 = (c * 40 for c in "abcdef0123")
+# Entirely synthetic role identities, never claims about actual GitHub PR numbers.
+FIRST_MERGE, FIRST_TREE, COMPACT_HEAD, COMPACT_BASE, COMPACT_TEST = (c * 40 for c in "45678")
 
 
 class FakeGithub:
@@ -182,24 +187,38 @@ RECORDED54_JOBS = {
 }
 
 
-def gate_fixture(*, recorded54=False, exclusions=False):
+def gate_fixture(*, recorded54=False, exclusions=False, compaction_last=False):
     api = FakeGithub()
     def obj(sha, tree, parents):
         api.objects[f"{gate.API_ROOT}/git/commits/{sha}"] = dict(sha=sha, tree={"sha": tree}, parents=[{"sha": p} for p in parents])
     head54, base54, merge54, test54, tree54 = ((RECORDED54_HEAD, RECORDED54_BASE, RECORDED54_MERGE,
                                              RECORDED54_TEST, RECORDED54_TREE) if recorded54 else
                                             (H54, B54, M54, TEST54, T54))
-    obj(R, T, [B55, H55]); obj(merge54, tree54, [base54, head54])
-    obj(test54, tree54, [base54, head54]); obj(TEST55, T, [B55, H55])
-    obj(head54, tree54, ['a06a43b57559604755c080bfcb29fb57e907f1dd'] if recorded54 else [base54]); obj(H55, T, [B55])
+    migration_merge, migration_tree = (FIRST_MERGE, FIRST_TREE) if compaction_last else (R, T)
+    compaction_merge, compaction_tree = (R, T) if compaction_last else (FIRST_MERGE, FIRST_TREE)
+    obj(migration_merge, migration_tree, [B55, H55])
+    obj(compaction_merge, compaction_tree, [COMPACT_BASE, COMPACT_HEAD])
+    obj(merge54, tree54, [base54, head54])
+    # Unrelated main commits may lie between integrations; their ancestors still matter.
+    obj(B55, "a1"*20, [merge54 if compaction_last else FIRST_MERGE])
+    obj(COMPACT_BASE, "b1"*20, [FIRST_MERGE if compaction_last else merge54])
+    obj(test54, tree54, [base54, head54]); obj(TEST55, migration_tree, [B55, H55])
+    obj(COMPACT_TEST, compaction_tree, [COMPACT_BASE, COMPACT_HEAD])
+    obj(head54, tree54, ['a06a43b57559604755c080bfcb29fb57e907f1dd'] if recorded54 else [base54])
+    obj(H55, migration_tree, [B55]); obj(COMPACT_HEAD, compaction_tree, [COMPACT_BASE])
     api.objects[gate.API_ROOT] = dict(id=gate.REPOSITORY_ID, full_name=gate.REPOSITORY, default_branch="main")
     api.objects[f"{gate.API_ROOT}/git/ref/heads/main"] = {"object": {"type":"commit", "sha":R, "url":"synthetic"}}
     api.objects[f"{gate.API_ROOT}/rules/branches/main"] = []
     api.objects[f"{gate.API_ROOT}/branches/main"] = {"protected":False,"commit":{"sha":R}}
     api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = None
     api.objects[f"{gate.API_ROOT}/compare/{merge54}...{R}"] = {"status":"ahead", "merge_base_commit":{"sha":merge54}}
-    proof = dict(source=R, tree=T, migration_pr=55, pr54_head=head54, migration_head=H55, checks=[])
-    for number, head, merge, tested, base in ((54,head54,merge54,test54,base54), (55,H55,R,TEST55,B55)):
+    for merged in (migration_merge, compaction_merge):
+        api.objects[f"{gate.API_ROOT}/compare/{merged}...{R}"] = {
+            "status": "identical" if merged == R else "ahead", "merge_base_commit": {"sha": merged}}
+    proof = dict(source=R, tree=T, migration_pr=55, pr54_head=head54, migration_head=H55,
+                 compaction_pr=703, compaction_head=COMPACT_HEAD, checks=[])
+    for number, head, merge, tested, base in ((54,head54,merge54,test54,base54),
+            (55,H55,migration_merge,TEST55,B55), (703,COMPACT_HEAD,compaction_merge,COMPACT_TEST,COMPACT_BASE)):
         head_ref = RECORDED54_REF if recorded54 and number == 54 else f"reviewed-{number}"
         api.objects[f"{gate.API_ROOT}/pulls/{number}"] = dict(number=number, state="closed", merged=True, merged_at="synthetic",
             merge_commit_sha=merge, base={"ref":"main","sha":base,"repo":{"id":gate.REPOSITORY_ID}},
@@ -216,6 +235,12 @@ def gate_fixture(*, recorded54=False, exclusions=False):
             actual_checkout = head if event == "workflow_dispatch" or name == "commit-identity" else tested
             row = add_gate_check(api, number=number, head=head, head_ref=head_ref, name=name,
                 workflow=workflow, check_id=check_id, run_id=run_id, job_id=job_id, event=event)
+            if number != 54 and name in NATIVE_GATE_JOBS:
+                # Model the run response independently of the proof row and mutable PR readback.
+                run = api.objects[f"{gate.API_ROOT}/actions/runs/{run_id}"]
+                run["pull_requests"] = [dict(number=number,
+                    head=dict(sha=head, ref=head_ref, repo={"id": gate.REPOSITORY_ID}),
+                    base=dict(sha=base, ref="main", repo={"id": gate.REPOSITORY_ID}))]
             row.update(test_commit=actual_checkout, test_base=base)
             api.bytes[f"{gate.API_ROOT}/actions/jobs/{job_id}/logs"] = (
                 f'2026-12-30T01:00:00Z [command]"C:/Program Files/Git/bin/git.exe" log -1 --format=%H\n'
@@ -267,6 +292,126 @@ def gate_actual(api, row, head):
 def gate_job(api, row):
     return next(j for j in api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}/attempts/1/jobs"]
                 if j["check_run_url"].endswith(f"/check-runs/{row['check_id']}"))
+
+
+class ExplicitHeadGate(unittest.TestCase):
+    PERF = "Matched CUA wrapper performance (windows-2022)"
+
+    def head_log(self, api, row, head):
+        row["test_commit"] = head
+        job = gate_job(api, row)
+        api.bytes[f"{gate.API_ROOT}/actions/jobs/{job['id']}/logs"] = (
+            f"[command]git log -1 --format=%H\n{head}\n").encode()
+        return api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]
+
+    def perf_fixture(self, compaction_last=False):
+        api, proof, context = gate_fixture(recorded54=True, exclusions=True, compaction_last=compaction_last)
+        row = gate_row(proof, self.PERF)
+        # cua-wrapper-perf.yml checks out the candidate head, not refs/pull/.../merge.
+        run = self.head_log(api, row, H55)
+        return api, proof, context, row, run
+
+    def test_perf_row_cannot_relabel_an_earlier_run_base_in_either_order(self):
+        for compaction_last in (False, True):
+            with self.subTest(compaction_last=compaction_last):
+                api, proof, context, row, run = self.perf_fixture(compaction_last)
+                # B55 advances main without changing its tree. H55 descends from the earlier base.
+                commits = f"{gate.API_ROOT}/git/commits/"
+                earlier = "9" * 40
+                base = api.objects[commits + B55]
+                api.objects[commits + earlier] = dict(copy.deepcopy(base), sha=earlier)
+                base["parents"] = [{"sha": earlier}]
+                api.objects[commits + H55]["parents"] = [{"sha": earlier}]
+                # A matching PR run is valid even though the head's parent is not B55.
+                self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+                run["pull_requests"][0]["base"]["sha"] = earlier
+                row["test_base"] = earlier
+                with self.assertRaisesRegex(ValueError, "Integration changed the tested base"):
+                    gate.validate_gate(api, proof, context)
+                row["test_base"] = B55  # Change ONLY the assertion, not the log, run or tree.
+                with self.assertRaisesRegex(ValueError, "PR-head run association"):
+                    gate.validate_gate(api, proof, context)
+                self.assertEqual(api.writes, [])
+
+    def test_perf_requires_a_unique_complete_trusted_association_on_the_selected_run(self):
+        api, proof, context, row, run = self.perf_fixture()
+        good = run["pull_requests"][0]
+        other = dict(good, number=703)
+        # Neither caller input nor a check's association can repair this run's missing evidence.
+        row["pull_requests"] = copy.deepcopy(run["pull_requests"])
+        gate_actual(api, row, H55)["pull_requests"] = copy.deepcopy(run["pull_requests"])
+        cases = {"missing": None, "null": None, "empty": [], "object": good, "malformed": [None],
+                 "duplicate": [good, good], "extra": [good, other], "first": [other, good],
+                 "other PR": [other], "float PR": [dict(good, number=55.0)],
+                 "string PR": [dict(good, number="55")]}
+        for side in ("head", "base"):
+            for field, value in (("sha", H54), ("ref", "other"), ("repo", None), ("repo", {}),
+                                 ("repo", {"id": 1}), ("repo", {"id": float(gate.REPOSITORY_ID)})):
+                bad = copy.deepcopy(good)
+                bad[side][field] = value
+                cases[f"{side}.{field}={value}"] = [bad]
+            cases[side] = [dict(good, **{side: None})]
+        for case, associations in cases.items():
+            if case == "missing":
+                del run["pull_requests"]
+            else:
+                run["pull_requests"] = associations
+            with self.subTest(case=case), self.assertRaisesRegex(ValueError, "PR-head run association"):
+                gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+    def test_head_artifact_cannot_override_the_run_base(self):
+        api, proof, context, row, run = self.perf_fixture()
+        # Synthetic artifact branch, not a claim that perf emits a source identity.
+        identity = dict(repository_id=gate.REPOSITORY_ID, run_id=run["id"], run_attempt=1, event_head=H55,
+                        workflow_ref=f"{gate.REPOSITORY}/{row['workflow']}@refs/pull/55/merge", job="matched",
+                        commit=H55, tree=T, parents=[B55], base=B55)
+        with io.BytesIO() as buffer:
+            with zipfile.ZipFile(buffer, "w") as archive:
+                archive.writestr("source-identity.json", json.dumps(identity))
+            raw = buffer.getvalue()
+        digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        del row["test_commit"], row["test_base"]  # Log-only fields do not select this branch.
+        row.update(artifact_id=78, artifact_name="synthetic-head", artifact_digest=digest, job="matched")
+        api.objects[f"{gate.API_ROOT}/actions/artifacts/78"] = dict(id=78, expired=False,
+            workflow_run={"id": run["id"]}, digest=digest, name=row["artifact_name"])
+        api.bytes[f"{gate.API_ROOT}/actions/artifacts/78/zip"] = raw
+        self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+        run["pull_requests"][0]["base"]["sha"] = B54
+        with self.assertRaisesRegex(ValueError, "PR-head run association"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+    def test_discord_head_requires_association_only_for_pr_not_trusted_dispatch(self):
+        api, proof, context, _, _ = self.perf_fixture(compaction_last=True)
+        row = gate_row(proof, "Discord delivery regressions (windows-2022)", 703)
+        run = self.head_log(api, row, COMPACT_HEAD)
+        self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+        run["pull_requests"] = []
+        with self.assertRaisesRegex(ValueError, "PR-head run association"):
+            gate.validate_gate(api, proof, context)
+        row["event"] = run["event"] = "workflow_dispatch"
+        self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+        row["test_base"] = B55
+        with self.assertRaisesRegex(ValueError, "Integration changed the tested base"):
+            gate.validate_gate(api, proof, context)
+        row["test_base"] = COMPACT_BASE
+        self.head_log(api, row, COMPACT_TEST)
+        with self.assertRaisesRegex(ValueError, "Manual check did not test"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+    def test_merge_log_uses_the_exact_parent_pair_even_without_run_associations(self):
+        api, proof, context, _, _ = self.perf_fixture()
+        row = gate_row(proof, "turn-publication")
+        api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]["pull_requests"] = []
+        self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+        tested = api.objects[f"{gate.API_ROOT}/git/commits/{TEST55}"]
+        for parents in ([B54, H55], [H55, B55], [B55], [B55, H55, H54]):
+            tested["parents"] = [{"sha": p} for p in parents]
+            with self.subTest(parents=parents), self.assertRaisesRegex(ValueError, "Wrong tested merge parents"):
+                gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
 
 
 class MandatoryGateInventory(unittest.TestCase):
@@ -790,6 +935,378 @@ class SixFilePublication(unittest.TestCase):
         self.assertIsNone(PUBLISH["updater_newest"](ignored))
 
 
+
+
+class BothDependencyGate(unittest.TestCase):
+    def test_missing_compaction_proof_is_not_a_migration_substitute(self):
+        api, proof, context = gate_fixture()
+        proof.pop("compaction_pr", None)
+        proof.pop("compaction_head", None)
+        proof["checks"] = [r for r in proof["checks"] if r["pr"] in (54, proof["migration_pr"])]
+        with self.assertRaisesRegex(ValueError, "compaction"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+
+    def test_both_merge_orders_require_all_roles_and_exact_final_source_checks(self):
+        for compaction_last in (False, True):
+            api, proof, context = gate_fixture(compaction_last=compaction_last)
+            reads = []
+            original = api.get
+            def recording_get(path, **kwargs):
+                reads.append(path)
+                return original(path, **kwargs)
+            original_download = api.download
+            def recording_download(path, **kwargs):
+                reads.append(path)
+                return original_download(path, **kwargs)
+            api.get, api.download = recording_get, recording_download
+            with self.subTest(compaction_last=compaction_last):
+                self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+                result = gate.validate_gate(api, proof, context, include_dependencies=True)
+                self.assertEqual(result["dependencies"], {
+                    "pr54": {"pr": 54, "reviewed_head": H54, "merge": M54},
+                    "migration": {"pr": 55, "reviewed_head": H55, "merge": FIRST_MERGE if compaction_last else R},
+                    "compaction": {"pr": 703, "reviewed_head": COMPACT_HEAD, "merge": R if compaction_last else FIRST_MERGE}})
+                for merged in (M54, FIRST_MERGE, R):
+                    self.assertIn(f"{gate.API_ROOT}/compare/{merged}...{R}", reads)
+                self.assertEqual(len([r for r in proof["checks"] if r["pr"] == 703]), 25)
+                self.assertEqual(len([r for r in proof["checks"] if r["pr"] == 55]), 27)
+                final_head = COMPACT_HEAD if compaction_last else H55
+                final_native = [r for r in proof["checks"] if r["pr"] == (703 if compaction_last else 55)
+                                and r["name"] in NATIVE_GATE_JOBS]
+                self.assertGreater(len(final_native), 0)
+                for row in final_native:
+                    job = gate_job(api, row)
+                    self.assertIn(f"{gate.API_ROOT}/actions/jobs/{job['id']}/logs", reads)
+                    self.assertEqual(gate_actual(api, row, final_head)["conclusion"], "success")
+                self.assertEqual(api.writes, [])
+
+    def test_older_pr_cannot_replace_either_post_pr54_dependency(self):
+        for role in ("migration", "compaction"):
+            api, proof, context = gate_fixture()
+            number = proof[role + "_pr"]
+            pr = api.objects.pop(f"{gate.API_ROOT}/pulls/{number}")
+            pr["number"] = proof[role + "_pr"] = 53
+            api.objects[f"{gate.API_ROOT}/pulls/53"] = pr
+            for row in proof["checks"]:
+                if row["pr"] == number: row["pr"] = 53
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, role):
+                gate.validate_gate(api, proof, context)
+            self.assertEqual(api.writes, [])
+
+    def test_role_check_numbers_are_exact_integers_not_equal_floats(self):
+        for number in (54, 55, 703):
+            api, proof, context = gate_fixture()
+            gate_row(proof, "turn-publication", number)["pr"] = float(number)
+            with self.subTest(number=number), self.assertRaisesRegex(ValueError, "check PR"):
+                gate.validate_gate(api, proof, context)
+            self.assertEqual(api.writes, [])
+
+    def test_actual_merge_with_contradictory_second_parent_cannot_certify_reviewed_head(self):
+        for number in (55, 703):
+            api, proof, context = gate_fixture()
+            merge = api.objects[f"{gate.API_ROOT}/pulls/{number}"]["merge_commit_sha"]
+            api.objects[f"{gate.API_ROOT}/git/commits/{merge}"]["parents"][1]["sha"] = "9"*40
+            with self.subTest(number=number), self.assertRaisesRegex(ValueError, "merge parents"):
+                gate.validate_gate(api, proof, context)
+            self.assertEqual(api.writes, [])
+
+    def test_swapping_complete_role_pairs_cannot_substitute_for_migration_checks(self):
+        api, proof, context = gate_fixture()
+        proof.update(migration_pr=703, migration_head=COMPACT_HEAD, compaction_pr=55, compaction_head=H55)
+        with self.assertRaisesRegex(ValueError, "Missing substantive"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+    def test_missing_or_malformed_role_fields_refuse_at_gate_boundary(self):
+        fields = ("migration_pr", "migration_head", "compaction_pr", "compaction_head", "pr54_head")
+        for field in fields:
+            values = (None, True, 55.0, "55", 0, -1) if field.endswith("_pr") else (None, True, 55, "", "F"*40, "f"*39, "f"*40+"\n")
+            for value in ("MISSING",) + values:
+                api, proof, context = gate_fixture()
+                if value == "MISSING":
+                    del proof[field]
+                else:
+                    proof[field] = value
+                with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                    gate.validate_gate(api, proof, context)
+                self.assertEqual(api.writes, [])
+
+    def test_distinct_actual_roles_cannot_duplicate_or_masquerade_as_each_other(self):
+        for mutation in ("same_pr", "migration_is_54", "compaction_is_54", "same_head", "swapped_prs", "missing_migration_rows"):
+            api, proof, context = gate_fixture()
+            if mutation == "same_pr": proof["compaction_pr"] = proof["migration_pr"]
+            elif mutation == "migration_is_54": proof["migration_pr"] = 54
+            elif mutation == "compaction_is_54": proof["compaction_pr"] = 54
+            elif mutation == "same_head": proof["compaction_head"] = proof["migration_head"]
+            elif mutation == "swapped_prs": proof["migration_pr"], proof["compaction_pr"] = 703, 55
+            else: proof["checks"] = [r for r in proof["checks"] if r["pr"] != 55]
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                gate.validate_gate(api, proof, context)
+            self.assertEqual(api.writes, [])
+
+    def test_pr_number_order_is_not_merge_order_or_a_hardcoded_remote_identity(self):
+        for migration, compaction in ((801, 77), (77, 801)):
+            for compaction_last in (False, True):
+                api, proof, context = gate_fixture(compaction_last=compaction_last)
+                for old, new in ((55, migration), (703, compaction)):
+                    pr = api.objects.pop(f"{gate.API_ROOT}/pulls/{old}")
+                    pr["number"] = new
+                    api.objects[f"{gate.API_ROOT}/pulls/{new}"] = pr
+                    for row in proof["checks"]:
+                        if row["pr"] == old: row["pr"] = new
+                proof.update(migration_pr=migration, compaction_pr=compaction)
+                with self.subTest(migration=migration, compaction=compaction, compaction_last=compaction_last):
+                    result = gate.validate_gate(api, proof, context, include_dependencies=True)
+                    self.assertEqual(result["dependencies"]["migration"]["pr"], migration)
+                    self.assertEqual(result["dependencies"]["compaction"]["pr"], compaction)
+                    self.assertEqual(api.writes, [])
+
+    def test_each_role_requires_reviewed_merged_trusted_actual_pr(self):
+        for number in (55, 703):
+            for field in ("number", "state", "merged", "merged_at", "head", "base_ref", "head_repo", "base_repo"):
+                api, proof, context = gate_fixture()
+                pr = api.objects[f"{gate.API_ROOT}/pulls/{number}"]
+                if field == "number": pr["number"] += 1
+                elif field == "state": pr["state"] = "open"
+                elif field == "merged": pr["merged"] = False
+                elif field == "merged_at": pr["merged_at"] = None
+                elif field == "head": pr["head"]["sha"] = "9"*40
+                elif field == "base_ref": pr["base"]["ref"] = "other"
+                elif field == "head_repo": pr["head"]["repo"]["id"] = 1
+                else: pr["base"]["repo"]["id"] = 1
+                with self.subTest(number=number, field=field), self.assertRaisesRegex(ValueError, "reviewed trusted merged"):
+                    gate.validate_gate(api, proof, context)
+                self.assertEqual(api.writes, [])
+
+    def test_both_role_merges_must_be_ancestors_of_the_final_source(self):
+        for compaction_last in (False, True):
+            for number in (54, 55, 703):
+                for mutation in ("status", "merge_base"):
+                    api, proof, context = gate_fixture(compaction_last=compaction_last)
+                    merged = api.objects[f"{gate.API_ROOT}/pulls/{number}"]["merge_commit_sha"]
+                    compare = api.objects[f"{gate.API_ROOT}/compare/{merged}...{R}"]
+                    if mutation == "status": compare["status"] = "diverged"
+                    else: compare["merge_base_commit"]["sha"] = "9"*40
+                    with self.subTest(compaction_last=compaction_last, number=number, mutation=mutation), self.assertRaisesRegex(ValueError, "not integrated"):
+                        gate.validate_gate(api, proof, context)
+                    self.assertEqual(api.writes, [])
+
+    def test_same_merge_identity_cannot_cover_two_required_roles(self):
+        api, proof, context = gate_fixture()
+        api.objects[f"{gate.API_ROOT}/pulls/703"]["merge_commit_sha"] = R
+        with self.assertRaisesRegex(ValueError, "Distinct merged PR identities"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+    def test_unchecked_descendant_cannot_replace_the_checked_final_integration(self):
+        for compaction_last in (False, True):
+            api, proof, context = gate_fixture(compaction_last=compaction_last)
+            descendant = "9"*40
+            proof["source"] = context["sha"] = descendant
+            api.objects[f"{gate.API_ROOT}/git/commits/{descendant}"] = dict(sha=descendant, tree={"sha": T}, parents=[{"sha": R}])
+            api.objects[f"{gate.API_ROOT}/git/ref/heads/main"]["object"]["sha"] = descendant
+            api.objects[f"{gate.API_ROOT}/branches/main"]["commit"]["sha"] = descendant
+            for merged in (M54, FIRST_MERGE, R):
+                api.objects[f"{gate.API_ROOT}/compare/{merged}...{descendant}"] = {"status": "ahead", "merge_base_commit": {"sha": merged}}
+            with self.subTest(compaction_last=compaction_last), self.assertRaisesRegex(ValueError, "exact checked final integration"):
+                gate.validate_gate(api, proof, context)
+            self.assertEqual(api.writes, [])
+
+    def test_final_combined_tree_is_not_certified_by_the_earlier_role_tree(self):
+        for compaction_last in (False, True):
+            api, proof, context = gate_fixture(compaction_last=compaction_last)
+            proof["tree"] = "9"*40
+            api.objects[f"{gate.API_ROOT}/git/commits/{R}"]["tree"]["sha"] = "9"*40
+            with self.subTest(compaction_last=compaction_last), self.assertRaisesRegex(ValueError, "exact integrated tree"):
+                gate.validate_gate(api, proof, context)
+            self.assertEqual(api.writes, [])
+
+    def test_compaction_final_checkout_tree_base_parents_and_main_remain_exact(self):
+        for field in ("checkout", "tree", "base", "pr_base", "parents", "main"):
+            api, proof, context = gate_fixture(compaction_last=True)
+            row = gate_row(proof, "turn-publication", 703)
+            if field == "checkout":
+                api.bytes[f"{gate.API_ROOT}/actions/jobs/{gate_job(api,row)['id']}/logs"] = f"[command]git log -1 --format=%H\n{TEST55}\n".encode()
+            elif field == "tree": api.objects[f"{gate.API_ROOT}/git/commits/{COMPACT_TEST}"]["tree"]["sha"] = FIRST_TREE
+            elif field == "base": row["test_base"] = B55
+            elif field == "pr_base": api.objects[f"{gate.API_ROOT}/pulls/703"]["base"]["sha"] = B55
+            elif field == "parents": api.objects[f"{gate.API_ROOT}/git/commits/{COMPACT_TEST}"]["parents"][1]["sha"] = H55
+            else: api.objects[f"{gate.API_ROOT}/git/ref/heads/main"]["object"]["sha"] = "9"*40
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                gate.validate_gate(api, proof, context)
+            self.assertEqual(api.writes, [])
+
+    def test_each_literal_compaction_check_stays_mandatory_without_migration_only_jobs(self):
+        for name in GATE_JOBS:
+            for mutation in ("missing_proof", "missing_both", "skipped", "neutral"):
+                api, proof, context = gate_fixture()
+                row = gate_row(proof, name, 703)
+                if mutation in ("missing_proof", "missing_both"):
+                    proof["checks"].remove(row)
+                    if mutation == "missing_both":
+                        api.objects[f"{gate.API_ROOT}/commits/{COMPACT_HEAD}/check-runs?filter=latest"].remove(gate_actual(api, row, COMPACT_HEAD))
+                else: gate_actual(api, row, COMPACT_HEAD)["conclusion"] = mutation
+                with self.subTest(name=name, mutation=mutation), self.assertRaises(ValueError):
+                    gate.validate_gate(api, proof, context)
+                self.assertEqual(api.writes, [])
+
+    def test_compaction_check_suite_run_job_event_attempt_workflow_and_checkout_are_real_consumers(self):
+        for field in ("workflow", "check_id", "suite", "run_id", "run_head", "attempt", "event", "job", "checkout"):
+            api, proof, context = gate_fixture(compaction_last=True)
+            row = gate_row(proof, "turn-publication", 703)
+            run = api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]
+            if field == "workflow": row["workflow"] = run["path"] = ".github/workflows/unrelated.yml"
+            elif field == "check_id": row["check_id"] += 999
+            elif field == "suite": gate_actual(api,row,COMPACT_HEAD)["check_suite"]["id"] += 1
+            elif field == "run_id": run["id"] += 1
+            elif field == "run_head": run["head_sha"] = H55
+            elif field == "attempt": row["attempt"] = 2
+            elif field == "event": row["event"] = run["event"] = "workflow_dispatch"
+            elif field == "job": gate_job(api,row)["check_run_url"] = "https://untrusted.invalid/check-runs/1"
+            else: api.bytes[f"{gate.API_ROOT}/actions/jobs/{gate_job(api,row)['id']}/logs"] = f"{COMPACT_TEST}\n".encode()
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                gate.validate_gate(api, proof, context)
+            self.assertEqual(api.writes, [])
+
+    def test_compaction_statuses_and_unknown_failing_checks_cannot_be_waived(self):
+        for mutation in ("status", "unknown_failure", "historical_exclusion"):
+            api, proof, context = gate_fixture(recorded54=True, exclusions=True)
+            if mutation == "status":
+                api.objects[f"{gate.API_ROOT}/commits/{COMPACT_HEAD}/statuses"] = [dict(context="compaction status", state="pending")]
+            elif mutation == "unknown_failure":
+                api.objects[f"{gate.API_ROOT}/commits/{COMPACT_HEAD}/check-runs?filter=latest"].append(dict(id=99999, name="unknown", status="completed", conclusion="cancelled"))
+            else: proof["excluded_checks"][0]["pr"] = 703
+            with self.subTest(mutation=mutation), self.assertRaises(ValueError):
+                gate.validate_gate(api, proof, context)
+            self.assertEqual(api.writes, [])
+
+    def test_compaction_last_main_movement_during_gate_still_blocks(self):
+        api, proof, context = gate_fixture(compaction_last=True)
+        original, reads = api.get, []
+        def moving_main(path, **kwargs):
+            result = original(path, **kwargs)
+            if path == f"{gate.API_ROOT}/git/ref/heads/main":
+                reads.append(path)
+                if len(reads) == 2: result["object"]["sha"] = "9"*40
+            return result
+        api.get = moving_main
+        with self.assertRaisesRegex(ValueError, "Main changed during gate"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(api.writes, [])
+
+
+class VisiblePublicationProvenance(unittest.TestCase):
+    def setUp(self):
+        # Reuse only existing synthetic six-file fixture setup, not inherited tests.
+        SixFilePublication.setUp(self)
+
+    def publisher_fixture(self, compaction_last):
+        api, proof, context = gate_fixture(compaction_last=compaction_last)
+        migration = api.objects.pop(f"{gate.API_ROOT}/pulls/55")
+        migration["number"] = proof["migration_pr"] = 811
+        api.objects[f"{gate.API_ROOT}/pulls/811"] = migration
+        for row in proof["checks"]:
+            if row["pr"] == 55: row["pr"] = 811
+        api.objects.update(TrustedArtifact().fixture().objects)
+        with io.BytesIO() as buffer:
+            with zipfile.ZipFile(buffer, "w") as archive:
+                for path in sorted(self.directory.iterdir()): archive.writestr(path.name, path.read_bytes())
+            raw = buffer.getvalue()
+        artifact = api.objects[f"{gate.API_ROOT}/actions/artifacts/321"]
+        artifact.update(digest="sha256:"+hashlib.sha256(raw).hexdigest(), size_in_bytes=len(raw))
+        api.bytes[f"{gate.API_ROOT}/actions/artifacts/321/zip"] = raw
+        return api, proof, artifact
+
+    def invoke_confined_main(self, api, proof, artifact, output):
+        raw_proof = json.dumps(proof, indent=2) + "\n"
+        notes = "Reviewed synthetic Zen 4 only release notes."
+        environment = dict(RELEASE_GATE_JSON=raw_proof, RELEASE_NOTES=notes,
+            RELEASE_NOTES_SHA256=hashlib.sha256(notes.encode()).hexdigest(),
+            GITHUB_REPOSITORY=gate.REPOSITORY, GITHUB_REPOSITORY_ID=str(gate.REPOSITORY_ID),
+            GITHUB_EVENT_NAME="workflow_dispatch", GITHUB_REF="refs/heads/main", GITHUB_SHA=R,
+            GITHUB_RUN_ID="123", RUNNER_TEMP=str(self.root))
+        main = PUBLISH["main"]
+        real_verify = STAGE["verify_release"]
+        globals_patch = dict(Api=lambda: api, STAGE=dict(PUBLISH["STAGE"], verify_release=lambda directory, **kw:
+            real_verify(directory, verify_cua=False, **kw)))
+        argv = ["publish-windows-release.py", "--artifact-id", "321", "--action-artifact-digest",
+                artifact["digest"].removeprefix("sha256:"), "--output", str(output)]
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with (
+            mock.patch.dict(main.__globals__, globals_patch),
+            mock.patch.dict(os.environ, environment),
+            mock.patch.object(sys, "argv", argv),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(sys, "stderr", stderr),
+        ):
+            try:
+                main()
+            except SystemExit as error:
+                self.assertEqual(error.code, 1)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertIn("Publication stopped;", stderr.getvalue())
+                self.assertFalse(output.exists())
+                raise
+        self.assertEqual(stderr.getvalue(), "")
+        receipt = json.loads(output.read_bytes())
+        self.assertEqual(json.loads(stdout.getvalue()), {k: v for k, v in receipt.items() if k != "assets"})
+        return raw_proof
+
+    def test_both_validated_roles_are_visible_in_actual_fake_release_body_and_receipt(self):
+        for compaction_last in (False, True):
+            api, proof, artifact = self.publisher_fixture(compaction_last)
+            output = self.root / ("receipt-compaction.json" if compaction_last else "receipt-migration.json")
+            raw_proof = self.invoke_confined_main(api, proof, artifact, output)
+            receipt = json.loads(output.read_bytes())
+            expected = {
+                "pr54": {"pr": 54, "reviewed_head": H54, "merge": M54},
+                "migration": {"pr": 811, "reviewed_head": H55, "merge": FIRST_MERGE if compaction_last else R},
+                "compaction": {"pr": 703, "reviewed_head": COMPACT_HEAD, "merge": R if compaction_last else FIRST_MERGE}}
+            with self.subTest(compaction_last=compaction_last):
+                self.assertEqual(receipt.get("dependencies"), expected)
+                self.assertEqual(receipt.get("release_gate_sha256"), hashlib.sha256(raw_proof.encode()).hexdigest())
+                for role in ("migration", "compaction"):
+                    row = expected[role]
+                    self.assertIn(f"{role.title()} PR: #{row['pr']}; reviewed head `{row['reviewed_head']}`; merge `{row['merge']}`", api.release["body"])
+                self.assertIn(hashlib.sha256(raw_proof.encode()).hexdigest(), api.release["body"])
+                self.assertEqual(len(api.assets), 6)
+                self.assertEqual(set(a["name"] for a in api.assets), set(self.records))
+                self.assertIn("PENDING external parent readback", receipt["overall_workflow_conclusion"])
+                self.assertFalse(api.release["draft"])
+
+    def test_missing_compaction_is_rejected_before_any_fake_publication_write(self):
+        api, proof, artifact = self.publisher_fixture(False)
+        del proof["compaction_head"]
+        with self.assertRaises(SystemExit):
+            self.invoke_confined_main(api, proof, artifact, self.root/"must-not-exist.json")
+        self.assertEqual(api.writes, [])
+        self.assertIsNone(api.release)
+        self.assertFalse((self.root/"must-not-exist.json").exists())
+
+    def test_prewrite_and_prepublic_guards_revalidate_both_roles(self):
+        for fail_on in (2, 3):
+            api, proof, artifact = self.publisher_fixture(True)
+            original, reads = api.get, []
+            def stale_compaction(path, **kwargs):
+                result = original(path, **kwargs)
+                if path == f"{gate.API_ROOT}/pulls/703":
+                    reads.append(path)
+                    if len(reads) >= fail_on: result["head"]["sha"] = "9"*40
+                return result
+            api.get = stale_compaction
+            with self.subTest(fail_on=fail_on), self.assertRaises(SystemExit):
+                self.invoke_confined_main(api, proof, artifact, self.root/f"blocked-{fail_on}.json")
+            self.assertEqual(len(reads), fail_on)
+            self.assertFalse(any(w[0] == "PATCH" for w in api.writes))
+            if fail_on == 2:
+                self.assertEqual(api.writes, [])
+                self.assertIsNone(api.release)
+            else:
+                self.assertTrue(api.release["draft"])
+                self.assertEqual(len(api.assets), 6)
 
 
 if __name__ == "__main__":

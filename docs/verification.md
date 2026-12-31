@@ -78,6 +78,44 @@ acceptance. PR55 native execution, matched performance, and release validation
 remain pending. No native GREEN, speedup or new published installer follows
 from the integrated source. See [the separate check and production paths](development.md#check-the-pinned-driver-without-building-an-installer).
 
+## Responses model-turn-limit regression selectors
+
+For [Responses recovery](architecture.md#responses-model-turn-limit-recovery),
+100 and 105 are model-turn counts in exact HTTP 400 messages, not error codes.
+The new regressions are authored. Rust, native execution and CI checks for
+this change are **NOT RUN**. A source check cannot establish what went over HTTP.
+
+| What to check | What the fixture should show |
+| --- | --- |
+| Phased-text counting | The [active request tests](../crates/engine/src/context/active/tests.rs) count phased text and count parallel calls as one reply. Empty or non-text parts alone do not count. The user and tool results survive refitting even with an empty streaming placeholder. A misaligned request or no reduction must fail. |
+| Provider retries | The [provider tests](../crates/engine/src/provider/tests.rs) check the physical method, path, body and request count for the exact short and full 100/105 forms, including `api_error`. Expect one Responses request, the original typed error and no catalog lookup or alternate protocol. Also check ordinary transient retry and genuine unsupported-model correction. |
+| End-to-end recovery | In [engine tests](../crates/engine/tests), `turn_limit_sync.rs` drives a Session against a loopback Responses peer. Compare the rejected and retried bodies: fewer serialized assistant messages after the join, a separate summary, the pending question once and the same call/result IDs, order and continuation data. Check one completed effect, one summary dispatch and one recovery retry in the success fixture. |
+| Existing safeguards | Repeated rejection, earlier delivered text, cancellation and disabling compression during summarization exercise existing limits. The [prepared tests](../crates/engine/src/context/prepared/tests/port.rs) cover ready, running, absent, stale and failed work. The original [105-turn completed-effect test](../crates/engine/tests/turn.rs) and the four exact provider checks below remain in scope. |
+
+With the [test prerequisites](development.md#what-ci-runs) in place, run the
+six checks from the repository root. The [selection guard](../scripts/check_turn_limit_selection.py)
+compares each filtered `--list --format=terse` result with the pinned names
+and the full target list, then runs that selection once. Require a successful
+exit, every expected test passed, none failed or ignored and the remaining
+target tests accounted for as filtered out. Update the pinned names when
+adding a regression; do not accept an empty or partial selection.
+
+```sh
+python3 -B scripts/test_turn_limit_selection.py
+python3 -B scripts/check_turn_limit_selection.py library
+python3 -B scripts/check_turn_limit_selection.py http-400
+python3 -B scripts/check_turn_limit_selection.py full-105
+python3 -B scripts/check_turn_limit_selection.py precommit
+python3 -B scripts/check_turn_limit_selection.py one-send
+python3 -B scripts/check_turn_limit_selection.py session
+```
+
+[Durable turn publication](../.github/workflows/turn-publication.yml) runs
+these focused tests alongside the existing `context::` and `turn` selections.
+They cannot replace [ordinary workspace testing](development.md#full-test-execution-and-timing-evidence)
+on either OS, Security or Standards. They do not prove summary fidelity,
+external exactly-once effects, or rollback of Session memory on a save error.
+
 ## Implementation coverage
 
 | Surface | Current owner | Verification |

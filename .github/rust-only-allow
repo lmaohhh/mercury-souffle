@@ -19,6 +19,8 @@ scripts/stage-cua-windows.ps1 # Windows Authenticode and exact-version boundary 
 scripts/probe-cua-windows.py # bounded hosted Windows job-object supervisor for version and actual engine metadata-only probe
 scripts/test_cua_payload.py # offline synthetic tests for pinned staging/path/hash/receipt failures
 scripts/release_gate.py # hosted exact merged-source PR/check/tree gate and test identity emitter
+scripts/check_turn_limit_selection.py # hosted exact libtest selection and execution proof for turn-limit recovery
+scripts/test_turn_limit_selection.py # offline regressions for missing, partial or incorrect turn-limit selections
 scripts/publish-windows-release.py # isolated hosted same-run draft-first Zen 4 publication/readback tooling
 scripts/test_release_publication.py # offline stateful gate/publication/idempotency negative regressions
 .github/workflows/cua-check.yml # hosted pinned payload and candidate-engine check-only workflow; no installer or input

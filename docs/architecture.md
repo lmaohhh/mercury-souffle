@@ -40,6 +40,61 @@ Plugin prompt text joins this snapshot before the first model request. A fresh s
 
 The [engine route resolver](../crates/engine/src/inference.rs) keeps endpoint, model, group, and transport together for native and nested inference. The [gateway](../crates/gateway/src/provider_catalog.rs) supplies the saved profile or session choice and fences queued work against changed endpoint authority. Each provider request shares classified recovery for a rejected managed credential, a short transient failure, or a pre-output input-size refusal. Explicit context/input overflow can compact once and update the learned token window; whole-request byte caps can compact once without changing that window. Response/output or component-specific caps, malformed requests, authentication, quota, rate-limit and unrelated 4xx failures do not trigger compaction. The conversation driver checks a fallback's context window before sending and retains partial output in the terminal receipt when a turn stops.
 
+## Responses model-turn-limit recovery
+
+A conversation can fit the token window and still reach the provider's limit
+on model replies. The [Responses classifier](../crates/engine/src/provider.rs)
+already recognizes the exact observed bilingual HTTP 400 messages for **100 or
+105 model turns**, including the full 105-turn message with `/compact` and
+`/new` instructions. The numbers are counts, not API error codes. A local row
+count or similar wording does not trigger recovery. Token overflow and request
+byte limits follow the separate rules above.
+
+The engine already allows at most one turn-limit recovery per user turn,
+before the provider commits output and only if the engine has not already
+delivered text in this turn. A second such rejection stops recovery.
+The [engine session](../crates/engine/src/lib.rs) checks cancellation and
+reloads the compression setting before publishing a candidate. Cancellation
+or opting out while the summary is being prepared stops that recovery.
+
+The engine summarizes only [settled earlier turns](../crates/engine/src/context/rejection.rs).
+It can reuse a [prepared summary](../crates/engine/src/context/prepared.rs)
+for the same conversation, history, route and settings, or wait for matching
+work in this process with a timeout. Absent, stale or failed preparation can
+lead to a bounded inline summary. A fallback note is not enough. The candidate
+must advance the summary and shrink the estimated conversation without
+changing the raw turns. A generated summary can miss details; it does not
+replace the transcript or profile notes.
+
+Recovery keeps the assembled system instructions and appends the current
+request and tool exchange in order, including the original call IDs, results
+and continuation data. Responses sends the summary and the pending question
+as separate user items. The engine removes the synthetic acknowledgement; it
+needs no blank assistant between them. Only inference is retried, not the
+completed tool calls. This does not guarantee exactly-once external effects
+across crashes or new calls from the model.
+
+Two fixes close gaps in that existing path:
+
+- The [final count](../crates/engine/src/context/active.rs) now includes
+  nonempty [phased assistant text](../crates/engine/src/provider/responses_reasoning.rs)
+  stored as an array. Previously, removing such a reply could look like no
+  progress. A row with parallel calls still counts once. The complete request
+  **after** the join must have fewer assistant rows, not necessarily fewer
+  than 100 or 105.
+- The provider returns a recognized Responses turn-limit rejection to the
+  engine after one physical request. Even `api_error` metadata cannot trigger an unchanged
+  resend. Command Code cannot look up the catalog or switch protocols first.
+  Credential renewal and checkpoint or reasoning rewrites also stay out of
+  this path. Ordinary transient retries and genuine unsupported-model
+  correction still apply to their own errors.
+
+The retry need not be byte-identical to the failed request. Authorization is
+checked again, and one-shot recall added only to the first send may be absent.
+The Session installs the candidate in memory before a fallible save. A save
+error stops the retry; a transactional write does not imply in-memory rollback.
+See the [recovery tests and their limits](verification.md#responses-model-turn-limit-regression-selectors).
+
 ## Provider format belongs to the endpoint
 
 Three decisions travel together, but they are not the same setting:

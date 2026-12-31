@@ -4,12 +4,12 @@ on:
   workflow_dispatch:
     inputs:
       production:
-        description: Build only after reviewed PR54 and migration PR are green and merged
+        description: Build only after PR54 and both reviewed migration and compaction PRs are green and merged
         type: boolean
         required: true
         default: false
       release_gate_json:
-        description: Exact source/tree/PR/check-run/tested-tree proof, revalidated via API
+        description: Exact source/tree, pr54_head, migration_pr/migration_head and compaction_pr/compaction_head; distinct actual merged PRs, applicable checks, either merge order
         type: string
         required: true
         default: '{}'
