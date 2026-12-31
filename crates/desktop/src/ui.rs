@@ -1410,6 +1410,7 @@ impl Mercury {
             font: appearance::font(), size: appearance::chat_size(13.0), line_height: 1.38,
             foreground: p.foreground, background: p.card, empty: self.composer.is_empty(),
         }));
+        let editor = composer::measured(editor, reading_composer, &self.composer, appearance::font(), (appearance::chat_size(13.0), appearance::chat_size(18.0), appearance::chat_size(150.0)));
         mouse_area(editor).on_right_press(Message::ComposerMenu).into()
     }
 

@@ -633,6 +633,34 @@ mod composer {
         });
     }
 
+    #[test]
+    fn reading_composer_cap_does_not_depend_on_initial_scroll_or_caret() {
+        isolated_ui_test(|| {
+            let mut app = reading_app();
+            let mut renderer = desktop_renderer();
+            for width in [NARROW, WIDE] {
+                for draft in [hard_line_draft(), capped_prose()] {
+                    replace_draft(&mut app, &draft);
+                    let mut cache = Cache::new();
+                    for action in [
+                        text_editor::Action::Move(text_editor::Motion::DocumentEnd),
+                        text_editor::Action::Scroll { lines: -12 },
+                        text_editor::Action::Move(text_editor::Motion::DocumentStart),
+                        text_editor::Action::Scroll { lines: 4 },
+                    ] {
+                        edit(&mut app, action);
+                        let selection = app.composer.selection();
+                        let (editor, next) = cached_layout(&app, width, cache, &mut renderer);
+                        cache = next;
+                        assert_height(editor.bounds, 149.0, 151.0, "scroll-independent outer cap");
+                        assert_eq!(app.composer.text(), draft, "measurement must not edit");
+                        assert_eq!(app.composer.selection(), selection, "measurement must not select");
+                    }
+                }
+            }
+        });
+    }
+
     fn assert_focused_frame(
         app: &Mercury,
         width: f32,
