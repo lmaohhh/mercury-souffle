@@ -339,6 +339,10 @@ in parallel with PR55; both must be integrated and verified before that final
 installer. The current gate/provenance contract still needs its PR56 extension
 before final publication.
 
+The dispatch commit selects the source. Gate outputs never select a checkout.
+Both Windows builds and the Zen 4 publisher compare the checked-out commit
+and tree with the reviewed pair before running any repository code.
+
 The gated Zen 4 production path targets `x86_64-pc-windows-msvc` with
 `-C target-cpu=znver4`. Tag Build retains that package-target identity, but its
 ordinary Cargo check, fixture-host build, workspace tests and optional composer
