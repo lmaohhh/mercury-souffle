@@ -81,12 +81,12 @@ pub(super) fn composer_input<'a, M: Clone + 'a>(editor: Editor<'a, M>) -> Elemen
     guarded(editor, composer_direct_input(), None)
 }
 
-pub(super) fn reading_composer_input<'a, M: Clone + 'a>(
-    editor: Editor<'a, M>, presentation: ReadingPresentation,
+pub(super) fn presented_composer_input<'a, M: Clone + 'a>(
+    editor: Editor<'a, M>, presentation: Option<ReadingPresentation>,
 ) -> Element<'a, M> {
     Element::new(Input {
         field: editor.into(), direct: composer_direct_input(), dismiss: None,
-        reading: Some(presentation),
+        reading: presentation,
     })
 }
 

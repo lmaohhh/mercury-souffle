@@ -1405,10 +1405,11 @@ impl Mercury {
         let editor = widget::text_editor(&self.composer).id(COMPOSER_ID).on_action(Message::Edit)
             .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3])
             .key_binding(move |press| composer_binding(press, slash_open, capturing_shortcut, picking, &bindings)).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
-        let editor = composer::editor(editor, reading_composer, self.composer.line_count(), crate::wayland::ReadingPresentation {
+        let editor = composer::editor(editor, reading_composer, self.composer.line_count(), (appearance::chat_size(18.0), appearance::chat_size(150.0)));
+        let editor = crate::wayland::presented_composer_input(editor, reading_composer.then_some(crate::wayland::ReadingPresentation {
             font: appearance::font(), size: appearance::chat_size(13.0), line_height: 1.38,
             foreground: p.foreground, background: p.card, empty: self.composer.is_empty(),
-        });
+        }));
         mouse_area(editor).on_right_press(Message::ComposerMenu).into()
     }
 
