@@ -74,14 +74,24 @@ jobs:
     env:
       MERCURY_BUILD: '0'
       MERCURY_DESKTOP_VERSION: '0.5.6'
-      MERCURY_DESKTOP_SOURCE_REVISION: ${{ needs.gate.outputs.commit }}
+      MERCURY_DESKTOP_SOURCE_REVISION: ${{ github.sha }}
     runs-on: windows-2022
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
-          ref: ${{ needs.gate.outputs.commit }}
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify dispatch source against the reviewed commit and tree
+        shell: bash
+        env:
+          REVIEWED_COMMIT: ${{ needs.gate.outputs.commit }}
+          REVIEWED_TREE: ${{ needs.gate.outputs.tree }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_SHA" = "$REVIEWED_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.5
@@ -109,9 +119,12 @@ jobs:
           Split-Path $python >> $env:GITHUB_PATH
       - name: Verify exact checked-out source and release metadata
         shell: pwsh
+        env:
+          REVIEWED_COMMIT: ${{ needs.gate.outputs.commit }}
+          REVIEWED_TREE: ${{ needs.gate.outputs.tree }}
         run: |
-          if ((git rev-parse HEAD).Trim() -ne '${{ needs.gate.outputs.commit }}') { throw 'Source moved' }
-          if ((git rev-parse 'HEAD^{tree}').Trim() -ne '${{ needs.gate.outputs.tree }}') { throw 'Tree mismatch' }
+          if ((git rev-parse HEAD).Trim() -ne $env:REVIEWED_COMMIT) { throw 'Source moved' }
+          if ((git rev-parse 'HEAD^{tree}').Trim() -ne $env:REVIEWED_TREE) { throw 'Tree mismatch' }
           & $env:PYO3_PYTHON -B scripts/test_windows_release.py
           if ($LASTEXITCODE -ne 0) { throw 'Release metadata tests failed' }
           & $env:PYO3_PYTHON -B scripts/test_cua_payload.py
@@ -248,8 +261,18 @@ jobs:
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         with:
-          ref: ${{ needs.gate.outputs.commit }}
+          ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Verify dispatch source against the reviewed commit and tree
+        shell: bash
+        env:
+          REVIEWED_COMMIT: ${{ needs.gate.outputs.commit }}
+          REVIEWED_TREE: ${{ needs.gate.outputs.tree }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$GITHUB_SHA" = "$REVIEWED_COMMIT"
+          test "$(git rev-parse HEAD^{tree})" = "$REVIEWED_TREE"
       - name: Revalidate gate, artifact bytes and draft-first publication
         env:
           GH_TOKEN: ${{ github.token }}

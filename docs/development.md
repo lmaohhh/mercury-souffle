@@ -374,6 +374,10 @@ It refuses a competing equal version and does not replace assets. After the
 publisher exits, verify the overall workflow, public release, both updater
 aliases and the feed. A draft or an in-progress run is not that evidence.
 
+The dispatch commit selects the source. Gate outputs never select a checkout.
+Both Windows builds and the Zen 4 publisher compare the checked-out commit
+and tree with the reviewed pair before running any repository code.
+
 The gated Zen 4 production path targets `x86_64-pc-windows-msvc` with
 `-C target-cpu=znver4`. Tag Build retains that package-target identity, but its
 ordinary Cargo check, fixture-host build, workspace tests and optional composer
