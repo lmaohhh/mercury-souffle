@@ -28,15 +28,15 @@ def jsonl(path,cap=8*MIB):
 
 
 def verify_build(args, *, measuring=False):
-    from cua_wrapper_perf_common import OutputInventory, output_layout
+    from cua_wrapper_perf_common import BUILD_JSON_CAP, OutputInventory, output_layout
     output=Path(args.output)
     complete=output_layout(output, False if measuring else None)
-    build=read_json(output/"build.json",cap=128*MIB)
+    build=read_json(output/"build.json",cap=BUILD_JSON_CAP)
     inventory=OutputInventory(output,build,complete=complete)
     require(build.get("schema")==1 and build.get("base")==BASE==args.base and
             build.get("candidate")==args.candidate,"source identity mismatch")
     require(build["overlay_sha256"]==file_hash(args.overlay_manifest),"overlay identity mismatch")
-    from cua_wrapper_perf_build import load_overlay
+    from cua_wrapper_perf_build import load_overlay, verify_compiler_receipts
     overlay=load_overlay(args.overlay_dir,args.overlay_manifest,for_measurement=True)
     require(overlay["manifest_sha256"]==build["overlay_sha256"],"overlay drift")
     exact(build["overlay"],overlay["manifest"],"overlay manifest drift")
@@ -55,12 +55,8 @@ def verify_build(args, *, measuring=False):
                 build["executables"]["control-"+mode]["sha256"],"identical control mismatch")
         require(build["executables"]["baseline-time"]["path"] !=
                 build["executables"]["baseline-alloc"]["path"],"allocator binary not separate")
+    verify_compiler_receipts(output / "static", build)
     for mode in ("time","alloc"):
-        for label in ("baseline", "candidate"):
-            key = label + "-" + mode
-            worker = build["builds"][key]
-            require(worker["target_dir"] == "targets/" + key and
-                    worker["build_dir"] == "targets/" + label + "-time", "worker directory binding")
         baseline=build["builds"]["baseline-"+mode]["compiler_artifact"]
         candidate=build["builds"]["candidate-"+mode]["compiler_artifact"]
         require(baseline==candidate,"Cargo feature/profile match")
@@ -469,7 +465,8 @@ def check_processes(cleanup, affinity):
         fields(initial, "pid role identity last", "before process")
         pid = integer(p["pid"], 1, 2**32 - 1)
         ident, role = p["identity"], p["role"]
-        fields(ident, "created image_sha256 path_sha256", "process identity")
+        fields(ident, "created image_sha256 path_sha256" + (" parent_pid" if role == "peer" else ""),
+               "process identity")
         require(pid not in seen and role in ("worker", "peer"), "duplicate or unknown gate identity")
         seen.add(pid)
         integer(ident["created"], 1)
@@ -483,6 +480,8 @@ def check_processes(cleanup, affinity):
             cap = LIMITS["process_bytes"]
             expected = dict(event="assigned-before-resume", pid=pid, role=role, **ident)
         else:
+            parent_pid = integer(ident["parent_pid"], 1, 2**32 - 1)
+            require(any(w["pid"] == parent_pid for w in roots), "unknown native peer parent")
             peers.append(p)
             cap = LIMITS["peer_bytes"]
             expected = dict(event="peer-gated-before-execution", pid=pid, **ident)
@@ -595,6 +594,8 @@ def verify_native(root,build,events,native,owned):
         session=event["session"];req=event["request"];instance=trace["peer_instance"]
         ident=p["identity"];identity=digest(compact(ident))
         require(instance not in instances and identity not in ids and session in sessions,"unowned/duplicate native trace")
+        # verify_jobs bound this session's PID and creation time to one final worker in this Job.
+        require(ident["parent_pid"]==event["worker_pid"],"native peer parent mismatch")
         instances.add(instance);ids.add(identity)
         # The directory is gone: bind only to the resolved owned parent and
         # literal, validated D basenames. Never chase a deleted child path.
@@ -629,7 +630,7 @@ def verify_native(root,build,events,native,owned):
 
 def verify_results(root,build):
     root=Path(root)
-    from cua_wrapper_perf_common import verify_output
+    from cua_wrapper_perf_common import ArtifactStore, build_bytes, verify_output
     verify_output(root,build)
     expected_files={"run.json","events.jsonl","rows.jsonl","allocations.jsonl","calibration.json",
         "cleanup.jsonl","summary.json","console.jsonl","peer-evidence.json"}
@@ -643,12 +644,11 @@ def verify_results(root,build):
     found={p.name for p in root.iterdir()}
     require(found==expected_files,"incomplete/unexpected result files")
     total=sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
-    # Successful puts leave the failure reserve unused. The monitor peak
-    # may also include charged private inputs or preallocated emergency slots.
-    require(total <= LIMITS["artifact_bytes"] - 65536, "measurement artifact cap")
+    # Ordinary results cannot spend the precharged emergency reserve.
+    require(total <= LIMITS["artifact_bytes"] - ArtifactStore.reserve, "measurement artifact cap")
     run=read_json(root/"run.json")
     run_contract(run)
-    require(run["build_sha256"]==digest(compact(build)+b"\n"),"run build binding")
+    require(run["build_sha256"]==digest(build_bytes(build)),"run build binding")
     require(run["overlay_sha256"]==build["overlay_sha256"],"run overlay binding")
     integer(run["affinity"], 1)
     event_list=jsonl(root/"events.jsonl");events={}
@@ -784,7 +784,9 @@ def verify_results(root,build):
     # summary.put samples size BEFORE its write. Guard.finish may already
     # have stopped the monitor by the next size check (inside run.put).
     floor = total - (root / "run.json").stat().st_size - (root / "summary.json").stat().st_size
-    require(run["monitor"]["artifact_peak_bytes"] >= floor, "monitor artifact peak below sampled bytes")
+    # Every sample includes the full reserve, even if no failure slot was used.
+    require(run["monitor"]["artifact_peak_bytes"] >= floor + ArtifactStore.reserve,
+            "monitor artifact peak below sampled bytes plus reserve")
     return dict(status="verified",timing_rows=len(rows),joint_cells=len(joint),allocation_rows=len(allocations),
         events=len(events),sessions=len(sessions),native_lifetimes=len(owned),unique_allocation_events=len(refs),
         artifact_bytes=total,summary_sha256=file_hash(root/"summary.json"),

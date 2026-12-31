@@ -19,6 +19,7 @@ PERMS = tuple(itertools.permutations(ARMS))
 PREFIX = b"MERCURY_CUA_BENCH "
 SELECTOR = "cua::perf_tests::matched_worker"
 MIB = 1024 * 1024
+BUILD_JSON_CAP = 128 * MIB
 LIMITS = dict(deadline_s=115, calibration_s=5, timing_s=80,
               allocation_s=15, diagnostics_s=10, artifact_bytes=8*MIB,
               process_bytes=512*MIB, peer_bytes=64*MIB, job_bytes=2048*MIB,
@@ -46,6 +47,11 @@ def file_hash(path):
 def compact(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True,
                       separators=(",", ":"), allow_nan=False).encode("ascii")
+
+def build_bytes(record):
+    data = compact(record) + b'\n'
+    require(len(data) <= BUILD_JSON_CAP, 'build.json cap')
+    return data
 
 def wire_bytes(value):
     # D hashes serde_json::to_vec(response), not a sorted reconstruction of
@@ -408,8 +414,8 @@ class OutputInventory:
             self.check_results(output/'results')
         receipt = _ordinary(self.build_file.lstat())
         self.build_stamp = _stamp(receipt)
-        data = compact(build) + b'\n'
-        require(receipt.st_size == len(data) <= 128*MIB and
+        data = build_bytes(build)
+        require(receipt.st_size == len(data) and
                 file_hash(self.build_file) == digest(data), 'build.json binding drift')
         self._links = None
         self.snapshot = self.scan(hashing=True)
@@ -432,48 +438,73 @@ class OutputInventory:
         total = sum(_ordinary(p.lstat()).st_size for p in paths)
         require(total <= LIMITS['artifact_bytes'] - ArtifactStore.reserve, 'measurement artifact cap')
 
+    @classmethod
+    def capture_static(cls, static):
+        """Publish only the same file/link topology a cold scan can admit."""
+        _parents(static)
+        hashes, sizes = {}, {}
+        stamps, _ = cls._scan_static(static, hashes, sizes, hashing=True, capture=True)
+        require(hashes and hashes.keys() == sizes.keys(), 'static inventory keys')
+        require({p.name for p in stamps if p.parent == static} ==
+                {k.partition('/')[0] for k in hashes}, 'unexpected static directory')
+        return hashes, sizes
+
     def scan(self, *, hashing):
+        stamps, links = self._scan_static(self.static, self.hashes, self.sizes, hashing=hashing)
+        if self._links is None:
+            self._links = links
+        else:
+            require(links == self._links, 'static link membership drift')
+        return stamps
+
+    @classmethod
+    def _scan_static(cls, static, hashes, sizes, *, hashing, capture=False):
         # Enumerate actual names; never open a path taken from the manifest.
         # Cargo can leave empty target directories; only files have receipts.
         stamps = {}
         singles = set()
         groups = {}
         found = set()
-        top = {k.partition('/')[0] for k in self.hashes}
-        pending = [self.static]
+        top = {k.partition('/')[0] for k in hashes}
+        pending = [static]
         while pending:
             folder = pending.pop()
             stamps[folder] = _stamp(_ordinary(folder.lstat(), True))
             for path in folder.iterdir():
                 st = path.lstat()
-                key = path.relative_to(self.static).as_posix()
+                key = path.relative_to(static).as_posix()
                 if stat.S_ISDIR(st.st_mode):
                     _ordinary(st, True)
-                    require(folder != self.static or key in top, 'unexpected static directory')
+                    require(capture or folder != static or key in top, 'unexpected static directory')
                     pending.append(path)
                     continue
-                require(key in self.hashes and key not in found, 'unexpected static output file')
+                require((capture or key in hashes) and key not in found, 'unexpected static output file')
                 name = relative(key)
                 require(name.as_posix() == key and path not in stamps, 'static path mismatch')
                 message = ('static executable hash or size drift' if key.startswith('inputs/')
                            else 'static build input drift')
-                require(st.st_size == integer(self.sizes[key]), message)
+                if capture:
+                    sizes[key] = st.st_size
+                require(st.st_size == integer(sizes[key]), message)
                 identity = _identity(st)
                 if st.st_nlink == 1:
                     _ordinary(st)
                     require(identity not in singles, 'duplicate single-link static file')
                     singles.add(identity)
-                    if hashing:
-                        require(file_hash(path) == sha(self.hashes[key]), message)
+                    if capture:
+                        hashes[key] = file_hash(path)
+                    elif hashing:
+                        require(file_hash(path) == sha(hashes[key]), message)
                 else:
                     target = _target_link(st, name)
-                    receipt = (target, st.st_nlink, st.st_size, sha(self.hashes[key]))
+                    # No candidate link is opened until the group is complete.
+                    receipt = (target, st.st_nlink, st.st_size, None if capture else sha(hashes[key]))
                     expected, members = groups.setdefault(identity, (receipt, set()))
                     require(receipt == expected, 'static link group mismatch')
                     members.add(path)
                 stamps[path] = _stamp(st)
                 found.add(key)
-        require(found == self.hashes.keys(), 'missing static inventory entry')
+        require(found == (sizes if capture else hashes).keys(), 'missing static inventory entry')
 
         # st_nlink counts names outside the tree too. Only distinct, enumerated
         # names with matching receipts in one build may exhaust that count.
@@ -483,15 +514,16 @@ class OutputInventory:
             links[identity] = frozenset(members)
             if hashing:
                 for path in members:
-                    self._check_path(path, stamps)
-                    require(file_hash(path) == checksum, 'static build input drift')
+                    cls._check_path(static, path, stamps)
+                    actual = file_hash(path)
+                    if capture:
+                        if checksum is None:
+                            checksum = actual
+                        hashes[path.relative_to(static).as_posix()] = actual
+                    require(actual == checksum, 'static build input drift')
             for path in members:
-                self._check_path(path, stamps)
-        if self._links is None:
-            self._links = links
-        else:
-            require(links == self._links, 'static link membership drift')
-        return stamps
+                cls._check_path(static, path, stamps)
+        return stamps, links
 
     def bind(self):
         self.dynamic = {p: _directory(self.output/p) for p in ('results', 'measure-private')}
@@ -509,11 +541,12 @@ class OutputInventory:
         path = next(self.samples)
         # Check the selected file's bound aliases, not the whole target tree.
         for member in self._links.get(self.snapshot[path][0], (path,)):
-            self._check_path(member, self.snapshot)
+            self._check_path(self.static, member, self.snapshot)
 
-    def _check_path(self, path, stamps):
+    @staticmethod
+    def _check_path(static, path, stamps):
         parents = [path]
-        while path != self.static:
+        while path != static:
             path = path.parent
             parents.append(path)
         for path in reversed(parents):
