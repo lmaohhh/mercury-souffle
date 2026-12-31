@@ -60,6 +60,8 @@ jobs:
           python -B scripts/probe-cua-windows.py --supervisor-self-test --output "$env:RUNNER_TEMP/cua-supervisor-self-test.json"
           if ($LASTEXITCODE -ne 0) { throw 'Hosted CUA supervisor self-test failed' }
       - name: Stage only pinned CUA archive/signatures/notices/receipt/exact version
+        env:
+          MERCURY_CUA_GITHUB_TOKEN: ${{ github.token }}
         shell: pwsh
         timeout-minutes: 4
         run: |

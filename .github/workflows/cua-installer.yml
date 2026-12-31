@@ -138,6 +138,8 @@ jobs:
           & $env:PYO3_PYTHON -B scripts/release_gate.py gate --output "$env:RUNNER_TEMP/preproduction-gate.json"
           if ($LASTEXITCODE -ne 0) { throw 'Exact merged-source release gate changed before production' }
       - name: Build the pinned CUA installer payload
+        env:
+          MERCURY_CUA_GITHUB_TOKEN: ${{ github.token }}
         shell: pwsh
         run: ./scripts/package-windows.ps1
       - name: Require the CUA installer and packaged driver receipt

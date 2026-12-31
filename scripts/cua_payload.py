@@ -103,6 +103,11 @@ def verify_archive(path: Path) -> None:
 def fetch(url: str, maximum: int) -> bytes:
     request = Request(url, headers={"User-Agent": "Mercury-CUA-pinned-staging",
                                     "Accept": "application/vnd.github+json"})
+    metadata_urls = {f"https://api.github.com/repos/trycua/cua/contents/{path}?ref={RELEASE_COMMIT}"
+                     for path in NOTICE_PATHS.values()}
+    if url in metadata_urls and (token := os.environ.get("MERCURY_CUA_GITHUB_TOKEN")):
+        # urllib omits unredirected headers when following redirects, including CDN URLs.
+        request.add_unredirected_header("Authorization", "Bearer " + token)
     with urlopen(request, timeout=30) as response:
         if not response.url.startswith("https://"):
             raise ValueError("Non-HTTPS payload redirect")
