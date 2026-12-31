@@ -1,5 +1,6 @@
 """Exact source archives and matched, locked ordinary-release builds (hosted only)."""
 from __future__ import annotations
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import difflib
 import hashlib
 import os
@@ -340,7 +341,9 @@ def verify_compiler_receipts(static, record):
 def clean_environment():
     env={k:v for k,v in os.environ.items() if not (
         (k.startswith(("CARGO_","RUST","MERCURY_")) and k not in ("CARGO_HOME","RUSTUP_HOME")))}
-    env.update(RUSTFLAGS="-C target-cpu=x86-64", CARGO_INCREMENTAL="0",
+    # Share the four-core hosted runner between the two independent archives.
+    env.update(CARGO_BUILD_JOBS=str(max(1, min(2, (os.cpu_count() or 1) // 2))),
+        RUSTFLAGS="-C target-cpu=x86-64", CARGO_INCREMENTAL="0",
         CARGO_PROFILE_RELEASE_OPT_LEVEL="3",CARGO_PROFILE_RELEASE_LTO="fat",
         CARGO_PROFILE_RELEASE_CODEGEN_UNITS="1",CARGO_PROFILE_RELEASE_PANIC="unwind",
         CARGO_PROFILE_RELEASE_STRIP="symbols")
@@ -400,7 +403,8 @@ def build(args):
         source_contracts=overlay["source_contracts"],
         resources={name: dict(sha256=digest(overlay["files"][name]), bytes=len(overlay["files"][name]))
                    for name in (GOLDENS, CONTRACTS)},
-        toolchain=chain,environment={k:env[k] for k in env if k.startswith(("RUST","CARGO_PROFILE_"))},
+        toolchain=chain,environment={k:env[k] for k in env if k.startswith(("RUST","CARGO_PROFILE_"))
+                                    or k == "CARGO_BUILD_JOBS"},
         scope="synthetic-fixture ordinary locked release; not installer/PGO/driver latency",
         artifact_allowlist=["build.json","results/"],
         private_inputs="static/ and measure-private/ MUST NOT be uploaded",
@@ -424,36 +428,48 @@ def build(args):
     require(file_hash(b/"Cargo.lock")==file_hash(c/"Cargo.lock"),"lock mismatch")
     pristine = record["sources"]["candidate"]["pristine"]
     _candidate_peer(c, pristine)
-    workers = {}
-    for label in ("baseline","candidate"):
-        # One cold Cargo dependency tree per exact archive. The allocation
-        # feature is empty: only the worker changes, never the other archive.
+    # Each pair owns disjoint source, target and log directories. Only the
+    # coordinator may admit a compiler output or publish a staged worker.
+    def compile_worker(label, mode):
+        key = f"{label}-{mode}"
+        target = static / "targets" / key
         objects = static / "targets" / (label + "-time")
-        for mode in ("time","alloc"):
-            key=label+"-"+mode; target=static/"targets"/key
-            build_env=dict(env, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(objects))
-            command=["cargo","+stable","test","--locked","-p","mercury-gateway-core",
-                "--lib","--release","--no-run","--message-format=json-render-diagnostics",
-                "--target","x86_64-pc-windows-msvc"]
-            if mode=="alloc":command += ["--features",FEATURE]
-            started = time.perf_counter()
-            print(f"CUA build: {key} starting", flush=True)
-            receipt=run(command,sources/label,build_env,logs/key)
-            receipt.update(target_dir=target.relative_to(static).as_posix(),
-                           build_dir=objects.relative_to(static).as_posix())
-            exe=compiler_executable(str(logs/key)+".stdout",target,objects)
-            require(not any(exe.samefile(previous) for previous in workers.values()),
-                    "worker output reused")
-            workers[key] = exe
-            dest=inputs/(key+".exe");shutil.copyfile(exe,dest)
-            checksum = file_hash(exe)
-            require(checksum == file_hash(dest), "executable copy mismatch")
-            receipt["compiler_output"] = dict(path=exe.relative_to(static.resolve()).as_posix(),
-                                              sha256=checksum, bytes=exe.stat().st_size)
-            receipt["compiler_artifact"]=compiler_metadata(str(logs/key)+".stdout")
-            record["builds"][key]=receipt
-            record["executables"][key]=dict(path=dest.relative_to(output).as_posix(),sha256=file_hash(dest))
-            print(f"CUA build: {key} finished in {time.perf_counter()-started:.1f}s", flush=True)
+        build_env = dict(env, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(objects))
+        command = ["cargo", "+stable", "test", "--locked", "-p", "mercury-gateway-core",
+                   "--lib", "--release", "--no-run", "--message-format=json-render-diagnostics",
+                   "--target", "x86_64-pc-windows-msvc"]
+        if mode == "alloc":
+            command += ["--features", FEATURE]
+        started = time.perf_counter()
+        print(f"CUA build: {key} starting", flush=True)
+        receipt = run(command, sources / label, build_env, logs / key)
+        receipt.update(target_dir=target.relative_to(static).as_posix(),
+                       build_dir=objects.relative_to(static).as_posix())
+        log = str(logs / key) + ".stdout"
+        exe = compiler_executable(log, target, objects)
+        receipt["compiler_artifact"] = compiler_metadata(log)
+        print(f"CUA build: {key} finished in {time.perf_counter()-started:.1f}s", flush=True)
+        return key, exe, receipt
+
+    workers = {}
+    # The allocation build reuses only its own archive's intermediates. Drain
+    # both compilers before the next mode, including when one of them fails.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for mode in ("time", "alloc"):
+            pair = [pool.submit(compile_worker, label, mode) for label in ("baseline", "candidate")]
+            for finished in as_completed(pair):
+                key, exe, receipt = finished.result()
+                require(not any(exe.samefile(previous) for previous in workers.values()),
+                        "worker output reused")
+                workers[key] = exe
+                dest = inputs / (key + ".exe")
+                shutil.copyfile(exe, dest)
+                checksum = file_hash(exe)
+                require(checksum == file_hash(dest), "executable copy mismatch")
+                receipt["compiler_output"] = dict(path=exe.relative_to(static.resolve()).as_posix(),
+                                                  sha256=checksum, bytes=exe.stat().st_size)
+                record["builds"][key] = receipt
+                record["executables"][key] = dict(path=dest.relative_to(output).as_posix(), sha256=file_hash(dest))
     for key, exe in workers.items():
         require(file_hash(exe)==record["executables"][key]["sha256"], "worker changed during build")
     for mode in ("time","alloc"):

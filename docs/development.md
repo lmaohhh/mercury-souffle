@@ -165,11 +165,13 @@ Matched hosted measurements for PR55 are pending. Compare the exact PR54 baselin
 `aefd73e97b35ac14609ce793649243578d1956ba` and exact candidate using one identical,
 hash-bound test-only worker overlay. The baseline, one byte-identical control
 and the candidate use matched locked ordinary-release builds and portable CPU flags;
-the allocation diagnostic uses separate instrumented binaries. Cargo reuses
-intermediate dependencies only between the two builds of the same archive.
-Each of the four workers must be newly compiled with its own target directory;
-the two sources never share a build directory. The job logs each worker’s
-start and elapsed build time separately from benchmark results. The five Windows
+the allocation diagnostic uses separate instrumented binaries. The baseline
+and candidate compile in parallel, with at most two Cargo jobs per archive.
+Both timing builds must finish successfully before the allocation builds start.
+Each archive reuses only its own intermediate dependencies. All four workers
+must be freshly compiled in separate target directories. A failed pair drains
+before the job exits, without publishing a build manifest. Compiler timings
+are logged separately and are not benchmark results. The five Windows
 Job probes run before compilation so a broken supervisor fails quickly. The
 build repeats them in its own private directory for the verified manifest. A
 failed probe reports code locations and numeric system errors, not private
