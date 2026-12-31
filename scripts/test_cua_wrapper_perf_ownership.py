@@ -515,6 +515,8 @@ class Ownership(unittest.TestCase):
             return api
 
         guard_type = w.Guard
+        # Keep the real snapshot/check methods before replacing WinAPI below.
+        snapshot_api = w.WinAPI
 
         def supervise(store, seconds):
             nonlocal guard
@@ -548,7 +550,10 @@ class Ownership(unittest.TestCase):
                         calls.append(handle)
                         if len(calls) > 1:
                             with mock.patch.object(w.C, "get_last_error", create=True, return_value=87):
-                                w.WinAPI.check(False, "sensitive probe path")
+                                failing = NS(k=NS(WaitForSingleObject=lambda *_: 0,
+                                                  QueryProcessCycleTime=lambda *_: False),
+                                             check=snapshot_api.check)
+                                snapshot_api.snapshot(failing, handle)
                         return snapshot(handle)
                     api.snapshot = final
                 if mode in ("normal", "memory"):
@@ -635,7 +640,7 @@ class Ownership(unittest.TestCase):
         output = StringIO()
         with redirect_stdout(output), self.assertRaisesRegex(w.Invalid, "Job cleanup/accounting failure"):
             self.hosted("final-snapshot")
-        self.assertNotIn("sensitive probe path", output.getvalue())
+        self.assertNotIn("process cycles", output.getvalue())
         witness = [json.loads(s) for s in output.getvalue().splitlines() if s.startswith("{")]
         self.assertEqual(len(witness), 1, "missing bounded preflight diagnostic")
         self.assertEqual(witness[0]["probe"], "normal")

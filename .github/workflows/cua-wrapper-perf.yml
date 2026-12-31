@@ -56,6 +56,12 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - name: Exercise Windows Job supervision before compiling workers
+        env:
+          PROBE_ROOT: ${{ runner.temp }}/cua-probes-${{ github.run_id }}-${{ github.run_attempt }}
+        run: |
+          & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --_preflight-check "$env:PROBE_ROOT"
+          if ($LASTEXITCODE -ne 0) { throw 'Windows Job preflight failed before compilation' }
       - name: Compile a private portable native MCP peer for ordinary suites
         run: |
           & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV

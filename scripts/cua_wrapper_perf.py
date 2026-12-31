@@ -577,6 +577,16 @@ def parser():
 
 def main(argv=None):
     argv=sys.argv[1:] if argv is None else argv
+    if argv and argv[0]=="--_preflight-check":
+        require(len(argv)==2 and os.name=="nt" and os.environ.get("GITHUB_ACTIONS")=="true",
+                "hosted Windows preflight only")
+        from cua_wrapper_perf_win import hosted_preflight,private_directory
+        root=Path(argv[1])
+        private_directory(root)
+        hosted_preflight(root/"probes")
+        root.rmdir()  # Only an empty, newly created probe directory.
+        print("CUA Windows preflight passed; no performance measurement",flush=True)
+        return 0
     if argv and argv[0]=="--_preflight-child":
         require(len(argv)==3,"internal preflight arguments")
         from cua_wrapper_perf_win import preflight_child
