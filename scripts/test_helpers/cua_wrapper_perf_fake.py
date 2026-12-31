@@ -250,6 +250,9 @@ class FakeAPI:
         out.send(b"\nrunning 1 test\ntest cua::perf_tests::matched_worker ... \n")
         return pid,pid,[Input(self,pid),out,err]
     def identity(self,h):return {k:self.procs[h][k] for k in ("image","created")}
+    def parent_pid(self,h,pid):
+        assert h==pid
+        return self.procs[h]["parent_pid"]
     def snapshot(self,h):
         p=self.procs[h]
         return dict(cycles=p["cycles"],rss=100,peak_rss=100,commit=100,peak_commit=100,
@@ -264,7 +267,7 @@ class FakeAPI:
         exe=root/"mercury-mcp-peer.exe";shutil.copyfile(p["env"]["MERCURY_MCP_NATIVE_PEER"],exe)
         for name,data in static_inputs(case).items():(root/name).write_bytes(data)
         self.procs[peer]=dict(image=str(exe.resolve()),created=peer,exited=False,
-            cycles=0,peers={},job=p["job"],root=root)
+            cycles=0,peers={},job=p["job"],root=root,parent_pid=pid)
         self.assign(p["job"],peer);p["peers"][peer]=peer
         self.debug_send(peer,3)
         assert self.continued[peer].wait(2),"fake peer did not pass actual creation gate"

@@ -45,6 +45,9 @@ class STARTUPEX(C.Structure):
     _fields_=[("StartupInfo",STARTUP),("lpAttributeList",H)]
 class PI(C.Structure):
     _fields_=[("hProcess",H),("hThread",H),("dwProcessId",DWORD),("dwThreadId",DWORD)]
+class PBI(C.Structure):
+    _fields_=[("ExitStatus",C.c_int32),("PebBaseAddress",H),("AffinityMask",SZ),
+        ("BasePriority",C.c_int32),("UniqueProcessId",SZ),("InheritedFromUniqueProcessId",SZ)]
 class TOKEN_USER(C.Structure):
     _fields_=[("Sid",H),("Attributes",DWORD)]
 
@@ -72,6 +75,9 @@ class WinAPI:
         self.k=C.WinDLL("kernel32",use_last_error=True)
         self.a=C.WinDLL("advapi32",use_last_error=True)
         self.p=C.WinDLL("psapi",use_last_error=True)
+        self.nt=C.WinDLL("ntdll")
+        self._bind(self.nt,"NtQueryInformationProcess",
+                   [H,C.c_int,C.POINTER(PBI),DWORD,C.POINTER(DWORD)],C.c_int32)
         self._bind(self.k,"CreateJobObjectW",[C.POINTER(SA),W.LPCWSTR],H)
         self._bind(self.k,"SetInformationJobObject",[H,C.c_int,H,DWORD],W.BOOL)
         self._bind(self.k,"QueryInformationJobObject",[H,C.c_int,H,DWORD,C.POINTER(DWORD)],W.BOOL)
@@ -179,6 +185,14 @@ class WinAPI:
         self.check(self.k.GetProcessTimes(h,C.byref(created),C.byref(exited),C.byref(kernel),
             C.byref(user)),"process creation identity")
         return dict(image=str(Path(image.value).resolve()),created=created.value)
+    def parent_pid(self,h,pid):
+        # ProcessBasicInformation on the retained peer, never a PID lookup of its parent.
+        info=PBI();used=DWORD();size=C.sizeof(info)
+        status=self.nt.NtQueryInformationProcess(h,0,C.byref(info),size,C.byref(used))
+        parent=info.InheritedFromUniqueProcessId
+        require(status==0 and used.value==size and info.UniqueProcessId==pid and
+                0<parent<=0xffffffff and parent!=pid,"invalid native peer parent query")
+        return parent
     def snapshot(self,h):
         # A positive signal is stable. Never cache counters/status from before
         # that signal as final, or turn WAIT_FAILED into a live observation.
@@ -598,9 +612,11 @@ class OwnedJob:
                     "pre-execution peer memory cap or early exit")
             if self.on_create is not None:
                 require(copied,"unowned peer path")
+                parent_pid=self.api.parent_pid(owned,pid)
+                require(parent_pid in self.debugger.active,"inactive native peer parent")
                 self.debugger.check()
-                self.on_create(self,pid,ident)
-                ident=self.public_identity(ident,expected)
+                self.on_create(self,pid,dict(ident,parent_pid=parent_pid))
+                ident=dict(self.public_identity(ident,expected),parent_pid=parent_pid)
             self.publish(pid,dict(handle=owned,role="peer",identity=ident,peer_job=nested,last=snapshot))
         except BaseException:
             self.release(owned,nested)
@@ -900,6 +916,17 @@ class Guard:
                 elapsed_s=self.clock()-self.started,monitor_ticks=self.ticks,jobs=owned,
                 active_request=dict(self.context))
             if self.monitor_origin is not None:self.failure["monitor_origin"]=self.monitor_origin
+            if reason=="phase-deadline":
+                # The pre-reap receipt must precede reap, but a stalled disk must
+                # not postpone termination. Use each admitted Job's primary under
+                # its reap lock. The independent timer keeps its own duplicate.
+                for job in self.jobs:
+                    if job.closed or not hasattr(job,"api"):continue
+                    try:
+                        with getattr(job,"lock",self.lock):
+                            if not job.closed:job.api.terminate(job.job)
+                    except BaseException as exc:
+                        self.failure.setdefault("phase_terminate_errors",[]).append(type(exc).__name__)
             try:self.store.failure(self.failure)
             except BaseException as exc:self.failure["evidence_write_error"]=type(exc).__name__
             # Finish every attempted reap before formatting its public summary.

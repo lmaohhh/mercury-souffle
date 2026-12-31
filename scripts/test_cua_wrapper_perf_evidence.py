@@ -1,4 +1,5 @@
 """Synthetic result-contract checks; inherit the actual offline pipeline and controls."""
+import copy
 import hashlib
 import json
 import sys
@@ -67,11 +68,73 @@ class Evidence(original.SyntheticFullPipeline):
             floor = sum(path.stat().st_size for path in self.results.iterdir()
                         if path.name not in ("run.json", "summary.json", "console.jsonl", "cleanup.jsonl"))
             floor += sum(len(c.compact(x)) + 1 for x in log + groups)
-            run["monitor"]["artifact_peak_bytes"] = floor
+            self.assertEqual(c.ArtifactStore.reserve, 65536)
+            run["monitor"]["artifact_peak_bytes"] = floor + 65536
             result = verify()
             self.assertEqual([result[key] for key in ("events", "timing_rows", "joint_cells",
                 "unique_allocation_events", "sessions", "native_lifetimes")], [2222, 1728, 432, 72, 43, 552])
             self.assertLess(floor, result["artifact_bytes"])
+            # Only the peak changes; the sampled floor excludes both final puts.
+            run["monitor"]["artifact_peak_bytes"] -= 1
+            with self.assertRaisesRegex(c.Invalid, "monitor artifact peak"):
+                verify()
+
+    def test_retained_cargo_output_at_measurement_and_replay(self):
+        # A separate unmeasured tree from the same offline pipeline fixtures.
+        args = copy.copy(self.args)
+        output = self.root / "admission"
+        args.output = str(output)
+        fake.fake_build(args)
+        original = verifier.verify_build(args)
+        self.assertEqual(verifier.verify_build(args, measuring=True)[0], original)
+        static = output / "static"
+        key = "candidate-alloc"
+        log = static / "logs/candidate-alloc.stdout"
+        stdout = log.read_bytes()
+        artifact = c.strict_json(stdout)
+        exe = static / "targets/candidate-alloc/synthetic-libtest.exe"
+        self.assertEqual(artifact["executable"], str(exe))
+        image = exe.read_bytes()
+        # Same bytes in a second admissible location must not make an
+        # edited compiler path interchangeable with the recorded one.
+        other = static / "targets/candidate-time/other.exe"
+        for fault, reason in (("image", "compiler output"), ("path", "compiler output"),
+                              ("log", "compiler log"), ("fresh", "cached worker"),
+                              ("profile", "compiler metadata"), ("duplicate", "expected one")):
+            with self.subTest(fault=fault):
+                build = copy.deepcopy(original)
+                worker = build["builds"][key]
+                exe.write_bytes(image)
+                log.write_bytes(stdout)
+                other.unlink(missing_ok=True)
+                if fault == "image":
+                    exe.write_bytes(b"!" + image[1:])
+                    # Even rebinding the compiler receipt cannot change the copy.
+                    worker["compiler_output"] = dict(path=exe.relative_to(static).as_posix(),
+                                                     sha256=c.file_hash(exe), bytes=len(image))
+                elif fault == "path":
+                    other.write_bytes(image)
+                    log.write_bytes(c.compact(dict(artifact, executable=str(other))) + b"\n")
+                elif fault == "log":
+                    log.write_bytes(b" " + stdout)
+                elif fault == "fresh":
+                    log.write_bytes(c.compact(dict(artifact, fresh=True)) + b"\n")
+                elif fault == "profile":
+                    log.write_bytes(c.compact(dict(artifact, profile=dict(test=True, opt_level="0"))) + b"\n")
+                else:
+                    log.write_bytes(stdout + stdout)
+                if fault != "log":
+                    worker["stdout_sha256"] = c.file_hash(log)
+                # Reach the binding check, not generic static hash drift.
+                for path in (log, exe, other):
+                    if path.exists():
+                        name = path.relative_to(static).as_posix()
+                        build["static_sizes"][name] = path.stat().st_size
+                        build["static_inventory"][name] = c.file_hash(path)
+                (output / "build.json").write_bytes(c.compact(build) + b"\n")
+                for measuring in (True, False):
+                    with self.subTest(measuring=measuring), self.assertRaisesRegex(c.Invalid, reason):
+                        verifier.verify_build(args, measuring=measuring)
 
     def test_footer_per_session_not_just_a_file(self):
         def footer(rows):
@@ -152,6 +215,27 @@ class Evidence(original.SyntheticFullPipeline):
             self.assertEqual(verify()["status"], "verified")
             first["start_s"] = first["end_s"] * .25
             self.assertEqual(verify()["status"], "verified")
+
+    def test_timing_peer_parent_cannot_be_rebound_to_sibling(self):
+        event = next(e for e in verifier.jsonl(self.results / "events.jsonl")
+                     if e["role"] == "timing" and e["arm"] == "B0" and e["request"]["case"] == "T1")
+        with self.changes("cleanup.jsonl", "peer-evidence.json") as (verify, groups, evidence):
+            group = next(g for g in groups if event["session"] in g["sessions"])
+            final = group["final_processes"]
+            sibling = event["session"].rsplit(":", 1)[0] + ":B1"
+            other = final[group["sessions"].index(sibling)]
+            receipt = next(r for r in evidence["sessions"] if r["event_id"] == event["event_id"])
+            i = next(i for i, p in enumerate(final) if p["pid"] == receipt["pid"])
+            ident = final[i]["identity"]
+            self.assertEqual(ident.get("parent_pid"), event["worker_pid"])
+            self.assertNotEqual(other["pid"], event["worker_pid"])
+            # Keep all gate/final copies and the trace commitment consistent.
+            before = group["before"]
+            for row in (ident, before["processes"][i]["identity"], before["events"][i]):
+                row["parent_pid"] = other["pid"]
+            receipt["identity_sha256"] = hashlib.sha256(fake.encoded(ident)).hexdigest()
+            with self.assertRaisesRegex(c.Invalid, "native peer parent"):
+                verify()
 
     def test_pre_reap_samples_and_members_are_not_ignored(self):
         def peer(before):

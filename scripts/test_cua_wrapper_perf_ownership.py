@@ -56,6 +56,8 @@ class Boundary(w.WinAPI):
     """
     def __init__(self):
         self.k = self
+        self.nt = self
+        self.basic = (0, 0, 8, 7)
         self.log, self.stale, self.pipes = [], [], []
         self.closed, self.live, self.resumed = set(), set(), set()
         self.groups, self.aliases = {}, {}
@@ -130,6 +132,16 @@ class Boundary(w.WinAPI):
         pid = {59: 7, 107: 7, 68: 8, 108: 8}[handle]
         return dict(image=ROOT if pid == 7 else PEER,
                     created=pid + int(handle == 108 and self.mismatch))
+
+    def NtQueryInformationProcess(self, handle, kind, info, size, returned):
+        self.hit("parent", handle)
+        if (handle, kind) != (68, 0):
+            raise AssertionError("expected ProcessBasicInformation on the owned peer")
+        status, short, child, parent = self.basic
+        info._obj.UniqueProcessId = child
+        info._obj.InheritedFromUniqueProcessId = parent
+        returned._obj.value = size - short
+        return status
 
     def snapshot(self, handle):
         self.hit("sample", handle)
@@ -690,6 +702,14 @@ class Ownership(unittest.TestCase):
         path.open.assert_called_once_with("xb")
         self.assertEqual(sink.getvalue(), b"812\n")
 
+    def test_parent_query_must_identify_the_exact_peer(self):
+        for status, short, child, parent in ((-1, 0, 8, 7), (0, 1, 8, 7),
+                                              (0, 0, 9, 7), (0, 0, 8, 0), (0, 0, 8, 8)):
+            with self.subTest(status=status, short=short, child=child, parent=parent):
+                self.api.basic = status, short, child, parent
+                with self.assertRaises(w.Invalid):
+                    self.api.parent_pid(68, 8)
+
     def test_exact_receipt_and_retirement(self):
         calls = []
         job = self.registered(lambda j, p, i: calls.append(("enter", p)),
@@ -703,6 +723,7 @@ class Ownership(unittest.TestCase):
         self.assertEqual(job.peer_cycles(), 17)
         ident = job.processes[8]["identity"]
         self.assertEqual(job.retired_peer(8, ident), 17)
+        self.assertEqual(ident["parent_pid"], pid)
         with self.assertRaises(w.Invalid):
             job.retired_peer(8, dict(ident, created=99))
         self.assertEqual(calls, [("enter", 8), ("exit", 8)])

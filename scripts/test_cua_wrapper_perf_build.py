@@ -437,9 +437,11 @@ class MatchedBuild(unittest.TestCase):
             self.fail(f"unrecognized command boundary: {args}")
         return SimpleNamespace(returncode=0, stdout=stdout, stderr=b"")
 
-    def drive(self):
+    def drive(self, at_preflight=None):
         def fake_preflight(directory):
             self.preflight.append(directory)
+            if at_preflight is not None:
+                at_preflight(self.output / "static")
             return {"status": "SYNTHETIC ONLY"}
         windows = SimpleNamespace(private_directory=lambda path: path.mkdir(),
                                   hosted_preflight=fake_preflight)
@@ -538,6 +540,104 @@ class MatchedBuild(unittest.TestCase):
                                ("foreign", "compiler executable escape")):
             with self.subTest(defect=defect):
                 self.reject(defect, reason)
+
+    def reject_at_publication(self, mutate, reason):
+        with self.assertRaisesRegex(Invalid, reason):
+            self.drive(mutate)
+        self.assertEqual(self.preflight, [self.output / "preflight-private"])
+        self.assertFalse((self.output / "build.json").exists())
+
+    def test_late_shared_alloc_output_drift(self):
+        def change(static):
+            # After the final worker check, before the static inventory. No
+            # change to the staged image, log, other mode, length or names.
+            exe = static / "targets/candidate-time/candidate-alloc.exe"
+            data = (static / "inputs/candidate-alloc.exe").read_bytes()
+            self.assertEqual(exe.read_bytes(), data)
+            exe.write_bytes(b"!" + data[1:])
+        self.reject_at_publication(change, "compiler output")
+
+    def test_late_worker_log_drift(self):
+        def change(static):
+            log = static / "logs/baseline-alloc.stdout"
+            log.write_bytes(b" " + log.read_bytes())  # Same JSON, different run receipt.
+        self.reject_at_publication(change, "compiler log")
+
+    def test_late_control_copy_drift(self):
+        def change(static):
+            (static / "inputs/control-time.exe").write_bytes(b"changed")
+        self.reject_at_publication(change, "staged worker")
+
+    @staticmethod
+    def cargo_files(static, second_target):
+        root = static / "targets/baseline-time/release"
+        (root / ".fingerprint/pkg").mkdir(parents=True)
+        (root / ".fingerprint/pkg/lib-pkg").write_bytes(b"fingerprint")
+        (root / ".cargo-lock").write_bytes(b"")
+        (root / "empty").mkdir()
+        script = root / "build-script-build.exe"
+        script.write_bytes(b"synthetic dependency")
+        alias = static / "targets" / second_target / "release/build_script_build-01.exe"
+        alias.parent.mkdir(parents=True, exist_ok=True)
+        alias.hardlink_to(script)
+
+    def test_shared_alloc_and_local_cargo_links_reach_admission(self):
+        import cua_wrapper_perf_common as common
+
+        def populate(static):
+            self.cargo_files(static, "baseline-time")
+            objects = static / "targets/candidate-time"
+            (objects / "local-copy.exe").hardlink_to(objects / "candidate-alloc.exe")
+        self.assertEqual(self.drive(populate)["status"], "built")
+        record = json.loads((self.output / "build.json").read_bytes())
+        common.OutputInventory(self.output, record, complete=False)
+        prefix = "targets/baseline-time/release/"
+        self.assertEqual(record["static_sizes"][prefix + ".cargo-lock"], 0)
+        self.assertEqual(record["static_inventory"][prefix + ".fingerprint/pkg/lib-pkg"], sha(b"fingerprint"))
+
+    def test_compiler_receipts_use_static_relative_paths(self):
+        self.drive()
+        record = json.loads((self.output / "build.json").read_bytes())
+        for label in ("baseline", "candidate"):
+            for mode in ("time", "alloc"):
+                key = label + "-" + mode
+                path = f"targets/{label}-time/{key}.exe"
+                image = (self.output / "static/inputs" / (key + ".exe")).read_bytes()
+                self.assertEqual(record["builds"][key].get("compiler_output"),
+                                 dict(path=path, sha256=sha(image), bytes=len(image)))
+
+    def test_cross_target_dependency_link_stops_publication(self):
+        self.reject_at_publication(lambda static: self.cargo_files(static, "baseline-alloc"),
+                                   "static link group")
+
+    def test_shared_tree_worker_alias_stops_publication(self):
+        def alias(static):
+            objects = static / "targets/baseline-time"
+            alloc = objects / "baseline-alloc.exe"
+            alloc.unlink()
+            alloc.hardlink_to(objects / "baseline-time.exe")
+        self.reject_at_publication(alias, "worker output reused")
+
+    def test_serialized_build_cap_includes_lf(self):
+        import cua_wrapper_perf_common as common
+
+        # Scale only the cap; exercise actual serialization, not a fake len().
+        # Equal-width output paths keep the embedded peer argv the same size.
+        self.drive()
+        reference = (self.output / "build.json").read_bytes()
+        self.assertEqual(reference, common.compact(json.loads(reference)) + b"\n")
+        self.output = self.args.output = self.home / "fit"
+        with mock.patch.object(common, "BUILD_JSON_CAP", len(reference), create=True):
+            self.assertEqual(self.drive()["status"], "built")
+            raw = (self.output / "build.json").read_bytes()
+            self.assertEqual(len(raw), len(reference))
+            common.OutputInventory(self.output, json.loads(raw), complete=False)
+        self.output = self.args.output = self.home / "big"
+        with mock.patch.object(common, "BUILD_JSON_CAP", len(reference) - 1, create=True), \
+                self.assertRaisesRegex(Invalid, "build.json cap"):
+            self.drive()
+        self.assertFalse((self.output / "build.json").exists())
+        self.assertEqual(common.BUILD_JSON_CAP, 128 * 1024 * 1024)
 
     def test_preserved_build_guards(self):
         for defect, reason in (("lock", "lock mismatch"), ("release", "release profile drift"),

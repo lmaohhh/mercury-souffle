@@ -1,7 +1,7 @@
 """Exact source archives and matched, locked ordinary-release builds (hosted only)."""
 from __future__ import annotations
 import difflib
-import json
+import hashlib
 import os
 from pathlib import Path
 import re
@@ -11,7 +11,8 @@ import tarfile
 import time
 import tomllib
 from cua_wrapper_perf_common import (BASE, Invalid, MIB, compact, confined, digest,
-    file_hash, relative, require, sha, host_windows, CASES, integer, strict_json)
+    file_hash, relative, require, sha, host_windows, CASES, integer, strict_json,
+    build_bytes, OutputInventory, exact, launch_spellings)
 
 MODULE="crates/gateway/src/cua.rs"
 FEATURE_MANIFEST="crates/gateway/core/Cargo.toml"
@@ -227,40 +228,113 @@ def extract_archive(tar_path, destination):
                 require(target.stat().st_size==member.size,"truncated archive")
 
 
+def _compiler_record(log, expected_sha256=None):
+    """Select exactly one gateway libtest from bounded, unambiguous Cargo lines."""
+    match = None
+    checksum = hashlib.sha256() if expected_sha256 is not None else None
+    with Path(log).open("rb") as stream:
+        for line in iter(lambda: stream.readline(4*MIB + 1), b""):
+            require(len(line) <= 4*MIB, "compiler JSON line cap")
+            if checksum is not None:
+                checksum.update(line)
+            try:
+                value = strict_json(line)
+            except (ValueError, RecursionError) as error:
+                raise Invalid("non-JSON compiler stdout") from error
+            require(isinstance(value, dict), "compiler message fields")
+            if value.get("reason") != "compiler-artifact" or value.get("executable") is None:
+                continue
+            target, profile = value.get("target"), value.get("profile")
+            require(isinstance(target, dict) and isinstance(profile, dict), "compiler artifact fields")
+            if target.get("name") == "mercury_gateway_core" and profile.get("test") is True:
+                require(match is None, "expected one gateway libtest executable")
+                require(isinstance(value["executable"], str) and value["executable"], "compiler executable path")
+                match = value
+    require(match is not None, "expected one gateway libtest executable")
+    if checksum is not None:
+        require(checksum.hexdigest() == expected_sha256, "compiler log drift while reading")
+    return match
+
+
 def compiler_executable(log, target_root, build_root=None):
-    matches=[]
-    with Path(log).open("rb") as f:
-        for line in f:
-            require(len(line)<=4*MIB,"compiler JSON line cap")
-            if not line.strip():continue
-            try:value=json.loads(line)
-            except ValueError:raise Invalid("non-JSON compiler stdout")
-            if (value.get("reason")=="compiler-artifact" and
-                value.get("target",{}).get("name")=="mercury_gateway_core" and
-                value.get("profile",{}).get("test") is True and value.get("executable")):
-                p=Path(value["executable"]).resolve()
-                # Libtest executables may live in the Cargo build directory.
-                roots = [target_root] if build_root is None else [target_root, build_root]
-                require(p.is_file() and any(p.is_relative_to(Path(d).resolve()) for d in roots),
-                        "compiler executable escape/missing")
-                matches.append(p)
-    require(len(matches)==1,"expected one gateway libtest executable")
-    return matches[0]
+    reported = Path(_compiler_record(log)["executable"])
+    # Cargo may return a libtest in the archive's shared build directory.
+    # Establish the allowed prefix before touching any path named in the log.
+    for root in (target_root, build_root):
+        if root is None:
+            continue
+        for base in (Path(root), Path(root).resolve()):
+            for spelling in launch_spellings(base):
+                if reported.is_relative_to(spelling):
+                    path = confined(root, reported.relative_to(spelling).as_posix())
+                    require(path.is_file(), "compiler executable escape/missing")
+                    return path.resolve()
+    raise Invalid("compiler executable escape/missing")
+
+
+def _compiler_metadata(value):
+    require(value.get("fresh") is False, "cached worker instead of a fresh libtest")
+    features = value.get("features", [])
+    require(isinstance(features, list) and all(isinstance(f, str) for f in features), "compiler features")
+    return dict(profile=value["profile"], features=sorted(features), target=value["target"]["name"])
 
 
 def compiler_metadata(log):
-    records=[]
-    with Path(log).open("rb") as f:
-        for line in f:
-            value=json.loads(line)
-            if (value.get("reason")=="compiler-artifact" and value.get("executable") and
-                value.get("target",{}).get("name")=="mercury_gateway_core" and
-                value.get("profile",{}).get("test") is True):
-                require(value.get("fresh") is False, "cached worker instead of a fresh libtest")
-                records.append(dict(profile=value["profile"],features=sorted(value.get("features",[])),
-                    target=value["target"]["name"]))
-    require(len(records)==1,"compiler metadata inventory")
-    return records[0]
+    return _compiler_metadata(_compiler_record(log))
+
+
+def verify_compiler_receipts(static, record):
+    """Join each retained Cargo message, compiler file and staged image at cold boundaries."""
+    hashes, sizes = record["static_inventory"], record["static_sizes"]
+    builds, images = record.get("builds"), record["executables"]
+    labels, modes = ("baseline", "candidate"), ("time", "alloc")
+    require(isinstance(builds, dict) and
+            set(builds) == {f"{label}-{mode}" for label in labels for mode in modes},
+            "compiler build inventory")
+    require(set(images) == set(builds) | {"control-time", "control-alloc"}, "executable inventory")
+    for key, image in images.items():
+        name = f"inputs/{key}.exe"
+        require(image.get("path") == "static/" + name and hashes.get(name) == sha(image.get("sha256"))
+                and integer(sizes.get(name), 1), "staged worker drift")
+    for mode in modes:
+        require(images["baseline-" + mode]["sha256"] == images["control-" + mode]["sha256"],
+                "identical control mismatch")
+
+    seen = []
+    for label in labels:
+        for mode in modes:
+            key = label + "-" + mode
+            worker = builds[key]
+            target, objects = "targets/" + key, "targets/" + label + "-time"
+            require(isinstance(worker, dict) and worker.get("target_dir") == target and
+                    worker.get("build_dir") == objects,
+                    "worker directory binding")
+            integer(worker.get("returncode"), 0, 0)
+            for stream in ("stdout", "stderr"):
+                require(hashes.get(f"logs/{key}.{stream}") == sha(worker.get(stream + "_sha256")),
+                        "compiler log drift")
+            cargo = _compiler_record(confined(static, f"logs/{key}.stdout"), worker["stdout_sha256"])
+            exact(worker.get("compiler_artifact"), _compiler_metadata(cargo), "compiler metadata drift")
+
+            # Never open a path supplied by a retained log. Match it to the
+            # enumerated path, not just to some other file with equal bytes.
+            output = worker.get("compiler_output")
+            require(isinstance(output, dict), "missing compiler output receipt")
+            name = output.get("path")
+            require(isinstance(name, str) and name in hashes and
+                    name.startswith((target + "/", objects + "/")), "compiler output directory drift")
+            path = confined(static, name)
+            reported = Path(cargo["executable"])
+            require(any(reported == Path(spelling) for base in (path, static.resolve() / name)
+                        for spelling in launch_spellings(base)), "compiler output path drift")
+            require(not any(path.samefile(other) for other in seen), "worker output reused")
+            seen.append(path)
+            staged = f"inputs/{key}.exe"
+            exact(output, dict(path=name, sha256=hashes[name], bytes=sizes[name]), "compiler output drift")
+            require(hashes[name] == hashes[staged] and sizes[name] == sizes[staged],
+                    "compiler output differs from staged worker")
+        require(images[label + "-time"]["sha256"] != images[label + "-alloc"]["sha256"],
+                "allocation image reused for timing")
 
 
 def clean_environment():
@@ -372,7 +446,10 @@ def build(args):
                     "worker output reused")
             workers[key] = exe
             dest=inputs/(key+".exe");shutil.copyfile(exe,dest)
-            require(file_hash(exe)==file_hash(dest),"executable copy mismatch")
+            checksum = file_hash(exe)
+            require(checksum == file_hash(dest), "executable copy mismatch")
+            receipt["compiler_output"] = dict(path=exe.relative_to(static.resolve()).as_posix(),
+                                              sha256=checksum, bytes=exe.stat().st_size)
             receipt["compiler_artifact"]=compiler_metadata(str(logs/key)+".stdout")
             record["builds"][key]=receipt
             record["executables"][key]=dict(path=dest.relative_to(output).as_posix(),sha256=file_hash(dest))
@@ -403,11 +480,16 @@ def build(args):
         require(inventory(sources/label)==record["sources"][label]["overlaid"],"build modified sources")
     from cua_wrapper_perf_win import hosted_preflight
     record["preflight"]=hosted_preflight(output/"preflight-private")
-    record["static_inventory"]=inventory(static)
-    record["static_sizes"]={name:confined(static,name).stat().st_size for name in record["static_inventory"]}
+    record["static_inventory"], record["static_sizes"] = OutputInventory.capture_static(static)
+    verify_compiler_receipts(static, record)
     image = peer.relative_to(static).as_posix()
     require(record["static_inventory"].get(image) == record["peer"]["sha256"] and
             record["static_sizes"].get(image) == record["peer"]["bytes"], "common peer image drift")
-    (output/"build.json").write_bytes(compact(record)+b"\n")
-    return dict(status="built",build_sha256=file_hash(output/"build.json"),
+    data = build_bytes(record)  # Enforce the reader's cap, including LF, before publication.
+    receipt = output / "build.json"
+    with receipt.open("xb") as stream:
+        require(stream.write(data) == len(data), "short build.json write")
+    checksum = file_hash(receipt)
+    require(checksum == digest(data), "build.json publication drift")
+    return dict(status="built",build_sha256=checksum,
                 native_measurement="NOT RUN",executables=len(record["executables"]))

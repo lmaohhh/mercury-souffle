@@ -38,6 +38,7 @@ class LinePump:
     def __init__(self,stream,kind,session,store):
         self.stream=stream;self.kind=kind;self.session=session;self.store=store
         self.queue=queue.Queue(maxsize=64);self.error=None;self.footer=False
+        self.request_id=self._line_request=self.reply_to=None
         self.thread=threading.Thread(target=self._read,daemon=True);self.thread.start()
     def _emit(self,line):
         if self.kind=="stdout" and line.startswith(PREFIX):
@@ -49,7 +50,7 @@ class LinePump:
                 self.store.append("console.jsonl",dict(session=self.session,kind="marked-json-error-digest",
                     bytes=len(line),sha256=digest(line)))
                 raise
-            self.queue.put_nowait(parsed);return
+            self.queue.put_nowait((self._line_request,parsed));return
         if self.kind=="stderr":
             self.store.append("console.jsonl",dict(session=self.session,kind="stderr-digest",
                 bytes=len(line),sha256=digest(line)))
@@ -69,13 +70,18 @@ class LinePump:
         try:
             while True:
                 chunk=self.stream.read(4096)
+                # Stamp at read, not parse/dequeue. Every line starting in this
+                # chunk belongs to the same send, even if get() wakes the caller.
+                request_id=self.request_id
                 if not chunk:break
                 total+=len(chunk);require(total<=MIB,"per-session console cap")
+                if not pending:self._line_request=request_id
                 pending+=chunk
                 while b"\n" in pending:
                     line,pending=pending.split(b"\n",1)
                     require(len(line)<=32768,"stdout line cap")
                     self._emit(line.rstrip(b"\r"))
+                    self._line_request=request_id  # first byte of the next line
                 require(len(pending)<=32768,"unterminated stdout line cap")
             require(not pending.strip(),"unterminated child output")
             self.queue.put_nowait(None)
@@ -91,7 +97,11 @@ class LinePump:
                 value=self.queue.get(timeout=.01)
                 # Reader can fail after the pre-wait check but before enqueuing EOF.
                 if self.error:raise self.error
-                return value
+                if value is None:return None
+                self.reply_to,parsed=value
+                self.request_id=None
+                require(parsed is not None,"null marked response")
+                return parsed
             except queue.Empty:continue
     def finish(self,guard):
         self.thread.join(timeout=.1);guard.check()
@@ -127,15 +137,19 @@ class Worker:
             scheduled_row=dict(run.active_plan) if role=="timing" else None)
         if op!="ping":require(iterations<=self.cases[case]["max_iterations"],"prepared pool bound")
         raw=compact(request)+b"\n";require(len(raw)<=4096,"request cap")
-        run.begin_command(self.job,self.home,request)
+        run.begin_command(self.job,self.home,request,worker_pid=self.pid)
         before=self.job.peer_cycles()
         worker_before=self.job.exited(self.pid)["cycles"]
         wall_start=time.perf_counter_ns();started=run.guard.clock()-run.guard.started
         result=None
         try:
+            # Lock acquisition and both counter snapshots spend the same budget.
+            run.guard.check()
+            self.out.request_id=event_id
             self.streams[0].write(raw);self.streams[0].flush()
             result=self.out.get(run.guard)
             require(result is not None,"worker EOF before correlated response")
+            require(self.out.reply_to==event_id,"premature marked response")
             response(request,result)
             diagnostics=result.get("diagnostics")
             if op=="ping":
@@ -329,11 +343,12 @@ class Measurement:
         require(stat.S_ISREG(st.st_mode) and st.st_size==receipt["bytes"] and
                 file_hash(file)==receipt["sha256"],"private static input drift")
 
-    def begin_command(self,job,home,request):
+    def begin_command(self,job,home,request,*,worker_pid):
         with self.store.lock:
             require(self.active is None and not self.inputs and home in self.home_sessions,
                     "overlapping or unowned command")
-            self.active=dict(job=job,home=home,request=request,peers=[],observed=set())
+            self.active=dict(job=job,home=home,worker_pid=integer(worker_pid,1,0xffffffff),
+                             request=request,peers=[],observed=set())
 
     def register_peer(self,job,pid,identity):
         # Invoked by the debug thread AFTER exact image, nested Job and
@@ -341,6 +356,8 @@ class Measurement:
         with self.store.lock:
             a=self.active
             require(a and a["job"] is job and a["request"]["case"] in ("T1","T2"),"unowned native command")
+            require(integer(identity.get("parent_pid"),1,0xffffffff)==a["worker_pid"],
+                    "native peer parent mismatch")
             peers=a["peers"];image=Path(identity["image"]);root=image.parent
             require(len(peers)<(2 if a["request"]["op"]=="alloc" else 1) and
                     all(p.get("exit") and not p["root"].exists() for p in peers),"extra or overlapping native peer")
@@ -359,6 +376,7 @@ class Measurement:
             self.inputs.update({str(root/name):v for name,v in inputs.items()})
             self.instances.add(instance)
             peers.append(dict(pid=pid,root=root,inputs=inputs,identity=dict(created=identity["created"],
+                parent_pid=identity["parent_pid"],
                 path_sha256=digest(identity["image"].encode("utf8")),image_sha256=inputs[PEER_NAME]["sha256"])))
 
     def peer_exiting(self,job,pid):
