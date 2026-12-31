@@ -160,7 +160,7 @@ def fake_build(args):
             exe=target/"synthetic-libtest.exe"
             exe.write_bytes(("SYNTHETIC NOT EXECUTABLE "+target.name).encode())
             out.write_bytes(c.compact(dict(reason="compiler-artifact",target={"name":"mercury_gateway_core"},
-                profile={"test":True},features=[b.FEATURE] if "--features" in argv else [],
+                profile={"test":True},fresh=False,features=[b.FEATURE] if "--features" in argv else [],
                 executable=str(exe)))+b"\n")
         elif argv[0]=="rustc":
             assert Path(argv[argv.index("-o")-1])==Path(args.output)/"static/sources/candidate"/b.PEER_SOURCE
