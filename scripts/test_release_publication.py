@@ -699,6 +699,30 @@ class ExactGate(unittest.TestCase):
             gate.validate_gate(api,proof,context)
 
 
+class DownloadNegotiation(unittest.TestCase):
+    def test_actions_redirects_and_release_assets_request_their_own_media_types(self):
+        observed = []
+
+        class Receiver:
+            def open(self, request, timeout):
+                observed.append((request.full_url, request.get_header("Accept")))
+                return io.BytesIO(b"payload")
+
+        api = object.__new__(gate.Api)
+        api.token = ""
+        api.opener = Receiver()
+        for route, expected in (
+            ("/actions/jobs/13/logs", "application/vnd.github+json"),
+            ("/actions/artifacts/17/zip", "application/vnd.github+json"),
+            ("/releases/assets/19", "application/octet-stream"),
+        ):
+            with self.subTest(route=route):
+                path = gate.API_ROOT + route
+                self.assertEqual(api.download(path, maximum=7), b"payload")
+                self.assertEqual(observed.pop(), ("https://api.github.com" + path, expected))
+        self.assertFalse(observed)
+
+
 class TrustedArtifact(unittest.TestCase):
     def fixture(self):
         api = FakeGithub()
