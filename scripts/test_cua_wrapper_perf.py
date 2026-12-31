@@ -740,10 +740,17 @@ class SupervisorMechanisms(unittest.TestCase):
         measurement.guard.check.assert_called_once_with()
 
     def test_default_watchdog_uses_the_high_resolution_monotonic_counter(self):
-        with mock.patch.object(w.threading, "Thread", NoThread):
-            guard = w.Guard(mock.Mock())
-        self.assertIs(guard.clock, time.perf_counter)
-        self.assertEqual(guard.deadline - guard.started, 115)
+        # Fractional counter origins exercise both rounding directions across 256s.
+        for start in (None, 200.0000001, 200.0000006):
+            with self.subTest(start=start), mock.patch.object(w.threading, "Thread", NoThread):
+                if start is None:
+                    guard = w.Guard(mock.Mock())
+                    self.assertIs(guard.clock, time.perf_counter)
+                else:
+                    guard = w.Guard(mock.Mock(), clock=lambda: start)
+                    self.assertEqual(guard.started, start)
+                # Check the absolute deadline: subtracting two floats can lose a bit.
+                self.assertEqual(guard.deadline, guard.started + 115)
 
     def test_debug_creation_gate_precedes_continue_and_preserves_exceptions(self):
         order=[]

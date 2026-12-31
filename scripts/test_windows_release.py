@@ -118,6 +118,28 @@ class WorkflowContract(unittest.TestCase):
         self.assertLess(probe.index("if ($LASTEXITCODE -ne 0)"), probe.index(receipt))
         self.assertLess(probe.index(receipt), probe.index("throw 'Windows Job preflight failed"))
 
+    def test_failed_mechanisms_leave_a_fixed_public_marker_before_inventories(self):
+        source = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        checks = source.split("- name: Check the native fixture and matched supervisor mechanisms", 1)[1].split("- name:", 1)[0]
+        self.assertIn("id: mechanisms", checks)
+        self.assertNotIn("continue-on-error", checks)
+        condition = "if: failure() && steps.mechanisms.outcome == 'failure'"
+        self.assertEqual(source.count(condition), 1)
+        marker = source.split(condition, 1)[1].split("- name:", 1)[0]
+        self.assertLess(source.index(checks), source.index(condition))
+        self.assertLess(source.index(condition), source.index("uses: actions/upload-artifact@"))
+        receipt = "cua-preflight-failure.json"
+        self.assertIn("Join-Path $env:RUNNER_TEMP '" + receipt + "'", marker)
+        self.assertIn("[System.IO.FileMode]::CreateNew", marker)
+        self.assertIn('[Text.Encoding]::UTF8.GetBytes(\'{"stage":"mechanisms","status":"failed"}\')', marker)
+        self.assertIn("$file.Write($bytes, 0, $bytes.Length)", marker)
+        self.assertNotIn("PERF_OUTPUT", marker)
+        self.assertNotIn("PROBE_ROOT", marker)
+        self.assertNotIn("MERCURY_CUA_TEST_BASE_ARCHIVE", marker)
+        upload = source.split("uses: actions/upload-artifact@", 1)[1]
+        self.assertIn("${{ runner.temp }}/" + receipt, upload)
+        self.assertIn("if-no-files-found: error", upload)
+
     def test_matched_perf_exports_the_complete_safe_results_layout(self):
         import fnmatch
         import re
