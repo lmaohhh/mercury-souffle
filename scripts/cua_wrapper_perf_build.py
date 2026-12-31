@@ -8,6 +8,7 @@ import re
 import shutil
 import subprocess
 import tarfile
+import time
 import tomllib
 from cua_wrapper_perf_common import (BASE, Invalid, MIB, compact, confined, digest,
     file_hash, relative, require, sha, host_windows, CASES, integer, strict_json)
@@ -226,7 +227,7 @@ def extract_archive(tar_path, destination):
                 require(target.stat().st_size==member.size,"truncated archive")
 
 
-def compiler_executable(log, target_root):
+def compiler_executable(log, target_root, build_root=None):
     matches=[]
     with Path(log).open("rb") as f:
         for line in f:
@@ -238,7 +239,9 @@ def compiler_executable(log, target_root):
                 value.get("target",{}).get("name")=="mercury_gateway_core" and
                 value.get("profile",{}).get("test") is True and value.get("executable")):
                 p=Path(value["executable"]).resolve()
-                require(p.is_relative_to(Path(target_root).resolve()) and p.is_file(),
+                # Libtest executables may live in the Cargo build directory.
+                roots = [target_root] if build_root is None else [target_root, build_root]
+                require(p.is_file() and any(p.is_relative_to(Path(d).resolve()) for d in roots),
                         "compiler executable escape/missing")
                 matches.append(p)
     require(len(matches)==1,"expected one gateway libtest executable")
@@ -253,6 +256,7 @@ def compiler_metadata(log):
             if (value.get("reason")=="compiler-artifact" and value.get("executable") and
                 value.get("target",{}).get("name")=="mercury_gateway_core" and
                 value.get("profile",{}).get("test") is True):
+                require(value.get("fresh") is False, "cached worker instead of a fresh libtest")
                 records.append(dict(profile=value["profile"],features=sorted(value.get("features",[])),
                     target=value["target"]["name"]))
     require(len(records)==1,"compiler metadata inventory")
@@ -346,21 +350,35 @@ def build(args):
     require(file_hash(b/"Cargo.lock")==file_hash(c/"Cargo.lock"),"lock mismatch")
     pristine = record["sources"]["candidate"]["pristine"]
     _candidate_peer(c, pristine)
+    workers = {}
     for label in ("baseline","candidate"):
+        # One cold Cargo dependency tree per exact archive. The allocation
+        # feature is empty: only the worker changes, never the other archive.
+        objects = static / "targets" / (label + "-time")
         for mode in ("time","alloc"):
             key=label+"-"+mode; target=static/"targets"/key
-            build_env=dict(env,CARGO_TARGET_DIR=str(target))
+            build_env=dict(env, CARGO_TARGET_DIR=str(target), CARGO_BUILD_BUILD_DIR=str(objects))
             command=["cargo","+stable","test","--locked","-p","mercury-gateway-core",
                 "--lib","--release","--no-run","--message-format=json-render-diagnostics",
                 "--target","x86_64-pc-windows-msvc"]
             if mode=="alloc":command += ["--features",FEATURE]
+            started = time.perf_counter()
+            print(f"CUA build: {key} starting", flush=True)
             receipt=run(command,sources/label,build_env,logs/key)
-            exe=compiler_executable(str(logs/key)+".stdout",target)
+            receipt.update(target_dir=target.relative_to(static).as_posix(),
+                           build_dir=objects.relative_to(static).as_posix())
+            exe=compiler_executable(str(logs/key)+".stdout",target,objects)
+            require(not any(exe.samefile(previous) for previous in workers.values()),
+                    "worker output reused")
+            workers[key] = exe
             dest=inputs/(key+".exe");shutil.copyfile(exe,dest)
             require(file_hash(exe)==file_hash(dest),"executable copy mismatch")
             receipt["compiler_artifact"]=compiler_metadata(str(logs/key)+".stdout")
             record["builds"][key]=receipt
             record["executables"][key]=dict(path=dest.relative_to(output).as_posix(),sha256=file_hash(dest))
+            print(f"CUA build: {key} finished in {time.perf_counter()-started:.1f}s", flush=True)
+    for key, exe in workers.items():
+        require(file_hash(exe)==record["executables"][key]["sha256"], "worker changed during build")
     for mode in ("time","alloc"):
         baseline=record["builds"]["baseline-"+mode]["compiler_artifact"]
         candidate=record["builds"]["candidate-"+mode]["compiler_artifact"]

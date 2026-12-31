@@ -340,6 +340,7 @@ class MatchedBuild(unittest.TestCase):
         self.peer = PEER_FILE.read_bytes().replace(b"\r\n", b"\n")
         self.assertEqual(sha(self.peer), PEER_HASH)
         self.invocations = []
+        self.worker_dirs = []
         self.defect = None
         self.preflight = []
 
@@ -401,8 +402,17 @@ class MatchedBuild(unittest.TestCase):
                                 "PANIC": "unwind", "STRIP": "symbols"}.items():
                 self.assertEqual(options["env"]["CARGO_PROFILE_RELEASE_" + name], value)
             self.assertEqual(options["env"]["CARGO_INCREMENTAL"], "0")
-            target.mkdir(parents=True)
-            exe = target / "fixture.exe"
+            objects = Path(options["env"].get("CARGO_BUILD_BUILD_DIR", target))
+            self.worker_dirs.append((Path(options["cwd"]).name, target, objects))
+            target.mkdir(parents=True, exist_ok=True)
+            objects.mkdir(parents=True, exist_ok=True)
+            # Model a Cargo libtest returned from the intermediate directory.
+            # Executables stay feature-specific even on a dependency cache hit.
+            exe = objects / (target.name + ".exe")
+            if self.defect == "reused" and features:
+                exe = self.worker_dirs[-2][2] / (self.worker_dirs[-2][1].name + ".exe")
+            if self.defect == "foreign" and target.name == "candidate-time":
+                exe = self.worker_dirs[0][2] / "foreign.exe"
             exe.write_bytes(b"SYNTHETIC NON-EXECUTABLE " + target.name.encode())
             if target.name == "candidate-alloc":
                 if self.defect == "feature":
@@ -413,7 +423,7 @@ class MatchedBuild(unittest.TestCase):
                     (Path(options["cwd"]) / MODULE).write_bytes(b"changed production source")
             options["stdout"].write(encoded(dict(reason="compiler-artifact",
                 target={"name": "mercury_gateway_core"}, profile={"test": True},
-                features=features, executable=str(exe))) + b"\n")
+                features=features, executable=str(exe), fresh=self.defect == "stale")) + b"\n")
         elif args[:3] == ["rustc", "+stable", "--edition=2024"]:
             source = self.output / "static/sources/candidate"
             peer = self.output / "static/inputs/native-peer.exe"
@@ -493,6 +503,8 @@ class MatchedBuild(unittest.TestCase):
         self.defect = defect
         self.output = self.args.output = self.home / defect
         self.invocations.clear()
+        self.worker_dirs.clear()
+        self.preflight.clear()
         with self.assertRaisesRegex(Invalid, reason):
             self.drive()
         self.assertFalse((self.output / "build.json").exists())
@@ -505,6 +517,27 @@ class MatchedBuild(unittest.TestCase):
                 self.assertEqual(self.compiles(), [])
                 if defect != "late_peer":
                     self.assertFalse(any(cmd[:3] == ["cargo", "+stable", "test"] for cmd in self.invocations))
+
+    def test_one_cold_dependency_tree_per_source_and_four_distinct_outputs(self):
+        with mock.patch.dict(build.os.environ, {"CARGO_BUILD_BUILD_DIR": "foreign-cache"}):
+            self.drive()
+        self.assertEqual(len(self.worker_dirs), 4)
+        self.assertEqual(len({t for _, t, _ in self.worker_dirs}), 4)
+        self.assertEqual(len({obj for _, _, obj in self.worker_dirs}), 2)
+        record = json.loads((self.output / "build.json").read_bytes())
+        for source, target, objects in self.worker_dirs:
+            self.assertEqual(objects, self.output / "static/targets" / (source + "-time"))
+            self.assertEqual(target.parent, objects.parent)
+            self.assertEqual(record["builds"][target.name]["build_dir"], "targets/" + objects.name)
+            self.assertEqual(record["builds"][target.name]["target_dir"], "targets/" + target.name)
+            self.assertEqual(record["executables"][target.name]["sha256"],
+                             sha(b"SYNTHETIC NON-EXECUTABLE " + target.name.encode()))
+
+    def test_shared_objects_cannot_supply_a_cached_or_reused_worker(self):
+        for defect, reason in (("stale", "cached worker"), ("reused", "worker output reused"),
+                               ("foreign", "compiler executable escape")):
+            with self.subTest(defect=defect):
+                self.reject(defect, reason)
 
     def test_preserved_build_guards(self):
         for defect, reason in (("lock", "lock mismatch"), ("release", "release profile drift"),

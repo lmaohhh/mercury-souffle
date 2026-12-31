@@ -56,6 +56,11 @@ def verify_build(args, *, measuring=False):
         require(build["executables"]["baseline-time"]["path"] !=
                 build["executables"]["baseline-alloc"]["path"],"allocator binary not separate")
     for mode in ("time","alloc"):
+        for label in ("baseline", "candidate"):
+            key = label + "-" + mode
+            worker = build["builds"][key]
+            require(worker["target_dir"] == "targets/" + key and
+                    worker["build_dir"] == "targets/" + label + "-time", "worker directory binding")
         baseline=build["builds"]["baseline-"+mode]["compiler_artifact"]
         candidate=build["builds"]["candidate-"+mode]["compiler_artifact"]
         require(baseline==candidate,"Cargo feature/profile match")

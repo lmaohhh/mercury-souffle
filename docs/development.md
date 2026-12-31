@@ -175,7 +175,11 @@ Matched hosted measurements for PR55 are pending. Compare the exact PR54 baselin
 `aefd73e97b35ac14609ce793649243578d1956ba` and exact candidate using one identical,
 hash-bound test-only worker overlay. The baseline, one byte-identical control
 and the candidate use matched locked ordinary-release builds and portable CPU flags;
-the allocation diagnostic uses separate instrumented binaries. Wrapper fixtures
+the allocation diagnostic uses separate instrumented binaries. Cargo reuses
+intermediate dependencies only between the two builds of the same archive.
+Each of the four workers must be newly compiled with its own target directory;
+the two sources never share a build directory. The job logs each worker’s
+start and elapsed build time separately from benchmark results. Wrapper fixtures
 and native-peer payloads are synthetic, not captured user data or driver timing.
 The benchmark job disables Git line-ending conversion for checkout and both
 archives. A CRLF rewrite changes the files the overlay hashes; fix the checkout,
