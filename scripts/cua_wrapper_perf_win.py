@@ -155,9 +155,13 @@ class WinAPI:
             size=8+C.sizeof(SZ)*count;buf=C.create_string_buffer(size)
             if self.k.QueryInformationJobObject(job,3,buf,size,None):
                 assigned=DWORD.from_buffer(buf,0).value;listed=DWORD.from_buffer(buf,4).value
-                require(assigned==listed and listed<=count,"incomplete Job membership")
-                return [SZ.from_buffer(buf,8+i*C.sizeof(SZ)).value for i in range(listed)]
-            require(C.get_last_error()==234,"Job membership query failed")
+                require(listed<=count and listed<=assigned<=4096,"invalid Job membership counts")
+                # JobObjectBasicProcessIdList can succeed with a short list.
+                # Grow and sample afresh; never credit a partial or merged list.
+                if listed==assigned:
+                    return [SZ.from_buffer(buf,8+i*C.sizeof(SZ)).value for i in range(listed)]
+            else:
+                require(C.get_last_error()==234,"Job membership query failed")
             count*=2
         raise Invalid("Job member inventory cap")
     def owned(self,job,pid):

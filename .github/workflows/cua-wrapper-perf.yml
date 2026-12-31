@@ -60,8 +60,19 @@ jobs:
         env:
           PROBE_ROOT: ${{ runner.temp }}/cua-probes-${{ github.run_id }}-${{ github.run_attempt }}
         run: |
-          & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --_preflight-check "$env:PROBE_ROOT"
-          if ($LASTEXITCODE -ne 0) { throw 'Windows Job preflight failed before compilation' }
+          try {
+            & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --_preflight-check "$env:PROBE_ROOT"
+            if ($LASTEXITCODE -ne 0) { throw 'Nonzero probe exit' }
+          } catch {
+            # A failed early probe has no inventories yet. Never export its private tree.
+            try {
+              $receipt = Join-Path $env:RUNNER_TEMP 'cua-preflight-failure.json'
+              $bytes = [Text.Encoding]::UTF8.GetBytes('{"stage":"preflight","status":"failed"}')
+              $file = [System.IO.File]::Open($receipt, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+              try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
+            } catch { Write-Warning 'Could not publish preflight failure receipt' }
+            throw 'Windows Job preflight failed before compilation'
+          }
       - name: Compile a private portable native MCP peer for ordinary suites
         run: |
           & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV
@@ -130,6 +141,7 @@ jobs:
             ${{ env.PERF_OUTPUT }}/build.json
             ${{ env.PERF_OUTPUT }}/results/*.json
             ${{ env.PERF_OUTPUT }}/results/*.jsonl
+            ${{ runner.temp }}/cua-preflight-failure.json
             ${{ runner.temp }}/cua-mcp-inventory.txt
             ${{ runner.temp }}/cua-wrapper-inventory.txt
           if-no-files-found: error
