@@ -175,8 +175,9 @@ are logged separately and are not benchmark results. The five Windows
 Job probes run before compilation so a broken supervisor fails quickly. The
 build repeats them in its own private directory for the verified manifest. A
 failed probe reports code locations and numeric system errors, not private
-paths, exception text or a performance result. If the early probe fails, the
-upload includes a fixed failure marker instead of the private probe tree.
+paths, exception text or a performance result. If the early probe or a
+mechanism test fails before inventories exist, the upload contains only a
+fixed `preflight` or `mechanisms` failure marker, never the private fixture.
 Job membership checks discard short PID lists and increase the buffer up to
 4,096 entries. Only a complete snapshot can prove an empty Job. Final process
 signals must arrive within the same drain window, not a new timeout per handle.

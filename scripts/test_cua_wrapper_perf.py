@@ -749,7 +749,8 @@ class SupervisorMechanisms(unittest.TestCase):
                 else:
                     guard = w.Guard(mock.Mock(), clock=lambda: start)
                     self.assertEqual(guard.started, start)
-                self.assertEqual(guard.deadline - guard.started, 115)
+                # Check the absolute deadline: subtracting two floats can lose a bit.
+                self.assertEqual(guard.deadline, guard.started + 115)
 
     def test_debug_creation_gate_precedes_continue_and_preserves_exceptions(self):
         order=[]

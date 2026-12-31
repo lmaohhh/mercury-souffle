@@ -78,6 +78,7 @@ jobs:
           & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV
           if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer compilation/setup failed' }
       - name: Check the native fixture and matched supervisor mechanisms
+        id: mechanisms
         run: |
           & $env:PYO3_PYTHON -B scripts/test_prepare_mcp_peer.py
           if ($LASTEXITCODE -ne 0) { throw 'Native fixture setup mechanism tests failed' }
@@ -130,6 +131,13 @@ jobs:
         run: |
           & $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --stage verify --repo "$env:GITHUB_WORKSPACE" --base aefd73e97b35ac14609ce793649243578d1956ba --candidate "$env:CANDIDATE_SHA" --overlay-dir "$env:GITHUB_WORKSPACE" --overlay-manifest "$env:GITHUB_WORKSPACE/scripts/cua_wrapper_perf_overlay.json" --output "$env:PERF_OUTPUT"
           if ($LASTEXITCODE -ne 0) { throw 'Actual matched result verification failed' }
+      - name: Record a failed mechanism check without uploading the private fixture
+        if: failure() && steps.mechanisms.outcome == 'failure'
+        run: |
+          $receipt = Join-Path $env:RUNNER_TEMP 'cua-preflight-failure.json'
+          $bytes = [Text.Encoding]::UTF8.GetBytes('{"stage":"mechanisms","status":"failed"}')
+          $file = [System.IO.File]::Open($receipt, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+          try { $file.Write($bytes, 0, $bytes.Length) } finally { $file.Dispose() }
       - name: Upload only the capped public result closure and manifest, never private or build trees
         env:
           PERF_OUTPUT: ${{ runner.temp }}/cua-wrapper-perf-${{ github.run_id }}-${{ github.run_attempt }}
