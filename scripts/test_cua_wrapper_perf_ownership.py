@@ -822,6 +822,58 @@ class Ownership(unittest.TestCase):
         self.assertEqual(self.api.closed, set(self.api.groups) | set(self.api.aliases))
         self.assertIn(10, self.api.closed)
 
+    def test_forced_reap_waits_for_both_signals_within_one_deadline(self):
+        job = self.job()
+        self.spawn(job)
+        self.api.peer()
+        self.wait(3, 8)
+        self.api.code = 124
+        # Job membership and debugger exit can drain before the process handle
+        # signals. A pre-signal snapshot is not the final exit or cycle count.
+        snapshot = self.api.snapshot
+        pending = {59, 68}
+        samples = []
+        now = [10.0]
+        def late(handle):
+            value = snapshot(handle)
+            if value["exited"]:
+                samples.append(handle)
+                if handle in pending:
+                    pending.remove(handle)
+                    return dict(value, exited=False, exit_code=259, cycles=4)
+            return value
+        def delay(seconds):
+            self.assertLessEqual(seconds, 1.0)
+            now[0] += seconds
+        with mock.patch.object(self.api, "snapshot", late), mock.patch.object(
+                w, "time", NS(monotonic=lambda: now[0], sleep=delay)):
+            try:
+                receipt = job.reap(forced=True)
+            except w.Invalid as exc:
+                self.fail(f"empty Job sampled before final signal: {exc}; samples={samples}")
+        self.assertEqual(samples, [59, 59, 68, 68])
+        self.assertEqual(receipt["final_members"], [])
+        self.assertEqual([(p["last"]["exit_code"], p["last"]["cycles"])
+                          for p in receipt["final_processes"]], [(124, 17), (124, 17)])
+        self.assert_resources()
+
+    def test_stuck_signals_share_the_existing_reap_deadline(self):
+        job = self.job()
+        self.spawn(job)
+        self.api.peer()
+        self.wait(3, 8)
+        now = [10.0]
+        def progress(seconds):
+            now[0] += seconds
+            self.assertLessEqual(now[0], 11.000001, "fresh timeout per handle")
+        with mock.patch.object(self.api, "snapshot", return_value=dict(exited=False, exit_code=259)), \
+                mock.patch.object(w, "time", NS(monotonic=lambda: now[0], sleep=progress)):
+            with self.assertRaisesRegex(w.Invalid, "Job cleanup/accounting failure"):
+                job.reap(forced=True)
+        self.assertAlmostEqual(now[0], 11.0, places=6)
+        self.assertEqual(len(job.last_reap["errors"]), 2)
+        self.assert_resources()
+
     def test_final_members_alone_not_exit(self):
         job = self.job()
         self.spawn(job)
