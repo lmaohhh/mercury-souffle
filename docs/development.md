@@ -153,6 +153,12 @@ for its setup and the ordinary focused selectors.
 
 ### Compare CUA wrapper costs
 
+Performance measurement is deferred, optional and manual-only; it is not a
+default merge or release acceptance prerequisite. Retain failed/cancelled
+runs as such, with no speedup claim. The retained full harness below is not a request to
+repeat its four builds; focused follow-up measurement is separate work after
+both required changes have merged.
+
 Before timing anything, the workflow checks the builder against the pinned
 baseline archive and exercises the protocol, deadline, output accounting,
 evidence verifier and Job ownership with synthetic processes. A pass means
@@ -174,7 +180,7 @@ separate a directory walk from a Job failure without exposing paths or
 payloads. On abort the supervisor reaps the Job and drains the console readers
 before cleanup, even if the first worker handshake failed.
 
-Matched hosted measurements for PR55 are pending. Compare the exact PR54 baseline
+The retained full harness compares the exact PR54 baseline
 `aefd73e97b35ac14609ce793649243578d1956ba` and exact candidate using one identical,
 hash-bound test-only worker overlay. The baseline, one byte-identical control
 and the candidate use matched locked ordinary-release builds and portable CPU flags;
@@ -225,9 +231,9 @@ claimed before actual rows and receipts pass verification. An ordinary-release
 wrapper result does not establish final znver4 installer performance, PGO gains,
 real capture latency or Windows DPI behavior.
 
-For the [matched wrapper workflow](../.github/workflows/cua-wrapper-perf.yml),
-open the artifact for the run and attempt. Look for the MCP and CUA test
-inventories, `build.json`, and the JSON and JSONL files directly under
+For an independently authorized manual [matched wrapper workflow](../.github/workflows/cua-wrapper-perf.yml) run,
+open the artifact for the exact run and attempt. The `run-ci` label does not
+start this workflow. Look for the MCP and CUA test inventories, `build.json`, and the JSON and JSONL files directly under
 `results/`. Check `run.json` and the verification step before interpreting
 `summary.json`. A failed job can still upload partial rows and diagnostics;
 a build manifest alone is not a measurement. The workflow excludes source
@@ -370,26 +376,44 @@ parallel work, not assumed remote numbers or a required merge order. Both must
 be checked and merged into `main` before the final 0.5.6 installer.
 
 Either change can land last. Both merge SHAs must be in the history of the
-exact checked final integration. `source` must match trusted current `main`
-and `tree` must match the tested combined tree. An unchecked descendant or
-results from the two earlier heads alone are insufficient. Verify the latest
-checks and statuses, workflow, suite, run, event, attempt and job identities,
-and the actual native checkout, merge parents, unchanged base and tree.
-Recheck `main` before proceeding.
+exact checked final integration. As an agent integration treatment of that
+existing requirement, a later independently reviewed PR may supply the final
+source via the paired `integration_pr` and `integration_head` fields. It must
+be distinct from PR54 and both original role identities; neither role is
+replaced. When supplied, its actual merge must be `source`, not merely an
+ancestor. Without these fields, the final source remains one of the two role
+merges. No UI/follow-up PR number is assumed.
+
+`source` must match trusted current `main` and `tree` the tested combined tree.
+An unchecked descendant or results from the two earlier heads alone are
+insufficient. The later integration receives the same trusted merged-PR,
+ancestry, full applicable checks/statuses, workflow, suite, run, event, attempt,
+job, actual native checkout, merge-parent, unchanged-base and exact-tree
+validation. Recheck `main` before proceeding. This extends the proof of the
+existing final-source requirement; it is not a new acceptance gate or a user
+quotation.
 
 All 25 named job and workflow identities, including all four CodeQL languages,
 remain mandatory for each required PR alongside applicable branch rules.
-The CUA migration also requires the actual payload and matched-performance
-checks. These are not
-additional requirements on a standalone compaction PR. Landing compaction
-last does not waive applicable evidence for the final source. The narrow
-historical cancellation exceptions apply only to PR54.
+The CUA migration also requires `Windows CUA 0.88.2 metadata only`; it is not
+an additional requirement on a standalone compaction or later integration PR
+unless applicable policy requires it. Performance proof is optional: an
+explicitly selected or policy-required performance check must still pass all
+success and native-source provenance checks. Only an unselected,
+non-policy-required performance check positively bound by Actions API
+readback to the exact repository, head, workflow, suite, run, attempt and job
+may be deferred. Failed, cancelled and pending histories remain unchanged,
+not green or measured evidence. Commit statuses and unrelated failed or
+incomplete checks still block. Landing either role or a later integration last
+does not waive applicable final-source evidence. The five narrow historical
+cancellation exceptions remain limited to PR54.
 
 The gate checks the reviewed source before the production build.
 It revalidates immediately before production; the publisher revalidates again. A placeholder
-gate JSON is not proof. PR55 native/performance/release validation is pending,
-so source integration does not lift the production hold. Legacy tag Build
-Windows signing, installer, staging, smoke and production-upload steps are
+gate JSON is not proof. Real payload/native smoke, CPU compatibility and
+release validation still need separate authorization and evidence; source
+integration or performance deferral does not lift the production hold.
+Legacy tag Build Windows signing, installer, staging, smoke and production-upload steps are
 disabled. CachyOS retains its code/native checks but exports no production
 asset, and its paired publisher is disabled. None is an alternate release gate.
 

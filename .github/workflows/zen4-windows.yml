@@ -56,7 +56,6 @@ jobs:
         id: gate
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_GATE_JSON: ${{ inputs.release_gate_json }}
         run: python3 -B scripts/release_gate.py gate --output "$RUNNER_TEMP/release-gate.json"
   build:
     permissions:
@@ -211,7 +210,6 @@ jobs:
       - name: Re-read exact release source and gates immediately before production
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_GATE_JSON: ${{ inputs.release_gate_json }}
         shell: pwsh
         run: |
           & $env:PYO3_PYTHON -B scripts/release_gate.py gate --output "$env:RUNNER_TEMP/preproduction-gate.json"
@@ -277,7 +275,6 @@ jobs:
       - name: Revalidate gate, artifact bytes and draft-first publication
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_GATE_JSON: ${{ inputs.release_gate_json }}
           RELEASE_NOTES: ${{ inputs.release_notes }}
           RELEASE_NOTES_SHA256: ${{ inputs.release_notes_sha256 }}
           ARTIFACT_ID: ${{ needs.build.outputs.artifact_id }}

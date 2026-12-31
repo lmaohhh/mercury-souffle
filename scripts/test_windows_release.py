@@ -87,6 +87,33 @@ class WorkflowContract(unittest.TestCase):
                 self.assertIn("          MERCURY_CUA_GITHUB_TOKEN: ${{ github.token }}", staging[0])
                 self.assertEqual(source.count("MERCURY_CUA_GITHUB_TOKEN:"), 1)
 
+    def test_large_release_proof_uses_runner_event_file_not_windows_environment(self):
+        for name in ("zen4-windows.yml", "cua-installer.yml"):
+            with self.subTest(workflow=name):
+                source = (ROOT / ".github/workflows" / name).read_text(encoding="utf-8")
+                self.assertNotIn("RELEASE_GATE_JSON:", source)
+                self.assertIn("      release_gate_json:", source)
+                self.assertIn("scripts/release_gate.py gate", source)
+        gate_source = (ROOT / "scripts/release_gate.py").read_text(encoding="utf-8")
+        self.assertIn('os.environ["GITHUB_EVENT_PATH"]', gate_source)
+        publisher = (ROOT / "scripts/publish-windows-release.py").read_text(encoding="utf-8")
+        self.assertIn("proof_bytes = release_proof_bytes()", publisher)
+
+    def test_matched_performance_is_manual_only_and_not_run_ci(self):
+        source = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        triggers = source.split("\non:\n", 1)[1].split("\npermissions:", 1)[0]
+        self.assertEqual([line.strip() for line in triggers.splitlines() if line.strip()], ["workflow_dispatch:"])
+        self.assertNotIn("run-ci", source)
+        self.assertNotIn("github.event.pull_request", source)
+        self.assertIn("group: cua-wrapper-perf-${{ github.run_id }}", source)
+        self.assertIn("cancel-in-progress: false", source)
+        condition = source.split("    if: >-\n", 1)[1].split("    runs-on:", 1)[0]
+        self.assertEqual(" ".join(condition.split()),
+            "github.repository == 'lmaohhh/mercury-souffle' && github.event_name == 'workflow_dispatch'")
+        self.assertIn("CANDIDATE_SHA: ${{ github.sha }}", source)
+        self.assertIn("ref: ${{ github.sha }}", source)
+        self.assertNotIn("continue-on-error", source)
+
     def test_matched_suite_uses_pinned_archive_and_all_mechanism_suites(self):
         text = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
         checks = text.split("- name: Check the native fixture and matched supervisor mechanisms", 1)[1].split("- name:", 1)[0]
