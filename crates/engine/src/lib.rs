@@ -288,9 +288,19 @@ fn should_retry_context_error(
     cancelled: bool,
     retried: bool,
 ) -> bool {
-    (provider::is_response_turn_limit(provider, error)
-        && !streamed && !turn_has_delivered_text && !model_turn_limit_retried && !cancelled)
-        || (context::is_overflow(error) && !streamed && !retried)
+    if let Some(wire) = provider::exclusive_turn_limit(provider, error) {
+        return wire == provider::Protocol::Responses
+            && !streamed && !turn_has_delivered_text && !model_turn_limit_retried && !cancelled;
+    }
+    context::is_overflow(error) && !streamed && !retried
+}
+
+fn context_rejected(provider: &Provider, error: &anyhow::Error) -> bool {
+    provider::exclusive_turn_limit(provider, error).is_some() || context::is_overflow(error)
+}
+
+fn turn_can_fallback(provider: &Provider, error: &anyhow::Error) -> bool {
+    provider::exclusive_turn_limit(provider, error).is_none() && provider::can_fallback(error)
 }
 
 impl Session {
@@ -901,7 +911,8 @@ impl Session {
     async fn retry_context_error(
         &mut self,
         index: usize,
-        provider: &Provider,
+        provider: &mut Provider,
+        active_route: &mut inference::ProviderRoute,
         error: anyhow::Error,
         model_turn_limit_retried: &mut bool,
         retried: &mut bool,
@@ -910,32 +921,42 @@ impl Session {
         summary_dispatch_budget: &mut context::SummaryDispatchBudget,
         messages: &mut Vec<Value>,
         advertised: &[Value],
-        continuation_route: Option<&str>,
+        continuation_route: &mut Option<String>,
         events: &Sender<Event>,
         defer_commit: bool,
         restricted: bool,
         cancel: &CancellationToken,
-    ) -> Result<()> {
+    ) -> Result<provider::StreamPolicy> {
         if provider::is_response_turn_limit(provider, &error) {
             hosted_effects::check()?;
             *model_turn_limit_retried = true;
+            let corrected = provider.adopt_response_correction(&error)?;
+            if corrected {
+                // The compacted request must not inherit stale-wire opaque items.
+                provider::clear_replay(messages);
+                *continuation_route = None;
+                *active_route = active_provider_route(provider);
+                plugin_worker::update_route(active_route.clone());
+                self.effective_route = Some(inference::effective_identity(provider));
+            }
             if !self.recover_response_turn_limit(
                 index, provider, budget, summary_dispatch_budget, messages,
-                continuation_route, events, defer_commit, cancel,
+                continuation_route.as_deref(), events, defer_commit, cancel,
             ).await? {
-                return Err(error);
+                return Err(provider::terminal_turn_error(error));
             }
             // Do not let an opaque checkpoint replace the validated readable prefix.
             *retried = true;
-            return Ok(());
+            return Ok(if corrected { provider::StreamPolicy::Corrected } else { provider::StreamPolicy::Normal });
         }
         hosted_effects::check()?;
         *retried = true;
         let budget = context::overflow_budget(provider, request_size, &error);
         self.fit_model_messages(
-            index, provider, messages, advertised, budget, continuation_route,
+            index, provider, messages, advertised, budget, continuation_route.as_deref(),
             summary_dispatch_budget, events, restricted,
-        ).await
+        ).await?;
+        Ok(provider::StreamPolicy::Normal)
     }
 
     fn publish_reasoning_summary(
@@ -1305,6 +1326,7 @@ impl Session {
                 context::shorten_tool_results(&mut messages, advertised, context::budget(&provider, size).await);
             }
             let mut retried = false;
+            let mut stream_policy = provider::StreamPolicy::Normal;
             let mut checkpoint_refitted = false;
             let (output, sent_tokens) = loop {
                 let credentials = provider.failed_credentials();
@@ -1417,7 +1439,7 @@ impl Session {
                 }
                 self.effective_route = Some(identity);
                 output_guard.bind(self.history.turns[index].entries.len().saturating_sub(1), 0);
-                let reply = output_guard.scope(provider.stream_with_replay(request, advertised, continuation_route.as_deref(), checkpoint_required, |delta| {
+                let reply = output_guard.scope(provider.stream_with_replay_policy(request, advertised, continuation_route.as_deref(), checkpoint_required, stream_policy, |delta| {
                     streamed = true;
                     turn_has_delivered_text |= !delta.is_empty();
                     if let Some(Entry::Assistant { text, .. }) = self.history.turns[index].entries.last_mut() {
@@ -1470,7 +1492,7 @@ impl Session {
                             native_memory::settle_context(query, handoff, true).await;
                             native_tools = query.tools();
                         }
-                        Err(error) if !streamed && (context::is_overflow(error) || provider::can_fallback(error)) => {
+                        Err(error) if !streamed && (context_rejected(&provider, error) || provider::can_fallback(error)) => {
                             native_memory::settle_context(query, handoff, false).await;
                         }
                         _ => {}
@@ -1481,15 +1503,15 @@ impl Session {
                         &provider, &error, streamed, turn_has_delivered_text,
                         model_turn_limit_retried, cancel.is_cancelled(), retried,
                     ) => {
-                        self.retry_context_error(
-                            index, &provider, error, &mut model_turn_limit_retried, &mut retried,
+                        stream_policy = self.retry_context_error(
+                            index, &mut provider, &mut active_route, error, &mut model_turn_limit_retried, &mut retried,
                             budget, request_size, &mut summary_dispatch_budget, &mut messages,
-                            advertised, continuation_route.as_deref(), events, controls.defer_history(),
+                            advertised, &mut continuation_route, events, controls.defer_history(),
                             controls.restricted, cancel,
                         ).await?;
                         continue;
                     }
-                    Err(error) if !streamed && provider::can_fallback(&error) => {
+                    Err(error) if !streamed && turn_can_fallback(&provider, &error) => {
                         fallbacks.set_tools(!advertised.is_empty());
                         fallbacks.set_images(messages_have_images(&messages));
                         fallbacks.set_pdf(provider::messages_have_pdf(&messages));
@@ -1537,8 +1559,9 @@ impl Session {
                         let _ = events.try_send(Event::Warning(format!("Using fallback model {model} for this turn.")));
                         self.publish(events, controls.defer_history())?;
                         retried = false;
+                        stream_policy = provider::StreamPolicy::Normal;
                     }
-                    reply => break (reply?, request_size),
+                    reply => break (reply.map_err(provider::terminal_turn_error)?, request_size),
                 }
             };
             self.clear_prompt_cache();

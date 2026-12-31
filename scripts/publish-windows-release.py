@@ -227,11 +227,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        proof = strict_json(os.environ["RELEASE_GATE_JSON"].encode())
+        proof_bytes = os.environ["RELEASE_GATE_JSON"].encode()
+        proof = strict_json(proof_bytes)
+        proof_digest = hashlib.sha256(proof_bytes).hexdigest()
         context = dict(repository=os.environ["GITHUB_REPOSITORY"], repository_id=int(os.environ["GITHUB_REPOSITORY_ID"]),
                        event=os.environ["GITHUB_EVENT_NAME"], ref=os.environ["GITHUB_REF"], sha=os.environ["GITHUB_SHA"])
         api = Api()
-        gate = validate_gate(api, proof, context)  # Re-read green merged source immediately before publication.
+        gate = validate_gate(api, proof, context, include_dependencies=True)
+        def release_guard():
+            current = validate_gate(api, proof, context, include_dependencies=True)
+            require(current == gate, "Validated dependency provenance changed before publication")
         notes = os.environ["RELEASE_NOTES"]
         require(0 < len(notes.encode()) <= 16384 and hashlib.sha256(notes.encode()).hexdigest() == os.environ["RELEASE_NOTES_SHA256"],
                 "Missing/unreviewed release notes")
@@ -246,13 +251,18 @@ def main():
             directory = Path(temporary)
             extract_artifact(api, artifact, directory)
             records = STAGE["verify_release"](directory, version=VERSION, commit=gate["commit"], run_id=str(run_id))
+            dependencies = gate["dependencies"]
+            role_body = "".join(f"{role.title()} PR: #{dependencies[role]['pr']}; "
+                f"reviewed head `{dependencies[role]['reviewed_head']}`; merge `{dependencies[role]['merge']}`\n"
+                for role in ("migration", "compaction"))
             body = notes + (f"\n\nSource: `{gate['commit']}`\nTree: `{gate['tree']}`\n"
                 f"Build: https://github.com/{REPOSITORY}/actions/runs/{run_id}\n"
                 f"Artifact: `{artifact['id']}` `{artifact['digest']}`\n"
                 f"CUA: `0.88.2` / `f5c4e1bfbe292157595242c554881ab4505c30e0`\n"
-                f"Release-gate proof SHA256: `{hashlib.sha256(os.environ['RELEASE_GATE_JSON'].encode()).hexdigest()}`\n")
+                + role_body + f"Release-gate proof SHA256: `{proof_digest}`\n")
             result = publish(api, directory, records, source=gate["commit"], tree=gate["tree"], body=body,
-                             release_guard=lambda: validate_gate(api, proof, context))
+                             release_guard=release_guard)
+            result.update(dependencies=dependencies, release_gate_sha256=proof_digest)
         with args.output.open("x", encoding="utf-8", newline="\n") as output:
             output.write(json.dumps(result, indent=2) + "\n")
     except (OSError, ValueError, KeyError, RuntimeError) as error:

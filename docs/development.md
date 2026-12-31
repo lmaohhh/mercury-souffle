@@ -90,6 +90,16 @@ The [desktop backdrop checks](../.github/workflows/desktop-regressions.yml) use 
 
 [Durable turn publication](../.github/workflows/turn-publication.yml) runs on Ubuntu for pull requests that touch the writer, compaction, or selected gateway publication paths, and on manual dispatch. The **Measure synthetic logical publication work** step reports per-phase test-only counts and WAL file growth. **Observe SQLite writes and flush syscalls** reports whole-fixture Linux `write*`, `pwrite*`, `fsync`, and `fdatasync` totals, including setup and reopen rather than just the sampled commits. Neither WAL growth nor syscall totals measure physical SSD traffic. The focused engine tests cover settled-history compaction, selected-route summary transport, configured spending limits, and server-confirmed recovery. They check that a retry keeps the current question after checkpoint rejection and that a smaller fallback model receives a summary before the conversation. The workflow also selects writer, admission, restricted-reply, hosted-lease, streaming-checkpoint and failed-commit recovery tests without running the full engine or gateway suites.
 
+Changes to `crates/engine/src/provider.rs`, `crates/engine/src/provider/tests.rs`
+or `crates/engine/tests/turn_limit_sync.rs` also select this workflow, as do
+changes to the associated `turn_limit_sync` test modules. It keeps the existing
+`context::` and completed-effect tests and adds the `turn_limit_sync_` library
+filter, four exact Responses classification and single-send tests, and the
+`--test turn_limit_sync` integration target. See the
+[recovery selectors](verification.md#responses-model-turn-limit-regression-selectors)
+for expected requests and results. These focused checks supplement the
+[full inventory on both operating systems](#full-test-execution-and-timing-evidence).
+
 The [desktop slash workflow](../.github/workflows/desktop-regressions.yml) also runs `window_bounds::tests::` and `settings_surface_tests::` on Ubuntu and Windows. These tests exercise scaled work areas and the settings surfaces in Current, Classic and Reading without opening a real desktop window. Its manual-compression regression checks that the desktop forwards `/compress` with a scoped deadline. The Portal user-bubble regression checks the theme-aware outline and fill in both light and dark palettes. The Reading checks exercise layout persistence, project navigation without creating a chat, delayed startup replies during browsing, draft and request ownership, and shortcut placement and recovery through the command palette. Its Linux job renders a new chat, project, light conversation, narrower window and interface settings with the native renderer. The `mercury-reading-screens` artifact uses a temporary profile and sample data, not a live provider.
 
 Reading's composer uses the editor's actual width-aware wrapped layout, growing from a compact line up to its scaled 150-pixel cap and shrinking again after deletion or widening. At the cap, the same editor owns scrolling; its content, focus and selection are not replaced. Its [composition presenter](../crates/desktop/src/wayland/reading.rs) keeps live IME text out of the saved draft, hides the placeholder only during nonempty preedit, and uses underlines/caret instead of selection-like filled blocks. Native IME stays enabled; commit inserts the exact supplied Unicode once, cancellation or focus loss clears transient presentation, and composition owns Enter until it ends. Other layouts retain their existing sizing and IME presentation. The [headless event/render regressions](../crates/desktop/src/ui/reading_surface_tests/composition.rs) inject composition events; they do not establish the event sequence of a real installed Vietnamese input method.
@@ -354,21 +364,46 @@ After integration and release validation, a `v<version>` tag push starts Build a
 The manual [Zen 4 workflow](../.github/workflows/zen4-windows.yml) and
 [CUA installer workflow](../.github/workflows/cua-installer.yml) keep
 `production: false` by default. Zen 4 also keeps `publish: false`. The existing
-[release gate](../scripts/release_gate.py) requires trusted `main`, reviewed
-PR54 and migration PR heads that are green and merged, exact source/tree and
-substantive check-run/workflow-attempt/tested-tree evidence. All 25 named
-substantive job/workflow identities, including the four CodeQL language jobs,
-remain mandatory; the migration adds the payload and matched-performance jobs.
+[release gate](../scripts/release_gate.py) keeps the historical PR54 proof
+(`pr54_head`). Supply `migration_pr` and `migration_head` for the CUA change,
+and `compaction_pr` and `compaction_head` for model-turn recovery. Use the
+actual, distinct PR numbers and exact reviewed head SHAs. PR55 and PR56 name
+parallel work, not assumed remote numbers or a required merge order. Both must
+be checked and merged into `main` before the final 0.5.6 installer.
+
+Either change can land last. Both merge SHAs must be in the history of the
+exact checked final integration. `source` must match trusted current `main`
+and `tree` must match the tested combined tree. An unchecked descendant or
+results from the two earlier heads alone are insufficient. Verify the latest
+checks and statuses, workflow, suite, run, event, attempt and job identities,
+and the actual native checkout, merge parents, unchanged base and tree.
+Recheck `main` before proceeding.
+
+All 25 named job and workflow identities, including all four CodeQL languages,
+remain mandatory for each required PR alongside applicable branch rules.
+The CUA migration also requires the actual payload and matched-performance
+checks. These are not
+additional requirements on a standalone compaction PR. Landing compaction
+last does not waive applicable evidence for the final source. The narrow
+historical cancellation exceptions apply only to PR54.
+
+The gate checks the reviewed source before the production build.
 It revalidates immediately before production; the publisher revalidates again. A placeholder
 gate JSON is not proof. PR55 native/performance/release validation is pending,
 so source integration does not lift the production hold. Legacy tag Build
 Windows signing, installer, staging, smoke and production-upload steps are
 disabled. CachyOS retains its code/native checks but exports no production
-asset, and its paired publisher is disabled. None is an alternate release gate. Final 0.5.6 delivery
-also includes the model-turn-limit compaction sync tracked as PR56, developed
-in parallel with PR55; both must be integrated and verified before that final
-installer. The current gate/provenance contract still needs its PR56 extension
-before final publication.
+asset, and its paired publisher is disabled. None is an alternate release gate.
+
+Check the [publisher's provenance](../scripts/publish-windows-release.py) for
+both PR numbers, reviewed heads and actual merge SHAs alongside the SHA-256 of
+the exact proof bytes. This does not change the six files below or add keys to
+BUILD-INFO. Match the same-run artifact ID and digest: the upload action emits
+bare hex, while the API requires `sha256:`. The publisher rechecks the gate
+and updater ordering before writing and again before making the draft public.
+It refuses a competing equal version and does not replace assets. After the
+publisher exits, verify the overall workflow, public release, both updater
+aliases and the feed. A draft or an in-progress run is not that evidence.
 
 The dispatch commit selects the source. Gate outputs never select a checkout.
 Both Windows builds and the Zen 4 publisher compare the checked-out commit
