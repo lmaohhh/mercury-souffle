@@ -323,11 +323,11 @@ class ProtocolMechanisms(unittest.TestCase):
             root=home/"mercury-cua-perf-aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";root.mkdir()
             exe=root/"mercury-mcp-peer.exe";exe.write_bytes(m.peer.read_bytes())
             for name,data in fake.static_inputs("T1").items():(root/name).write_bytes(data)
-            job=object();m.begin_command(job,home,dict(id=10,op="oracle",case="T1",iterations=1))
+            job=object();m.begin_command(job,home,dict(id=10,op="oracle",case="T1",iterations=1),worker_pid=101)
             before=sum(p.stat().st_size for p in root.iterdir());self.assertEqual(m.store.size(),before)
-            m.register_peer(job,111,dict(image=str(exe),created=100))
+            m.register_peer(job,111,dict(image=str(exe),created=100,parent_pid=101))
             self.assertEqual(m.store.size(),0);self.assertGreaterEqual(m.store.peak,before)
-            with self.assertRaises(c.Invalid):m.register_peer(job,111,dict(image=str(exe),created=100))
+            with self.assertRaises(c.Invalid):m.register_peer(job,111,dict(image=str(exe),created=100,parent_pid=101))
             for target in (exe,root/"peer.script",root/"reply.template"):
                 saved=target.read_bytes();target.write_bytes(b"!"+saved[1:])
                 with self.assertRaisesRegex(c.Invalid,"static input"):m.store.size()
@@ -355,8 +355,8 @@ class ProtocolMechanisms(unittest.TestCase):
         exe.write_bytes(image)
         for name,data in fake.static_inputs(case).items():(root/name).write_bytes(data)
         owner=types.SimpleNamespace(registered={111},on_exit=m.peer_exiting)
-        m.begin_command(owner,home,dict(id=10,op="oracle",case=case,iterations=1))
-        m.register_peer(owner,111,dict(image=str(exe),created=100))
+        m.begin_command(owner,home,dict(id=10,op="oracle",case=case,iterations=1),worker_pid=101)
+        m.register_peer(owner,111,dict(image=str(exe),created=100,parent_pid=101))
         launch=dict(args=["mcp"],cwd=str(root),executable=str(exe),environment_names=[])
         (root/"launch.json").write_bytes(fake.encoded(launch))
         (root/"wire.jsonl").write_bytes(fake.requests(1));(root/"eof.seen").write_bytes(b"EOF")
@@ -552,6 +552,53 @@ class SupervisorMechanisms(unittest.TestCase):
                 self.assertNotIn("private-marker",notes+str(saved))
                 self.assertNotIn(str(store.root),notes+str(saved))
 
+    def test_timing_peer_requires_calling_worker_as_immediate_parent(self):
+        with tempfile.TemporaryDirectory() as td:
+            api=fake.FakeAPI();base=Path(td).resolve()
+            def image(name):
+                path=base/name;path.parent.mkdir(parents=True,exist_ok=True)
+                path.write_bytes(b"synthetic")
+                return dict(path=name,**fake.receipt(path.read_bytes()))
+            peer=image("static/inputs/native-peer.exe")
+            build=dict(goldens=api.gold,peer=peer,static_sizes={"inputs/native-peer.exe":peer["bytes"]},
+                       executables={key+"-time":image(key+"-time.exe") for key in ("baseline","control","candidate")})
+            def model(build,arm):return dict(expected=api.models[arm!="C"])
+            with mock.patch.object(w,"WinAPI",return_value=api), mock.patch.object(runner,"source_row",model):
+                # Real broker and callbacks, fake pipes, no racing watchdog.
+                with mock.patch.object(w.threading,"Thread",NoThread):
+                    run=runner.Measurement(types.SimpleNamespace(output=str(base)),build)
+                api.store=run.store
+                try:
+                    job,workers=run.group(c.ARMS,"time","timing:1:0")
+                    b0,b1=workers["B0"],workers["B1"]
+                    good=b0.call("time","T1",role="timing")
+                    self.assertEqual(good["worker_pid"],b0.pid)
+                    self.assertGreater(good["peer_cycles_after"],good["peer_cycles_before"])
+                    # B0 still receives the command. Only the launcher changes:
+                    # same Job, identical control binary, B0 home and T1 inputs.
+                    launch=api.peer
+                    def sibling(pid,case,n):
+                        self.assertEqual(pid,b0.pid)
+                        return launch(b1.pid,case,n)
+                    with (mock.patch.dict(api.procs[b1.pid]["env"],TMP=str(b0.home),TEMP=str(b0.home)),
+                          mock.patch.object(api,"peer",sibling),
+                          self.assertRaisesRegex(AssertionError,"creation gate rejected synthetic peer")):
+                        b0.call("time","T1",role="timing")
+                    self.assertIsInstance(job.debugger.error,c.Invalid)
+                    self.assertRegex(str(job.debugger.error),"native peer parent")
+                    bad=job.debug_failure["pid"]
+                    self.assertEqual(api.procs[bad]["root"].parent,b0.home)
+                    self.assertLess(api.order.index(("terminated",job.job)),
+                                    api.order.index(("debug-continue",bad,3,0x10002)))
+                    self.assertNotIn(bad,job.claimed)
+                    self.assertFalse(run.inputs or run.active["peers"])
+                    self.assertEqual(len(run.peer_traces),1)
+                finally:
+                    run.guard.abort("test cleanup")
+                    for reader in run.readers:
+                        reader.thread.join(timeout=2)
+                        self.assertFalse(reader.thread.is_alive())
+
     def test_failed_ping_drains_footer_before_artifact_cleanup(self):
         with tempfile.TemporaryDirectory() as td:
             home=Path(td).resolve();exe=home/"baseline-time.exe";exe.write_bytes(b"synthetic")
@@ -592,6 +639,49 @@ class SupervisorMechanisms(unittest.TestCase):
                     release.set()
                     for thread in pumps:join(thread,timeout=2)
                     if not run.guard.stop.is_set():run.guard.abort("test cleanup")
+
+    def test_calibration_rejects_close_already_read_with_t2(self):
+        api = fake.FakeAPI()
+        dispatch, pair = api.request, []
+        close = dict(id=26, op="close", case="W1", iterations=1)
+
+        def request(pid, cmd):
+            if cmd == close:
+                return  # Ignore the actual close. Input.close still emits footer and EOF.
+            if cmd["id"] != 25:
+                return dispatch(pid, cmd)
+            self.assertEqual(cmd, dict(id=25, op="time", case="T2", iterations=1))
+            # The ordinary fake computes the exact lifecycle digest over #1-25.
+            out = api.procs[pid]["out"]
+            with mock.patch.object(out, "send", pair.append):
+                dispatch(pid, cmd)
+                dispatch(pid, close)
+            out.send(b"".join(pair))  # One read, independent of thread scheduling.
+
+        api.request = request
+        with (tempfile.TemporaryDirectory() as td,
+              mock.patch.object(w, "WinAPI", return_value=api),
+              mock.patch.object(runner, "source_row", return_value={"expected": api.models[True]})):
+            exe = Path(td)/"static"/"baseline-time.exe"
+            exe.parent.mkdir()
+            exe.write_bytes(b"synthetic")
+            image = dict(path="static/" + exe.name, sha256=c.file_hash(exe))
+            build = dict(peer=image, executables={"baseline-time": image}, goldens=api.gold,
+                         static_sizes={exe.name: exe.stat().st_size})
+            run = runner.Measurement(types.SimpleNamespace(output=td), build)
+            api.store = run.store
+            try:
+                with self.assertRaisesRegex(c.Invalid, "premature marked response"):
+                    run.phase("calibration", 5, run.calibrate)
+                failed = c.read_json(run.store.root/"failure-event.json")
+                self.assertEqual(failed["request"], close)
+                reply = c.strict_json(pair[1].strip().removeprefix(c.PREFIX))
+                self.assertEqual(failed["marked_response_sha256"], c.digest(c.compact(reply)))
+                self.assertEqual(list(run.events), list(range(1, 26)))
+            finally:
+                run.abort(c.Invalid("synthetic close"))
+            self.assertFalse(run.readers)
+            self.assertFalse(any(j["members"] for j in api.jobs.values()))
 
     def test_publication_uses_remaining_global_time_not_completed_diagnostics(self):
         # Drive the real phase transition and deadline checks; stop at the

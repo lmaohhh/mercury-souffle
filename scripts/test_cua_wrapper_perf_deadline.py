@@ -5,6 +5,7 @@ import threading
 import unittest
 from unittest import mock
 
+import cua_wrapper_perf as runner
 import cua_wrapper_perf_common as common
 import cua_wrapper_perf_win as win
 
@@ -99,6 +100,8 @@ class Store:
         return Path()
 
     def hit(self, name, step):
+        if self.block == (name, step):
+            self.gate.block()
         if name == HARD:
             self.timeline.append(step)
             self.first.set()
@@ -358,6 +361,21 @@ class Deadline(unittest.TestCase):
         self.assertEqual(self.g.reason, "hard-deadline")
         self.assertEqual(job.closes, [1093])
 
+    def test_phase_termination_fault_still_attempts_all_jobs_and_reaps(self):
+        one, two = self.job(11), self.job(22)
+        one.fault = "terminate"
+        self.begin()
+        self.g.phase_start("calibration", 5)
+        self.now = 5
+        with self.assertRaisesRegex(common.Invalid, "phase-deadline"):
+            self.g.check()
+        self.g.abort("caller")
+        self.assertEqual((one.calls, two.calls), ([11], [22]))
+        self.assertTrue(one.closed and two.closed)
+        self.assertEqual(self.store.files["failure.json"]["phase_terminate_errors"], ["OSError"])
+        self.assertNotIn("private", str(self.store.files))
+        self.assertNotIn(HARD, self.store.files)
+
     def test_normal_finish_and_startup_charged(self):
         job = self.job(2)
         self.now = 7
@@ -372,6 +390,40 @@ class Deadline(unittest.TestCase):
         self.assertFalse(self.g.thread.is_alive() or self.g.hard_thread.is_alive())
         self.assertEqual(self.store.files, {})
 
+    def prewrite_expiry(self, now, reason):
+        job = self.job(3)
+        self.begin()
+        self.g.phase_start("calibration", 5)
+        self.now = 4
+
+        def snapshot(pid):
+            self.now = now  # The final counter sample used up the remaining budget.
+            return {"cycles": 7}
+
+        job.exited, job.peer_cycles = snapshot, lambda: 0
+        run = mock.Mock(guard=self.g, store=self.store, event_id=0)
+        worker = mock.Mock(run=run, job=job, session="calibration:B0", streams=[mock.Mock()])
+        worker.out.get.side_effect = lambda guard: guard.check()
+        with self.assertRaisesRegex(common.Invalid, reason):
+            runner.Worker.call(worker, "ping", "W1", role="clock")
+        self.g.abort("caller")
+        worker.streams[0].write.assert_not_called()
+        worker.streams[0].flush.assert_not_called()
+        worker.out.get.assert_not_called()
+        failure = self.store.files["failure.json"]
+        self.assertEqual(failure["reason"], reason)
+        event = self.store.files["failure-event.json"]
+        self.assertEqual(event["request"], dict(id=1, op="ping", case="W1", iterations=1))
+        self.assertEqual(failure["active_request"]["request"], event["request"])
+        self.assertIsNone(event["marked_response_sha256"])
+        self.assertEqual(HARD in self.store.files, reason == "hard-deadline")
+
+    def test_snapshot_expires_before_write(self):
+        self.prewrite_expiry(5, "phase-deadline")
+
+    def test_snapshot_hits_absolute_deadline_before_write(self):
+        self.prewrite_expiry(115, "hard-deadline")
+
     def test_phase_expiry_keeps_pre_reap_evidence(self):
         job = self.job(3)
         self.begin()
@@ -384,6 +436,45 @@ class Deadline(unittest.TestCase):
         self.assertEqual(job.history, ["before", ("reap", True)])
         self.assertNotIn(HARD, self.store.files)
         self.assertEqual(job.closes, [1003])
+
+    def test_phase_kills_before_blocked_receipt_and_keeps_hard_timer(self):
+        job = self.job(3)
+        self.store.block = ("failure.json", "write")
+        self.g.context = {"event_id": 25, "session": "calibration:B0"}
+        self.begin()
+        self.g.phase_start("calibration", 5)
+        self.now = 5
+        self.stop.monitor.set()
+        try:
+            self.assertTrue(self.store.gate.entered.wait(WAIT))
+            self.assertEqual(job.calls, [3], "phase kill waited for failure.json")
+            self.assertEqual(job.history, ["before"])
+            self.assertEqual(self.g.failure["jobs"], [{"members": [701]}])
+            self.assertEqual(self.store.files, {})
+            self.assertEqual(self.stop.delay, 115)
+            self.assertFalse(self.g.hard_fired)
+            self.assertIsNone(self.g.hard_receipt)
+            # Keep the sink blocked across real hard-timer dispatch as well.
+            self.fire()
+            self.g.hard_thread.join(WAIT)
+            self.assertFalse(self.g.hard_thread.is_alive())
+            self.assertEqual((job.calls, job.closes), ([3, 1003], [1003]))
+            self.assertEqual(self.store.files, {})
+        finally:
+            self.store.gate.release.set()
+            self.g.abort("caller")
+        self.assertEqual(job.history, ["before", ("reap", True)])
+        self.assertEqual(job.closes, [1003])
+        phase = self.store.files["failure.json"]
+        self.assertEqual((phase["reason"], phase["phase"], phase["elapsed_s"]),
+                         ("phase-deadline", "calibration", 5))
+        self.assertEqual(phase["active_request"]["event_id"], 25)
+        cleanup = self.store.files["failure-cleanup.json"]
+        self.assertEqual(cleanup["reason"], "phase-deadline")
+        self.assertEqual(cleanup["reaps"][0]["final_members"], [])
+        hard = self.store.files[HARD]
+        self.assertEqual((hard["reason"], hard["elapsed_s"], hard["owned_jobs"]),
+                         ("hard-deadline", 115, 1))
 
     def test_stalled_monitor_drain_is_not_success(self):
         job = self.job(4)
