@@ -729,7 +729,7 @@ class OwnedJob:
             errors=[];remaining=[];final=None;until=0.0
             try:before=self.evidence()
             except BaseException as exc:
-                errors.append(type(exc).__name__)
+                self._cleanup_fault(errors,exc)
                 before={"error_class":type(exc).__name__}
             try:
                 deadline=time.monotonic()+(0 if forced else grace)
@@ -740,7 +740,7 @@ class OwnedJob:
                 while self.api.members(self.job) and time.monotonic()<until:time.sleep(.002)
                 final=self.api.members(self.job)
             except BaseException as exc:
-                errors.append(type(exc).__name__)
+                self._cleanup_fault(errors,exc)
                 try:self.api.terminate(self.job)
                 except BaseException as inner:errors.append(type(inner).__name__)
             finally:
@@ -1089,7 +1089,15 @@ def _preflight_sample(job,guard,pid,child,witness):
     # Serialize adoption, snapshots and nested handle use with reap. The hard
     # timer can still kill via its duplicate at any point in this sample.
     with job.lock:
-        ids=job.observe()
+        if guard.reason is not None:return witness
+        try:ids=job.observe()
+        except Invalid as exc:
+            # The expected hard kill can retire members during this live sample.
+            # Do not credit it: only a prior live witness may reach strict cleanup.
+            if (guard.reason=="hard-deadline" and guard.hard_fired and
+                    str(exc)=="Job member inventory cap"):
+                return witness
+            raise
         if guard.reason is not None:return witness
         root=job.processes[pid]
         peer=job.processes.get(child)

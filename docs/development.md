@@ -195,8 +195,16 @@ Job membership checks discard short PID lists and increase the buffer up to
 4,096 entries. Only a complete snapshot can prove an empty Job. The authored
 preflight enables failure-only diagnostics: at most seven query statuses,
 capacities, assigned/listed counts and return lengths, never process IDs or
-paths. Those diagnostics do not add retries or change any deadline. Final process
-signals must arrive within the same drain window, not a new timeout per handle.
+paths. Those diagnostics do not add retries or change any deadline. A query
+failure during outer-Job cleanup retains its original bounded diagnostic too.
+During the authored tree probe, the deliberate hard kill can interrupt an
+in-flight live-membership query. If that query exhausts its list attempts after
+the hard timer has fired, it establishes no new witness; only an earlier complete
+live-tree witness can proceed to the unchanged forced-cleanup assertions.
+Before the hard deadline, malformed counts and other query failures remain
+fatal. Complete final Job emptiness and both exact watchdog exit codes are still
+required. Final process signals must arrive within the same drain window, not a
+new timeout per handle.
 The benchmark roots and Python
 probe grandchildren use explicit pipes or null handles without a console, so
 an implicit console host cannot enter the set of expected images. Detaching
