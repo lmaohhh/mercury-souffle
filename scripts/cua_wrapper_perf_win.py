@@ -669,11 +669,17 @@ class OwnedJob:
         if self.cleanup_origin is None and self._guard is not None:
             self.cleanup_origin=self._guard._origin(exc)
 
-    def _finalize(self,p,errors):
+    def _finalize(self,p,errors,until):
         nested=p["peer_job"]
         try:
-            p["last"]=self.api.snapshot(p["handle"])
-            require(p["last"]["exited"],"owned process not signalled")
+            # An empty Job and a drained debugger do not signal process handles.
+            # Charge all final samples to the same post-termination drain window.
+            while True:
+                p["last"]=self.api.snapshot(p["handle"])
+                if p["last"]["exited"]:break
+                left=until-time.monotonic()
+                require(left>0,"owned process not signalled")
+                time.sleep(min(.002,left))
         except BaseException as exc:self._cleanup_fault(errors,exc)
         if nested is not None:
             try:require(self.api.members(nested)==[],"nested Job not empty")
@@ -688,7 +694,7 @@ class OwnedJob:
                         "Job cleanup/accounting failure")
                 return self.last_reap
             with self.debugger.gate:self.stopping=True
-            errors=[];remaining=[];final=None
+            errors=[];remaining=[];final=None;until=0.0
             try:before=self.evidence()
             except BaseException as exc:
                 errors.append(type(exc).__name__)
@@ -712,7 +718,7 @@ class OwnedJob:
                     errors.extend(self.debugger.errors)
                 self._adopt()
                 if self.registered:errors.append("unretired-peer")
-                for p in self.processes.values():self._finalize(p,errors)
+                for p in self.processes.values():self._finalize(p,errors,until)
                 try:self.api.close(self.job)
                 except BaseException as exc:errors.append(type(exc).__name__)
                 self.closed=True
