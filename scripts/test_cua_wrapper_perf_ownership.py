@@ -545,9 +545,24 @@ class Ownership(unittest.TestCase):
         def expire_in_members():
             # The duplicate can kill without taking the observation lock.
             del self.api.hook["members"]
-            guard.clock = lambda: guard.deadline
-            guard._hard_timer(0)
+            if case != "resample-live-short":
+                guard.clock = lambda: guard.deadline
+                guard._hard_timer(0)
             fired.append("sampling")
+            if case in ("resample-short", "first-short", "resample-query-fault",
+                        "resample-live-short", "resample-malformed"):
+                reason = {"resample-query-fault": "Job membership query failed",
+                          "resample-malformed": "invalid Job membership counts"}
+                error = w.Invalid(reason.get(case, "Job member inventory cap"))
+                if case == "resample-query-fault":
+                    error.job_query = ((64, False, 5, None, None, 0),)
+                elif case == "resample-malformed":
+                    error.job_query = ((64, True, None, 0, 1, 16),)
+                else:
+                    error.job_query = tuple((capacity, True, None, 2, 1, 24) if i < 4 else
+                                            (capacity, True, None, 1, 0, 16)
+                                            for i, capacity in enumerate((64, 128, 256, 512, 1024, 2048, 4096)))
+                raise error
 
         def step(delay):
             nonlocal marker, turn
@@ -588,7 +603,7 @@ class Ownership(unittest.TestCase):
                 if mode == "tree":
                     if case == "wrong-marker": marker = b"99\n"
                     if case == "missing": marker = None
-                    if case == "first-expiry": api.hook["members"] = expire_in_members
+                    if case in ("first-expiry", "first-short"): api.hook["members"] = expire_in_members
                     if case == "wrong-nested":
                         job.observe()
                         api.groups[job.processes[8]["peer_job"]].clear()
@@ -606,7 +621,8 @@ class Ownership(unittest.TestCase):
                         guard.store.check()
                 guard.fail("monitor-fault:RuntimeError")
                 return
-            if turn == 2 and case == "resample":
+            if turn == 2 and case in ("resample", "resample-short", "resample-query-fault",
+                                     "resample-live-short", "resample-malformed"):
                 api.hook["members"] = expire_in_members
                 return
             if turn == 2 and case == "reaped":
@@ -664,6 +680,25 @@ class Ownership(unittest.TestCase):
 
     def test_preflight_deadline_during_resample(self):
         self.assertEqual(self.hosted("resample"), ["sampling"])
+
+    def test_preflight_short_query_during_hard_kill_keeps_only_prior_live_witness(self):
+        self.assertEqual(self.hosted("resample-short"), ["sampling"])
+
+    def test_preflight_short_query_cannot_create_a_first_live_witness(self):
+        with self.assertRaisesRegex(w.Invalid, "missing live preflight tree"):
+            self.hosted("first-short")
+
+    def test_preflight_short_query_before_the_hard_deadline_still_fails(self):
+        with self.assertRaisesRegex(w.Invalid, "Job member inventory cap"):
+            self.hosted("resample-live-short")
+
+    def test_preflight_malformed_membership_still_fails_after_hard_deadline(self):
+        with self.assertRaisesRegex(w.Invalid, "invalid Job membership counts"):
+            self.hosted("resample-malformed")
+
+    def test_preflight_query_fault_is_not_excused_by_the_hard_deadline(self):
+        with self.assertRaisesRegex(w.Invalid, "Job membership query failed"):
+            self.hosted("resample-query-fault")
 
     def test_preflight_reaped_between_loop_and_exit_sample(self):
         self.assertEqual(self.hosted("reaped"), ["reaped"])
@@ -733,6 +768,38 @@ class Ownership(unittest.TestCase):
             stream.close()
         self.assertEqual(job.reap()["errors"], [])
         self.assert_resources()
+
+    def query_failure_during_reap(self, stage):
+        job = self.job()
+        self.spawn(job)
+        self.wait(3, 7)
+        guard = object.__new__(w.Guard)
+        guard.phase, guard._context = "startup", {}
+        job._guard = guard
+        original = self.api.members
+        error = w.Invalid("Job member inventory cap")
+        error.job_query = ((64, True, None, 2, 1, 24),)
+        calls = []
+        def query(handle):
+            if handle == job.job and threading.current_thread() is threading.main_thread():
+                calls.append(handle)
+                if len(calls) == (1 if stage == "snapshot" else 2):
+                    raise error
+            return original(handle)
+        with mock.patch.object(self.api, "members", query):
+            with self.assertRaisesRegex(w.Invalid, "Job cleanup/accounting failure"):
+                job.reap(forced=True)
+        self.assertIsNotNone(job.cleanup_origin, "reap discarded the original query failure")
+        self.assertEqual(job.cleanup_origin.get("job_query"), [[64, True, None, 2, 1, 24]])
+        self.assertEqual(job.last_reap["errors"], ["Invalid"])
+        self.assertEqual(job.last_reap["final_members"], [] if stage == "snapshot" else None)
+        self.assert_resources()
+
+    def test_reap_preserves_pre_snapshot_query_diagnostic(self):
+        self.query_failure_during_reap("snapshot")
+
+    def test_reap_preserves_drain_query_diagnostic(self):
+        self.query_failure_during_reap("drain")
 
     def test_nested_member_blocks_credit_and_reap(self):
         job = self.registered()
