@@ -15,6 +15,9 @@ import threading
 import time
 from cua_wrapper_perf_common import (Invalid,LIMITS,MIB,compact,digest,file_hash,require)
 
+# Benchmark workers own explicit pipes. CREATE_NO_WINDOW can still start a
+# console host, an unbound descendant which the debug gate must reject.
+DETACHED_PROCESS=0x8  # Not CREATE_BREAKAWAY_FROM_JOB.
 H=C.c_void_p; SZ=C.c_size_t; U64=C.c_uint64; DWORD=C.c_uint32
 class SA(C.Structure):
     _fields_=[("nLength",DWORD),("lpSecurityDescriptor",H),("bInheritHandle",W.BOOL)]
@@ -111,7 +114,11 @@ class WinAPI:
         f=getattr(dll,name);f.argtypes=args;f.restype=result
     @staticmethod
     def check(ok,operation):
-        if not ok:raise Invalid(operation+" Win32="+str(C.get_last_error()))
+        if not ok:
+            code=C.get_last_error()
+            error=Invalid(operation+" Win32="+str(code))
+            error.winerror=code
+            raise error
     def close(self,handle):
         if handle:self.check(self.k.CloseHandle(handle),"CloseHandle")
     def duplicate(self,h):
@@ -244,7 +251,7 @@ class WinAPI:
                     key=lambda item:item[0].upper()))+"\0\0")
                 check()
                 self.check(self.k.CreateProcessW(str(argv[0]),command,None,None,True,
-                    0x4|0x80000|0x8000000|0x400|(1 if debug else 0),block,str(cwd),C.byref(si),C.byref(pi)),"CreateProcess suspended")
+                    0x4|0x80000|DETACHED_PROCESS|0x400|(1 if debug else 0),block,str(cwd),C.byref(si),C.byref(pi)),"CreateProcess suspended")
                 transfer.callback(self.close,pi.hProcess)
                 transfer.callback(rollback)
                 temporary.callback(self.close,pi.hThread)
@@ -519,6 +526,7 @@ class OwnedJob:
         self.processes={};self.events=[];self.lock=threading.RLock()
         self.peak=0;self.closed=False;self.stopping=False;self._guard=None
         self.pending=queue.SimpleQueue();self.claimed=set();self.debug_failure=None
+        self.cleanup_origin=None
         self.job=self.api.job(self.affinity,self.process_bytes,LIMITS["job_bytes"])
         try:self.debugger=self.ReceiptBroker(self) if on_create else DebugBroker(self)
         except BaseException:
@@ -656,17 +664,22 @@ class OwnedJob:
                 processes=[dict(pid=pid,role=p["role"],identity=p["identity"],
                     last=p.get("last",{})) for pid,p in self.processes.items()],
                 members=self.api.members(self.job))
+    def _cleanup_fault(self,errors,exc):
+        errors.append(type(exc).__name__)
+        if self.cleanup_origin is None and self._guard is not None:
+            self.cleanup_origin=self._guard._origin(exc)
+
     def _finalize(self,p,errors):
         nested=p["peer_job"]
         try:
             p["last"]=self.api.snapshot(p["handle"])
             require(p["last"]["exited"],"owned process not signalled")
-        except BaseException as exc:errors.append(type(exc).__name__)
+        except BaseException as exc:self._cleanup_fault(errors,exc)
         if nested is not None:
             try:require(self.api.members(nested)==[],"nested Job not empty")
-            except BaseException as exc:errors.append(type(exc).__name__)
+            except BaseException as exc:self._cleanup_fault(errors,exc)
         try:self.release(p["handle"],nested,p.pop("streams",()))
-        except BaseException as exc:errors.append(type(exc).__name__)
+        except BaseException as exc:self._cleanup_fault(errors,exc)
 
     def reap(self,forced=False,grace=.15):
         with self.lock:
@@ -922,7 +935,9 @@ class Guard:
         while tb is not None:
             frame=tb.tb_frame
             module=modules.get(frame.f_globals.get("__name__"))
-            if module and frame.f_code.co_name!="require":site=f"{module}:{tb.tb_lineno}"
+            if module and frame.f_code.co_name!="require":
+                if not (module=="win" and frame.f_code.co_name=="check" and site!="unknown"):
+                    site=f"{module}:{tb.tb_lineno}"
             tb=tb.tb_next
         def number(value):
             return value if type(value) is int and 0<=value<2**63 else None
@@ -971,7 +986,7 @@ def preflight_child(mode,root):
     if mode=="tree":
         child=subprocess.Popen([sys.executable,"-B",str(Path(__file__).with_name("cua_wrapper_perf.py")),
             "--_preflight-child","grandchild",str(root)],stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+            stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,creationflags=DETACHED_PROCESS)
         # LF commits the entire PID; no transient filename for the artifact scan to race.
         data=f"{child.pid}\n".encode("ascii")
         with (root/"grandchild.pid").open("xb") as f:
@@ -1121,9 +1136,17 @@ def hosted_preflight(root):
             if mode=="monitor":require(guard.reason=="monitor-fault:RuntimeError" and probe.injected and
                 observed,"monitor fault not observed")
             checks[mode]=check
-        except BaseException:
-            guard.abort("preflight-incomplete")
-            if not job.closed:job.reap(forced=True)
+        except BaseException as exc:
+            # The private probe tree is never uploaded. Preserve only bounded
+            # check locations and numeric codes, not exception text or paths.
+            try:
+                guard.abort("preflight-incomplete")
+                if not job.closed:job.reap(forced=True)
+            finally:
+                broker=job.debugger.error
+                print(compact(dict(probe=mode,origin=guard._origin(exc),
+                      monitor=guard.monitor_origin,cleanup=job.cleanup_origin,
+                      broker=guard._origin(broker) if broker is not None else None)).decode("ascii"),flush=True)
             raise
         finally:
             for stream in streams:

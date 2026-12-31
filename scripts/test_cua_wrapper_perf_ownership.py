@@ -192,6 +192,7 @@ class Boundary(w.WinAPI):
 
     def CreateProcessW(self, *args):
         self.hit("create", 59)
+        self.process_flags = args[5]
         pi = args[-1]._obj
         pi.hProcess, pi.hThread, pi.dwProcessId = 59, 60, 7
         self.live.add(7)
@@ -465,6 +466,8 @@ class Ownership(unittest.TestCase):
         self.api.peer()
         self.wait(3, 8)
         self.assertEqual(job.observe(), [7, 8])
+        # Explicit stdio pipes; no implicit console or Job breakaway.
+        self.assertEqual(self.api.process_flags, 0x4 | 0x8 | 0x80000 | 0x400 | 1)
         self.api.finish(8)
         self.api.finish(7)
         self.wait(5, 7)
@@ -515,6 +518,8 @@ class Ownership(unittest.TestCase):
             return api
 
         guard_type = w.Guard
+        # Keep the real snapshot/check methods before replacing WinAPI below.
+        snapshot_api = w.WinAPI
 
         def supervise(store, seconds):
             nonlocal guard
@@ -540,6 +545,20 @@ class Ownership(unittest.TestCase):
             api = self.api
             if turn == 1:
                 self.wait(3, 7)
+                if mode == "normal" and case == "final-snapshot":
+                    # Reap must fail closed without losing the failing Win32 site.
+                    snapshot = api.snapshot
+                    calls = []
+                    def final(handle):
+                        calls.append(handle)
+                        if len(calls) > 1:
+                            with mock.patch.object(w.C, "get_last_error", create=True, return_value=87):
+                                failing = NS(k=NS(WaitForSingleObject=lambda *_: 0,
+                                                  QueryProcessCycleTime=lambda *_: False),
+                                             check=snapshot_api.check)
+                                snapshot_api.snapshot(failing, handle)
+                        return snapshot(handle)
+                    api.snapshot = final
                 if mode in ("normal", "memory"):
                     api.finish(7)
                     return
@@ -617,6 +636,20 @@ class Ownership(unittest.TestCase):
             self.assertIs(row["observed_grandchild"], name in ("tree", "monitor"))
         return fired
 
+    def test_preflight_retains_private_safe_final_snapshot_site_and_code(self):
+        import json
+        from io import StringIO
+        from contextlib import redirect_stdout
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaisesRegex(w.Invalid, "Job cleanup/accounting failure"):
+            self.hosted("final-snapshot")
+        self.assertNotIn("process cycles", output.getvalue())
+        witness = [json.loads(s) for s in output.getvalue().splitlines() if s.startswith("{")]
+        self.assertEqual(len(witness), 1, "missing bounded preflight diagnostic")
+        self.assertEqual(witness[0]["probe"], "normal")
+        self.assertEqual(witness[0]["cleanup"]["winerror"], 87)
+        self.assertRegex(witness[0]["cleanup"]["site"], "^win:[0-9]+$")
+
     def test_preflight_deadline_during_resample(self):
         self.assertEqual(self.hosted("resample"), ["sampling"])
 
@@ -652,6 +685,7 @@ class Ownership(unittest.TestCase):
                                  subprocess=NS(Popen=spawn, DEVNULL=-3)):
             self.assertEqual(w.preflight_child("tree", "/work/probes/tree"), 0)
         spawn.assert_called_once()
+        self.assertEqual(spawn.call_args.kwargs.get("creationflags"), 0x8)
         path.__truediv__.assert_called_once_with("grandchild.pid")
         path.open.assert_called_once_with("xb")
         self.assertEqual(sink.getvalue(), b"812\n")

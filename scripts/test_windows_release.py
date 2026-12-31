@@ -92,6 +92,17 @@ class WorkflowContract(unittest.TestCase):
         self.assertLess(checks.index("git --no-replace-objects archive"), checks.index("scripts/test_cua_wrapper_perf.py"))
         self.assertLess(text.index(checks), text.index("--stage build"))
 
+    def test_matched_native_probes_fail_fast_before_ordinary_compilation(self):
+        text = (ROOT / ".github/workflows/cua-wrapper-perf.yml").read_text(encoding="utf-8")
+        steps = [s.strip() for s in text.splitlines() if s.strip()]
+        probe = '& $env:PYO3_PYTHON -B scripts/cua_wrapper_perf.py --_preflight-check "$env:PROBE_ROOT"'
+        self.assertEqual(steps.count(probe), 1)
+        self.assertIn("if ($LASTEXITCODE -ne 0) { throw", steps[steps.index(probe) + 1])
+        self.assertLess(text.index(probe), text.index("cargo +stable test"))
+        self.assertLess(text.index(probe), text.index("--stage build"))
+        self.assertLess(text.index("--stage build"), text.index("--stage measure"))
+        self.assertLess(text.index("--stage measure"), text.index("--stage verify"))
+
     def test_matched_perf_exports_the_complete_safe_results_layout(self):
         import fnmatch
         import re

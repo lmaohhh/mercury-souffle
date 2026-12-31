@@ -179,7 +179,14 @@ the allocation diagnostic uses separate instrumented binaries. Cargo reuses
 intermediate dependencies only between the two builds of the same archive.
 Each of the four workers must be newly compiled with its own target directory;
 the two sources never share a build directory. The job logs each worker’s
-start and elapsed build time separately from benchmark results. Wrapper fixtures
+start and elapsed build time separately from benchmark results. The five Windows
+Job probes run before compilation so a broken supervisor fails quickly. The
+build repeats them in its own private directory for the verified manifest. A
+failed probe reports code locations and numeric system errors, not private
+paths, exception text or a performance result. The benchmark roots and Python
+probe grandchildren use explicit pipes or null handles without a console, so
+an implicit console host cannot enter the set of expected images. Detaching
+from the console does not detach the process from its Job. Wrapper fixtures
 and native-peer payloads are synthetic, not captured user data or driver timing.
 The benchmark job disables Git line-ending conversion for checkout and both
 archives. A CRLF rewrite changes the files the overlay hashes; fix the checkout,
