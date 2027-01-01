@@ -423,6 +423,126 @@ class MetadataApiParity(unittest.TestCase):
                 self.assertEqual(requests,[])
 
 
+# Synthetic standard signatures, not a reconstruction of any hosted private log.
+# Expected enums are literal data, independent of the production RULES table.
+FETCH_SIGNAL_CASES = (
+    (b"revision 0123456789abcdef not found", ("git_revision_not_found",)),
+    (b"revspec 'fixture-revision' not found", ("git_revision_not_found",)),
+    (b"could not find revision 'fixture-revision'", ("git_revision_not_found",)),
+    (b"reference 'refs/heads/fixture' not found", ("git_reference_not_found",)),
+    (b"fatal: couldn't find remote ref refs/heads/fixture", ("git_reference_not_found",)),
+    (b"fatal: Remote branch fixture not found in upstream origin", ("git_reference_not_found",)),
+    (b"failed to find branch `fixture`", ("git_reference_not_found",)),
+    (b"failed to clone into: fixture", ("git_clone_or_checkout",)),
+    (b"unable to clone repository", ("git_clone_or_checkout",)),
+    (b"failed to checkout `fixture`", ("git_clone_or_checkout",)),
+    (b"unable to check out repository", ("git_clone_or_checkout",)),
+    (b"unsupported URL protocol; class=Net (12)", ("git_protocol",)),
+    (b"fatal: transport 'file' not allowed", ("git_protocol",)),
+    (b"fatal: protocol 'fixture' is not supported", ("git_protocol",)),
+    (b"fatal: protocol error: bad line length character", ("git_protocol",)),
+    (b"fatal: expected flush after ref listing", ("git_protocol",)),
+    (b"fatal: could not read Username for 'fixture': terminal prompts disabled", ("registry_auth",)),
+    (b"fatal: could not read Password for 'fixture': No such device or address", ("registry_auth",)),
+    (b"fatal: terminal prompts disabled", ("registry_auth",)),
+    (b"terminal prompts disabled", ("registry_auth",)),
+    (b"credential prompt disabled", ("registry_auth",)),
+    (b"failed to read username", ("registry_auth",)),
+    (b"HTTP response status 404", ("registry_http_not_found",)),
+    (b"HTTP/2 404", ("registry_http_not_found",)),
+    (b"failed to receive HTTP 200 response: got 404; class=Net (12)", ("registry_http_not_found",)),
+    (b"failed to get successful HTTP response from fixture, got 404", ("registry_http_not_found",)),
+    (b"HTTP response code said error (The requested URL returned error: 404)", ("registry_http_not_found",)),
+    (b"HTTP status 429", ("network_transport", "registry_rate_limit")),
+    (b"failed to receive HTTP 200 response: got 429", ("network_transport", "registry_rate_limit")),
+    (b"API rate limit exceeded for fixture", ("registry_rate_limit",)),
+    (b"HTTP status 503", ("network_transport", "registry_http_server_error")),
+    (b"HTTP status 599", ("network_transport", "registry_http_server_error")),
+    (b"failed to receive HTTP 200 response: got 502", ("network_transport", "registry_http_server_error")),
+    (b"checksum for `fixture` changed between lock files", ("registry_checksum",)),
+    (b"failed to verify the checksum of `fixture`", ("registry_checksum",)),
+    (b"checksum mismatch", ("registry_checksum",)),
+    (b"packfile fixture does not match index", ("git_pack",)),
+    (b"fatal: packfile fixture is truncated", ("git_pack",)),
+    (b"error: index-pack died", ("git_pack",)),
+    (b"fatal: fetch-pack: invalid index-pack output", ("git_pack",)),
+    (b"error: object file fixture is empty", ("git_pack",)),
+    (b"fatal: loose object fixture is corrupt", ("git_pack",)),
+    (b"failed to acquire package cache lock", ("cargo_cache",)),
+    (b"failed to open cache lock file", ("cargo_cache",)),
+    (b"failed to parse registry index cache", ("cargo_cache",)),
+    (b"failed to read package cache", ("cargo_cache",)),
+    (b"error: failed to receive data: connection closed prematurely", ("network_transport",)),
+    (b"error: failed to send request", ("network_transport",)),
+    (b"error sending request for fixture", ("network_transport",)),
+    (b"fetch-pack: unexpected disconnect while reading sideband packet", ("network_transport",)),
+    (b"HTTP/2 stream 1 was not closed cleanly: INTERNAL_ERROR", ("network_transport",)),
+    (b"Stream error in the HTTP/2 framing layer", ("network_transport",)),
+    (b"Failure when receiving data from the peer", ("network_transport",)),
+    (b"Server returned nothing (no headers, no data)", ("network_transport",)),
+    (b"failed to load source for dependency\nCaused by:\n  revision fixture not found",
+     ("registry_or_git_fetch", "git_revision_not_found")),
+    (b"failed to fetch into: fixture\nCaused by:\n  unknown cause", ("registry_or_git_fetch",)),
+    (b"failed to get fixture as a dependency\nCaused by:\n  network failure seems to have happened",
+     ("registry_or_git_fetch",)),
+    (b"Caused by:", ()),
+    (b"network failure seems to have happened", ()),
+    (b"repository not found", ()),  # Does not prove absence versus authorization.
+    (b"HTTP status 418", ()),
+    (b"status code: 404", ()),  # No explicit HTTP context.
+    (b"HTTP status 4040", ()),
+    (b"HTTP status 5999", ()),
+    (b"revision fixture located", ()),
+    (b"reference fixture updated", ()),
+    (b"branch fixture already checked out", ()),
+    (b"clone completed; checkout completed; protocol selected", ()),
+    (b"Username configured; credential prompt enabled", ()),
+    (b"API rate limit remaining: 12", ()),
+    (b"checksum recorded; packfile index verified", ()),
+    (b"package cache lock acquired", ()),
+    (b"Blocking waiting for file lock on package cache", ()),
+    (b"Caused by:\n  unrecognized registry diagnostic", ()),
+    (MARKER + b"\n" + PRIVATE + b"\n" + URL + b"\n" + RAW, ()),
+    (b"::error::ordinary control text\x00\x1b[31m" + MARKER, ()),
+    (b"revision " + b"x" * 512 + b" not found", ("git_revision_not_found",)),
+    (b"revision " + b"x" * 513 + b" not found", ()),
+    (b"revision fixture\nnot found", ()),
+    (b"reference " + b"x" * 512 + b" not found", ("git_reference_not_found",)),
+    (b"reference " + b"x" * 513 + b" not found", ()),
+    (b"reference fixture\nnot found", ()),
+    (b"revision" + b" " * 1024 + b"fixture not found", ()),
+    (b"reference" + b" " * 1024 + b"fixture not found", ()),
+    (b"failed to receive HTTP" + b"." * 512 + b"got 404", ("registry_http_not_found",)),
+    (b"failed to receive HTTP" + b"." * 513 + b"got 404", ()),
+    (b"failed to receive HTTP response\ngot 404", ()),
+    (b"revision " + MARKER + b" not found", ("git_revision_not_found",)),
+    (b"reference '" + PRIVATE + b"' not found", ("git_reference_not_found",)),
+    (b"failed to get successful HTTP response from " + URL + b", got 404", ("registry_http_not_found",)),
+    (b"revision \x00\x1b[31m" + MARKER + b" not found", ("git_revision_not_found",)),
+    (b"failed to receive HTTP \x00\x1b[31m" + URL + b" got 503", ("network_transport", "registry_http_server_error")),
+)
+
+
+class ClosedFetchSignals(unittest.TestCase):
+    def test_exact_fetch_signatures_and_unknown_controls_stay_private(self):
+        suffixes = (b"", b"\n" + MARKER + b"\n" + PRIVATE + b"\n" + URL + b"\n" + RAW,
+                    b"\n::error file=" + MARKER + b"::" + MARKER +
+                    b"\nAuthorization: Bearer " + URL + b"\x00\x1b[31m" + PRIVATE)
+        for case, (text, expected) in enumerate(FETCH_SIGNAL_CASES):
+            for variant, suffix in enumerate(suffixes):
+                for slot in ("stdout", "stderr"):
+                    with self.subTest(case=case, variant=variant, slot=slot):
+                        output = diag._encode(receipt(**{slot: text + suffix}))
+                        value = json.loads(output)
+                        self.assertTrue(value["signal_categories"] == sorted(expected), "fetch_signal_categories")
+                        self.assertEqual(value["match_status"], "signals_present" if expected else "unknown")
+                        self.assertEqual(value["rust_error_codes"], [])
+                        self.assertTrue(all(token not in output for token in
+                            (MARKER, PRIVATE, URL, RAW, b"::error", b"Authorization", b"\x00", b"\x1b")),
+                            "fetch_private_output")
+                        self.assertLessEqual(len(output), diag.RECEIPT_CAP)
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--mutation-check"]:
         # Retrospective red-capable check: a leaky serializer MUST be rejected.
