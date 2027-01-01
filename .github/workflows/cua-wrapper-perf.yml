@@ -73,6 +73,7 @@ jobs:
           cargo +stable -Vv
           if ($LASTEXITCODE -ne 0) { throw 'Required cargo query failed; no install or fallback' }
       - name: Compile two optimized roots against one shared graph
+        id: focused_build
         env:
           PERF_OUTPUT: ${{ runner.temp }}/focused-cua-${{ github.run_id }}-${{ github.run_attempt }}
         timeout-minutes: 20
@@ -80,6 +81,20 @@ jobs:
           $ErrorActionPreference = 'Stop'
           ./scripts/cua-focused/run-focused.ps1 -Stage Build -Repo $env:GITHUB_WORKSPACE -Output $env:PERF_OUTPUT
           if ($LASTEXITCODE -ne 0) { throw 'Focused build failed; no alternate builder or retry' }
+      - name: Classify fixed private Cargo logs after build failure only
+        if: ${{ failure() && steps.focused_build.outcome == 'failure' }}
+        timeout-minutes: 1
+        env:
+          BUILD_OUTCOME: ${{ steps.focused_build.outcome }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            & $env:PYO3_PYTHON -I -B scripts/cua-focused/cargo_failure_receipt.py *> $null
+            if ($LASTEXITCODE -ne 0) { throw 'Receipt unavailable' }
+          } catch {
+            Write-Warning 'Bounded Cargo receipt unavailable; original build failure remains final'
+          }
+          exit 0
       - name: Measure once with unchanged 115s owned-Job limit and 5s calibration
         env:
           PERF_OUTPUT: ${{ runner.temp }}/focused-cua-${{ github.run_id }}-${{ github.run_attempt }}
