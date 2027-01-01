@@ -95,6 +95,21 @@ jobs:
             Write-Warning 'Bounded Cargo receipt unavailable; original build failure remains final'
           }
           exit 0
+      # One approved diagnostic attempt only; later dispatches need fresh owner approval.
+      - name: Emit the single approved bounded Cargo error excerpt after build failure only
+        if: ${{ failure() && steps.focused_build.outcome == 'failure' }}
+        timeout-minutes: 1
+        env:
+          BUILD_OUTCOME: failure
+        run: |
+          $ErrorActionPreference = 'Stop'
+          try {
+            & $env:PYO3_PYTHON -I -B scripts/cua-focused/cargo_error_excerpt.py 2> $null
+            if ($LASTEXITCODE -ne 0) { throw 'Excerpt unavailable' }
+          } catch {
+            Write-Warning 'Bounded Cargo excerpt unavailable; original build failure remains final'
+          }
+          exit 0
       - name: Measure once with unchanged 115s owned-Job limit and 5s calibration
         env:
           PERF_OUTPUT: ${{ runner.temp }}/focused-cua-${{ github.run_id }}-${{ github.run_attempt }}
