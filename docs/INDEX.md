@@ -21,6 +21,7 @@
 Start with [the workflow tracker](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326) for dependencies and acceptance tests. The [first milestone](https://github.com/itsflownium/mercury-hermes-rust-rewrite/milestone/1) covers profile migration and restart. Review [the backend plan](../BACKEND_PARITY_PLAN.md) for implementation order and [the verification map](verification.md) for tests already in the tree.
 
 - [Client feature coverage](../FEATURE_PARITY.md), [desktop comparisons](../crates/desktop/FEATURE_PARITY.md) and [gateway method inventory](../API_PARITY_REPORT.md) record different baselines. Check the comparison version before relying on a method count.
+- [Evaluate TinyASR for local voice](native-voice-asr-investigation.md) records the PR60 investigation, not a backend change.
 - [Native Exa tools and profile key storage](architecture.md#send-run-and-save) and their [synthetic verification coverage](verification.md#implementation-coverage).
 - [Messaging rollout](../BACKEND_PARITY_PLAN.md#messaging-implementation-order) covers bundled transports and proposed additions. [Package migration](../crates/library/README.md#review-messaging-connections) covers existing catalog and Labs connections separately.
 - [CLIProxyAPI qualification](../crates/providers/cliproxyapi/PARITY_SPEC.md#open-plugin-acceptance) distinguishes local fixtures from live vendor and billing checks.
