@@ -375,6 +375,54 @@ class HostedBoundary(unittest.TestCase):
             self.assertNotIn(b"Authorization", output)
 
 
+class MetadataApiParity(unittest.TestCase):
+    def read_pair(self, path_rows, handle_rows):
+        paths, handles = iter(path_rows), iter(handle_rows)
+        stream = TrackedStream(b"synthetic")
+        fake_os = types.SimpleNamespace(O_RDONLY=os.O_RDONLY, O_BINARY=getattr(os,"O_BINARY",0),
+            O_NOFOLLOW=8, O_NONBLOCK=16, open=lambda path,flags:17,
+            fdopen=lambda fd,mode:stream, fstat=lambda fd:next(handles), close=lambda fd:None)
+        with mock.patch.object(diag,"os",fake_os), mock.patch.object(diag,"_directory_ids",return_value=((1,1),)):
+            row,data = diag._read_log(ToyPath(lookup=lambda name:next(paths)),"stderr")
+        return row,data,stream.requests
+
+    def test_stable_path_and_handle_ctime_may_differ(self):
+        path = st_for(9,st_ctime_ns=11,st_birthtime_ns=11)
+        handle = st_for(9,st_ctime_ns=21,st_birthtime_ns=11)
+        row,data,requests = self.read_pair([path,path],[handle,handle])
+        self.assertEqual(row["state"],"ok")
+        self.assertEqual(data,b"synthetic")
+        self.assertEqual(requests,[9])
+
+    def test_each_api_stays_fully_stable_including_its_own_ctime(self):
+        for side in ("path","handle"):
+            for key,value in (("st_dev",5),("st_ino",7),("st_mode",stat.S_IFREG|0o400),
+                    ("st_nlink",2),("st_size",10),("st_mtime_ns",30),("st_ctime_ns",40),
+                    ("st_file_attributes",32)):
+                path=st_for(9,st_ctime_ns=11,st_birthtime_ns=11)
+                handle=st_for(9,st_ctime_ns=21,st_birthtime_ns=11)
+                changed=copy.copy(path if side=="path" else handle)
+                setattr(changed,key,value)
+                with self.subTest(side=side,field=key):
+                    row,data,_=self.read_pair([path,changed if side=="path" else path],
+                                             [handle,changed if side=="handle" else handle])
+                    self.assertIn(row["state"],{"changed","unsafe"})
+                    self.assertEqual(data,b"")
+
+    def test_initial_cross_api_identity_mismatch_is_still_rejected_before_read(self):
+        for key,value in (("st_dev",5),("st_ino",7),("st_mode",stat.S_IFREG|0o400),
+                ("st_nlink",2),("st_size",10),("st_mtime_ns",30),
+                ("st_file_attributes",32),("st_birthtime_ns",60)):
+            path=st_for(9,st_ctime_ns=11,st_birthtime_ns=11)
+            handle=st_for(9,st_ctime_ns=21,st_birthtime_ns=11)
+            setattr(handle,key,value)
+            with self.subTest(field=key):
+                row,data,requests=self.read_pair([path,path],[handle,handle])
+                self.assertIn(row["state"],{"changed","unsafe"})
+                self.assertEqual(data,b"")
+                self.assertEqual(requests,[])
+
+
 if __name__ == "__main__":
     if sys.argv[1:] == ["--mutation-check"]:
         # Retrospective red-capable check: a leaky serializer MUST be rejected.

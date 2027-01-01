@@ -68,6 +68,13 @@ def _stamp(st):
             st.st_mtime_ns, st.st_ctime_ns, getattr(st, "st_file_attributes", 0))
 
 
+def _object_stamp(st):
+    # Windows path stat exposes creation ctime; fstat exposes change ctime.
+    # Match shared object fields/birth time, then fence EACH API's full stamp.
+    stamp = _stamp(st)
+    return stamp[:6] + stamp[7:] + (getattr(st, "st_birthtime_ns", None),)
+
+
 def _directory_ids(path):
     # Outside-in, before any descent; never resolve/follow a reparse point.
     return tuple((st.st_dev, st.st_ino) for st in
@@ -99,14 +106,15 @@ def _read_log(root, slot):
             os.close(fd)
             raise
         with stream:
-            if _stamp(before) != _stamp(_ordinary(os.fstat(stream.fileno()))):
+            opened = _ordinary(os.fstat(stream.fileno()))
+            if _object_stamp(before) != _object_stamp(opened):
                 raise Changed()
             offset = max(0, before.st_size - READ_CAP)
             stream.seek(offset)
             # No cap+1 read, full-file hash, glob, or arbitrary path lookup.
             data = stream.read(min(before.st_size, READ_CAP))
             if (len(data) != min(before.st_size, READ_CAP) or
-                    _stamp(before) != _stamp(_ordinary(os.fstat(stream.fileno()))) or
+                    _stamp(opened) != _stamp(_ordinary(os.fstat(stream.fileno()))) or
                     _stamp(before) != _stamp(_ordinary(path.lstat())) or
                     parents != _directory_ids(directory)):
                 raise Changed()
