@@ -151,7 +151,7 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a
         id: checkout
         with:
-          ref: 97f43b47b38083906613ad954753377562558e40
+          ref: ac0813c140bdc904e20269c71ebf66d56efb26b1
           path: release-source
           fetch-depth: 1
           persist-credentials: false
@@ -162,11 +162,11 @@ jobs:
           $commit = git --no-replace-objects rev-parse HEAD
           if ($LASTEXITCODE -ne 0) { throw 'Cannot identify release fixture checkout' }
           "commit=$commit" >> $env:GITHUB_OUTPUT
-          if ($commit -cne '97f43b47b38083906613ad954753377562558e40') { throw 'Wrong release fixture commit' }
+          if ($commit -cne 'ac0813c140bdc904e20269c71ebf66d56efb26b1') { throw 'Wrong release fixture commit' }
           $tree = git --no-replace-objects rev-parse 'HEAD^{tree}'
           if ($LASTEXITCODE -ne 0) { throw 'Cannot identify release fixture tree' }
           "tree=$tree" >> $env:GITHUB_OUTPUT
-          if ($tree -cne 'e8bc3733b8e8939a19d80168279d6e126f442331') { throw 'Wrong release fixture tree' }
+          if ($tree -cne '9097b061000be524401a3e79c5720643651b22c3') { throw 'Wrong release fixture tree' }
           $global:LASTEXITCODE = 0
           $python = ./scripts/python-runtime.ps1
           if ($LASTEXITCODE -ne 0) { throw 'Exact-source pinned Python provisioning failed' }
@@ -207,7 +207,7 @@ jobs:
             repository = $env:GITHUB_REPOSITORY; run_id = $env:GITHUB_RUN_ID; run_attempt = $env:GITHUB_RUN_ATTEMPT
             run_sha = $env:GITHUB_SHA; run_ref = $env:GITHUB_REF
             workflow_sha = $env:WORKFLOW_SHA; workflow_ref = $env:WORKFLOW_REF
-            requested_source_sha = '97f43b47b38083906613ad954753377562558e40'
+            requested_source_sha = 'ac0813c140bdc904e20269c71ebf66d56efb26b1'
             source_sha = $env:SOURCE_COMMIT; source_tree = $env:SOURCE_TREE; python_version = $env:PYTHON_VERSION
             checkout = $env:CHECKOUT_OUTCOME; source = $env:SOURCE_OUTCOME
             publication = $env:PUBLICATION_OUTCOME; windows_release = $env:WINDOWS_RELEASE_OUTCOME
