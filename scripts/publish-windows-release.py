@@ -15,7 +15,7 @@ from urllib.parse import quote
 import zipfile
 
 from cua_payload import strict_json, zip_members
-from release_gate import API_ROOT, DIGEST, REPOSITORY, REPOSITORY_ID, Api, commit, require, validate_gate
+from release_gate import API_ROOT, DIGEST, REPOSITORY, REPOSITORY_ID, Api, commit, require, release_proof_bytes, validate_gate
 
 STAGE = runpy.run_path(str(Path(__file__).with_name("stage-windows-release.py")))
 VERSION = "0.5.6"
@@ -227,7 +227,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        proof_bytes = os.environ["RELEASE_GATE_JSON"].encode()
+        proof_bytes = release_proof_bytes()
         proof = strict_json(proof_bytes)
         proof_digest = hashlib.sha256(proof_bytes).hexdigest()
         context = dict(repository=os.environ["GITHUB_REPOSITORY"], repository_id=int(os.environ["GITHUB_REPOSITORY_ID"]),

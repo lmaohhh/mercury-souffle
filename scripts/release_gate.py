@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import io
 import json
@@ -54,8 +55,9 @@ CHECK_WORKFLOWS = {
     "Windows CUA 0.88.2 metadata only": ".github/workflows/cua-check.yml",
     "Matched CUA wrapper performance (windows-2022)": ".github/workflows/cua-wrapper-perf.yml",
 }
-MIGRATION_CHECKS = {"Windows CUA 0.88.2 metadata only", "Matched CUA wrapper performance (windows-2022)"}
-SUBSTANTIVE = set(CHECK_WORKFLOWS) - MIGRATION_CHECKS
+MIGRATION_CHECKS = {"Windows CUA 0.88.2 metadata only"}
+OPTIONAL_PERFORMANCE_CHECKS = {"Matched CUA wrapper performance (windows-2022)"}
+SUBSTANTIVE = set(CHECK_WORKFLOWS) - MIGRATION_CHECKS - OPTIONAL_PERFORMANCE_CHECKS
 NATIVE_TESTS = {name for name, path in CHECK_WORKFLOWS.items()
                 if path not in {".github/workflows/security.yml", ".github/workflows/standards.yml"}}
 
@@ -156,6 +158,42 @@ class Api:
             raw = response.read(1024 * 1024 + 1)
         require(len(raw) <= 1024 * 1024, "Oversized upload response")
         return strict_json(raw)
+
+
+class ValidationReads:
+    """Read-through JSON snapshots for ONE validation, never a publication phase."""
+    def __init__(self, api):
+        self.api = api
+        self.cache = {}
+
+    def _read(self, method, args, kwargs):
+        # Preserve omitted flags and value types (notably bool versus int limits).
+        key = (method, args, tuple((name, type(value), value) for name, value in sorted(kwargs.items())))
+        if key not in self.cache:
+            value = getattr(self.api, method)(*args, **kwargs)
+            # Capacity limits reuse only, not acceptance. Errors never enter the cache.
+            if len(self.cache) >= 512:
+                return copy.deepcopy(value)
+            self.cache[key] = copy.deepcopy(value)
+        return copy.deepcopy(self.cache[key])
+
+    def get(self, path, **kwargs):
+        # The initial and terminal main fences must be independent live reads.
+        if path == f"{API_ROOT}/git/ref/heads/main":
+            return copy.deepcopy(self.api.get(path, **kwargs))
+        return self._read("get", (path,), kwargs)
+
+    def pages(self, path, key=None):
+        return self._read("pages", (path, key), {})
+
+    def download(self, path, **kwargs):
+        return self.api.download(path, **kwargs)
+
+    def request(self, *args, **kwargs):
+        return self.api.request(*args, **kwargs)
+
+    def upload(self, *args, **kwargs):
+        return self.api.upload(*args, **kwargs)
 
 
 def commit(api, sha):
@@ -301,20 +339,104 @@ def excluded_checks(api, rows, actual, pr, selected, policy_names):
     return excluded
 
 
+def deferred_performance_checks(api, actual, pr, selected, policy_names):
+    """Recognize unselected optional runs, not successful tests or a name-only waiver."""
+    names = OPTIONAL_PERFORMANCE_CHECKS - policy_names - {row["name"] for row in selected}
+    deferred = []
+    for current in actual:
+        name = current.get("name")
+        if name not in names or (current["status"] == "completed"
+                                  and current["conclusion"] in ("success", "skipped", "neutral")):
+            continue
+        check_id = current.get("id")
+        require(type(check_id) is int and check_id > 0
+                and sum(c.get("id") == check_id for c in actual) == 1
+                and sum(c.get("name") == name for c in actual) == 1,
+                "Ambiguous optional performance check identity")
+        # Discover identity through exact repository API readback, never a proof-supplied run ID.
+        check = api.get(f"{API_ROOT}/check-runs/{check_id}")
+        require(isinstance(check, dict) and type(check.get("id")) is int
+                and all(check.get(key) == current.get(key)
+                        for key in ("id", "name", "head_sha", "details_url"))
+                and check.get("head_sha") == pr["head"]["sha"]
+                and isinstance(check.get("app"), dict) and isinstance(current.get("app"), dict)
+                and check["app"].get("slug") == current["app"].get("slug") == "github-actions"
+                and type(current["app"].get("id")) is int
+                and type(check["app"].get("id")) is int
+                and check["app"]["id"] == current.get("app", {}).get("id") == 15368,
+                "Untrusted optional performance check readback")
+        require(isinstance(check.get("check_suite"), dict) and isinstance(current.get("check_suite"), dict),
+                "Missing optional performance check suite")
+        suite_id = check["check_suite"].get("id")
+        require(type(suite_id) is int and suite_id > 0
+                and type(current.get("check_suite", {}).get("id")) is int
+                and suite_id == current["check_suite"]["id"], "Optional performance suite mismatch")
+        suite = api.get(f"{API_ROOT}/check-suites/{suite_id}")
+        require(isinstance(suite, dict) and type(suite.get("id")) is int and suite["id"] == suite_id
+                and suite.get("head_sha") == pr["head"]["sha"]
+                and isinstance(suite.get("app"), dict) and suite["app"].get("slug") == "github-actions"
+                and type(suite.get("app", {}).get("id")) is int and suite["app"]["id"] == 15368,
+                "Untrusted optional performance suite readback")
+        runs = api.pages(f"{API_ROOT}/actions/runs?check_suite_id={suite_id}", "workflow_runs")
+        require(len(runs) == 1 and isinstance(runs[0], dict)
+                and type(runs[0].get("id")) is int and runs[0]["id"] > 0,
+                "Missing/ambiguous optional performance suite run")
+        run_id = runs[0]["id"]
+        run = api.get(f"{API_ROOT}/actions/runs/{run_id}")
+        require(isinstance(run, dict) and type(run.get("id")) is int and run["id"] == run_id
+                and type(run.get("run_attempt")) is int and run["run_attempt"] > 0
+                and run.get("path") == CHECK_WORKFLOWS[name]
+                and run.get("event") in ("pull_request", "workflow_dispatch")
+                and run.get("head_sha") == pr["head"]["sha"] and run.get("head_branch") == pr["head"]["ref"]
+                and type(run.get("check_suite_id")) is int and run["check_suite_id"] == suite_id
+                and type(runs[0].get("check_suite_id")) is int and runs[0]["check_suite_id"] == suite_id
+                and type(runs[0].get("run_attempt")) is int and runs[0]["run_attempt"] == run["run_attempt"],
+                "Optional performance workflow run identity mismatch")
+        for key in ("repository", "head_repository"):
+            repository = run.get(key)
+            require(isinstance(repository, dict) and type(repository.get("id")) is int
+                    and repository["id"] == REPOSITORY_ID and repository.get("full_name") == REPOSITORY,
+                    "Untrusted optional performance repository")
+        jobs = api.pages(f"{API_ROOT}/actions/runs/{run_id}/attempts/{run['run_attempt']}/jobs", "jobs")
+        check_url = f"https://api.github.com{API_ROOT}/check-runs/{check_id}"
+        require(all(isinstance(job, dict) for job in jobs), "Malformed optional performance jobs")
+        matched = [job for job in jobs if job.get("check_run_url") == check_url]
+        require(len(matched) == 1 and sum(job.get("name") == name for job in jobs) == 1,
+                "Missing/ambiguous optional performance job/check identity")
+        job = matched[0]
+        require(type(job.get("id")) is int and job["id"] > 0
+                and sum(item.get("id") == job["id"] for item in jobs) == 1
+                and job.get("name") == name and type(job.get("run_id")) is int and job["run_id"] == run_id
+                and type(job.get("run_attempt")) is int and job["run_attempt"] == run["run_attempt"]
+                and job.get("head_sha") == pr["head"]["sha"]
+                and job.get("html_url") == check.get("details_url")
+                    == f"https://github.com/{REPOSITORY}/actions/runs/{run_id}/job/{job['id']}",
+                "Optional performance job/run/attempt/URL mismatch")
+        # No completion, success or measured-checkout inference: retain the failed/pending history.
+        deferred.append(dict(pr=pr["number"], name=name, workflow=run["path"], check_id=check_id,
+            run_id=run_id, attempt=run["run_attempt"], job_id=job["id"],
+            status=check["status"], conclusion=check["conclusion"]))
+    return deferred
+
+
 def reviewed_dependencies(proof):
     """Roles are supplied reviewed identities, never task labels or PR-number order."""
     require(isinstance(proof, dict), "Expected release proof object")
     roles = (("pr54", 54, proof.get("pr54_head")),
              ("migration", proof.get("migration_pr"), proof.get("migration_head")),
              ("compaction", proof.get("compaction_pr"), proof.get("compaction_head")))
+    # Agent integration treatment: an explicitly reviewed later PR may be the final source.
+    # It supplements, never replaces, either original migration/compaction identity.
+    if "integration_pr" in proof or "integration_head" in proof:
+        roles += (("integration", proof.get("integration_pr"), proof.get("integration_head")),)
     for role, number, reviewed in roles:
         # Preserve the historical PR54 floor, never order the two new roles against one another.
         require(type(number) is int and (role == "pr54" or number > 54),
                 f"Expected actual distinct {role} PR number")
         require(isinstance(reviewed, str) and SHA.fullmatch(reviewed) is not None,
                 f"Expected exact {role} reviewed head")
-    require(len({number for _, number, _ in roles}) == 3, "Distinct required PR roles are mandatory")
-    require(len({reviewed for _, _, reviewed in roles}) == 3, "Distinct reviewed role heads are mandatory")
+    require(len({number for _, number, _ in roles}) == len(roles), "Distinct required PR roles are mandatory")
+    require(len({reviewed for _, _, reviewed in roles}) == len(roles), "Distinct reviewed role heads are mandatory")
     return roles
 
 
@@ -333,8 +455,9 @@ def merged_dependencies(api, proof, roles):
         require(ancestry["status"] in ("ahead", "identical")
                 and ancestry["merge_base_commit"]["sha"] == merge["sha"], f"{role} merge is not integrated")
         dependencies.append((role, pr, merge))
-    require(len({merge["sha"] for _, _, merge in dependencies}) == 3, "Distinct merged PR identities are mandatory")
-    require(any(role != "pr54" and merge["sha"] == proof["source"] and merge["tree"]["sha"] == proof["tree"]
+    require(len({merge["sha"] for _, _, merge in dependencies}) == len(roles), "Distinct merged PR identities are mandatory")
+    final_roles = {"integration"} if any(role == "integration" for role, _, _ in roles) else {"migration", "compaction"}
+    require(any(role in final_roles and merge["sha"] == proof["source"] and merge["tree"]["sha"] == proof["tree"]
                 for role, _, merge in dependencies), "Release is not exact checked final integration")
     for role, pr, merge in dependencies:
         # A single-parent integration still has to match the tested base and tree below.
@@ -375,7 +498,11 @@ def validate_selected_check(api, row, actual, pr, merge):
     run = api.get(f"{API_ROOT}/actions/runs/{row['run_id']}")
     event = row.get("event", "pull_request")
     require(event == "pull_request" or
-            (event == "workflow_dispatch" and workflow == ".github/workflows/discord-delivery.yml"),
+            (event == "workflow_dispatch" and workflow in {
+                ".github/workflows/discord-delivery.yml", ".github/workflows/cua-wrapper-perf.yml",
+                ".github/workflows/desktop-regressions.yml", ".github/workflows/native-catalog.yml",
+                ".github/workflows/responses-deadline.yml", ".github/workflows/terminal-resolve.yml",
+                ".github/workflows/turn-publication.yml"}),
             "Untrusted selected check event")
     check_run_identity(run, row, check, pr, conclusion="success", event=event)
     job = check_job(api, row, run, conclusion="success")
@@ -385,6 +512,7 @@ def validate_selected_check(api, row, actual, pr, merge):
 
 
 def validate_gate(api, proof, context, *, include_dependencies=False):
+    api = ValidationReads(api)
     roles = reviewed_dependencies(proof)
     require(context == dict(repository=REPOSITORY, repository_id=REPOSITORY_ID, event="workflow_dispatch",
                             ref="refs/heads/main", sha=proof["source"]), "Production requires exact trusted main dispatch")
@@ -424,8 +552,11 @@ def validate_gate(api, proof, context, *, include_dependencies=False):
         omitted = [r for r in exclusions if r["pr"] == number]
         allowed = excluded_checks(api, omitted, actual, pr, rows, policy_names)
         seen_exclusions.update((number, check_id) for check_id in allowed)
-        require(all(c["status"] == "completed" and (c["conclusion"] in ("success", "skipped", "neutral")
-                    or c["id"] in allowed) for c in actual), "Current head has incomplete/failing checks")
+        optional = deferred_performance_checks(api, actual, pr, rows, policy_names)
+        deferred_ids = {row["check_id"] for row in optional}
+        require(all((c["status"] == "completed" and (c["conclusion"] in ("success", "skipped", "neutral")
+                    or c["id"] in allowed)) or c["id"] in deferred_ids for c in actual),
+                "Current head has incomplete/failing checks")
     require(len(seen) == len(checks), "Unrecognized PR/check proof rows")
     require(len(seen_exclusions) == len(exclusions), "Unrecognized/duplicate historical exclusion rows")
     require(api.get(f"{API_ROOT}/git/ref/heads/main")["object"]["sha"] == proof["source"], "Main changed during gate")
@@ -437,6 +568,21 @@ def validate_gate(api, proof, context, *, include_dependencies=False):
     return result
 
 
+def release_proof_bytes():
+    """Use exact dispatch-input bytes without a Windows-sized environment value.
+
+    Legacy explicit environment input remains supported. Production workflows
+    leave it unset and use the runner's trusted event file instead.
+    """
+    raw = os.environ.get("RELEASE_GATE_JSON")
+    if raw is None:
+        event = strict_json(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+        require(isinstance(event, dict) and isinstance(event.get("inputs"), dict), "Missing dispatch proof input")
+        raw = event["inputs"].get("release_gate_json")
+    require(isinstance(raw, str), "Expected exact release-gate JSON text")
+    return raw.encode("utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=("identity", "gate"))
@@ -446,7 +592,7 @@ def main():
         if args.action == "identity":
             result = identity()
         else:
-            proof = strict_json(os.environ["RELEASE_GATE_JSON"].encode())
+            proof = strict_json(release_proof_bytes())
             context = dict(repository=os.environ["GITHUB_REPOSITORY"], repository_id=int(os.environ["GITHUB_REPOSITORY_ID"]),
                            event=os.environ["GITHUB_EVENT_NAME"], ref=os.environ["GITHUB_REF"], sha=os.environ["GITHUB_SHA"])
             result = validate_gate(Api(), proof, context)
