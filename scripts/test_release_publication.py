@@ -1860,5 +1860,470 @@ class DispatchProofTransport(unittest.TestCase):
                         gate.release_proof_bytes()
 
 
+
+
+# Manual supplements are exact reviewed-source evidence, never an event-only waiver.
+MANUAL_NATIVE_PATHS = {
+    ".github/workflows/desktop-regressions.yml", ".github/workflows/native-catalog.yml",
+    ".github/workflows/responses-deadline.yml", ".github/workflows/terminal-resolve.yml",
+    ".github/workflows/turn-publication.yml", ".github/workflows/discord-delivery.yml",
+    ".github/workflows/cua-wrapper-perf.yml",
+}
+MANUAL_NATIVE_NAMES = sorted(name for name, path in
+    (GATE_JOBS | OPTIONAL_PERFORMANCE_JOBS).items() if path in MANUAL_NATIVE_PATHS)
+
+
+def manual_supplement_fixture(name, *, number=55, artifact=False, compaction_last=False):
+    api, proof, context = gate_fixture(recorded54=True, exclusions=True, final_integration=True,
+        selected_performance=name in OPTIONAL_PERFORMANCE_JOBS, compaction_last=compaction_last)
+    row = gate_row(proof, name, number)
+    pr = api.objects[f"{gate.API_ROOT}/pulls/{number}"]
+    head = pr["head"]["sha"]
+    row["event"] = "workflow_dispatch"
+    run = ExplicitHeadGate().head_log(api, row, head)
+    run["event"], run["pull_requests"] = "workflow_dispatch", []
+    if artifact:
+        tested = api.objects[f"{gate.API_ROOT}/git/commits/{head}"]
+        identity = dict(repository_id=1503297397, run_id=row["run_id"], run_attempt=1,
+            event_head=head, workflow_ref=f"lmaohhh/mercury-souffle/{row['workflow']}@refs/heads/{pr['head']['ref']}",
+            job="focused", commit=head, tree=tested["tree"]["sha"],
+            parents=[p["sha"] for p in tested["parents"]], base=pr["base"]["sha"])
+        store_manual_artifact(api, row, identity)
+    return api, proof, context, row, run, pr
+
+
+def store_manual_artifact(api, row, identity):
+    with io.BytesIO() as buffer:
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("source-identity.json", json.dumps(identity))
+        raw = buffer.getvalue()
+    digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+    row.update(artifact_id=79, artifact_name="synthetic-manual-source", artifact_digest=digest, job="focused")
+    api.objects[f"{gate.API_ROOT}/actions/artifacts/79"] = dict(id=79, expired=False,
+        workflow_run={"id":row["run_id"]}, digest=digest, name=row["artifact_name"])
+    api.bytes[f"{gate.API_ROOT}/actions/artifacts/79/zip"] = raw
+
+
+class ManualSupplementGate(unittest.TestCase):
+    def test_known_exact_head_log_supplements_are_accepted_for_original_and_final_roles(self):
+        for name in MANUAL_NATIVE_NAMES:
+            for number in ((55,) if name in OPTIONAL_PERFORMANCE_JOBS else (55, 703, 842)):
+                for compaction_last in (False, True):
+                    with self.subTest(name=name, number=number, compaction_last=compaction_last):
+                        api, proof, context, _, _, _ = manual_supplement_fixture(
+                            name, number=number, compaction_last=compaction_last)
+                        self.assertEqual(gate.validate_gate(api, proof, context), {"commit":R, "tree":T})
+                        self.assertEqual(api.writes, [])
+
+    def test_manual_log_source_fences_still_reject_wrong_checkout_tree_base_and_parents(self):
+        for name in MANUAL_NATIVE_NAMES:
+            for mutation, reason in (("checkout", "Actual checkout log"), ("tree", "exact integrated tree"),
+                    ("base", "Integration changed the tested base"), ("pr_base", "Unexpected integration merge parents"),
+                    ("merge_parents", "Unexpected integration merge parents"), ("non_head", "Manual check did not test"),
+                    ("bad_non_head_parents", "Wrong tested merge parents"), ("ambiguous_log", "ambiguous")):
+                api, proof, context, row, _, pr = manual_supplement_fixture(name)
+                self.assertEqual(gate.validate_gate(api, proof, context), {"commit":R, "tree":T})
+                head = pr["head"]["sha"]
+                log = f"{gate.API_ROOT}/actions/jobs/{gate_job(api,row)['id']}/logs"
+                if mutation == "checkout": api.bytes[log] = f"[command]git log -1 --format=%H\n{TEST55}\n".encode()
+                elif mutation == "tree": api.objects[f"{gate.API_ROOT}/git/commits/{head}"]["tree"]["sha"] = "9"*40
+                elif mutation == "base": row["test_base"] = "9"*40
+                elif mutation == "pr_base": pr["base"]["sha"] = "9"*40
+                elif mutation == "merge_parents":
+                    api.objects[f"{gate.API_ROOT}/git/commits/{pr['merge_commit_sha']}"]["parents"].reverse()
+                elif mutation in ("non_head", "bad_non_head_parents"):
+                    ExplicitHeadGate().head_log(api, row, TEST55)
+                    if mutation == "bad_non_head_parents":
+                        api.objects[f"{gate.API_ROOT}/git/commits/{TEST55}"]["parents"].reverse()
+                else: api.bytes[log] *= 2
+                with self.subTest(name=name, mutation=mutation), self.assertRaisesRegex(ValueError, reason):
+                    gate.validate_gate(api, proof, context)
+                self.assertEqual(api.writes, [])
+
+    def test_manual_run_check_suite_attempt_repository_ref_and_job_fences_remain_exact(self):
+        for name in MANUAL_NATIVE_NAMES:
+            for mutation, reason in (("head_sha", "run identity"), ("head_branch", "run identity"),
+                    ("repository", "run identity"), ("head_repository", "run identity"),
+                    ("path", "run identity"), ("event", "run identity"), ("run_attempt", "run identity"),
+                    ("check_suite_id", "run identity"), ("check_id", "latest check"),
+                    ("job", "job/check identity"), ("job_head", "job/check identity"),
+                    ("conclusion", "substantive success")):
+                api, proof, context, row, run, pr = manual_supplement_fixture(name)
+                self.assertEqual(gate.validate_gate(api, proof, context), {"commit":R, "tree":T})
+                if mutation in ("repository", "head_repository"): run[mutation] = {"id":1}
+                elif mutation in ("run_attempt", "check_suite_id"): run[mutation] += 1
+                elif mutation == "check_id": row["check_id"] += 1
+                elif mutation == "job": gate_job(api,row)["check_run_url"] = "https://untrusted.invalid/check-runs/1"
+                elif mutation == "job_head": gate_job(api,row)["head_sha"] = "9"*40
+                elif mutation == "conclusion": gate_actual(api,row,pr["head"]["sha"])["conclusion"] = "failure"
+                else: run[mutation] = "wrong"
+                with self.subTest(name=name, mutation=mutation), self.assertRaisesRegex(ValueError, reason):
+                    gate.validate_gate(api, proof, context)
+                self.assertEqual(api.writes, [])
+
+    def test_manual_artifact_proof_fences_remain_exact_after_digest_rebinding(self):
+        for name in MANUAL_NATIVE_NAMES:
+            for mutation, reason in ((None, None), ("repository_id", "proof mismatch"), ("run_id", "proof mismatch"),
+                    ("run_attempt", "proof mismatch"), ("event_head", "proof mismatch"),
+                    ("workflow_ref", "proof mismatch"), ("job", "proof mismatch"),
+                    ("tree", "exact integrated tree"), ("base", "Integration changed the tested base"),
+                    ("parents", "parent proof mismatch"), ("commit", "Manual check did not test")):
+                api, proof, context, row, _, pr = manual_supplement_fixture(name, artifact=True)
+                raw = api.bytes[f"{gate.API_ROOT}/actions/artifacts/79/zip"]
+                with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+                    identity = json.loads(archive.read("source-identity.json"))
+                if mutation == "commit":
+                    identity.update(commit=TEST55, parents=[B55,H55])
+                elif mutation == "parents": identity[mutation] = ["9"*40]
+                elif mutation in ("repository_id", "run_id", "run_attempt"): identity[mutation] += 1
+                elif mutation: identity[mutation] = "9"*40
+                store_manual_artifact(api, row, identity)
+                with self.subTest(name=name, mutation=mutation):
+                    if mutation is None:
+                        self.assertEqual(gate.validate_gate(api, proof, context), {"commit":R, "tree":T})
+                    else:
+                        with self.assertRaisesRegex(ValueError, reason): gate.validate_gate(api, proof, context)
+                    self.assertEqual(api.writes, [])
+
+    def test_unknown_unlisted_and_alternate_events_are_not_admitted(self):
+        for name in MANUAL_NATIVE_NAMES:
+            for event in ("push", "pull_request_target", "schedule", "repository_dispatch"):
+                api, proof, context, row, run, _ = manual_supplement_fixture(name)
+                row["event"] = run["event"] = event
+                with self.subTest(name=name, event=event), self.assertRaisesRegex(ValueError, "Untrusted selected check event"):
+                    gate.validate_gate(api, proof, context)
+        for name in ("Workspace checks and tests (windows-2022)", "dependencies",
+                     "Documentation and crate direction", "Windows CUA 0.88.2 metadata only"):
+            api, proof, context, _, _, _ = manual_supplement_fixture(name)
+            with self.subTest(unlisted=name), self.assertRaisesRegex(ValueError, "Untrusted selected check event"):
+                gate.validate_gate(api, proof, context)
+        api, proof, context, row, run, _ = manual_supplement_fixture("turn-publication")
+        row["name"] = gate_job(api,row)["name"] = gate_actual(api,row,H55)["name"] = "unknown policy check"
+        proof["checks"].append(dict(row, name="turn-publication"))
+        run["path"] = row["workflow"] = ".github/workflows/turn-publication.yml"
+        with self.assertRaisesRegex(ValueError, "Untrusted selected check event"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(api.writes, [])
+
+    def test_selected_manual_or_policy_performance_never_becomes_a_success_waiver(self):
+        for selected in (False, True):
+            for status, conclusion in (("completed", "failure"), ("completed", "cancelled"), ("in_progress", None)):
+                api, proof, context, row, run, _ = manual_supplement_fixture(
+                    "Matched CUA wrapper performance (windows-2022)")
+                self.assertEqual(gate.validate_gate(api, proof, context), {"commit":R, "tree":T})
+                check = gate_actual(api,row,H55)
+                check.update(status=status, conclusion=conclusion)
+                run.update(status=status, conclusion=conclusion)
+                if not selected:
+                    proof["checks"].remove(row)
+                    api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts":[row["name"]]}
+                with self.subTest(selected=selected, status=status), self.assertRaisesRegex(
+                        ValueError, "substantive success" if selected else "Missing substantive"):
+                    gate.validate_gate(api, proof, context)
+                self.assertEqual(api.writes, [])
+
+
+class CountingGateApi:
+    """One real Api.pages pagination consumer over synthetic repository JSON."""
+    pages = gate.Api.pages
+
+    def __init__(self, fake):
+        self.fake, self.reads, self.downloads = fake, [], []
+
+    def get(self, path, **kwargs):
+        self.reads.append((path, tuple(sorted(kwargs.items()))))
+        if "per_page=100&page=" not in path: return self.fake.get(path, **kwargs)
+        prefix, page = path.rsplit("per_page=100&page=", 1)
+        original = prefix[:-1]
+        rows = self.fake.pages(original)
+        batch = rows[(int(page)-1)*100:int(page)*100]
+        if "/check-runs?" in original: key = "check_runs"
+        elif original.endswith("/jobs"): key = "jobs"
+        elif "/actions/runs?" in original: key = "workflow_runs"
+        else: return batch
+        return {key:batch, "total_count":len(rows)}
+
+    def download(self, path, **kwargs):
+        self.downloads.append((path, tuple(sorted(kwargs.items()))))
+        return self.fake.download(path, **kwargs)
+
+
+def coalesce_fixture_runs(api, proof):
+    """Model real matrix jobs sharing their workflow run, not 101 distinct runs."""
+    groups = {}
+    for row in proof["checks"]:
+        groups.setdefault((row["pr"],row["workflow"]), []).append(row)
+    for rows in groups.values():
+        first = rows[0]
+        run_id = first["run_id"]
+        jobs = [copy.deepcopy(gate_job(api,row)) for row in rows]
+        for row in rows:
+            if row["run_id"] != run_id:
+                api.objects.pop(f"{gate.API_ROOT}/actions/runs/{row['run_id']}")
+                api.objects.pop(f"{gate.API_ROOT}/actions/runs/{row['run_id']}/attempts/1/jobs")
+            row["run_id"] = run_id
+            head = api.objects[f"{gate.API_ROOT}/pulls/{row['pr']}"]["head"]["sha"]
+            gate_actual(api,row,head)["check_suite"]["id"] = run_id+1
+        for job in jobs: job["run_id"] = run_id
+        api.objects[f"{gate.API_ROOT}/actions/runs/{run_id}/attempts/1/jobs"] = jobs
+    return api
+
+
+def add_optional_failure_fixture(api, number):
+    """Independent synthetic Actions readbacks, with no success or checkout claim."""
+    pr = api.objects[f"{gate.API_ROOT}/pulls/{number}"]
+    head, ref = pr["head"]["sha"], pr["head"]["ref"]
+    row = add_gate_check(api, number=number, head=head, head_ref=ref,
+        name="Matched CUA wrapper performance (windows-2022)", workflow=".github/workflows/cua-wrapper-perf.yml",
+        check_id=950000+number, run_id=960000+number, job_id=970000+number,
+        event="workflow_dispatch", conclusion="failure")
+    check = gate_actual(api,row,head)
+    check["app"]["id"] = 15368
+    run = api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}"]
+    for key in ("repository", "head_repository"): run[key]["full_name"] = "lmaohhh/mercury-souffle"
+    job = gate_job(api,row)
+    job.update(run_attempt=1, html_url=f"https://github.com/lmaohhh/mercury-souffle/actions/runs/{run['id']}/job/{job['id']}")
+    check["details_url"] = job["html_url"]
+    suite = check["check_suite"]["id"]
+    api.objects[f"{gate.API_ROOT}/check-runs/{check['id']}"] = copy.deepcopy(check)
+    api.objects[f"{gate.API_ROOT}/check-suites/{suite}"] = dict(id=suite, head_sha=head,
+        app={"slug":"github-actions", "id":15368})
+    api.objects[f"{gate.API_ROOT}/actions/runs?check_suite_id={suite}"] = [copy.deepcopy(run)]
+
+
+class ValidationReadCache(unittest.TestCase):
+    def test_synthetic_101_row_accounting_includes_two_optional_identities_and_three_fresh_gates(self):
+        fake, proof, context = gate_fixture(recorded54=True, exclusions=True, final_integration=True)
+        coalesce_fixture_runs(fake, proof)
+        for number in (55,703): add_optional_failure_fixture(fake,number)
+        api, phases = CountingGateApi(fake), []
+        for _ in range(3):
+            before_gets, before_downloads = len(api.reads), len(api.downloads)
+            self.assertEqual(gate.validate_gate(api, proof, context), {"commit":R, "tree":T})
+            phases.append(dict(json_gets=len(api.reads)-before_gets, downloads=len(api.downloads)-before_downloads))
+        self.assertEqual(phases[1:], [phases[0]]*2, "Every publisher phase must refetch, not reuse prior cache")
+        self.assertEqual(phases[0]["downloads"], 57)
+        self.assertEqual(len(proof["checks"]), 101)
+        self.assertEqual(len(proof["excluded_checks"]), 5)
+        total = sum(phases[0].values())
+        print("SYNTHETIC_RESOURCE_COUNTS="+json.dumps(dict(
+            scope="Synthetic one-page HTTP seam; not live quota or performance evidence",
+            selected_rows=101, native_rows=57, exclusions=5, deferred_optional_identities=2,
+            phase_counts=phases, per_gate=total, publisher_three_gates=total*3,
+            workflow_five_gates=total*5, reads=api.reads[:len(api.reads)//3])), flush=True)
+        self.assertEqual(fake.writes, [])
+
+    def test_synthetic_conservative_distinct_run_and_artifact_request_counts(self):
+        scenarios = []
+        for artifact_path in (False,True):
+            fake, proof, context = gate_fixture(recorded54=True, exclusions=True, final_integration=True)
+            for number in (55,703): add_optional_failure_fixture(fake,number)
+            # Leave the fixture's distinct per-job runs uncoalesced: do not assume
+            # that every real supplemental matrix job came from a shared run.
+            if artifact_path:
+                for i,row in enumerate(proof["checks"]):
+                    if row["name"] not in NATIVE_GATE_JOBS: continue
+                    pr = fake.objects[f"{gate.API_ROOT}/pulls/{row['pr']}"]
+                    tested = fake.objects[f"{gate.API_ROOT}/git/commits/{row['test_commit']}"]
+                    ref = f"refs/pull/{row['pr']}/merge" if row["event"] == "pull_request" else f"refs/heads/{pr['head']['ref']}"
+                    identity = dict(repository_id=1503297397,run_id=row["run_id"],run_attempt=1,
+                        event_head=pr["head"]["sha"],workflow_ref=f"lmaohhh/mercury-souffle/{row['workflow']}@{ref}",
+                        job="focused",commit=row["test_commit"],tree=tested["tree"]["sha"],
+                        parents=[p["sha"] for p in tested["parents"]],base=row["test_base"])
+                    store_manual_artifact(fake,row,identity)
+                    new_id = 800000+i
+                    fake.objects[f"{gate.API_ROOT}/actions/artifacts/{new_id}"] = dict(
+                        fake.objects[f"{gate.API_ROOT}/actions/artifacts/79"],id=new_id)
+                    fake.bytes[f"{gate.API_ROOT}/actions/artifacts/{new_id}/zip"] = fake.bytes[
+                        f"{gate.API_ROOT}/actions/artifacts/79/zip"]
+                    row["artifact_id"] = new_id
+            api = CountingGateApi(fake)
+            self.assertEqual(gate.validate_gate(api,proof,context), {"commit":R,"tree":T})
+            count = len(api.reads)+len(api.downloads)
+            scenarios.append(dict(artifact_path=artifact_path,json_gets=len(api.reads),downloads=len(api.downloads),
+                per_gate=count,publisher_three_gates=count*3,workflow_five_gates=count*5))
+            self.assertEqual(len(api.downloads),57)
+            self.assertEqual(fake.writes,[])
+        print("SYNTHETIC_CONSERVATIVE_COUNTS="+json.dumps(scenarios),flush=True)
+
+    def test_real_api_pagination_errors_and_missing_size_flags_remain_fail_closed(self):
+        calls = []
+        class Pages:
+            pages = gate.Api.pages
+            def get(self, path):
+                calls.append(path)
+                return {"rows":[{}]*100, "total_count":10001} if "/unbounded?" in path else {"rows":[{}], "total_count":2}
+        cache = gate.ValidationReads(Pages())
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError,"Incomplete paginated collection"): cache.pages("/incomplete", "rows")
+            with self.assertRaisesRegex(ValueError,"bounded complete pagination"): cache.pages("/unbounded", "rows")
+        self.assertEqual(len(calls), 202, "Neither incomplete nor exhausted pagination exceptions may be cached")
+        api = gate.Api.__new__(gate.Api)
+        api.token = "SYNTHETIC NOT A CREDENTIAL"
+        opens = []
+        class Opener:
+            def open(self, request, timeout):
+                opens.append(request.full_url)
+                if request.full_url.endswith("/missing"):
+                    raise gate.HTTPError(request.full_url,404,"synthetic missing",{},None)
+                return io.BytesIO(b"{} ")
+        api.opener = Opener()
+        cache = gate.ValidationReads(api)
+        path = gate.API_ROOT+"/sized"
+        self.assertEqual(cache.get(path,maximum=3), {})
+        self.assertEqual(cache.get(path,maximum=3), {})
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError,"Oversized API response"): cache.get(path,maximum=2)
+        for _ in range(2): self.assertIsNone(cache.get(gate.API_ROOT+"/missing",missing=True))
+        for _ in range(2):
+            with self.assertRaisesRegex(RuntimeError,"GitHub GET failed"): cache.get(gate.API_ROOT+"/missing")
+        self.assertEqual(len(opens), 6)
+
+    def test_identical_gate_gets_and_complete_pages_are_deduplicated_but_not_downloads_or_main(self):
+        fake, proof, context = gate_fixture(recorded54=True, exclusions=True, final_integration=True)
+        api = CountingGateApi(coalesce_fixture_runs(fake, proof))
+        self.assertEqual(len(proof["checks"]), 101)
+        self.assertEqual(gate.validate_gate(api, proof, context), {"commit":R, "tree":T})
+        counts = {}
+        for key in api.reads: counts[key] = counts.get(key,0)+1
+        main = f"{gate.API_ROOT}/git/ref/heads/main"
+        self.assertEqual(counts.pop((main,())), 2, "Main begin/end must stay independent fresh reads")
+        self.assertEqual({key:count for key,count in counts.items() if count != 1}, {},
+                         "Identical physical GETs must occur once within a validation")
+        native = [r for r in proof["checks"] if r["name"] in NATIVE_GATE_JOBS]
+        self.assertEqual(len(api.downloads), len(native), "Every log consumer still downloads/checks its bytes")
+        self.assertEqual(fake.writes, [])
+
+    def test_a_new_gate_freshly_reads_changed_pr_checks_status_main_and_each_policy_source(self):
+        for mutation, reason in (("pr", "reviewed trusted merged"), ("checks", "substantive success"),
+                ("statuses", "failed/pending statuses"), ("main", "Main moved"),
+                ("branch", "Unknown branch protection/source"), ("rules", "Missing substantive"),
+                ("protection", "Missing substantive")):
+            fake, proof, context = gate_fixture(recorded54=True, exclusions=True, final_integration=True)
+            api = CountingGateApi(coalesce_fixture_runs(fake, proof))
+            self.assertEqual(gate.validate_gate(api, proof, context), {"commit":R, "tree":T})
+            head = INTEGRATION_HEAD
+            if mutation == "pr": fake.objects[f"{gate.API_ROOT}/pulls/842"]["head"]["sha"] = "9"*40
+            elif mutation == "checks": gate_actual(fake,gate_row(proof,"turn-publication",842),head)["conclusion"] = "failure"
+            elif mutation == "statuses": fake.objects[f"{gate.API_ROOT}/commits/{head}/statuses"] = [dict(context="fresh",state="pending")]
+            elif mutation == "main": fake.objects[f"{gate.API_ROOT}/git/ref/heads/main"]["object"]["sha"] = "9"*40
+            elif mutation == "branch": fake.objects[f"{gate.API_ROOT}/branches/main"]["commit"]["sha"] = "9"*40
+            elif mutation == "rules":
+                fake.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts":[]}
+                fake.objects[f"{gate.API_ROOT}/rules/branches/main"] = [dict(type="required_status_checks",
+                    parameters={"required_status_checks":[{"context":"new required"}]})]
+            else: fake.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts":["new required"]}
+            previous = len(api.reads)
+            with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, reason):
+                gate.validate_gate(api, proof, context)
+            self.assertGreater(len(api.reads), previous)
+            self.assertEqual(fake.writes, [])
+
+    def test_main_change_inside_one_validation_is_not_cached_away(self):
+        api, proof, context = gate_fixture(final_integration=True)
+        original, reads = api.get, []
+        def moving_main(path, **kwargs):
+            result = original(path, **kwargs)
+            if path == f"{gate.API_ROOT}/git/ref/heads/main":
+                reads.append(path)
+                if len(reads) == 2: result["object"]["sha"] = "9"*40
+            return result
+        api.get = moving_main
+        with self.assertRaisesRegex(ValueError, "Main changed during gate"):
+            gate.validate_gate(api, proof, context)
+        self.assertEqual(len(reads), 2)
+        self.assertEqual(api.writes, [])
+
+    def test_uncached_main_copies_and_typed_get_arguments_preserve_isolation(self):
+        source, calls = {"object":{"sha":R}}, []
+        class Reader:
+            def get(self,path,**kwargs):
+                calls.append((path,kwargs))
+                return source
+        cache = gate.ValidationReads(Reader())
+        main = f"{gate.API_ROOT}/git/ref/heads/main"
+        cache.get(main)["object"]["sha"] = "consumer mutation"
+        self.assertEqual(source["object"]["sha"],R)
+        source["object"]["sha"] = "9"*40
+        self.assertEqual(cache.get(main)["object"]["sha"],"9"*40)
+        self.assertEqual(len(calls),2)
+        cache.get("/typed",maximum=2)
+        cache.get("/typed",maximum=2.0)
+        cache.get("/typed",maximum=2)
+        cache.get("/typed",maximum=2.0)
+        cache.get("/typed",missing=False)
+        cache.get("/typed",missing=0)
+        self.assertEqual(len(calls),6,"Distinct argument types must not alias")
+
+    def test_read_cache_isolation_exact_flags_error_retry_and_bounded_passthrough(self):
+        calls, source = [], {"nested":[{"value":"original"}]}
+        class Reader:
+            fail = True
+            def get(self, path, **kwargs):
+                calls.append(("get",path,kwargs))
+                if path == "/error" and self.fail:
+                    self.fail = False
+                    raise RuntimeError("synthetic unavailable")
+                if path == "/missing" and not kwargs.get("missing"): raise RuntimeError("synthetic 404")
+                if kwargs.get("maximum") == 1: raise ValueError("synthetic oversized")
+                return None if path == "/missing" else source
+            def pages(self, path, key=None):
+                calls.append(("pages",path,key))
+                if path == "/error-pages" and self.fail:
+                    self.fail = False
+                    raise ValueError("synthetic incomplete pagination")
+                return source["nested"]
+            def download(self, *args, **kwargs): calls.append(("download",args,kwargs)); return b"raw"
+            def request(self, *args, **kwargs): calls.append(("request",args,kwargs)); return {"write":True}
+            def upload(self, *args, **kwargs): calls.append(("upload",args,kwargs)); return {"write":True}
+        reader = Reader()
+        cache = gate.ValidationReads(reader)
+        first = cache.get("/same")
+        first["nested"][0]["value"] = "consumer mutation"
+        source["nested"][0]["value"] = "underlying mutation"
+        self.assertEqual(cache.get("/same"), {"nested":[{"value":"original"}]})
+        self.assertEqual(len(calls), 1)
+        page = cache.pages("/pages", "rows")
+        page[0]["value"] = "consumer mutation"
+        source["nested"][0]["value"] = "later underlying mutation"
+        self.assertEqual(cache.pages("/pages", "rows"), [{"value":"underlying mutation"}])
+        cache.pages("/pages", None)
+        cache.pages("/pages", "other")
+        self.assertEqual(sum(c[0] == "pages" for c in calls), 3)
+        for kwargs in ({}, {"missing":False}, {"missing":True}, {"maximum":4096},
+                       {"missing":True,"maximum":4096}, {"maximum":8192}, {"maximum":True}):
+            if kwargs == {"maximum":True}:
+                with self.assertRaisesRegex(ValueError,"oversized"): cache.get("/flags", **kwargs)
+            else:
+                cache.get("/flags", **kwargs); cache.get("/flags", **kwargs)
+        self.assertEqual(sum(c[:2] == ("get","/flags") for c in calls), 7)
+        for _ in range(2):
+            with self.assertRaisesRegex(ValueError,"oversized"): cache.get("/flags", maximum=1)
+        self.assertEqual(sum(c[:2] == ("get","/flags") for c in calls), 9)
+        self.assertIsNone(cache.get("/missing", missing=True))
+        self.assertIsNone(cache.get("/missing", missing=True))
+        with self.assertRaisesRegex(RuntimeError,"404"): cache.get("/missing")
+        with self.assertRaisesRegex(RuntimeError,"unavailable"): cache.get("/error")
+        cache.get("/error"); cache.get("/error")
+        self.assertEqual(sum(c[:2] == ("get","/error") for c in calls), 2)
+        reader.fail = True
+        with self.assertRaisesRegex(ValueError,"incomplete"): cache.pages("/error-pages", "rows")
+        cache.pages("/error-pages", "rows"); cache.pages("/error-pages", "rows")
+        self.assertEqual(sum(c[:2] == ("pages","/error-pages") for c in calls), 2)
+        for _ in range(2):
+            self.assertEqual(cache.download("/raw", maximum=8, expected="sha256:fixture"), b"raw")
+            cache.request("POST", "/write", data={"a":1})
+            cache.upload(7, "asset", b"bytes")
+        self.assertEqual([c for c in calls if c[0] == "download"],
+                         [("download",("/raw",),{"maximum":8,"expected":"sha256:fixture"})]*2)
+        self.assertEqual(sum(c[0] == "request" for c in calls), 2)
+        self.assertEqual(sum(c[0] == "upload" for c in calls), 2)
+        for i in range(600): self.assertIsInstance(cache.get(f"/bounded/{i}"), dict)
+        self.assertLessEqual(len(cache.cache), 512)
+        before = len(calls)
+        cache.get("/bounded/599"); cache.get("/bounded/599")
+        self.assertEqual(len(calls)-before, 2, "Capacity is passthrough, never a new release rejection")
+        self.assertEqual(gate.ValidationReads(reader).get("/same"), source)
+
 if __name__ == "__main__":
     unittest.main()

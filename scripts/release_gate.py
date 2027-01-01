@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import io
 import json
@@ -157,6 +158,42 @@ class Api:
             raw = response.read(1024 * 1024 + 1)
         require(len(raw) <= 1024 * 1024, "Oversized upload response")
         return strict_json(raw)
+
+
+class ValidationReads:
+    """Read-through JSON snapshots for ONE validation, never a publication phase."""
+    def __init__(self, api):
+        self.api = api
+        self.cache = {}
+
+    def _read(self, method, args, kwargs):
+        # Preserve omitted flags and value types (notably bool versus int limits).
+        key = (method, args, tuple((name, type(value), value) for name, value in sorted(kwargs.items())))
+        if key not in self.cache:
+            value = getattr(self.api, method)(*args, **kwargs)
+            # Capacity limits reuse only, not acceptance. Errors never enter the cache.
+            if len(self.cache) >= 512:
+                return copy.deepcopy(value)
+            self.cache[key] = copy.deepcopy(value)
+        return copy.deepcopy(self.cache[key])
+
+    def get(self, path, **kwargs):
+        # The initial and terminal main fences must be independent live reads.
+        if path == f"{API_ROOT}/git/ref/heads/main":
+            return copy.deepcopy(self.api.get(path, **kwargs))
+        return self._read("get", (path,), kwargs)
+
+    def pages(self, path, key=None):
+        return self._read("pages", (path, key), {})
+
+    def download(self, path, **kwargs):
+        return self.api.download(path, **kwargs)
+
+    def request(self, *args, **kwargs):
+        return self.api.request(*args, **kwargs)
+
+    def upload(self, *args, **kwargs):
+        return self.api.upload(*args, **kwargs)
 
 
 def commit(api, sha):
@@ -462,7 +499,10 @@ def validate_selected_check(api, row, actual, pr, merge):
     event = row.get("event", "pull_request")
     require(event == "pull_request" or
             (event == "workflow_dispatch" and workflow in {
-                ".github/workflows/discord-delivery.yml", ".github/workflows/cua-wrapper-perf.yml"}),
+                ".github/workflows/discord-delivery.yml", ".github/workflows/cua-wrapper-perf.yml",
+                ".github/workflows/desktop-regressions.yml", ".github/workflows/native-catalog.yml",
+                ".github/workflows/responses-deadline.yml", ".github/workflows/terminal-resolve.yml",
+                ".github/workflows/turn-publication.yml"}),
             "Untrusted selected check event")
     check_run_identity(run, row, check, pr, conclusion="success", event=event)
     job = check_job(api, row, run, conclusion="success")
@@ -472,6 +512,7 @@ def validate_selected_check(api, row, actual, pr, merge):
 
 
 def validate_gate(api, proof, context, *, include_dependencies=False):
+    api = ValidationReads(api)
     roles = reviewed_dependencies(proof)
     require(context == dict(repository=REPOSITORY, repository_id=REPOSITORY_ID, event="workflow_dispatch",
                             ref="refs/heads/main", sha=proof["source"]), "Production requires exact trusted main dispatch")
