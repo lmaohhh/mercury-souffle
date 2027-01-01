@@ -8,6 +8,7 @@ use super::chat_scroll::Direction;
 use iced::{Alignment, Background, Border, Color, Fill, Font, Length, Padding,
     widget::{button, column, container, mouse_area, responsive, row, rule, scrollable, stack, text_input, tooltip, Space}};
 
+mod composer;
 mod reading;
 #[cfg(test)]
 mod composer_menu_tests;
@@ -1395,17 +1396,27 @@ impl Mercury {
         (self.attach_menu && !self.hud.on).then(|| self.attachment_menu())
     }
 
-    pub(super) fn composer_view(&self) -> Element<'_, Message> {
-        let p = palette(self.dark);
+    fn composer_editor(&self, p: Palette) -> Element<'_, Message> {
         let bindings = self.shortcuts.bindings();
         let picking = self.picking_file();
         let slash_open = !slash::items(self).is_empty();
         let capturing_shortcut = self.shortcuts.is_capturing();
-        let lines = self.composer.line_count().clamp(1, 7) as f32;
-        let height = (lines * appearance::chat_size(18.0) + 8.0).clamp(26.0, appearance::chat_size(150.0));
+        let reading_composer = self.reading && !self.hud.on && self.artwork.is_none();
         let editor = widget::text_editor(&self.composer).id(COMPOSER_ID).on_action(Message::Edit)
-            .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3]).height(height)
+            .placeholder(composer_placeholder(self.current.as_ref().map(|c| c.id.as_str()), self.history.turns.is_empty())).font(appearance::font()).size(appearance::chat_size(13.0)).line_height(1.38).padding([4, 3])
             .key_binding(move |press| composer_binding(press, slash_open, capturing_shortcut, picking, &bindings)).style(move |_, _| text_editor::Style { background: Background::Color(Color::TRANSPARENT), border: Border::default(), placeholder: p.muted, value: p.foreground, selection: p.secondary });
+        let editor = composer::editor(editor, reading_composer, self.composer.line_count(), (appearance::chat_size(18.0), appearance::chat_size(150.0)));
+        let editor = crate::wayland::presented_composer_input(editor, reading_composer.then_some(crate::wayland::ReadingPresentation {
+            font: appearance::font(), size: appearance::chat_size(13.0), line_height: 1.38,
+            foreground: p.foreground, background: p.card, empty: self.composer.is_empty(),
+        }));
+        let editor = composer::measured(editor, reading_composer, &self.composer, appearance::font(), (appearance::chat_size(13.0), appearance::chat_size(18.0), appearance::chat_size(150.0)));
+        mouse_area(editor).on_right_press(Message::ComposerMenu).into()
+    }
+
+    pub(super) fn composer_view(&self) -> Element<'_, Message> {
+        let p = palette(self.dark);
+        let editor = self.composer_editor(p);
         let has_payload = self.composer_has_payload();
         let show_stop = shows_stop(self.running, self.chat.submitting, has_payload);
         let mut action = button(icon(if show_stop { "primitive-square" } else { "arrow-up" }, 14, p.background)).width(26).height(26).padding(6).style(send_button);
@@ -1445,7 +1456,6 @@ impl Mercury {
             controls = controls.push(tooltip(action, text(if show_stop { tr("Stop") } else if self.running { tr("Queue message") } else { tr("Send") }).size(11), tooltip::Position::Top));
         }
         let has_selection = self.composer.selection().is_some();
-        let editor = mouse_area(crate::wayland::composer_input(editor)).on_right_press(Message::ComposerMenu);
         let surface = self.composer_surface(editor.into(), controls.into(), options.into(), has_payload, show_stop, p);
         let mut dock = column![].spacing(6).extend(self.queue_stop(show_stop));
         if self.voice.conversation {
