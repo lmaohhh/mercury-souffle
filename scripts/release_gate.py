@@ -474,6 +474,9 @@ def main_policy(api, proof):
     rules = api.get(f"{API_ROOT}/rules/branches/main")
     branch = api.get(f"{API_ROOT}/branches/main")
     require(type(branch.get("protected")) is bool and branch["commit"]["sha"] == proof["source"], "Unknown branch protection/source identity")
+    # An explicitly unprotected branch with no active rules needs no Administration-only read.
+    if branch["protected"] is False and rules == []:
+        return set()
     protection = api.get(f"{API_ROOT}/branches/main/protection/required_status_checks", missing=True)
     # An ambiguous 404 on a protected branch is NOT evidence that no check policy exists.
     require(protection is not None or (branch["protected"] is False and rules == []),

@@ -637,6 +637,7 @@ class OptionalPerformanceDeferral(unittest.TestCase):
                                 parameters={"required_status_checks": [{"context": name}]})]
                             api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts": []}
                         else:
+                            api.objects[f"{gate.API_ROOT}/branches/main"]["protected"] = True
                             api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {
                                 mode: [name] if mode == "contexts" else [{"context": name}]}
                         before = copy.deepcopy((api.objects, api.bytes, proof))
@@ -731,6 +732,7 @@ class OptionalPerformanceDeferral(unittest.TestCase):
                     parameters={"required_status_checks": [{"context": name}]})]
                 api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts": []}
             else:
+                api.objects[f"{gate.API_ROOT}/branches/main"]["protected"] = True
                 api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {
                     policy: [name] if policy == "contexts" else [{"context": name}]}
             with self.subTest(policy=policy), self.assertRaisesRegex(ValueError, "Missing substantive"):
@@ -901,6 +903,7 @@ class HistoricalGateIdentity(unittest.TestCase):
                 else:
                     # Even the known packager may not bypass newly applicable policy.
                     if index >= 2: continue
+                    api.objects[f"{gate.API_ROOT}/branches/main"]["protected"] = True
                     api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts":[row["name"]]}
                 with self.subTest(index=index,field=field), self.assertRaises(ValueError):
                     gate.validate_gate(api,proof,context)
@@ -2016,6 +2019,7 @@ class ManualSupplementGate(unittest.TestCase):
                 run.update(status=status, conclusion=conclusion)
                 if not selected:
                     proof["checks"].remove(row)
+                    api.objects[f"{gate.API_ROOT}/branches/main"]["protected"] = True
                     api.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts":[row["name"]]}
                 with self.subTest(selected=selected, status=status), self.assertRaisesRegex(
                         ValueError, "substantive success" if selected else "Missing substantive"):
@@ -2212,7 +2216,9 @@ class ValidationReadCache(unittest.TestCase):
                 fake.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts":[]}
                 fake.objects[f"{gate.API_ROOT}/rules/branches/main"] = [dict(type="required_status_checks",
                     parameters={"required_status_checks":[{"context":"new required"}]})]
-            else: fake.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts":["new required"]}
+            else:
+                fake.objects[f"{gate.API_ROOT}/branches/main"]["protected"] = True
+                fake.objects[f"{gate.API_ROOT}/branches/main/protection/required_status_checks"] = {"contexts":["new required"]}
             previous = len(api.reads)
             with self.subTest(mutation=mutation), self.assertRaisesRegex(ValueError, reason):
                 gate.validate_gate(api, proof, context)
@@ -2324,6 +2330,125 @@ class ValidationReadCache(unittest.TestCase):
         cache.get("/bounded/599"); cache.get("/bounded/599")
         self.assertEqual(len(calls)-before, 2, "Capacity is passthrough, never a new release rejection")
         self.assertEqual(gate.ValidationReads(reader).get("/same"), source)
+
+class MainPolicyPermissions(unittest.TestCase):
+    def policy_api(self):
+        """Real Api.request over synthetic HTTP, never a hosted token or network."""
+        api = gate.Api.__new__(gate.Api)
+        api.token = "SYNTHETIC NOT A CREDENTIAL"
+        root = "/repos/lmaohhh/mercury-souffle"
+        objects = {root + "/rules/branches/main": [],
+                   root + "/branches/main": {"protected": False, "commit": {"sha": R}},
+                   root + "/branches/main/protection/required_status_checks": gate.HTTPError(
+                       "https://api.github.com" + root + "/branches/main/protection/required_status_checks",
+                       403, "synthetic Administration denial", {}, None)}
+        reads = []
+        class Opener:
+            def open(self, request, timeout):
+                path = request.full_url.removeprefix("https://api.github.com")
+                reads.append(path)
+                value = objects[path]
+                if isinstance(value, gate.HTTPError):
+                    raise value
+                return io.BytesIO(json.dumps(value).encode())
+        api.opener = Opener()
+        return api, objects, reads
+
+    def test_explicit_unprotected_empty_rules_avoids_administration_only_get(self):
+        api, _, reads = self.policy_api()
+        try:
+            policy = gate.main_policy(api, {"source": R})
+        except RuntimeError as error:
+            self.fail("Unprotected empty-rules policy unnecessarily read Administration endpoint: " + str(error))
+        self.assertEqual(policy, set())
+        self.assertEqual(reads, [gate.API_ROOT + "/rules/branches/main", gate.API_ROOT + "/branches/main"])
+
+    def test_full_exact_gate_works_without_administration_read(self):
+        api, proof, context = gate_fixture()
+        original, reads = api.get, []
+        def deny_administration(path, **kwargs):
+            reads.append(path)
+            if path.endswith("/protection/required_status_checks"):
+                raise RuntimeError("GitHub GET failed (403); synthetic Administration denial")
+            return original(path, **kwargs)
+        api.get = deny_administration
+        try:
+            result = gate.validate_gate(api, proof, context)
+        except RuntimeError as error:
+            self.fail("Exact gate unnecessarily read Administration endpoint: " + str(error))
+        self.assertEqual(result, {"commit": R, "tree": T})
+        self.assertEqual(reads.count(gate.API_ROOT + "/git/ref/heads/main"), 2)
+        self.assertFalse(any(path.endswith("/protection/required_status_checks") for path in reads))
+        self.assertEqual(api.writes, [])
+
+    def test_protected_or_nonempty_rules_keep_403_and_404_blocking(self):
+        for protected, rules in ((True, []), (True, [{"type": "other"}]), (False, [{"type": "other"}])):
+            for status in (403, 404):
+                api, objects, reads = self.policy_api()
+                objects[gate.API_ROOT + "/branches/main"]["protected"] = protected
+                objects[gate.API_ROOT + "/rules/branches/main"] = rules
+                objects[gate.API_ROOT + "/branches/main/protection/required_status_checks"] = gate.HTTPError(
+                    "https://api.github.com" + gate.API_ROOT + "/branches/main/protection/required_status_checks",
+                    status, "synthetic Administration denial", {}, None)
+                error, message = (RuntimeError, "GitHub GET failed [(]403[)]") if status == 403 else (ValueError, "unreadable/ambiguous")
+                with self.subTest(protected=protected, rules=rules, status=status), self.assertRaisesRegex(error, message):
+                    gate.main_policy(api, {"source": R})
+                self.assertEqual(reads[-1], gate.API_ROOT + "/branches/main/protection/required_status_checks")
+                self.assertEqual(len(reads), 3)
+
+    def test_readable_classic_and_active_rule_requirements_are_unioned(self):
+        for protected in (False, True):
+            api, objects, reads = self.policy_api()
+            objects[gate.API_ROOT + "/branches/main"]["protected"] = protected
+            objects[gate.API_ROOT + "/rules/branches/main"] = [{"type": "required_status_checks",
+                "parameters": {"required_status_checks": [{"context": "rules required"}]}}]
+            objects[gate.API_ROOT + "/branches/main/protection/required_status_checks"] = {
+                "contexts": ["classic context"], "checks": [{"context": "classic app check"}]}
+            with self.subTest(protected=protected):
+                self.assertEqual(gate.main_policy(api, {"source": R}),
+                                 {"classic context", "classic app check", "rules required"})
+            self.assertEqual(len(reads), 3)
+        objects[gate.API_ROOT + "/rules/branches/main"] = []
+        self.assertEqual(gate.main_policy(api, {"source": R}), {"classic context", "classic app check"})
+
+    def test_protection_must_be_explicit_boolean_before_any_short_circuit(self):
+        for protected in (None, 0, 1, "false", "", [], {}, "missing"):
+            api, objects, reads = self.policy_api()
+            branch = objects[gate.API_ROOT + "/branches/main"]
+            if protected == "missing":
+                del branch["protected"]
+            else:
+                branch["protected"] = protected
+            with self.subTest(protected=protected), self.assertRaisesRegex(ValueError, "Unknown branch protection/source"):
+                gate.main_policy(api, {"source": R})
+            self.assertEqual(len(reads), 2)
+
+    def test_unprotected_source_mismatch_is_not_no_policy(self):
+        api, objects, reads = self.policy_api()
+        objects[gate.API_ROOT + "/branches/main"]["commit"]["sha"] = "9" * 40
+        with self.assertRaisesRegex(ValueError, "Unknown branch protection/source"):
+            gate.main_policy(api, {"source": R})
+        self.assertEqual(len(reads), 2)
+
+    def test_metadata_403_or_404_is_never_no_policy(self):
+        for suffix in ("/rules/branches/main", "/branches/main"):
+            for status in (403, 404):
+                api, objects, reads = self.policy_api()
+                path = gate.API_ROOT + suffix
+                objects[path] = gate.HTTPError("https://api.github.com" + path, status, "synthetic metadata denial", {}, None)
+                with self.subTest(path=path, status=status), self.assertRaisesRegex(RuntimeError, "GitHub GET failed [(]" + str(status) + "[)]"):
+                    gate.main_policy(api, {"source": R})
+                self.assertEqual(reads[-1], path)
+                self.assertNotIn(gate.API_ROOT + "/branches/main/protection/required_status_checks", reads)
+
+    def test_only_an_empty_rules_array_can_short_circuit(self):
+        for rules in (None, False, 0, "", {}, [None]):
+            api, objects, reads = self.policy_api()
+            objects[gate.API_ROOT + "/rules/branches/main"] = rules
+            with self.subTest(rules=rules), self.assertRaisesRegex(RuntimeError, "GitHub GET failed [(]403[)]"):
+                gate.main_policy(api, {"source": R})
+            self.assertEqual(len(reads), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
