@@ -55,10 +55,16 @@ jobs:
           if (-not $python -or -not (Test-Path -LiteralPath $python -PathType Leaf)) { throw 'Pinned Python path missing' }
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
-          # No stable update/install/fallback: hosted availability is UNVERIFIED.
+          # Hosted stable is provisioned below, then exact identities are enforced.
           # The immutable builder requires rustc 1.101.0 commit
           # 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25 and cargo 1.101.0
           # (6b5fa4792 2026-12-16) on +stable before compiling anything.
+      - name: Provision stable before enforcing the immutable compiler receipt
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          rustup toolchain install stable --profile minimal --no-self-update
+          if ($LASTEXITCODE -ne 0) { throw 'Hosted stable provisioning failed; no retry or fallback' }
       - name: Observe the required compiler before any optimized build
         run: |
           $ErrorActionPreference = 'Stop'
