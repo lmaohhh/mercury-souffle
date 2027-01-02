@@ -1,4 +1,5 @@
 # New non-Rust files this repository accepts on purpose, one glob per line, with why.
+rust-toolchain.toml                    # rolling stable Rust compiler selection, not another package ecosystem
 # scripts/check-rust-only.sh reads it; a change here shows up in review like any other.
 vendor/*                               # vendored crates keep their upstream build files
 crates/plugins/whatsapp/bridge/*       # WhatsApp's protocol library is Node; it runs as a bridge process

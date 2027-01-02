@@ -472,7 +472,8 @@ class MigrationParityTests(unittest.TestCase):
         expected = sum(sum(line.startswith("cargo ") for line in row["run"].splitlines()) for entry in CONTRACT["suites"].values() for row in entry["commands"])
         self.assertEqual(len(timed), expected)
         self.assertEqual(len(timed), len(set(timed)))
-        self.assertNotRegex(self.workflow, r"(?m)^          cargo ")
+        untimed = re.findall(r"(?m)^          (cargo [^\n]+)$", self.workflow)
+        self.assertEqual(untimed, ["cargo -V"], "only the metadata-only version query is untimed")
 
     def test_normal_engine_check_and_unrestricted_targets_are_not_weakened(self):
         commands = [without_timers(row.get("run", "")) for row in self.draft_steps]

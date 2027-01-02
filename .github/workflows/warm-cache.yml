@@ -10,6 +10,9 @@ permissions:
 concurrency:
   group: warm-cache
   cancel-in-progress: true
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   # Pull requests can only restore caches saved on their own branch or on main, and main never saved
   # one, so every new pull request compiled ~1,400 crates from scratch. This job only saves: it
@@ -30,7 +33,11 @@ jobs:
         with:
           version: 0.16.0
           use-cache: false
-      - run: rustup update stable
+      - shell: bash
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh

@@ -33,6 +33,99 @@ class ReleaseMetadata(unittest.TestCase):
 
 
 class WorkflowContract(unittest.TestCase):
+    def test_stable_update_failure_cannot_be_hidden_by_version_logging(self):
+        import os
+        import re
+        import shutil
+        bash = shutil.which("bash")
+        if os.name == "nt" and (git := shutil.which("git")):
+            root = Path(git).resolve().parent
+            bash = next((str(p) for p in (root / "bash.exe", root.parent / "bin/bash.exe") if p.is_file()), bash)
+        self.assertIsNotNone(bash, "Bash is required for the CI shell contract")
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            source = path.read_text(encoding="utf-8")
+            for step in re.split(r"(?m)^      - ", source)[1:]:
+                if "rustup update stable" not in step or "rustc -vV" not in step:
+                    continue
+                with self.subTest(workflow=path.name, step=step.splitlines()[0]):
+                    if "shell: pwsh" in step:
+                        lines = step.splitlines()
+                        update = next(i for i, line in enumerate(lines) if "rustup update stable" in line)
+                        self.assertIn("$LASTEXITCODE", lines[update + 1])
+                        continue
+                    self.assertIn("shell: bash", step, "multiline setup needs an explicit fail-fast shell")
+                    body = step.split("run: |\n", 1)[1]
+                    body = "\n".join(line[10:] for line in body.splitlines() if line.startswith("          "))
+                    stubs = "rustup() { return 73; }; rustc() { return 0; }; cargo() { return 0; }; "
+                    result = subprocess.run([bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", stubs + body],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+
+    def test_future_builds_select_rolling_stable_not_the_runner_default(self):
+        import re
+        toolchain_path = ROOT / "rust-toolchain.toml"
+        self.assertTrue(toolchain_path.is_file(), "the repository must select rolling stable")
+        toolchain = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+        self.assertEqual(toolchain["toolchain"]["channel"], "stable")
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            source = path.read_text(encoding="utf-8")
+            if not re.search(r"\b(?:cargo|rustc|rustup) ", source):
+                continue
+            with self.subTest(workflow=path.name):
+                self.assertRegex(source, r"(?m)^env:\n(?:  [^\n]*\n)*?  RUSTUP_TOOLCHAIN: stable$")
+                self.assertTrue("rustup update stable" in source or
+                                "rustup toolchain install stable" in source)
+        docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM rust:bookworm AS builder", docker)
+        self.assertNotRegex(docker, r"FROM rust:\d")
+
+    def test_zen4_release_reuses_pr_workspace_tests_not_another_dev_suite(self):
+        source = (ROOT / ".github/workflows/zen4-windows.yml").read_text(encoding="utf-8")
+        for test_only in ("cargo +stable check --locked --workspace", "cargo +stable test --locked --workspace",
+                          "scripts/prepare-mcp-peer.py", "scripts/test_prepare_mcp_peer.py",
+                          "warlock-test", "MERCURY_TEST_DESKTOP_EXE"):
+            with self.subTest(test_only=test_only):
+                self.assertNotIn(test_only, source)
+        for retained in ("rustup update stable", "rustup target add --toolchain stable x86_64-pc-windows-msvc",
+                         "scripts/python-runtime.ps1", "scripts/test_windows_release.py",
+                         "scripts/test_cua_payload.py", "scripts/test_release_publication.py",
+                         "cargo build --locked -p mercury-python-host", "scripts/package-windows.ps1",
+                         "MERCURY_PYTHON_PROBE_HOST:", "-CheckOnly", "scripts/stage-windows-release.py",
+                         "scripts/publish-windows-release.py"):
+            with self.subTest(retained=retained):
+                self.assertIn(retained, source)
+        self.assertNotIn("Swatinem/rust-cache@", source)
+        self.assertNotIn("already compiled for the workspace tests", source)
+        payload = source.split("- name: Build the Zen 4 installer payload", 1)[1].split("      - ", 1)[0]
+        self.assertEqual(source.count("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4"), 1)
+        self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4", payload)
+        pr = (ROOT / ".github/workflows/pr-check-tests.yml").read_text(encoding="utf-8")
+        for command in ("cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
+                        "cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-run",
+                        "cargo +stable nextest list --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
+                        "cargo +stable nextest run --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
+                        "cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --doc --no-fail-fast",
+                        "--retries 0 --no-tests fail", "--junit target/nextest/ci/junit.xml"):
+            self.assertIn(command, pr)
+
+    def test_workspace_applicability_matches_executed_pr_recipe(self):
+        import workspace_applicability as applicability
+        pr = (ROOT / ".github/workflows/pr-check-tests.yml").read_text(encoding="utf-8")
+        flat = " ".join(pr.split())
+        for command in (applicability.CHECK_COMMAND, applicability.COMPILE_COMMAND,
+                        applicability.LIST_COMMAND, applicability.RUN_COMMAND, applicability.DOCTEST_COMMAND):
+            self.assertIn(" ".join(command), flat)
+        self.assertIn("          fetch-depth: 2", pr)
+        self.assertIn("scripts/release_gate.py workspace", pr)
+        self.assertLess(pr.index("scripts/release_gate.py workspace-inputs"),
+                        pr.index("scripts/prepare-mcp-peer.py"))
+        self.assertLess(pr.index("Run the full workspace doctests separately"),
+                        pr.index("scripts/release_gate.py workspace --output"))
+        for name, value in applicability.PORTABLE_ENV.items():
+            self.assertIn(f"{name}: {value}", pr)
+        release = (ROOT / ".github/workflows/zen4-windows.yml").read_text(encoding="utf-8")
+        self.assertIn("--match-workspace-toolchain", release)
+
     def test_release_downloads_use_manifest_derived_staging(self):
         for workflow in ("zen4-windows.yml", "build.yml"):
             with self.subTest(workflow=workflow):

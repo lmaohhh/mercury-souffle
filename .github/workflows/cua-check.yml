@@ -12,11 +12,15 @@ on:
       - 'scripts/package-windows.ps1'
       - '.github/workflows/cua-check.yml'
       - 'Cargo.toml'
+      - 'rust-toolchain.toml'
       - 'Cargo.lock'
   workflow_dispatch:
 
 permissions:
   contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   check:
@@ -72,6 +76,10 @@ jobs:
         run: |
           rustup update stable
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed' }
+          rustc -vV
+          if ($LASTEXITCODE -ne 0) { throw 'Rust compiler query failed' }
+          cargo -V
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo version query failed' }
       - name: Test the metadata-only catalog oracle
         shell: pwsh
         run: |

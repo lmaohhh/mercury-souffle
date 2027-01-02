@@ -12,6 +12,9 @@ concurrency:
   group: cua-wrapper-perf-${{ github.run_id }}
   cancel-in-progress: false
 
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   matched:
     name: Matched CUA wrapper performance (windows-2022)
@@ -47,9 +50,14 @@ jobs:
           version: 0.16.0
           use-cache: false
       - name: Configure stable Rust and pinned Python for portable checks
+        shell: pwsh
         run: |
           rustup update stable
           if ($LASTEXITCODE -ne 0) { throw 'Stable Rust setup failed' }
+          rustc -vV
+          if ($LASTEXITCODE -ne 0) { throw 'Rust compiler query failed' }
+          cargo -V
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo version query failed' }
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH

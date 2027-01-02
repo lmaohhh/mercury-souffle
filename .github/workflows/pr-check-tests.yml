@@ -12,6 +12,9 @@ concurrency:
   group: pr-check-tests-${{ github.event.label.name == 'run-ci' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event.label.name == 'run-ci' }}
 
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   workspace:
     name: Workspace checks and tests (${{ matrix.os }})
@@ -22,6 +25,10 @@ jobs:
         os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
+      RUSTDOCFLAGS: -C target-cpu=x86-64
     defaults:
       run:
         shell: bash
@@ -29,6 +36,7 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.5
@@ -38,7 +46,11 @@ jobs:
           version: 0.16.0
           use-cache: false
       - name: Update stable Rust
-        run: rustup update stable
+        shell: bash
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh
@@ -62,6 +74,8 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - name: Reject unsupported Cargo compiler and profile overrides
+        run: '"$PYO3_PYTHON" -B scripts/release_gate.py workspace-inputs --output "$RUNNER_TEMP/workspace-inputs.json"'
       - name: Check the standalone native MCP fixture setup parser
         shell: bash
         run: '"$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py'
@@ -89,6 +103,10 @@ jobs:
         run: |
           & $env:PYO3_PYTHON -B scripts/test_windows_release.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify workspace applicability and release-gate guards
+        run: |
+          "$PYO3_PYTHON" -B scripts/test_workspace_applicability.py
+          "$PYO3_PYTHON" -B scripts/test_release_publication.py
       - name: Verify the CI timing and inventory guards
         run: |
           "$PYO3_PYTHON" -B scripts/test_ci_timed.py
@@ -221,6 +239,9 @@ jobs:
           "$PYO3_PYTHON" -B scripts/ci_timed.py --name workspace-doctests
           --report "$RUNNER_TEMP/workspace-phases.jsonl" --
           cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --doc --no-fail-fast
+      - name: Record successful Windows workspace applicability
+        if: runner.os == 'Windows'
+        run: '"$PYO3_PYTHON" -B scripts/release_gate.py workspace --output "$RUNNER_TEMP/workspace-source.json"'
       - name: Upload truthful phase timings and full coverage evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

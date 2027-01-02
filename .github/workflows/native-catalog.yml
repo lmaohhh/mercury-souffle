@@ -17,6 +17,7 @@ on:
       - crates/library/Cargo.toml
       - crates/engine/src/db.rs
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
   workflow_dispatch:
 
@@ -26,6 +27,9 @@ permissions:
 concurrency:
   group: native-catalog-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   catalog:
@@ -41,7 +45,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Update stable Rust
-        run: rustup update stable
+        shell: bash
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh

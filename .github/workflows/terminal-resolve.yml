@@ -6,6 +6,7 @@ on:
       - .github/workflows/terminal-resolve.yml
       - scripts/release_gate.py
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
       - crates/gateway/Cargo.toml
       - crates/gateway/README.md
@@ -15,6 +16,7 @@ on:
     paths:
       - .github/workflows/terminal-resolve.yml
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
       - crates/gateway/Cargo.toml
       - crates/gateway/README.md
@@ -28,6 +30,9 @@ permissions:
 concurrency:
   group: terminal-resolve-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   cli-chat:
@@ -43,7 +48,11 @@ jobs:
         with:
           persist-credentials: false
       - name: Update stable Rust
-        run: rustup update stable
+        shell: bash
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh

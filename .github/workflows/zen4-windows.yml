@@ -32,6 +32,9 @@ permissions:
 concurrency:
   group: mercury-v0.5.6-zen4-production
   cancel-in-progress: false
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   gate:
     name: Exact merged-source release gate
@@ -106,11 +109,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           rustup target add --toolchain stable x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup show active-toolchain
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc -vV
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo -V
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Keep Cargo dependency checkout paths short
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       # Production builds intentionally restore no PR/shared build cache.
-      - name: Configure bundled Python for workspace tests
+      - name: Configure bundled Python for release packaging
         shell: pwsh
         run: |
           $python = ./scripts/python-runtime.ps1
@@ -130,39 +139,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CUA payload consumer tests failed' }
           & $env:PYO3_PYTHON -B scripts/test_release_publication.py
           if ($LASTEXITCODE -ne 0) { throw 'Release publication consumer tests failed' }
-      - name: Check the standalone native MCP fixture setup parser
-        shell: bash
-        run: '"$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py'
-      - name: Compile a private portable native MCP peer on Unix
-        if: runner.os != 'Windows'
-        shell: bash
-        run: >-
-          "$PYO3_PYTHON" -B scripts/prepare-mcp-peer.py --repo "$GITHUB_WORKSPACE"
-          --output-root "$RUNNER_TEMP/mercury-mcp-native-peer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          --github-env "$GITHUB_ENV"
-      - name: Compile a private portable native MCP peer on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV
-          if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer compilation/setup failed' }
-      - name: Verify the Warlock MCP test server
-        shell: bash
-        run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
-      - name: Check the workspace in the dev profile
-        shell: bash
-        run: cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway
-      - name: Build native gateway owner fixture host
-        shell: bash
-        run: |
-          cargo +stable build --locked -p mercury-desktop --bin mercury
-          executable="$GITHUB_WORKSPACE/target/debug/mercury"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then executable="$executable.exe"; fi
-          test -f "$executable"
-          printf 'MERCURY_TEST_DESKTOP_EXE=%s\n' "$executable" >> "$GITHUB_ENV"
-      - name: Test the workspace in the dev profile
-        shell: bash
-        run: cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-fail-fast
+          & $env:PYO3_PYTHON -B scripts/test_workspace_applicability.py
+          if ($LASTEXITCODE -ne 0) { throw 'Workspace applicability consumer tests failed' }
       - name: Fetch pinned Herdr Zig dependencies
         shell: bash
         timeout-minutes: 15
@@ -201,8 +179,8 @@ jobs:
       - name: Build the runner-safe Python probe host
         # The payload's mercury-python-host is znver4-tuned and cannot run on hosted
         # Intel runners, so the bundled-Python probe runs against this baseline dev
-        # build (already compiled for the workspace tests) and package-windows.ps1
-        # restores the tuned binary into the payload after probing.
+        # build. It is still required without the PR workspace test fixtures.
+        # package-windows.ps1 restores the tuned binary after probing.
         shell: pwsh
         run: |
           cargo build --locked -p mercury-python-host
@@ -212,7 +190,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          & $env:PYO3_PYTHON -B scripts/release_gate.py gate --output "$env:RUNNER_TEMP/preproduction-gate.json"
+          & $env:PYO3_PYTHON -B scripts/release_gate.py gate --match-workspace-toolchain --output "$env:RUNNER_TEMP/preproduction-gate.json"
           if ($LASTEXITCODE -ne 0) { throw 'Exact merged-source release gate changed before production' }
       - name: Build the Zen 4 installer payload
         # package-windows.ps1 builds with an explicit --target, so the znver4 target

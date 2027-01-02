@@ -270,17 +270,45 @@ class SyntheticPayload(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "PE payload"):
             cua.verify_directory(destination)
 
-    def portable(self, destination, omit=None, extra=None):
+    def portable(self, destination, omit=None, extra=None, *, empty=(), extra_bytes=b"unexpected"):
         portable = self.root / "portable.zip"
         with zipfile.ZipFile(portable, "w") as archive:
             for name in ("Mercury/Mercury.exe", "Mercury/mercury-python-host.exe", "Mercury/python/Lib/os.py"):
-                archive.writestr(name, b"SYNTHETIC NONEXECUTABLE APP FIXTURE")
+                archive.writestr(name, b"" if name in empty else b"SYNTHETIC NONEXECUTABLE APP FIXTURE")
             for path in destination.iterdir():
                 if path.name != omit:
                     archive.write(path, "Mercury/cua-driver/" + path.name)
             if extra:
-                archive.writestr(extra, b"unexpected")
+                archive.writestr(extra, extra_bytes)
         return portable
+
+    def test_empty_python_package_marker_is_a_valid_portable_member(self):
+        destination = self.stage()
+        marker = "Mercury/python/Lib/pydoc_data/__init__.py"
+        portable = self.portable(destination, extra=marker, extra_bytes=b"")
+        self.assertEqual(cua.verify_portable(portable)["version"], "0.88.2")
+        with zipfile.ZipFile(portable) as archive:
+            self.assertEqual(archive.read(marker), b"")
+
+    def test_portable_required_launch_members_stay_nonempty(self):
+        destination = self.stage()
+        for name in ("Mercury/Mercury.exe", "Mercury/mercury-python-host.exe", "Mercury/python/Lib/os.py"):
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "launch layout is incomplete"):
+                cua.verify_portable(self.portable(destination, empty={name}))
+
+    def test_required_cua_members_stay_nonempty_even_with_matching_receipt_hashes(self):
+        destination = self.stage()
+        receipt_path = destination / cua.RECEIPT
+        for name in set(self.members) | set(cua.NOTICE_PATHS):
+            path = destination / name
+            original = path.read_bytes()
+            path.write_bytes(b"")
+            receipt_path.write_text(json.dumps(cua.receipt_for(destination)), encoding="utf-8")
+            with self.subTest(name=name), self.assertRaisesRegex(ValueError, "CUA file byte size mismatch"):
+                cua.verify_portable(self.portable(destination))
+            path.write_bytes(original)
+        receipt_path.write_text(json.dumps(cua.receipt_for(destination)), encoding="utf-8")
+        self.assertEqual(cua.verify_portable(self.portable(destination))["version"], "0.88.2")
 
     def test_portable_consumer_binds_all_pins_bytes_layout_and_paths(self):
         destination = self.stage()

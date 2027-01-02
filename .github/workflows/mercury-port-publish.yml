@@ -34,6 +34,9 @@ on:
 
 permissions: {}
 
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   publish:
     if: >-
@@ -59,6 +62,12 @@ jobs:
           persist-credentials: false
       # Build only the small, dependency-free validator from protected main.
       # The incoming tree is never checked out, built or run.
+      - name: Update and record stable Rust
+        shell: bash
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Validate group and construct a commit in the index
         env:
           BASE: ${{ inputs.base }}

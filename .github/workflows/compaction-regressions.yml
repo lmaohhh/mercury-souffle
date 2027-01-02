@@ -18,6 +18,7 @@ on:
       - crates/engine/tests/turn_limit_sync/**
       - crates/engine/Cargo.toml
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
   workflow_dispatch:
 
@@ -27,6 +28,9 @@ permissions:
 concurrency:
   group: compaction-regressions-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   compaction:
@@ -58,7 +62,11 @@ jobs:
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       - name: Update stable Rust
-        run: rustup update stable
+        shell: bash
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           shared-key: compaction-regressions

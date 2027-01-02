@@ -22,6 +22,7 @@ on:
       - 'scripts/python-runtime.sh'
       - 'scripts/python-runtime.ps1'
       - 'Cargo.toml'
+      - 'rust-toolchain.toml'
       - 'Cargo.lock'
       - 'scripts/fetch-native-voice-test-model.sh'
       - '.github/workflows/tinyasr-checks.yml'
@@ -33,6 +34,9 @@ permissions:
 concurrency:
   group: tinyasr-focused-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   tinyasr:
@@ -100,9 +104,11 @@ jobs:
           test "$(head -c 4 "$dir/fixture.tzf")" = TZF3
           echo 'Fixture checksum preflight passed'
       - name: Use stable Rust and record the tested compiler
+        shell: bash
         run: |
           rustup update stable
           rustc -vV
+          cargo -V
           uname -m
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'

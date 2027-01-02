@@ -28,7 +28,7 @@ The CLI creates a random, private `gateway.token` in the selected data directory
 
 ### Docker deployment
 
-Run `docker compose up --build -d` from the repository root. The gateway listens on loopback inside the container and stores profile data in the `gateway-data` volume. Use `docker compose exec gateway mercury-gateway gateway status` for readiness and `docker compose exec gateway mercury-gateway gateway drain` before an orderly stop.
+Run `docker compose build --pull` followed by `docker compose up -d` from the repository root so the Bookworm builder uses the latest stable Rust image. The gateway listens on loopback inside the container and stores profile data in the `gateway-data` volume. Use `docker compose exec gateway mercury-gateway gateway status` for readiness and `docker compose exec gateway mercury-gateway gateway drain` before an orderly stop.
 
 The gateway generates its server token by default. To supply a server token, set `MERCURY_GATEWAY_SERVER_TOKEN` in the local, ignored `.env` file. Leave the variable unset for file-based token generation.
 

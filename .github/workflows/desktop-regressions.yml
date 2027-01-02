@@ -6,6 +6,7 @@ on:
       - .github/workflows/desktop-slash.yml
       - crates/desktop/assets/reading-greetings.tsv
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
@@ -132,6 +133,7 @@ on:
       - .github/workflows/desktop-slash.yml
       - crates/desktop/assets/reading-greetings.tsv
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
@@ -262,6 +264,9 @@ concurrency:
   group: desktop-regressions-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   focused:
     name: Desktop focused regressions (${{ matrix.name }})
@@ -298,8 +303,11 @@ jobs:
           python -B -m unittest discover -s scripts -p test_ci_focused.py -v
       - name: Update stable Rust
         if: success() && steps.plan.outputs.any_selected == 'true'
+        shell: bash
         run: |
           rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         if: success() && steps.plan.outputs.any_selected == 'true' && runner.os == 'Windows'
         shell: pwsh
