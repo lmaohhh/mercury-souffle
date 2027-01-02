@@ -11,16 +11,25 @@ pub(super) const MERCURY_SUMMARY_PREFIX: &str = "[Summary of the earlier part of
 /// Call only on the actual, already checkpoint-selected Responses wire.
 /// Caller messages/history/continuations must never be passed as this body.
 pub(super) fn stamp(body: &mut Value) {
-    let Some(item) = body.get_mut("input")
+    let Some(item) = body
+        .get_mut("input")
         .and_then(Value::as_array_mut)
         .and_then(|items| items.first_mut())
-    else { return };
+    else {
+        return;
+    };
     if item.get("role").and_then(Value::as_str) != Some("user") {
         return;
     }
-    let Some(content) = item.get_mut("content") else { return };
-    let Some(text) = first_text(content) else { return };
-    let Some(split) = opening_boundary(text) else { return };
+    let Some(content) = item.get_mut("content") else {
+        return;
+    };
+    let Some(text) = first_text(content) else {
+        return;
+    };
+    let Some(split) = opening_boundary(text) else {
+        return;
+    };
     // Deliberately match donor idempotence: any immediate [ctx- prefix is
     // already stamped, including an incomplete or non-hex marker.
     if text[split..].starts_with("[ctx-") {
@@ -29,7 +38,8 @@ pub(super) fn stamp(body: &mut Value) {
     // Rust String is valid Unicode. For that shared domain these bytes equal
     // Python text.encode("utf-8", "replace"); no normalization or JSON hashing.
     let digest = ring::digest::digest(&ring::digest::SHA256, text.as_bytes());
-    let suffix: String = digest.as_ref()[..4].iter()
+    let suffix: String = digest.as_ref()[..4]
+        .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect();
     *text = format!("{}[ctx-{suffix}] {}", &text[..split], &text[split..]);
@@ -76,11 +86,26 @@ mod tests {
     fn wire_parity_literal_sha256_and_unicode_vectors() {
         // Literal independent hashlib vectors, not production-computed oracles.
         for (original, expected) in [
-            ("[CONTEXT COMPACTION] alpha", "[CONTEXT COMPACTION] [ctx-73a7dc48] alpha"),
-            ("[CONTEXT COMPACTION 2] alpha", "[CONTEXT COMPACTION 2] [ctx-212e4965] alpha"),
-            ("[CONTEXT COMPACTION] ", "[CONTEXT COMPACTION] [ctx-b86e24f3] "),
-            ("[CONTEXT COMPACTION] café 🪐\r\n", "[CONTEXT COMPACTION] [ctx-cb53b11e] café 🪐\r\n"),
-            ("[CONTEXT COMPACTION] cafe\u{301} 🪐\r\n", "[CONTEXT COMPACTION] [ctx-2edd02f1] cafe\u{301} 🪐\r\n"),
+            (
+                "[CONTEXT COMPACTION] alpha",
+                "[CONTEXT COMPACTION] [ctx-73a7dc48] alpha",
+            ),
+            (
+                "[CONTEXT COMPACTION 2] alpha",
+                "[CONTEXT COMPACTION 2] [ctx-212e4965] alpha",
+            ),
+            (
+                "[CONTEXT COMPACTION] ",
+                "[CONTEXT COMPACTION] [ctx-b86e24f3] ",
+            ),
+            (
+                "[CONTEXT COMPACTION] café 🪐\r\n",
+                "[CONTEXT COMPACTION] [ctx-cb53b11e] café 🪐\r\n",
+            ),
+            (
+                "[CONTEXT COMPACTION] cafe\u{301} 🪐\r\n",
+                "[CONTEXT COMPACTION] [ctx-2edd02f1] cafe\u{301} 🪐\r\n",
+            ),
         ] {
             for content in [
                 json!(original),
@@ -90,16 +115,21 @@ mod tests {
                 let typed = content.is_array();
                 let mut request = body(content);
                 stamp(&mut request);
-                let actual = if typed { &request["input"][0]["content"][0]["text"] }
-                    else { &request["input"][0]["content"] };
+                let actual = if typed {
+                    &request["input"][0]["content"][0]["text"]
+                } else {
+                    &request["input"][0]["content"]
+                };
                 assert_eq!(actual, &json!(expected));
             }
         }
         for (summary, suffix) in [("alpha", "013e2cec"), ("beta", "eb4597fa")] {
             let mut request = body(json!(format!("{MERCURY_SUMMARY_PREFIX}{summary}")));
             stamp(&mut request);
-            assert_eq!(request["input"][0]["content"],
-                json!(format!("{MERCURY_SUMMARY_PREFIX}[ctx-{suffix}] {summary}")));
+            assert_eq!(
+                request["input"][0]["content"],
+                json!(format!("{MERCURY_SUMMARY_PREFIX}[ctx-{suffix}] {summary}"))
+            );
         }
     }
 
@@ -118,14 +148,18 @@ mod tests {
         ]);
         let original = request.clone();
         let mut expected = original.clone();
-        expected["input"][0]["content"][0]["text"] = json!("[CONTEXT COMPACTION] [ctx-73a7dc48] alpha");
+        expected["input"][0]["content"][0]["text"] =
+            json!("[CONTEXT COMPACTION] [ctx-73a7dc48] alpha");
         stamp(&mut request);
         assert_eq!(request, expected);
         // A changed later part does not change the selected-text digest.
         let mut sibling = original;
         sibling["input"][0]["content"][1]["text"] = json!("different later part");
         stamp(&mut sibling);
-        assert_eq!(sibling["input"][0]["content"][0]["text"], request["input"][0]["content"][0]["text"]);
+        assert_eq!(
+            sibling["input"][0]["content"][0]["text"],
+            request["input"][0]["content"][0]["text"]
+        );
     }
 
     #[test]
@@ -149,21 +183,39 @@ mod tests {
 
     #[test]
     fn wire_parity_rejects_nonopening_or_unsupported_shapes_without_insertion() {
-        let mut cases = vec![json!(null), json!({}), json!({"input":[]}), json!({"input":"not-array"})];
+        let mut cases = vec![
+            json!(null),
+            json!({}),
+            json!({"input":[]}),
+            json!({"input":"not-array"}),
+        ];
         for content in [
-            json!(null), json!(17), json!([]), json!([null]), json!([{"text":null}]),
+            json!(null),
+            json!(17),
+            json!([]),
+            json!([null]),
+            json!([{"text":null}]),
             json!([{"type":"input_image","image_url":"fixture"},{"text":"[CONTEXT COMPACTION] alpha"}]),
-            json!(" [CONTEXT COMPACTION] alpha"), json!("[context compaction] alpha"),
-            json!("[CONTEXT COMPACTION]\nalpha"), json!("[CONTEXT COMPACTION]\talpha"),
-            json!("[CONTEXT COMPACTION]alpha"), json!("[CONTEXT COMPACTION alpha"),
+            json!(" [CONTEXT COMPACTION] alpha"),
+            json!("[context compaction] alpha"),
+            json!("[CONTEXT COMPACTION]\nalpha"),
+            json!("[CONTEXT COMPACTION]\talpha"),
+            json!("[CONTEXT COMPACTION]alpha"),
+            json!("[CONTEXT COMPACTION alpha"),
             json!("ordinary active request"),
             json!("[Summary of something else]\nalpha"),
-        ] { cases.push(body(content)); }
+        ] {
+            cases.push(body(content));
+        }
         cases.push(json!({"input":[{"role":"assistant","content":"[CONTEXT COMPACTION] alpha"}]}));
-        cases.push(json!({"input":[{"type":"compaction","encrypted_content":"fixture"},
-            {"role":"user","content":"[CONTEXT COMPACTION] alpha"}]}));
-        cases.push(json!({"input":[{"role":"user","content":"ordinary first request"},
-            {"role":"user","content":"[CONTEXT COMPACTION] alpha"}]}));
+        cases.push(
+            json!({"input":[{"type":"compaction","encrypted_content":"fixture"},
+            {"role":"user","content":"[CONTEXT COMPACTION] alpha"}]}),
+        );
+        cases.push(
+            json!({"input":[{"role":"user","content":"ordinary first request"},
+            {"role":"user","content":"[CONTEXT COMPACTION] alpha"}]}),
+        );
         for mut request in cases {
             let expected = request.clone();
             stamp(&mut request);

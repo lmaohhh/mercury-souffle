@@ -28,8 +28,9 @@ fn wire_parity_checkpoint_first_is_noop_and_never_stamps_unused_readable_fallbac
     let expected_body = body.clone();
     let expected_wire = compact.as_ref().unwrap().wire.clone();
     {
-        let wire = owner.prepare_request_wire(&mut body, &mut compact,
-            Some(&scope), &scope, &credential()).unwrap();
+        let wire = owner
+            .prepare_request_wire(&mut body, &mut compact, Some(&scope), &scope, &credential())
+            .unwrap();
         assert_eq!(wire["input"][0]["type"], "compaction");
         assert_eq!(wire, &expected_wire);
     }
@@ -46,19 +47,30 @@ fn wire_parity_optional_attempt_stamps_only_selected_wire_then_eligible_fallback
     let mut compact = prepare(&owner, &mut body);
     assert!(!compact.as_ref().unwrap().required());
     {
-        let wire = owner.prepare_request_wire(&mut body, &mut compact,
-            Some(&scope), &scope, &credential()).unwrap();
-        assert_eq!(wire["input"][0]["content"], "[CONTEXT COMPACTION] [ctx-73a7dc48] alpha");
+        let wire = owner
+            .prepare_request_wire(&mut body, &mut compact, Some(&scope), &scope, &credential())
+            .unwrap();
+        assert_eq!(
+            wire["input"][0]["content"],
+            "[CONTEXT COMPACTION] [ctx-73a7dc48] alpha"
+        );
     }
-    assert_eq!(body, original, "unused readable fallback must stay untouched");
+    assert_eq!(
+        body, original,
+        "unused readable fallback must stay untouched"
+    );
     let mut changed = credential();
     changed.grant = Some("changed-grant".into());
     // Exercise the real optional-attempt invalidation boundary, not manual
     // checkpoint removal; required replay below must remain an error.
     {
-        let wire = owner.prepare_request_wire(&mut body, &mut compact,
-            Some(&scope), &scope, &changed).unwrap();
-        assert_eq!(wire["input"][0]["content"], "[CONTEXT COMPACTION] [ctx-73a7dc48] alpha");
+        let wire = owner
+            .prepare_request_wire(&mut body, &mut compact, Some(&scope), &scope, &changed)
+            .unwrap();
+        assert_eq!(
+            wire["input"][0]["content"],
+            "[CONTEXT COMPACTION] [ctx-73a7dc48] alpha"
+        );
         assert!(wire.get("context_management").is_none());
     }
     assert!(compact.is_none());
@@ -77,8 +89,12 @@ fn wire_parity_required_checkpoint_credential_change_keeps_refit_fence_before_st
     assert!(compact.as_ref().unwrap().required());
     let mut changed = credential();
     changed.grant = Some("changed-grant".into());
-    let error = owner.prepare_request_wire(&mut body, &mut compact,
-        Some(&scope), &scope, &changed).unwrap_err();
-    assert_eq!(error.downcast_ref::<RefitRequired>(), Some(&RefitRequired::CredentialChanged));
+    let error = owner
+        .prepare_request_wire(&mut body, &mut compact, Some(&scope), &scope, &changed)
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<RefitRequired>(),
+        Some(&RefitRequired::CredentialChanged)
+    );
     assert_eq!(body["input"][0]["content"], "[CONTEXT COMPACTION] alpha");
 }
