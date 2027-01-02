@@ -10,6 +10,8 @@ on:
       - 'crates/engine/src/transcribe/**'
       - 'crates/desktop/src/voice*'
       - 'crates/desktop/src/voice/**'
+      - 'crates/desktop/src/slash.rs'
+      - 'crates/desktop/src/slash_reference_tests.rs'
       - 'crates/gateway/src/messaging/media*'
       - 'crates/gateway/src/messaging/media/**'
       - 'crates/native-speech/Cargo.toml'
@@ -96,6 +98,10 @@ jobs:
           cargo test --locked --profile mutants -p mercury-engine --lib transcribe::
           cargo test --locked --profile mutants -p mercury-gateway --lib messaging::media::local_audio_tests::
           cargo test --locked --profile mutants -p mercury-desktop --lib voice::
+          wake_status=slash::reference_tests::wake_status_uses_applied_language_override_or_localized_default
+          cargo test --locked --profile mutants -p mercury-desktop --lib "$wake_status" -- --exact --list --format terse > "$RUNNER_TEMP/wake-status.inventory"
+          tr -d '\r' < "$RUNNER_TEMP/wake-status.inventory" | grep -Fx -- "$wake_status: test"
+          cargo test --locked --profile mutants -p mercury-desktop --lib "$wake_status" -- --exact
       # Deliberately unconditional: macOS gateway uses TinyASR too. Setup owns
       # downloads; inference tests below must neither fetch nor repair packs.
       - name: Provision pinned English pack and shared VAD on every OS

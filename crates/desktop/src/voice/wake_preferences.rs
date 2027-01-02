@@ -124,7 +124,7 @@ impl Preferences {
         }
     }
 
-    pub(super) fn active_wake_phrase(&self) -> &str {
+    pub(crate) fn active_wake_phrase(&self) -> &str {
         match self
             .wake_language()
             .and_then(|key| self.wake_phrase_overrides.get(key))

@@ -85,6 +85,14 @@ impl Speech {
             with_active_cache(&cache, &cancelled, |cache| {
                 if cache.as_ref().is_none_or(|loaded| loaded.asr != asr) {
                     let recognizer = Recognizer::load(&asr, &vad).context(ModelUnavailable)?;
+                    // Reject a loadable wrong pack before it can poison the path-keyed cache.
+                    let pack = catalog::pack_for_language(&language)
+                        .expect("normalization returns a manifest language");
+                    for routed in pack.languages {
+                        recognizer
+                            .validate_language(routed)
+                            .context(ModelUnavailable)?;
+                    }
                     *cache = Some(Loaded {
                         asr: asr.clone(),
                         recognizer,
@@ -412,6 +420,36 @@ mod tests {
                 .await?,
             original
         );
+        // A loadable wrong-language pair must not replace the working cache. A
+        // later explicit repair uses the same path, so retaining this pair would
+        // otherwise keep recognition broken after successful Download & Apply.
+        let wrong_pack = tempfile::tempdir()?;
+        let (wrong_asr, wrong_vad) = install::model_paths(wrong_pack.path(), "vi").unwrap();
+        fs::create_dir_all(wrong_asr.parent().unwrap())?;
+        fs::copy(source.join("en-ru-uk.tzf"), &wrong_asr)?;
+        fs::copy(source.join("silero_vad.onnx"), &wrong_vad)?;
+        let wrong_language = service
+            .transcribe(
+                wrong_pack.path().to_owned(),
+                pcm(),
+                "vi".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(wrong_language.is::<ModelUnavailable>());
+        assert!(
+            format!("{wrong_language:#}").contains("does not have the language given"),
+            "expected the capability rejection, got {wrong_language:#}"
+        );
+        {
+            let cache = service.0.lock().expect("speech cache mutex");
+            assert_eq!(
+                cache.as_ref().expect("working English cache").asr,
+                asr,
+                "a loadable unsupported pack must not replace the working cache"
+            );
+        }
         let absent_vi = service
             .transcribe(
                 home.path().to_owned(),
