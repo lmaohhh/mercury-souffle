@@ -5,7 +5,7 @@ use std::{path::{Path, PathBuf}, sync::Arc};
 fn wake_status_uses_applied_language_override_or_localized_default() {
     crate::interaction_tests::isolated_ui_test(|| {
         let (mut app, _) = Mercury::new();
-        let dir = Session::default_dir().unwrap();
+        let dir = app.library.as_ref().unwrap().root().to_path_buf();
         std::fs::create_dir_all(&dir).unwrap();
         for (custom, expected) in [("Custom Vietnamese wake", "Custom Vietnamese wake"), ("", "Hey Sâu Phé")] {
             let settings = serde_json::json!({
