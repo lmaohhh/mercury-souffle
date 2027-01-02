@@ -60,7 +60,7 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          git show -s --format='commit=%H%ntree=%T%nparents=%P' HEAD >> "$GITHUB_STEP_SUMMARY"
+          git show -s --format='commit=%H%ntree=%T%nparents=%P' HEAD | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Use stable Rust and record the tested compiler
         run: |
           rustup update stable
@@ -90,13 +90,13 @@ jobs:
       - name: Compile the speech adapter, settings, and shared consumers
         run: >-
           cargo test --locked --profile mutants --no-run --lib
-          -p mercury-native-speech -p mercury-engine -p mercury-gateway -p mercury-desktop
+          -p mercury-native-speech -p mercury-engine -p mercury-gateway -p mercury-gateway-core -p mercury-desktop
       - name: Run normal focused tests, including no-model cases
         run: |
           set -euo pipefail
           cargo test --locked --profile mutants -p mercury-native-speech --lib
           cargo test --locked --profile mutants -p mercury-engine --lib transcribe::
-          cargo test --locked --profile mutants -p mercury-gateway --lib messaging::media::local_audio_tests::
+          cargo test --locked --profile mutants -p mercury-gateway-core --lib messaging::media::local_audio_tests::
           cargo test --locked --profile mutants -p mercury-desktop --lib voice::
           wake_status=slash::reference_tests::wake_status_uses_applied_language_override_or_localized_default
           cargo test --locked --profile mutants -p mercury-desktop --lib "$wake_status" -- --exact --list --format terse > "$RUNNER_TEMP/wake-status.inventory"
@@ -128,4 +128,4 @@ jobs:
           run_fixture mercury-native-speech lifecycle_regressions::pinned_tinyasr_native_preserves_pcm_and_wake_contract
           run_fixture mercury-engine transcribe::tests::pinned_tinyasr_speech_transcribes_pcm_and_matches_a_custom_wake_phrase
           run_fixture mercury-engine transcribe::install::final_review_regressions::pinned_tinyasr_pair_rejects_missing_routed_language
-          run_fixture mercury-gateway messaging::media::local_audio_tests::pinned_tinyasr_gateway_honors_profile_selection_without_other_pack_fallback
+          run_fixture mercury-gateway-core messaging::media::local_audio_tests::pinned_tinyasr_gateway_honors_profile_selection_without_other_pack_fallback
