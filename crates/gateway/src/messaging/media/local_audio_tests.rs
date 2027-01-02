@@ -97,5 +97,14 @@ async fn pinned_tinyasr_gateway_honors_profile_selection_without_other_pack_fall
         "turn down the volume"
     );
     assert!(!models.join("packs/vi.tzf").exists());
+    fs::write(&settings, br#"{"locale":"en-US","tinyasr_language":"vi"}"#)?;
+    assert_eq!(
+        speech.transcribe(home.path(), &recording).await,
+        Err(GatewayError::Unsupported)
+    );
+    assert!(
+        !models.join("packs/vi.tzf").exists(),
+        "a warm English cache cannot satisfy selected Vietnamese"
+    );
     Ok(())
 }

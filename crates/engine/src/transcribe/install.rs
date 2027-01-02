@@ -50,6 +50,31 @@ pub async fn install_language(
     language: String,
     cancelled: CancellationToken,
 ) -> Result<InstallOutcome> {
+    supervised_install(cancelled, move |operation| {
+        install_language_owned(data, language, operation)
+    })
+    .await
+}
+
+async fn supervised_install<T, F>(
+    cancelled: CancellationToken,
+    work: impl FnOnce(CancellationToken) -> F,
+) -> Result<T>
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = Result<T>> + Send + 'static,
+{
+    let operation = cancelled.child_token();
+    let _cancel_on_drop = operation.clone().drop_guard();
+    // The owned supervisor retains every lease until non-abortable work settles.
+    tokio::spawn(work(operation)).await?
+}
+
+async fn install_language_owned(
+    data: PathBuf,
+    language: String,
+    cancelled: CancellationToken,
+) -> Result<InstallOutcome> {
     let language = catalog::normalize_language_code(&language)
         .with_context(|| format!("Unsupported TinyASR language code {language:?}"))?
         .to_owned();
@@ -104,7 +129,7 @@ pub async fn install_language(
     ensure!(!cancelled.is_cancelled(), "TinyASR model setup cancelled");
 
     // Validate the exact extracted pair before the UI can Apply this language.
-    let mut validation = validate_pair(pack_path.clone(), vad_path.clone()).await;
+    let mut validation = validate_pair(pack_path.clone(), vad_path.clone(), pack.languages).await;
     if validation.is_err() && had_existing_assets && !cancelled.is_cancelled() {
         // A previously cached file may have been truncated after installation. One
         // explicit repair attempt replaces only this pack and the shared VAD.
@@ -112,7 +137,7 @@ pub async fn install_language(
         download_extract(&client, &pack.asset, &pack_path, true, &cancelled).await?;
         downloaded_vad = true;
         downloaded_pack = true;
-        validation = validate_pair(pack_path.clone(), vad_path.clone()).await;
+        validation = validate_pair(pack_path.clone(), vad_path.clone(), pack.languages).await;
     }
     validation.context("Downloaded TinyASR model failed validation")?;
     ensure!(!cancelled.is_cancelled(), "TinyASR model setup cancelled");
@@ -125,8 +150,19 @@ pub async fn install_language(
     })
 }
 
-async fn validate_pair(asr: PathBuf, vad: PathBuf) -> Result<()> {
-    tokio::task::spawn_blocking(move || Recognizer::load(&asr, &vad).map(|_| ())).await??;
+async fn validate_pair(
+    asr: PathBuf,
+    vad: PathBuf,
+    languages: &'static [&'static str],
+) -> Result<()> {
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let recognizer = Recognizer::load(&asr, &vad)?;
+        for language in languages {
+            recognizer.validate_language(language)?;
+        }
+        Ok(())
+    })
+    .await??;
     Ok(())
 }
 
@@ -189,6 +225,16 @@ fn extract_gzip(
     expect_tzf: bool,
     cancelled: &CancellationToken,
 ) -> Result<()> {
+    extract_before_publish(compressed, destination, expect_tzf, cancelled, || {})
+}
+
+fn extract_before_publish(
+    compressed: NamedTempFile,
+    destination: &Path,
+    expect_tzf: bool,
+    cancelled: &CancellationToken,
+    before_publish: impl FnOnce(),
+) -> Result<()> {
     let mut decoder = GzDecoder::new(compressed.reopen()?);
     let parent = destination
         .parent()
@@ -230,6 +276,7 @@ fn extract_gzip(
             "Not a supported TinyASR TZF model"
         );
     }
+    before_publish();
     ensure!(!cancelled.is_cancelled(), "TinyASR model setup cancelled");
     staged.as_file().sync_all()?;
     // NamedTempFile::persist replaces an existing file atomically. Never unlink
@@ -517,5 +564,38 @@ mod tests {
             ids.into_iter().collect::<std::collections::BTreeSet<_>>(),
             ["en-ru-uk", "vi", "zh"].into_iter().collect()
         );
+    }
+}
+
+// Explicit real-pair language-capability regression.
+#[cfg(test)]
+mod lifecycle_tests;
+
+#[cfg(test)]
+mod final_review_regressions {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires explicitly provisioned pinned TinyASR/VAD; run exact selector in focused CI"]
+    async fn pinned_tinyasr_pair_rejects_missing_routed_language() -> Result<()> {
+        let source = PathBuf::from(
+            std::env::var_os("MERCURY_TEST_TINYASR_DIR")
+                .context("Provision the pinned TinyASR fixture before running this test")?,
+        );
+        let asr = source.join("en-ru-uk.tzf");
+        let vad = source.join("silero_vad.onnx");
+        // A real loadable sibling must reach capability validation; missing or
+        // malformed fixture errors must not satisfy the negative assertion.
+        validate_pair(asr.clone(), vad.clone(), &["en", "ru", "uk"]).await?;
+        let error = validate_pair(asr, vad, &["en", "vi"])
+            .await
+            .expect_err("a loadable English pack cannot certify Vietnamese");
+        assert!(
+            error
+                .to_string()
+                .contains("does not have the language given"),
+            "expected the pinned single-language capability error, got {error:#}"
+        );
+        Ok(())
     }
 }

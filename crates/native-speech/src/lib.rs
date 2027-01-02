@@ -20,6 +20,14 @@ impl Recognizer {
         Ok(Self { models })
     }
 
+    /// Check whether this loaded pack accepts the requested single language.
+    /// This constructs no retained session and performs no audio inference.
+    pub fn validate_language(&self, language: &str) -> Result<()> {
+        Session::new(&self.models, language, Options::default())
+            .map(|_| ())
+            .map_err(anyhow::Error::msg)
+    }
+
     /// Recognize mono 16 kHz PCM in the selected language. Cancellation is checked
     /// between 320 ms feeds; TinyASR has no in-call abort hook.
     pub fn transcribe(

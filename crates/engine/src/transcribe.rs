@@ -82,28 +82,46 @@ impl Speech {
             if cancelled.is_cancelled() {
                 return Ok(String::new());
             }
-            let mut cache = cache
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Speech worker stopped"))?;
-            if cache.as_ref().is_none_or(|loaded| loaded.asr != asr) {
-                let recognizer = Recognizer::load(&asr, &vad).context(ModelUnavailable)?;
-                *cache = Some(Loaded {
-                    asr: asr.clone(),
-                    recognizer,
-                });
-            }
-            if cancelled.is_cancelled() {
-                return Ok(String::new());
-            }
-            cache
-                .as_mut()
-                .expect("TinyASR model was just initialized")
-                .recognizer
-                .transcribe(&samples, &language, || cancelled.is_cancelled())
+            with_active_cache(&cache, &cancelled, |cache| {
+                if cache.as_ref().is_none_or(|loaded| loaded.asr != asr) {
+                    let recognizer = Recognizer::load(&asr, &vad).context(ModelUnavailable)?;
+                    *cache = Some(Loaded {
+                        asr: asr.clone(),
+                        recognizer,
+                    });
+                }
+                if cancelled.is_cancelled() {
+                    return Ok(String::new());
+                }
+                cache
+                    .as_mut()
+                    .expect("TinyASR model was just initialized")
+                    .recognizer
+                    .transcribe(&samples, &language, || cancelled.is_cancelled())
+                    .context(ModelUnavailable)
+            })
         })
         .await?
     }
 }
+
+fn with_active_cache<T>(
+    cache: &Mutex<T>,
+    cancelled: &CancellationToken,
+    operation: impl FnOnce(&mut T) -> Result<String>,
+) -> Result<String> {
+    let mut cache = cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Speech worker stopped"))?;
+    // A waiter can be cancelled after admission, before the current owner releases it.
+    if cancelled.is_cancelled() {
+        return Ok(String::new());
+    }
+    operation(&mut cache)
+}
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 /// Cheap on-disk readiness check for one exact TinyASR language code.
 pub fn installed(data: &Path, language: &str) -> bool {
@@ -343,6 +361,73 @@ mod tests {
             "turn down the volume"
         );
         assert_eq!(installed_languages(home.path()), ["en", "ru", "uk"]);
+        let service = Speech::default();
+        let pcm = || {
+            include_bytes!("../../native-speech/tests/fixtures/1.pcm")
+                .chunks_exact(2)
+                .map(|word| i16::from_le_bytes([word[0], word[1]]))
+                .collect()
+        };
+        let original = service
+            .transcribe(
+                home.path().to_owned(),
+                pcm(),
+                "en".into(),
+                CancellationToken::new(),
+            )
+            .await?;
+        let other = tempfile::tempdir()?;
+        let missing = service
+            .transcribe(
+                other.path().to_owned(),
+                pcm(),
+                "en".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(missing.is::<ModelUnavailable>());
+        let (other_asr, other_vad) = install::model_paths(other.path(), "en").unwrap();
+        fs::create_dir_all(other_asr.parent().unwrap())?;
+        fs::write(&other_asr, b"TZF3 malformed but installed-looking fixture")?;
+        fs::write(&other_vad, b"malformed ONNX fixture")?;
+        let invalid = service
+            .transcribe(
+                other.path().to_owned(),
+                pcm(),
+                "en".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(invalid.is::<ModelUnavailable>());
+        assert_eq!(
+            service
+                .transcribe(
+                    home.path().to_owned(),
+                    pcm(),
+                    "en".into(),
+                    CancellationToken::new()
+                )
+                .await?,
+            original
+        );
+        let absent_vi = service
+            .transcribe(
+                home.path().to_owned(),
+                pcm(),
+                "vi".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(absent_vi.is::<ModelUnavailable>());
+        assert!(
+            !home
+                .path()
+                .join("speech-models/tinyasr/packs/vi.tzf")
+                .exists()
+        );
         Ok(())
     }
 }

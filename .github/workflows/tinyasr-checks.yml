@@ -12,6 +12,13 @@ on:
       - 'crates/desktop/src/voice/**'
       - 'crates/gateway/src/messaging/media*'
       - 'crates/gateway/src/messaging/media/**'
+      - 'crates/native-speech/Cargo.toml'
+      - 'crates/engine/Cargo.toml'
+      - 'crates/gateway/Cargo.toml'
+      - 'crates/desktop/Cargo.toml'
+      - '.gitattributes'
+      - 'scripts/python-runtime.sh'
+      - 'scripts/python-runtime.ps1'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - 'scripts/fetch-native-voice-test-model.sh'
@@ -52,10 +59,11 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git show -s --format='commit=%H%ntree=%T%nparents=%P' HEAD >> "$GITHUB_STEP_SUMMARY"
+      - name: Use stable Rust and record the tested compiler
+        run: |
+          rustup update stable
           rustc -vV
           uname -m
-      - name: Use stable Rust
-        run: rustup update stable
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh
@@ -113,4 +121,5 @@ jobs:
           }
           run_fixture mercury-native-speech lifecycle_regressions::pinned_tinyasr_native_preserves_pcm_and_wake_contract
           run_fixture mercury-engine transcribe::tests::pinned_tinyasr_speech_transcribes_pcm_and_matches_a_custom_wake_phrase
+          run_fixture mercury-engine transcribe::install::final_review_regressions::pinned_tinyasr_pair_rejects_missing_routed_language
           run_fixture mercury-gateway messaging::media::local_audio_tests::pinned_tinyasr_gateway_honors_profile_selection_without_other_pack_fallback
