@@ -111,6 +111,20 @@ The [native layout timings workflow](../.github/workflows/desktop-layout-timings
 The local-search suite in [Desktop focused regressions](../.github/workflows/desktop-regressions.yml) runs the local search coalescing and semantic regressions on Ubuntu 24.04 and Windows 2022 when their source, tests or catalog dependencies change.
 The [Native catalog focused checks](../.github/workflows/native-catalog.yml) workflow runs catalog hot-path, snapshot and migration regressions on Ubuntu and Windows for matching pull requests. Look in the hot-path test log for [logical work counts](../crates/library/README.md#storage-and-concurrency), not disk I/O measurements.
 
+### Check the compaction port without building the app
+
+The [Compaction source-port regressions workflow](../.github/workflows/compaction-regressions.yml)
+runs on matching PRs or manual dispatch, independently on Ubuntu 24.04 and
+Windows 2022. It builds only the engine library and turn-limit integration target.
+It checks full and selected inventories before running the ten exact opening-stamp
+regressions, four exact compaction-boundary regressions, the library turn-sync
+selection, and the complete unfiltered `turn_limit_sync` integration target.
+A missing selector, ignored case, nonzero exit or incomplete final summary fails
+the job. The `compaction-evidence` artifact records source commit/tree/parents,
+commands, inventories and results. It contains no installer or release payload.
+Source declarations and workflow setup alone are not passing native evidence;
+verify the exact checked-out tree and each OS receipt before merging.
+
 ### Check the pinned driver without building an installer
 
 The [CUA pinned check-only workflow](../.github/workflows/cua-check.yml) is the

@@ -47,7 +47,8 @@ class GovernanceNotices(unittest.TestCase):
         self.license.write_bytes(b"locked repository license\n")
         for name in ("LICENSE", "LICENSE-UPSTREAM-AGENT", "SPEECH-NOTICE",
                      "licenses/TinyASR-Runtime-Apache-2.0",
-                     "licenses/TinyASR-Models-Apache-2.0", "licenses/Silero-VAD-MIT"):
+                     "licenses/TinyASR-Models-Apache-2.0", "licenses/Silero-VAD-MIT",
+                     "licenses/Compaction-Donor-MIT"):
             fixture = self.repo / name
             fixture.parent.mkdir(parents=True, exist_ok=True)
             fixture.write_bytes(name.encode())
@@ -89,6 +90,7 @@ class GovernanceNotices(unittest.TestCase):
                     "TinyASR-Runtime-Apache-2.0": b"licenses/TinyASR-Runtime-Apache-2.0",
                     "TinyASR-Models-Apache-2.0": b"licenses/TinyASR-Models-Apache-2.0",
                     "Silero-VAD-MIT": b"licenses/Silero-VAD-MIT",
+                    "Compaction-Donor-MIT": b"licenses/Compaction-Donor-MIT",
                     "Reliquary-NOTICE": b"source notice retained", "Reliquary-MPL-2.0": self.license.read_bytes()}
         self.assertEqual({p.name: p.read_bytes() for p in destination.iterdir()}, expected)
 

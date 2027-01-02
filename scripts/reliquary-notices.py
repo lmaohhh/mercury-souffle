@@ -40,6 +40,7 @@ def notices(check_source=True):
         "TinyASR-Runtime-Apache-2.0": Path("licenses/TinyASR-Runtime-Apache-2.0"),
         "TinyASR-Models-Apache-2.0": Path("licenses/TinyASR-Models-Apache-2.0"),
         "Silero-VAD-MIT": Path("licenses/Silero-VAD-MIT"),
+        "Compaction-Donor-MIT": Path("licenses/Compaction-Donor-MIT"),
         "Reliquary-NOTICE": notice,
         # Governance inherits the MPL text from the locked repository root.
         "Reliquary-MPL-2.0": root("reliquary-governance").parents[1] / "LICENSE",

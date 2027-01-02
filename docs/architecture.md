@@ -101,6 +101,27 @@ The Session installs the candidate in memory before a fallible save. A save
 error stops the retry; a transactional write does not imply in-memory rollback.
 See the [recovery tests and their limits](verification.md#responses-model-turn-limit-regression-selectors).
 
+## Stable compaction openings on Responses
+
+The [Responses wire adapter](../crates/engine/src/provider/compaction_opening.rs)
+adds a deterministic `[ctx-xxxxxxxx]` label to the first outgoing user text
+when it is a recognized compaction handoff. The label hashes that complete
+original text. Identical summaries keep identical labels across retries and
+appended turns; a changed summary can change the label. The existing Mercury
+summary envelope and compatible compaction headers are recognized without
+rewriting the saved summary, raw transcript, system instructions, tool results,
+reasoning sidecars or session/cache identity.
+
+Stamping happens only on the final selected Responses payload, after checkpoint
+selection and credential revalidation. A checkpoint-first payload is unchanged;
+an eligible readable fallback is stamped only if selected. Auxiliary Responses
+summary requests use the same payload rule. Chat Completions and Messages are
+unchanged. An existing immediate `[ctx-` marker is preserved rather than stacked.
+This short content label is not a global identifier or a guarantee that a relay
+will accept rewritten history. It adds no item-count truncation or new summary
+reuse policy; all recovery and active-request fences above still apply. See the
+[focused compaction checks](verification.md#compaction-opening-and-boundary-regressions).
+
 ## Provider format belongs to the endpoint
 
 Three decisions travel together, but they are not the same setting:

@@ -44,6 +44,7 @@ use output_guards::{watch_details, watch_json};
 pub use endpoint_protocol::{EndpointProtocol, EndpointRoutePreview};
 mod audio;
 mod checkpoints;
+mod compaction_opening;
 pub(crate) use checkpoints::RefitRequired;
 mod missing_model;
 mod inference;
@@ -621,7 +622,7 @@ pub(crate) fn conversation_messages(history: &History, directory: &std::path::Pa
     let mut skipped = 0;
     if let Some(summary) = history.active_summary() {
         skipped = summary.through;
-        messages.push(json!({"role":"user","content":format!("[Summary of the earlier part of this conversation, written to fit the model's context. It is background, not a new request.]\n{}", summary.text)}));
+        messages.push(json!({"role":"user","content":format!("{}{}", compaction_opening::MERCURY_SUMMARY_PREFIX, summary.text)}));
         messages.push(json!({"role":"assistant","content":"Understood. I will continue from there."}));
     }
     let remaining = &history.turns[skipped.min(history.turns.len())..];
@@ -2603,7 +2604,13 @@ impl Provider {
         credential: &RequestCredential,
     ) -> Result<&'a Value> {
         self.revalidate_replay(body, compact, replay, scope, credential)?;
-        let wire = compact.as_ref().map_or(&*body, |attempt| &attempt.wire);
+        let wire: &mut Value = match compact.as_mut() {
+            Some(attempt) => &mut attempt.wire,
+            None => body,
+        };
+        if self.protocol == Protocol::Responses {
+            compaction_opening::stamp(wire);
+        }
         responses_reasoning::check_input_deadline(&wire["input"], (self.clock)())?;
         Ok(wire)
     }

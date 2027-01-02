@@ -24,6 +24,34 @@ A selector is a way to ask a question, not a passing result. Tie every result to
 
 The [inventory guard](../scripts/ci_inventory.py) rejects missing compiler binaries, filtered ordinary tests and missing, duplicate, skipped, failed or retried JUnit cases. Ignored tests are counted separately, not passed by omission. The two assertion-bearing custom harnesses must expose their ordinary cases; special ignored fixtures retain their explicit focused steps. Preserve those obligations when changing CI scheduling. See [development](development.md#what-ci-runs) for triggers and artifact names rather than inferring coverage from a workflow title.
 
+## Compaction-opening and boundary regressions
+
+The [wire helper](../crates/engine/src/provider/compaction_opening.rs),
+[provider translation tests](../crates/engine/src/provider/tests/compaction_opening.rs),
+[checkpoint tests](../crates/engine/src/provider/checkpoints/tests/compaction_opening.rs)
+and [auxiliary summary tests](../crates/engine/src/provider/summary.rs) protect
+literal digest bytes, valid Unicode, source-message isolation, first-item/first-part
+selection, protocol gating, idempotence and credential/refit ordering.
+
+Additional core tests exercise the distinct task-scaffold/current-request seam,
+refusal without net assistant reduction, the third summary-piece dispatch fence
+with no partial commit, and ready-summary reuse with an exhausted foreground
+allowance. They strengthen existing behavior; they do not add a second summary
+budget, a new bridge row or a fixed item-count policy.
+
+```sh
+cargo test --locked -p mercury-engine --lib wire_parity_
+cargo test --locked -p mercury-engine --lib turn_limit_scaffold_seam
+cargo test --locked -p mercury-engine --lib turn_limit_third_summary_piece_is_not_sent_or_partially_committed
+cargo test --locked -p mercury-engine --lib server_recovery_ready_preserves_an_exhausted_foreground_allowance
+cargo test --locked -p mercury-engine --test turn_limit_sync
+```
+
+Verify each selected inventory is nonempty and matches the executed test identities
+and final exit status. These are authored regression selectors, not evidence that
+native execution or live-relay acceptance has passed. The existing full workspace
+and recovery inventories remain required independently.
+
 ## Computer-use verification
 
 The [0.88.2 user contract](computer-use.md) and

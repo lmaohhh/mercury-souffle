@@ -37,6 +37,7 @@ pub fn dispatch_role() -> Option<i32> {
             "\n\n--- Silero VAD: MIT ---\n",
             include_str!("../../../../licenses/Silero-VAD-MIT"),
         ));
+        println!("{}", include_str!("../../../../licenses/Compaction-Donor-MIT"));
         return Some(mercury_engine::herdr::dispatch_role().unwrap_or(0));
     }
     mercury_engine::herdr::dispatch_role()
