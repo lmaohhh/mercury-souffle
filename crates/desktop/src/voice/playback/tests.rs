@@ -424,6 +424,12 @@ fn a_voice_conversation_starts_only_when_a_speech_output_exists() {
 fn a_spoken_conversation_speaks_and_resumes_once_with_automatic_reading_off() {
     isolated_ui_test(|| {
         let (mut app, fake) = fixture();
+        // Admission-only headers: the silent recorder is cancelled without decoding.
+        let models = app.library.as_ref().unwrap().root().join("speech-models/tinyasr");
+        std::fs::create_dir_all(models.join("packs")).unwrap();
+        std::fs::write(models.join("packs/en-ru-uk.tzf"), b"TZF3fixture").unwrap();
+        std::fs::write(models.join("silero_vad.onnx"), b"onnx-fixture").unwrap();
+        app.voice.preferences.tinyasr_language = "en".into();
         app.voice.preferences.auto_read = false;
         app.voice.microphone = recorder::SILENT_MICROPHONE;
         app.voice.dictation_check = || None;
