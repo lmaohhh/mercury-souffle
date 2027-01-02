@@ -313,6 +313,13 @@ class PrebuiltTests(unittest.TestCase):
 
     def setUp(self):
         Fixture.setUp(self)
+        # Hosted Windows TEMP can use RUNNER~1 while the planner resolves to
+        # runneradmin. Match that canonical parent before building mock targets.
+        self.home = self.home.resolve(strict=True)
+        self.repo = self.home / "repo"
+        self.source = self.repo / peer.SOURCE
+        self.envfile = self.home / "github-env"
+        self.root = self.home / "new-private-build"
         self.prebuilt = self.home / "transported-peer.bin"
         self.payload = b"synthetic transported peer\x00\x1a\n\xff"
         self.prebuilt.write_bytes(self.payload)
@@ -322,6 +329,26 @@ class PrebuiltTests(unittest.TestCase):
         for name in ("msvc_environment", "windows_api"):
             self.enterContext(patch.object(peer, name, side_effect=AssertionError(name + " forbidden")))
         self.compiler = self.enterContext(patch.object(peer.subprocess, "run", side_effect=AssertionError("compiler/subprocess forbidden")))
+
+    def test_fixture_parent_aliases_match_canonical_plan_and_mock_targets(self):
+        # A lexical parent alias models TEMP's differing spelling without links
+        # or WinAPI. Both names refer to the same real directory.
+        actual = self.home / "canonical-fixture"
+        actual.mkdir()
+        bridge = self.home / "alias-parent"
+        bridge.mkdir()
+        alias = bridge / ".." / actual.name
+        fixture = PrebuiltTests()
+        try:
+            with patch.object(tempfile, "mkdtemp", return_value=str(alias)):
+                fixture.setUp()
+            plan = fixture.plan(system="win32", machine="AMD64")
+            self.assertEqual(fixture.home, actual)
+            self.assertEqual(fixture.root, Path(plan["output_root"]))
+            self.assertEqual(fixture.repo, Path(plan["repo"]))
+            self.assertEqual(fixture.envfile, Path(plan["github_env"]))
+        finally:
+            fixture.doCleanups()
 
     def argv(self, *extra):
         return ["--repo", str(self.repo), "--output-root", str(self.root),
