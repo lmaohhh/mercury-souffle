@@ -2,6 +2,37 @@
 //! Do not use the turn driver: renewal, replay, checkpoints and retries belong to a turn.
 use super::*;
 
+#[cfg(test)]
+mod compaction_opening_tests {
+    use super::*;
+
+    #[test]
+    fn wire_parity_summary_final_payload_is_responses_only_preserves_source_and_cap() {
+        for protocol in [Protocol::OpenAi, Protocol::Anthropic, Protocol::Responses] {
+            let mut provider = Provider::new(crate::Config {
+                base_url: "http://127.0.0.1:1/v1".into(),
+                model: "fixture-model".into(),
+                ..Default::default()
+            }).unwrap();
+            provider.protocol = protocol;
+            let source = vec![json!({"role":"user","content":"[CONTEXT COMPACTION] alpha"})];
+            let original = source.clone();
+            let body = provider.summary_body(&source, Some(128)).unwrap();
+            assert_eq!(source, original);
+            assert!(body.get("context_management").is_none());
+            assert!(body.get("tools").is_none());
+            assert!(body.get("previous_response_id").is_none());
+            if protocol == Protocol::Responses {
+                assert_eq!(body["input"][0]["content"][0]["text"],
+                    "[CONTEXT COMPACTION] [ctx-73a7dc48] alpha");
+                assert_eq!(body["max_output_tokens"], 128);
+            } else {
+                assert!(!serde_json::to_string(&body).unwrap().contains("[ctx-"));
+            }
+        }
+    }
+}
+
 impl Provider {
     /// Detached preparation belongs only to the selected primary route.
     pub(crate) fn summary_worker(&self) -> Option<Self> {
@@ -130,6 +161,11 @@ impl Provider {
             if self.protocol == Protocol::OpenAi {
                 body["stream_options"] = json!({"include_usage": true});
             }
+        }
+        // Summary dispatch deliberately bypasses model_request; checkpoints
+        // have already been stripped, so stamp only this final owned payload.
+        if self.protocol == Protocol::Responses {
+            compaction_opening::stamp(&mut body);
         }
         self.ensure_bound_route(&self.endpoint, &body)?;
         Ok(body)

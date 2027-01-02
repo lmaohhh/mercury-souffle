@@ -28,6 +28,7 @@ pub fn operator_error_json(error: &anyhow::Error) -> Option<serde_json::Value> {
 pub fn dispatch_role() -> Option<i32> {
     if std::env::args_os().nth(1).is_some_and(|arg| arg == "--licenses") {
         println!("{}", include_str!("../../../../RELIQUARY-NOTICE"));
+        println!("{}", include_str!("../../../../licenses/Compaction-Donor-MIT"));
         return Some(mercury_engine::herdr::dispatch_role().unwrap_or(0));
     }
     mercury_engine::herdr::dispatch_role()

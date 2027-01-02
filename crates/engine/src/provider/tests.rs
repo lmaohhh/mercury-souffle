@@ -1,3 +1,4 @@
+mod compaction_opening;
 mod endpoint_protocol;
 mod interrupted_batch;
 mod loop_guards;

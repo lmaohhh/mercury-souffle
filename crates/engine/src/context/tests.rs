@@ -393,6 +393,39 @@ fn summary_dispatch_allowance_is_shared_and_capped_at_two() {
     assert!(!budget.take());
 }
 
+// Uses that module's real loopback `provider` and `turn` fixture helpers.
+// Three pieces are required; the third must be rejected before HTTP dispatch.
+
+#[tokio::test]
+async fn turn_limit_third_summary_piece_is_not_sent_or_partially_committed() {
+    let (provider, seen) = provider("A completed intermediate summary.").await;
+    let mut history = History::default();
+    history.turns = vec![
+        turn(&format!("Older requirement {}", "x".repeat(40_000)), "Older completed answer"),
+        Turn {
+            status: Status::Running,
+            entries: vec![],
+            ..turn("CURRENT request must survive", "")
+        },
+    ];
+    let before = history.clone();
+    let session = tempfile::tempdir().unwrap();
+    let mut allowance = SummaryDispatchBudget::default();
+    // fold uses a 16,000-byte piece window at this budget; the older
+    // description requires at least three pieces, with no attachments/DB.
+    assert!(describe(&history.turns[0], session.path()).unwrap().len() > 32_000);
+    let error = compress_for_turn_limit(
+        &mut history, 1, &provider, 8_000, false, session.path(), &mut allowance,
+    )
+    .await
+    .expect_err("turn-cap recovery cannot commit an incomplete range or deterministic fallback");
+    assert!(format!("{error:#}").contains("Summary dispatch budget exhausted"));
+    assert_eq!(allowance.used, 2);
+    assert_eq!(seen.lock().unwrap().len(), 2, "no third physical POST");
+    assert_eq!(history, before, "successful intermediate pieces are not a durable summary");
+    assert!(!allowance.take(), "failure does not replenish the active-turn allowance");
+}
+
 #[tokio::test]
 async fn turn_limit_compaction_commits_a_complete_shrinking_summary_and_preserves_the_active_tail()
 {
