@@ -26,7 +26,7 @@ class FixtureTransport(unittest.TestCase):
         self.addCleanup(patch.stopall)
         self.assertIsNotNone(transport, "Build-once fixture transport is missing; shards cannot restore the complete runtime")
         self.temp = self.enterContext(tempfile.TemporaryDirectory(prefix="mercury-ci-fixture-"))
-        self.home = Path(self.temp)
+        self.home = Path(self.temp).resolve(strict=True)
         self.workspace = self.home / "workspace"
         self.workspace.mkdir()
         self.windows = sys.platform == "win32"
