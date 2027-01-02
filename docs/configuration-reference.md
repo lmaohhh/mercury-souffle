@@ -418,9 +418,9 @@ Run the workspace tests in the same shell after setting up Python:
 cargo test --locked --workspace
 ```
 
-The packaging scripts are `scripts/package-macos.sh`, `scripts/package-linux.sh` and `scripts/package-windows.ps1`. Pushing a `v*` tag builds all three platforms and publishes them as a GitHub Release. Tags containing a hyphen (such as `v0.2.0-rc.1`) publish prereleases; other `v*` tags publish full releases.
+The local packaging scripts are `scripts/package-linux.sh` and `scripts/package-windows.ps1`; `scripts/package-macos.sh` is retained for deferred macOS source builds. Tag pushes run the check-only [Build workflow](../.github/workflows/build.yml), not three-platform publication. The Windows x64 `znver4` installer is produced and published only through the explicitly dispatched, exact-source-gated [Zen 4 workflow](../.github/workflows/zen4-windows.yml).
 
-The [prerelease workflow](../.github/workflows/daily-prerelease.yml) is scheduled for 9:15 a.m. and 9:15 p.m. Pacific. It publishes packages from the latest passing `main` build if there is a newer build to ship.
+The [manual prerelease workflow](../.github/workflows/daily-prerelease.yml) is opt-in and unscheduled. It can consume eligible historical Windows/Linux artifacts, but the current tag-only Build workflow does not produce its required artifact names. See [what CI runs](development.md#what-ci-runs) for this existing producer/consumer limitation; it is not the Zen 4 release path.
 
 ## Layout
 
