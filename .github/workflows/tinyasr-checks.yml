@@ -44,7 +44,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, windows-2022, macos-15]
+        os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     defaults:
@@ -146,7 +146,7 @@ jobs:
           cargo test --locked --profile mutants -p mercury-desktop --lib "$wake_status" -- --exact --list --format terse > "$RUNNER_TEMP/wake-status.inventory"
           tr -d '\r' < "$RUNNER_TEMP/wake-status.inventory" | grep -Fx -- "$wake_status: test"
           cargo test --locked --profile mutants -p mercury-desktop --lib "$wake_status" -- --exact
-      # Deliberately unconditional: macOS gateway uses TinyASR too. Setup owns
+      # Both supported CI targets use TinyASR. Setup owns
       # downloads; inference tests below must neither fetch nor repair packs.
       - name: Provision pinned English pack and shared VAD on every OS
         run: |

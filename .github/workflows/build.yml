@@ -59,7 +59,6 @@ jobs:
     if: *ci
     outputs:
       mutation-shards: ${{ steps.mutations.outputs.shards }}
-      macos: ${{ steps.platforms.outputs.macos }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -67,18 +66,8 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 2
-      # Tag builds produce the Windows release installer. Ubuntu/macOS checks remain in the
-      # separate CI workflows and are not release packages here.
-      - name: Decide whether this change needs macOS platform checks
-        id: platforms
-        run: |
-          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
-            macos=$(scripts/needs-macos.sh HEAD^1 HEAD)
-          else
-            macos=true
-          fi
-          echo "macos=$macos" >> "$GITHUB_OUTPUT"
-          echo "macOS build needed: $macos" >> "$GITHUB_STEP_SUMMARY"
+      # macOS is owner-deferred. Supported CI targets remain Windows and Linux;
+      # tag events remain check-only and do not enable installer publication.
       - shell: bash
         run: |
           rustup update stable
@@ -126,7 +115,8 @@ jobs:
           shards='[]'
           if [[ "$MERCURY_CHINESE_PR" == true ]]; then
             cargo mutants --workspace --no-shuffle --in-diff "$RUNNER_TEMP/pr.diff" --list --json |
-              python3 scripts/zh-mutation-diff.py --shards > "$RUNNER_TEMP/matrix.json"
+              python3 scripts/zh-mutation-diff.py --shards |
+              jq 'map(select(.os == "ubuntu-24.04" or .os == "windows-2022"))' > "$RUNNER_TEMP/matrix.json"
             echo "shards=$(cat "$RUNNER_TEMP/matrix.json")" >> "$GITHUB_OUTPUT"
             jq -r 'unique_by(.os)[] | "\(.os): mutations selected = \(.count)"' "$RUNNER_TEMP/matrix.json" >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -180,14 +170,12 @@ jobs:
       - run: cargo test --locked -p mercury-engine bot_desktop -- --include-ignored
   # Lint fails a broken build in minutes; the slow jobs start only once it passes.
   build:
-    # The macOS check leg is named apart from the required `build (macos-15)` check, which
-    # build-macos reports alone: one producer whether checks ran or were not needed.
-    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}${{ matrix.os == 'macos-15' && 'macOS checks' || format('build ({0})', matrix.os) }}
+    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}build (${{ matrix.os }})
     needs: [lint]
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(github.event_name == 'pull_request' && (needs.lint.outputs.macos == 'false' && '["ubuntu-24.04","windows-2022"]' || '["ubuntu-24.04","windows-2022","macos-15"]') || (github.event_name == 'workflow_dispatch' && inputs.other_platform_checks == true && '["ubuntu-24.04","windows-2022","macos-15"]') || '["windows-2022"]') }}
+        os: ${{ fromJSON(github.event_name == 'pull_request' && '["ubuntu-24.04","windows-2022"]' || (github.event_name == 'workflow_dispatch' && inputs.other_platform_checks == true && '["ubuntu-24.04","windows-2022"]') || '["windows-2022"]') }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 150
     env:
@@ -470,7 +458,7 @@ jobs:
             { echo "WINDOWS_CERTIFICATE=$(cygpath -w "$RUNNER_TEMP/signing.pfx")"; echo "WINDOWS_CERTIFICATE_PASSWORD=$WINDOWS_PFX_PASSWORD"; } >> "$GITHUB_ENV"
           fi
       # Linux packages are smoke-test inputs for pull requests only. Release delivery is the
-      # per-user Windows installer; Ubuntu/macOS can be opted into for workspace checks and tests.
+      # per-user Windows installer; Ubuntu remains available for workspace checks and tests.
       - if: runner.os == 'Linux' && github.event_name == 'pull_request'
         env:
           PACKAGE_PROFILE: dev
@@ -542,7 +530,7 @@ jobs:
   # line this pull request changed (a flipped condition, a constant return, a dropped call) and runs
   # that crate's tests: a break no test notices is a missing test, and this job fails with its place.
   mutants:
-    name: Changed code is tested (${{ matrix.os == 'windows-2022' && 'Windows ' || matrix.os == 'macos-15' && 'macOS ' || '' }}${{ matrix.shard }})
+    name: Changed code is tested (${{ matrix.os == 'windows-2022' && 'Windows ' || '' }}${{ matrix.shard }})
     if: >-
       github.event_name == 'pull_request' &&
       needs.lint.outputs.mutation-shards != '' &&
@@ -584,8 +572,6 @@ jobs:
         run: scripts/python-runtime.sh >> "$GITHUB_ENV"
       - if: runner.os == 'Linux'
         run: scripts/install-cargo-mutants.sh
-      - if: runner.os == 'macOS'
-        run: cargo install cargo-mutants --version 27.1.0 --locked
       - if: runner.os == 'Windows'
         run: |
           $python = ./scripts/python-runtime.ps1
@@ -645,7 +631,6 @@ jobs:
             "${PYO3_PYTHON:-python3}" scripts/zh-mutation-diff.py HEAD^1 > "$RUNNER_TEMP/pr.diff"
             # cargo-mutants 27 applies --re to functions but can include unrelated struct fields.
             case "$RUNNER_OS" in
-              macOS) files=(--file crates/desktop/src/voice.rs) ;;
               Windows) files=(--file crates/desktop/src/voice/system.rs) ;;
             esac
             cargo mutants --workspace --no-shuffle "${files[@]}" --in-diff "$RUNNER_TEMP/pr.diff" \
@@ -691,41 +676,6 @@ jobs:
           name: mutants-${{ strategy.job-index }}
           path: ${{ runner.temp }}/mutants.out
           if-no-files-found: ignore
-  # The only producer of the required `build (macos-15)` check. It passes when the macOS checks
-  # passed, or when scripts/needs-macos.sh showed the change cannot differ on macOS.
-  build-macos:
-    name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}build (macos-15)
-    needs: [lint, build]
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || github.event.label.name == 'run-ci') }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    permissions:
-      actions: read
-    steps:
-      - env:
-          LINT: ${{ needs.lint.result }}
-          NEEDED: ${{ needs.lint.outputs.macos }}
-          OTHER_PLATFORM_CHECKS: ${{ github.event_name == 'pull_request' || (github.event_name == 'workflow_dispatch' && inputs.other_platform_checks == true) }}
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          if [[ "$LINT" != success ]]; then
-            echo "::error::lint did not pass, so nothing was built on macOS."
-            exit 1
-          fi
-          if [[ "$NEEDED" == false ]]; then
-            echo "Nothing in this change can build differently on macOS (scripts/needs-macos.sh)." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          if [[ "$OTHER_PLATFORM_CHECKS" != true ]]; then
-            echo "macOS checks deferred; use workflow_dispatch with other_platform_checks=true to opt in." >> "$GITHUB_STEP_SUMMARY"
-            exit 0
-          fi
-          result=$(gh api "repos/$REPO/actions/runs/$RUN_ID/jobs?filter=latest&per_page=100" --paginate \
-            --jq '.jobs[] | select(.name == "macOS checks") | .conclusion')
-          echo "macOS checks: ${result:-did not run}"
-          [[ "$result" == success ]]
   # The one check branch protection needs from this workflow: it passes only when every job above
   # passed, so a job added here later is required without a settings change. List each new job.
   build-passed:
@@ -734,7 +684,7 @@ jobs:
     if: >-
       (github.event_name != 'pull_request' || github.event.label.name == 'run-ci') &&
       (!cancelled() || github.ref_type == 'tag' || github.event_name == 'workflow_dispatch')
-    needs: [lint, build, build-macos, rust-only, bot-screen, mutants]
+    needs: [lint, build, rust-only, bot-screen, mutants]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

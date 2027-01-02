@@ -45,12 +45,11 @@ jobs:
           fi
 
           gh run download "$run_id" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/prerelease" \
-            --name Mercury-Linux --name Mercury-macOS --name Mercury-Windows
+            --name Mercury-Linux --name Mercury-Windows
           packages=()
-          for platform in Linux macOS Windows; do
+          for platform in Linux Windows; do
             case $platform in
               Linux) suffixes=(linux-x86_64.tar.gz linux-amd64.deb) ;;
-              macOS) suffixes=(macOS.dmg macOS.zip) ;;
               Windows) suffixes=(windows-AMD64-setup.exe windows-AMD64.zip) ;;
             esac
             for suffix in "${suffixes[@]}"; do
