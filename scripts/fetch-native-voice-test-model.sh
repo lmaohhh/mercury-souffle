@@ -19,7 +19,7 @@ fetch_extract() {
   actual_size=$(wc -c < "$archive")
   actual_size=${actual_size//[[:space:]]/}
   [[ "$actual_size" == "$bytes" ]] || { echo "$compressed size mismatch" >&2; exit 1; }
-  (cd -- "$dir" && printf '%s  %s.part\n' "$sha" "$compressed" | sha256sum --check)
+  (cd -- "$dir" && printf '%s  %s.part\n' "$sha" "$compressed" | sha256sum -c)
   gzip -t -- "$archive"
   gzip -dc -- "$archive" > "$output"
   [[ -s "$output" ]] || { echo "$raw extracted empty" >&2; exit 1; }
