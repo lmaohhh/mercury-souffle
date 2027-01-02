@@ -139,6 +139,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'CUA payload consumer tests failed' }
           & $env:PYO3_PYTHON -B scripts/test_release_publication.py
           if ($LASTEXITCODE -ne 0) { throw 'Release publication consumer tests failed' }
+          & $env:PYO3_PYTHON -B scripts/test_workspace_applicability.py
+          if ($LASTEXITCODE -ne 0) { throw 'Workspace applicability consumer tests failed' }
       - name: Fetch pinned Herdr Zig dependencies
         shell: bash
         timeout-minutes: 15
