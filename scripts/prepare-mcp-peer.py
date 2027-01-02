@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
-"""Compile the standalone synthetic MCP peer on a hosted runner, never a driver.
+"""Compile or privately materialize the standalone MCP peer on a hosted runner.
 
 A new user-private directory is required. No existing ACL is changed. --plan is
-read-only; it does not compile, create directories, or emit environment values.
+read-only; it does not compile, copy, create directories, or emit environment values.
+Prebuilt transport requires an exact absolute regular non-link source and its
+64-character lowercase SHA256. Transport verifies bytes, not build provenance;
+the source digest retained in setup.json identifies the planned standalone source.
 """
 from __future__ import annotations
 
@@ -374,12 +377,150 @@ def prepare(plan):
     return receipt
 
 
+def _private_posix_opener(name, flags):
+    required = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    require(flags & required == required, "Exclusive fixture output required")
+    descriptor = os.open(name, flags | getattr(os, "O_NOFOLLOW", 0), 0o700)
+    try:
+        # Set only our new open object, never chmod a path/race winner. Ensure
+        # user execute permission even under a restrictive inherited umask.
+        os.fchmod(descriptor, 0o700)
+        return descriptor
+    except BaseException:
+        os.close(descriptor)
+        raise
+
+
+def _prebuilt_metadata(path):
+    # Do not resolve an input through a symlink, junction, or other reparse point.
+    for ancestor in reversed(path.parents):
+        no_link(ancestor)
+    metadata = path.lstat()
+    require(not stat.S_ISLNK(metadata.st_mode)
+            and not (getattr(metadata, "st_file_attributes", 0) & 0x400), "Symlink/reparse point is not allowed")
+    require(stat.S_ISREG(metadata.st_mode), "Prebuilt source must be a regular file")
+    require(metadata.st_size > 0, "Prebuilt source must be nonempty")
+    return metadata
+
+
+def _metadata_stamp(metadata):
+    return (metadata.st_dev, metadata.st_ino, metadata.st_mode, metadata.st_size,
+            metadata.st_mtime_ns, metadata.st_ctime_ns, metadata.st_nlink,
+            getattr(metadata, "st_birthtime_ns", None), getattr(metadata, "st_file_attributes", 0))
+
+
+def _shared_identity(metadata):
+    # Windows path stat reports creation time in st_ctime on some Python
+    # versions, whereas fstat reports change time. Compare full before/after
+    # stamps within each API; never compare ctime (or path-derived mode) across.
+    return metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns
+
+
+def _check_prebuilt(path, original, stream, opened, expected_sha256, *, initial=False):
+    def unchanged():
+        current, handle = _prebuilt_metadata(path), os.fstat(stream.fileno())
+        require(_metadata_stamp(current) == _metadata_stamp(original)
+                and _metadata_stamp(handle) == _metadata_stamp(opened)
+                and _shared_identity(current) == _shared_identity(handle), "Prebuilt source changed during transport")
+
+    unchanged()
+    stream.seek(0)
+    actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    require(actual == expected_sha256, "Prebuilt SHA256 mismatch" if initial else "Prebuilt source changed during transport")
+    unchanged()
+    stream.seek(0)
+
+
+@contextmanager
+def _checked_prebuilt(prebuilt, expected_sha256):
+    require(isinstance(expected_sha256, str) and re.fullmatch(r"[0-9a-f]{64}", expected_sha256) is not None,
+            "Prebuilt SHA256 must be exactly 64 lowercase hexadecimal characters")
+    path = absolute_path(prebuilt)
+    require(".." not in path.parts, "Exact absolute prebuilt path required; no parent traversal")
+    original = _prebuilt_metadata(path)
+
+    def opener(name, flags):
+        # Nonblocking protects against a raced FIFO on Unix; no-follow refuses
+        # a raced symlink. Windows identity and reparse checks bracket the read.
+        return os.open(name, flags | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+
+    with open(path, "rb", opener=opener) as stream:
+        opened = os.fstat(stream.fileno())
+        require(stat.S_ISREG(opened.st_mode) and opened.st_size > 0,
+                "Opened prebuilt source must be a nonempty regular file")
+        require(_shared_identity(original) == _shared_identity(opened), "Prebuilt source changed before reading")
+        _check_prebuilt(path, original, stream, opened, expected_sha256, initial=True)
+        yield path, original, stream, opened
+
+
+def _transport_description(plan, prebuilt, expected_sha256):
+    return {**plan, "prebuilt": str(prebuilt), "prebuilt_sha256": expected_sha256,
+            "command": [], "compiler_environment": "not used (prebuilt transport)",
+            "native_compilation": "not performed (prebuilt transport)", "peer_execution": "not performed"}
+
+
+def _transport_readbacks(root, executable, *, windows):
+    return (_private_step("root", verify_private, root, directory=True, protected=True),
+            _private_step("test-tmp", verify_private, root / "test-tmp", directory=True, protected=True),
+            _private_step("executable", verify_private, executable, protected=windows))
+
+
+def _transported_bytes(executable, expected_sha256):
+    metadata = _prebuilt_metadata(executable)
+    require(sha256(executable) == expected_sha256, "Transported peer differs from expected SHA256")
+    return metadata.st_size
+
+
+def materialize(plan, prebuilt, expected_sha256):
+    """Copy a digest-pinned prebuilt into NEW private outputs; never compile/run.
+
+    The caller supplies artifact/build provenance separately. A retained
+    source_sha256 describes this checkout, not a claim that transport compiled it.
+    """
+    require(plan["system"] == sys.platform, "Plan platform differs from this host")
+    root, source, executable = (Path(plan[key]) for key in ("output_root", "source", "executable"))
+    no_link(source)
+    require(sha256(source) == plan["source_sha256"], "Standalone source changed after planning")
+    windows = plan["system"] == "win32"
+    opener = _private_windows_opener if windows else _private_posix_opener
+    # Hold the verified input handle from before private creation through final
+    # readbacks. Independently recheck its path identity, metadata, and bytes.
+    with _checked_prebuilt(prebuilt, expected_sha256) as (path, original, stream, opened):
+        _private_step("root", create_private_directory, root)
+        _private_step("test-tmp", create_private_directory, root / "test-tmp")
+        _private_step("test-tmp", verify_private, root / "test-tmp", directory=True, protected=True)
+        with open(executable, "xb", opener=opener) as output:
+            shutil.copyfileobj(stream, output)
+        _check_prebuilt(path, original, stream, opened, expected_sha256)
+        require(sha256(source) == plan["source_sha256"], "Standalone source changed during transport")
+        directory_acl, temporary_acl, executable_acl = _transport_readbacks(root, executable, windows=windows)
+        count = _transported_bytes(executable, expected_sha256)
+        receipt = {**_transport_description(plan, path, expected_sha256), "materialization": "completed",
+                   "executable_sha256": expected_sha256, "executable_bytes": count,
+                   "directory_acl": directory_acl, "test_tmp_acl": temporary_acl, "executable_acl": executable_acl}
+        setup = root / "setup.json"
+        with open(setup, "x", encoding="utf-8", newline="\n", opener=opener) as output:
+            output.write(json.dumps(receipt, indent=2) + "\n")
+        _private_step("setup", verify_private, setup, protected=windows)
+        _transport_readbacks(root, executable, windows=windows)
+        require(json.loads(setup.read_text(encoding="utf-8")) == receipt, "Transport setup readback differs")
+        require(_transported_bytes(executable, expected_sha256) == count, "Transported peer differs in size")
+        _check_prebuilt(path, original, stream, opened, expected_sha256)
+        no_link(source)
+        require(sha256(source) == plan["source_sha256"], "Standalone source changed during transport")
+        no_link(Path(plan["github_env"]))
+        publish_environment(Path(plan["github_env"]), plan["environment"])
+    return receipt
+
+
 def parser():
     result = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     result.add_argument("--repo", required=True)
     result.add_argument("--output-root", required=True)
     result.add_argument("--github-env", required=True)
-    result.add_argument("--plan", action="store_true", help="Read-only parser/build-plan inspection, no compilation or writes")
+    result.add_argument("--prebuilt", help="Exact absolute prebuilt peer to transport instead of compiling")
+    result.add_argument("--prebuilt-sha256", help="Paired full 64-character lowercase SHA256 of --prebuilt")
+    result.add_argument("--plan", action="store_true", help="Read-only validated setup plan, no compilation, transport or writes")
     return result
 
 
@@ -387,8 +528,16 @@ def main(argv=None):
     arguments = parser()
     args = arguments.parse_args(argv)
     try:
+        require((args.prebuilt is None) == (args.prebuilt_sha256 is None), "--prebuilt and --prebuilt-sha256 must be paired")
         plan = make_plan(args.repo, args.output_root, args.github_env)
-        result = {**plan, "native_compilation": "NOT RUN (plan only)"} if args.plan else prepare(plan)
+        if args.prebuilt is not None and args.plan:
+            with _checked_prebuilt(args.prebuilt, args.prebuilt_sha256) as (path, _, _, _):
+                result = {**_transport_description(plan, path, args.prebuilt_sha256),
+                          "native_compilation": "NOT RUN (plan only)", "materialization": "NOT RUN (plan only)"}
+        elif args.prebuilt is not None:
+            result = materialize(plan, args.prebuilt, args.prebuilt_sha256)
+        else:
+            result = {**plan, "native_compilation": "NOT RUN (plan only)"} if args.plan else prepare(plan)
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
         arguments.exit(1, f"Native MCP peer setup failed: {error}\n")
     print(json.dumps(result, sort_keys=True))

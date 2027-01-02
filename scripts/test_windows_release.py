@@ -99,28 +99,23 @@ class WorkflowContract(unittest.TestCase):
         payload = source.split("- name: Build the Zen 4 installer payload", 1)[1].split("      - ", 1)[0]
         self.assertEqual(source.count("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4"), 1)
         self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4", payload)
+        from test_ci_workflow import validate_workflow
         pr = (ROOT / ".github/workflows/pr-check-tests.yml").read_text(encoding="utf-8")
-        for command in ("cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
-                        "cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-run",
-                        "cargo +stable nextest list --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
-                        "cargo +stable nextest run --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
-                        "cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --doc --no-fail-fast",
-                        "--retries 0 --no-tests fail", "--junit target/nextest/ci/junit.xml"):
-            self.assertIn(command, pr)
+        validate_workflow(pr)
 
     def test_workspace_applicability_matches_executed_pr_recipe(self):
+        import ci_workspace
         import workspace_applicability as applicability
+        from test_ci_workflow import validate_workflow
         pr = (ROOT / ".github/workflows/pr-check-tests.yml").read_text(encoding="utf-8")
-        flat = " ".join(pr.split())
-        for command in (applicability.CHECK_COMMAND, applicability.COMPILE_COMMAND,
-                        applicability.LIST_COMMAND, applicability.RUN_COMMAND, applicability.DOCTEST_COMMAND):
-            self.assertIn(" ".join(command), flat)
-        self.assertIn("          fetch-depth: 2", pr)
-        self.assertIn("scripts/release_gate.py workspace", pr)
-        self.assertLess(pr.index("scripts/release_gate.py workspace-inputs"),
-                        pr.index("scripts/prepare-mcp-peer.py"))
-        self.assertLess(pr.index("Run the full workspace doctests separately"),
-                        pr.index("scripts/release_gate.py workspace --output"))
+        jobs = validate_workflow(pr)
+        for tag in ("ubuntu", "windows"):
+            flat = " ".join(jobs["build_" + tag].split())
+            for command in (applicability.CHECK_COMMAND, applicability.DOCTEST_COMMAND):
+                self.assertIn(" ".join(command), flat)
+        self.assertEqual(ci_workspace.ARCHIVE_COMMAND[:8],
+                         ("cargo", "+stable", "nextest", "archive", "--locked", "--workspace", "--features",
+                          "mercury-cliproxyapi-launcher/gateway"))
         for name, value in applicability.PORTABLE_ENV.items():
             self.assertIn(f"{name}: {value}", pr)
         release = (ROOT / ".github/workflows/zen4-windows.yml").read_text(encoding="utf-8")

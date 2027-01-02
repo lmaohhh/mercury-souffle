@@ -1,42 +1,269 @@
 name: PR checks and tests
 
-# Check/test-only companion to the tag-only Build workflow. No release payloads.
+# Build once per OS, execute disjoint ordinary tests, authenticate complete results.
 on:
   pull_request:
     types: [labeled]
-
 permissions:
   contents: read
-
 concurrency:
   group: pr-check-tests-${{ github.event.label.name == 'run-ci' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event.label.name == 'run-ci' }}
-
 env:
   RUSTUP_TOOLCHAIN: stable
-
+  RUSTFLAGS: -C target-cpu=x86-64
+  CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
+  RUSTDOCFLAGS: -C target-cpu=x86-64
 jobs:
-  workspace:
-    name: Workspace checks and tests (${{ matrix.os }})
+  build_ubuntu:
+    name: Workspace build (ubuntu-24.04)
     if: github.event.label.name == 'run-ci'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2022]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
-    env:
-      RUSTFLAGS: -C target-cpu=x86-64
-      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
-      RUSTDOCFLAGS: -C target-cpu=x86-64
     defaults:
       run:
         shell: bash
+    outputs:
+      ready: ${{ steps.ready.outputs.ready }}
+      payload_id: ${{ steps.payload.outputs.artifact-id }}
+      payload_digest: sha256:${{ steps.payload.outputs.artifact-digest }}
+    env:
+      MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host
     steps:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
           fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: '3.12'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
+        with:
+          version: 0.16.0
+          use-cache: false
+      - name: Update stable Rust
+        shell: bash
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: pr-check-tests-eight-shards
+      - name: Install Linux desktop libraries
+        run: >-
+          scripts/ci-apt-install.sh
+          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
+          libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
+      - name: Install pinned CPython on Unix
+        run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - name: Reject unsupported Cargo compiler and profile overrides
+        run: '"$PYO3_PYTHON" -B scripts/release_gate.py workspace-inputs --output "$RUNNER_TEMP/workspace-inputs.json"'
+      - name: Record the resolved build compiler before compilation
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py init --os ubuntu-24.04'
+      - name: Verify synthetic CI and release contracts before expensive compilation
+        run: |
+          "$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py
+          "$PYO3_PYTHON" -B scripts/test_windows_release.py
+          "$PYO3_PYTHON" -B scripts/test_workspace_applicability.py
+          "$PYO3_PYTHON" -B scripts/test_release_publication.py
+          "$PYO3_PYTHON" -B scripts/test_ci_timed.py
+          "$PYO3_PYTHON" -B scripts/test_ci_inventory.py
+          "$PYO3_PYTHON" -B scripts/test_ci_fixtures.py
+          "$PYO3_PYTHON" -B scripts/test_ci_workspace.py
+          "$PYO3_PYTHON" -B scripts/test_ci_fanout.py
+          "$PYO3_PYTHON" -B scripts/test_ci_workflow.py
+      - name: Materialize a new private portable native MCP peer
+        run: >-
+          "$PYO3_PYTHON" -B scripts/prepare-mcp-peer.py --repo "$GITHUB_WORKSPACE"
+          --output-root "$RUNNER_TEMP/mercury-mcp-native-peer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          --github-env "$GITHUB_ENV"
+      - name: Verify the Warlock MCP test server
+        run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
+      - name: Install checksum-pinned nextest 0.9.154
+        run: bash scripts/install-ci-nextest.sh
+      - name: Check the normal workspace feature configuration
+        run: >-
+          "$PYO3_PYTHON" -B scripts/ci_timed.py --name normal-workspace-check
+          --report "$RUNNER_TEMP/workspace-build-evidence/phases.jsonl" --
+          cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway
+      - name: Build the Python plugin host for provider fixtures
+        run: >-
+          "$PYO3_PYTHON" -B scripts/ci_timed.py --name python-host-build
+          --report "$RUNNER_TEMP/workspace-build-evidence/phases.jsonl" --
+          cargo +stable build --locked -p mercury-python-host
+      - name: Build native gateway owner fixture host
+        run: |
+          cargo +stable build --locked -p mercury-desktop --bin mercury
+          executable="$GITHUB_WORKSPACE/target/debug/mercury"
+          test -f "$executable"
+          printf 'MERCURY_TEST_DESKTOP_EXE=%s\n' "$executable" >> "$GITHUB_ENV"
+      - name: Compile and archive the complete workspace test inventory once
+        id: compile
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py archive --os ubuntu-24.04'
+      - name: Verify no compiled binary or ordinary test is filtered out
+        id: inventory
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py inventory --os ubuntu-24.04'
+      - name: Bind complete runtime fixtures and build evidence
+        id: record
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py record-build --os ubuntu-24.04'
+      - name: Upload reusable same-source workspace payload
+        id: payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-payload-ubuntu-24.04-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workspace-payload/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Bind payload upload to this exact producer job log
+        env:
+          CI_UPLOAD_ID: ${{ steps.payload.outputs.artifact-id }}
+          CI_UPLOAD_DIGEST: sha256:${{ steps.payload.outputs.artifact-digest }}
+          CI_UPLOAD_NAME: workspace-payload-ubuntu-24.04-${{ github.run_id }}-${{ github.run_attempt }}
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py upload --os ubuntu-24.04'
+      - name: Upload small build identity and inventory evidence
+        id: evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-build-evidence-ubuntu-24.04-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/workspace-build-evidence/build.json
+            ${{ runner.temp }}/workspace-build-evidence/workspace-inventory.json
+            ${{ runner.temp }}/workspace-build-evidence/workspace-artifacts.jsonl
+          if-no-files-found: error
+          retention-days: 7
+      - name: Bind evidence upload to this exact producer job log
+        env:
+          CI_UPLOAD_ID: ${{ steps.evidence.outputs.artifact-id }}
+          CI_UPLOAD_DIGEST: sha256:${{ steps.evidence.outputs.artifact-digest }}
+          CI_UPLOAD_NAME: workspace-build-evidence-ubuntu-24.04-${{ github.run_id }}-${{ github.run_attempt }}
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py upload --os ubuntu-24.04'
+      - name: Publish payload readiness independently of later producer results
+        id: ready
+        run: echo 'ready=true' >> "$GITHUB_OUTPUT"
+      - name: Observe exact output diagnostics without replacing ordinary results
+        if: ${{ !cancelled() && steps.inventory.outcome == 'success' }}
+        env:
+          MERCURY_OUTPUT_PROGRESS: '1'
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py diagnostics --os ubuntu-24.04'
+      - name: Run the full workspace doctests separately
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
+        run: >-
+          "$PYO3_PYTHON" -B scripts/ci_timed.py --name workspace-doctests
+          --report "$RUNNER_TEMP/workspace-build-evidence/phases.jsonl" --
+          cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --doc --no-fail-fast
+      - name: Upload truthful producer timing and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: workspace-build-diagnostics-ubuntu-24.04-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workspace-build-evidence/*
+          if-no-files-found: warn
+          retention-days: 7
+
+  shards_ubuntu:
+    name: Workspace shard (ubuntu-24.04, ${{ matrix.shard }}/8)
+    needs: build_ubuntu
+    if: ${{ !cancelled() && needs.build_ubuntu.outputs.ready == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      CI_PAYLOAD_ID: ${{ needs.build_ubuntu.outputs.payload_id }}
+      CI_PAYLOAD_DIGEST: ${{ needs.build_ubuntu.outputs.payload_digest }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: '3.12'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - name: Install Linux desktop libraries
+        run: >-
+          scripts/ci-apt-install.sh
+          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
+          libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
+      - name: Install checksum-pinned nextest 0.9.154
+        run: bash scripts/install-ci-nextest.sh
+      - name: Authenticate and restore reusable test and runtime artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/ci_workspace.py receive --os ubuntu-24.04
+      - name: Materialize a new private portable native MCP peer
+        run: >-
+          "$PYO3_PYTHON" -B scripts/prepare-mcp-peer.py --repo "$GITHUB_WORKSPACE"
+          --output-root "$RUNNER_TEMP/mercury-mcp-native-peer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT-${{ matrix.shard }}"
+          --github-env "$GITHUB_ENV" --prebuilt "$MERCURY_CI_PEER_INPUT" --prebuilt-sha256 "$MERCURY_CI_PEER_SHA256"
+      - name: Execute one disjoint workspace test shard without retries
+        id: execute
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py run-shard --os ubuntu-24.04 --index ${{ matrix.shard }}'
+      - name: Bind raw execution report to this exact source and shard
+        if: ${{ !cancelled() && steps.execute.outcome != 'skipped' }}
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py record-shard --os ubuntu-24.04 --index ${{ matrix.shard }}'
+      - name: Upload raw shard results even on failure
+        id: evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-shard-evidence-ubuntu-24.04-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/workspace-shard-evidence/shard.json
+            ${{ runner.temp }}/workspace-shard-evidence/junit.xml
+            ${{ runner.temp }}/workspace-shard-evidence/phases.jsonl
+          if-no-files-found: error
+          retention-days: 7
+      - name: Bind shard upload to this exact execution job log
+        if: ${{ !cancelled() && steps.evidence.outcome == 'success' }}
+        env:
+          CI_UPLOAD_ID: ${{ steps.evidence.outputs.artifact-id }}
+          CI_UPLOAD_DIGEST: sha256:${{ steps.evidence.outputs.artifact-digest }}
+          CI_UPLOAD_NAME: workspace-shard-evidence-ubuntu-24.04-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: python -B scripts/ci_workspace.py upload --os ubuntu-24.04
+
+  build_windows:
+    name: Workspace build (windows-2022)
+    if: github.event.label.name == 'run-ci'
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    outputs:
+      ready: ${{ steps.ready.outputs.ready }}
+      payload_id: ${{ steps.payload.outputs.artifact-id }}
+      payload_digest: sha256:${{ steps.payload.outputs.artifact-digest }}
+    env:
+      MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host.exe
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: '3.12'
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.5
@@ -52,23 +279,12 @@ jobs:
           rustc -vV
           cargo -V
       - name: Keep Windows Cargo checkout paths short
-        if: runner.os == 'Windows'
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: pr-check-tests
-      - name: Install Linux desktop libraries
-        if: runner.os == 'Linux'
-        run: >-
-          scripts/ci-apt-install.sh
-          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
-          libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
-      - name: Install pinned CPython on Unix
-        if: runner.os != 'Windows'
-        run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+          shared-key: pr-check-tests-eight-shards
       - name: Install pinned CPython on Windows
-        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           $python = ./scripts/python-runtime.ps1
@@ -76,182 +292,213 @@ jobs:
           Split-Path $python >> $env:GITHUB_PATH
       - name: Reject unsupported Cargo compiler and profile overrides
         run: '"$PYO3_PYTHON" -B scripts/release_gate.py workspace-inputs --output "$RUNNER_TEMP/workspace-inputs.json"'
-      - name: Check the standalone native MCP fixture setup parser
-        shell: bash
-        run: '"$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py'
-      - name: Compile a private portable native MCP peer on Unix
-        if: runner.os != 'Windows'
-        shell: bash
-        run: >-
-          "$PYO3_PYTHON" -B scripts/prepare-mcp-peer.py --repo "$GITHUB_WORKSPACE"
-          --output-root "$RUNNER_TEMP/mercury-mcp-native-peer-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
-          --github-env "$GITHUB_ENV"
-      - name: Compile a private portable native MCP peer on Windows
-        if: runner.os == 'Windows'
+      - name: Record the resolved build compiler before compilation
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py init --os windows-2022'
+      - name: Verify synthetic CI and release contracts before expensive compilation
+        run: |
+          "$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py
+          "$PYO3_PYTHON" -B scripts/test_windows_release.py
+          "$PYO3_PYTHON" -B scripts/test_workspace_applicability.py
+          "$PYO3_PYTHON" -B scripts/test_release_publication.py
+          "$PYO3_PYTHON" -B scripts/test_ci_timed.py
+          "$PYO3_PYTHON" -B scripts/test_ci_inventory.py
+          "$PYO3_PYTHON" -B scripts/test_ci_fixtures.py
+          "$PYO3_PYTHON" -B scripts/test_ci_workspace.py
+          "$PYO3_PYTHON" -B scripts/test_ci_fanout.py
+          "$PYO3_PYTHON" -B scripts/test_ci_workflow.py
+      - name: Materialize a new private portable native MCP peer
         shell: pwsh
         run: |
           & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT" --github-env $env:GITHUB_ENV
-          if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer compilation/setup failed' }
+          if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer setup failed' }
       - name: Verify the Warlock MCP test server
         run: bash scripts/fetch-warlock.sh "$RUNNER_TEMP/warlock-test" >> "$GITHUB_ENV"
-      - name: Check release file contracts with synthetic payloads on Unix
-        if: runner.os != 'Windows'
-        run: '"$PYO3_PYTHON" -B scripts/test_windows_release.py'
-      - name: Check release file contracts with synthetic payloads on Windows
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          & $env:PYO3_PYTHON -B scripts/test_windows_release.py
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-      - name: Verify workspace applicability and release-gate guards
-        run: |
-          "$PYO3_PYTHON" -B scripts/test_workspace_applicability.py
-          "$PYO3_PYTHON" -B scripts/test_release_publication.py
-      - name: Verify the CI timing and inventory guards
-        run: |
-          "$PYO3_PYTHON" -B scripts/test_ci_timed.py
-          "$PYO3_PYTHON" -B scripts/test_ci_inventory.py
       - name: Install checksum-pinned nextest 0.9.154
-        run: |
-          set -euo pipefail
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            target=x86_64-pc-windows-msvc
-            digest=f87b8ed439cdcee1a9d623a9535babf964ab02854904c8a25380d8bded267b40
-            binary=cargo-nextest.exe
-          else
-            target=x86_64-unknown-linux-gnu
-            digest=4168dffaa1d41dd9490c7027e4f59fe654d0a139cebcc96bf418d42c7c4b0e31
-            binary=cargo-nextest
-          fi
-          temp_root="$RUNNER_TEMP"
-          if [[ "$RUNNER_OS" == Windows ]]; then temp_root="$(cygpath -u "$RUNNER_TEMP")"; fi
-          archive="$temp_root/mercury-nextest.tar.gz"
-          install="$temp_root/mercury-nextest"
-          curl -fsSL --retry 3 --max-time 120 "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-0.9.154/cargo-nextest-0.9.154-$target.tar.gz" -o "$archive"
-          printf '%s  %s\n' "$digest" "$archive" | sha256sum -c -
-          mkdir -p "$install"
-          tar -xzf "$archive" -C "$install" "$binary"
-          if [[ "$RUNNER_OS" == Windows ]]; then
-            cygpath -w "$install" >> "$GITHUB_PATH"
-          else
-            echo "$install" >> "$GITHUB_PATH"
-          fi
-      - name: Verify the pinned nextest command on the runner PATH
-        run: cargo nextest --version
+        run: bash scripts/install-ci-nextest.sh
       - name: Check the normal workspace feature configuration
         run: >-
           "$PYO3_PYTHON" -B scripts/ci_timed.py --name normal-workspace-check
-          --report "$RUNNER_TEMP/workspace-phases.jsonl" --
+          --report "$RUNNER_TEMP/workspace-build-evidence/phases.jsonl" --
           cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway
       - name: Build the Python plugin host for provider fixtures
         run: >-
           "$PYO3_PYTHON" -B scripts/ci_timed.py --name python-host-build
-          --report "$RUNNER_TEMP/workspace-phases.jsonl" --
+          --report "$RUNNER_TEMP/workspace-build-evidence/phases.jsonl" --
           cargo +stable build --locked -p mercury-python-host
       - name: Build native gateway owner fixture host
-        shell: bash
         run: |
           cargo +stable build --locked -p mercury-desktop --bin mercury
-          executable="$GITHUB_WORKSPACE/target/debug/mercury"
-          if [[ "$RUNNER_OS" == "Windows" ]]; then executable="$executable.exe"; fi
+          executable="$GITHUB_WORKSPACE/target/debug/mercury.exe"
           test -f "$executable"
           printf 'MERCURY_TEST_DESKTOP_EXE=%s\n' "$executable" >> "$GITHUB_ENV"
-      - name: Compile the complete workspace test inventory once
-        id: build-tests
-        env:
-          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: |
-          set -euo pipefail
-          test -f "$MERCURY_PYTHON_HOST"
-          "$PYO3_PYTHON" -B scripts/ci_timed.py --name compile-workspace-tests --report "$RUNNER_TEMP/workspace-phases.jsonl" --stdout-file "$RUNNER_TEMP/workspace-artifacts.jsonl" -- cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-run --message-format=json-render-diagnostics
+      - name: Compile and archive the complete workspace test inventory once
+        id: compile
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py archive --os windows-2022'
       - name: Verify no compiled binary or ordinary test is filtered out
         id: inventory
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py inventory --os windows-2022'
+      - name: Bind complete runtime fixtures and build evidence
+        id: record
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py record-build --os windows-2022'
+      - name: Upload reusable same-source workspace payload
+        id: payload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-payload-windows-2022-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workspace-payload/*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+      - name: Bind payload upload to this exact producer job log
         env:
-          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
-          # Listing must not execute either assertion-bearing custom harness.
-          MERCURY_CI_LIST_ONLY: discovery
-          MERCURY_TEST_REPORT_PROCESS: worker
-          GATEWAY_STATUS_REPORT_URL: https://receiver.invalid/listing-must-not-execute
-        run: |
-          set -euo pipefail
-          cargo +stable nextest list --locked --workspace --features mercury-cliproxyapi-launcher/gateway --message-format json > "$RUNNER_TEMP/workspace-inventory.json"
-          "$PYO3_PYTHON" -B scripts/ci_inventory.py --inventory "$RUNNER_TEMP/workspace-inventory.json" --artifacts "$RUNNER_TEMP/workspace-artifacts.jsonl"
-      - name: Execute every non-ignored workspace test without retries
-        id: execute-tests
+          CI_UPLOAD_ID: ${{ steps.payload.outputs.artifact-id }}
+          CI_UPLOAD_DIGEST: sha256:${{ steps.payload.outputs.artifact-digest }}
+          CI_UPLOAD_NAME: workspace-payload-windows-2022-${{ github.run_id }}-${{ github.run_attempt }}
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py upload --os windows-2022'
+      - name: Upload small build identity and inventory evidence
+        id: evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: workspace-build-evidence-windows-2022-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/workspace-build-evidence/build.json
+            ${{ runner.temp }}/workspace-build-evidence/workspace-inventory.json
+            ${{ runner.temp }}/workspace-build-evidence/workspace-artifacts.jsonl
+          if-no-files-found: error
+          retention-days: 7
+      - name: Bind evidence upload to this exact producer job log
         env:
-          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: >-
-          "$PYO3_PYTHON" -B scripts/ci_timed.py --name execute-workspace-tests
-          --report "$RUNNER_TEMP/workspace-phases.jsonl" --
-          cargo +stable nextest run --locked --workspace --features mercury-cliproxyapi-launcher/gateway
-          --profile ci --no-fail-fast --retries 0 --no-tests fail
-      - name: Check every selected test actually executed exactly once
-        if: ${{ !cancelled() && steps.inventory.outcome == 'success' }}
-        run: >-
-          "$PYO3_PYTHON" -B scripts/ci_inventory.py
-          --inventory "$RUNNER_TEMP/workspace-inventory.json" --artifacts "$RUNNER_TEMP/workspace-artifacts.jsonl"
-          --junit target/nextest/ci/junit.xml --output "$RUNNER_TEMP/workspace-coverage.json"
+          CI_UPLOAD_ID: ${{ steps.evidence.outputs.artifact-id }}
+          CI_UPLOAD_DIGEST: sha256:${{ steps.evidence.outputs.artifact-digest }}
+          CI_UPLOAD_NAME: workspace-build-evidence-windows-2022-${{ github.run_id }}-${{ github.run_attempt }}
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py upload --os windows-2022'
+      - name: Publish payload readiness independently of later producer results
+        id: ready
+        run: echo 'ready=true' >> "$GITHUB_OUTPUT"
       - name: Observe exact output diagnostics without replacing ordinary results
         if: ${{ !cancelled() && steps.inventory.outcome == 'success' }}
         env:
-          MERCURY_OUTPUT_PROGRESS: "1"
-          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
-        run: |
-          "$PYO3_PYTHON" -B - <<'PY'
-          import re
-          import subprocess
-          import sys
-          sys.stdout.reconfigure(encoding="utf-8")
-
-          # Temporary observation only. The unfiltered nextest/JUnit result above
-          # remains authoritative even if these separate exact probes pass.
-          prefix = ["cargo", "+stable", "test", "--locked", "--workspace", "--features",
-                    "mercury-cliproxyapi-launcher/gateway", "--test", "loop_guards", "--"]
-          cases = ["output::single_delta_retains_exact_raw_entry_without_rejected_live_text",
-                   "output::redirected_request_retains_failed_piece_on_its_original_entry_only"]
-          bad = False
-          for case in cases:
-              listing = subprocess.run(prefix + [case, "--exact", "--list", "--format=terse"],
-                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                       text=True, encoding="utf-8", errors="replace")
-              print(f"OUTPUT_DIAGNOSTIC inventory case={case} exit={listing.returncode}", flush=True)
-              print(listing.stdout, flush=True)
-              names = [line[:-6] for line in listing.stdout.splitlines() if line.endswith(": test")]
-              if listing.returncode != 0 or names != [case]:
-                  bad = True
-                  continue
-              result = subprocess.run(prefix + [case, "--exact", "--nocapture"],
-                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                      text=True, encoding="utf-8", errors="replace")
-              print(f"OUTPUT_DIAGNOSTIC execution case={case} exit={result.returncode}", flush=True)
-              print(result.stdout, flush=True)
-              summaries = re.findall(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;", result.stdout)
-              expected = [("1", "0", "0")] if result.returncode == 0 else [("0", "1", "0")]
-              if summaries != expected or result.returncode != 0:
-                  bad = True
-          raise SystemExit(1 if bad else 0)
-          PY
+          MERCURY_OUTPUT_PROGRESS: '1'
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py diagnostics --os windows-2022'
       - name: Run the full workspace doctests separately
-        if: ${{ !cancelled() && steps.build-tests.outcome == 'success' }}
-        env:
-          MERCURY_PYTHON_HOST: ${{ github.workspace }}/target/debug/mercury-python-host${{ runner.os == 'Windows' && '.exe' || '' }}
+        if: ${{ !cancelled() && steps.compile.outcome == 'success' }}
         run: >-
           "$PYO3_PYTHON" -B scripts/ci_timed.py --name workspace-doctests
-          --report "$RUNNER_TEMP/workspace-phases.jsonl" --
+          --report "$RUNNER_TEMP/workspace-build-evidence/phases.jsonl" --
           cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --doc --no-fail-fast
-      - name: Record successful Windows workspace applicability
-        if: runner.os == 'Windows'
-        run: '"$PYO3_PYTHON" -B scripts/release_gate.py workspace --output "$RUNNER_TEMP/workspace-source.json"'
-      - name: Upload truthful phase timings and full coverage evidence
+      - name: Upload truthful producer timing and failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: workspace-build-diagnostics-windows-2022-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workspace-build-evidence/*
+          if-no-files-found: warn
+          retention-days: 7
+
+  shards_windows:
+    name: Workspace shard (windows-2022, ${{ matrix.shard }}/8)
+    needs: build_windows
+    if: ${{ !cancelled() && needs.build_windows.outputs.ready == 'true' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    runs-on: windows-2022
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      actions: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      CI_PAYLOAD_ID: ${{ needs.build_windows.outputs.payload_id }}
+      CI_PAYLOAD_DIGEST: ${{ needs.build_windows.outputs.payload_digest }}
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: '3.12'
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version: 1.4.5
+          no-cache: true
+      - name: Install checksum-pinned nextest 0.9.154
+        run: bash scripts/install-ci-nextest.sh
+      - name: Authenticate and restore reusable test and runtime artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/ci_workspace.py receive --os windows-2022
+      - name: Materialize a new private portable native MCP peer
+        shell: pwsh
+        run: |
+          & $env:PYO3_PYTHON -B scripts/prepare-mcp-peer.py --repo $env:GITHUB_WORKSPACE --output-root "$env:LOCALAPPDATA/MercuryMcpPeer-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT-${{ matrix.shard }}" --github-env $env:GITHUB_ENV --prebuilt $env:MERCURY_CI_PEER_INPUT --prebuilt-sha256 $env:MERCURY_CI_PEER_SHA256
+          if ($LASTEXITCODE -ne 0) { throw 'Private native MCP peer setup failed' }
+      - name: Execute one disjoint workspace test shard without retries
+        id: execute
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py run-shard --os windows-2022 --index ${{ matrix.shard }}'
+      - name: Bind raw execution report to this exact source and shard
+        if: ${{ !cancelled() && steps.execute.outcome != 'skipped' }}
+        run: '"$PYO3_PYTHON" -B scripts/ci_workspace.py record-shard --os windows-2022 --index ${{ matrix.shard }}'
+      - name: Upload raw shard results even on failure
+        id: evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: workspace-test-evidence-${{ matrix.os }}
+          name: workspace-shard-evidence-windows-2022-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            ${{ runner.temp }}/workspace-phases.jsonl
-            ${{ runner.temp }}/workspace-artifacts.jsonl
-            ${{ runner.temp }}/workspace-inventory.json
-            ${{ runner.temp }}/workspace-coverage.json
-            target/nextest/ci/junit.xml
+            ${{ runner.temp }}/workspace-shard-evidence/shard.json
+            ${{ runner.temp }}/workspace-shard-evidence/junit.xml
+            ${{ runner.temp }}/workspace-shard-evidence/phases.jsonl
           if-no-files-found: error
+          retention-days: 7
+      - name: Bind shard upload to this exact execution job log
+        if: ${{ !cancelled() && steps.evidence.outcome == 'success' }}
+        env:
+          CI_UPLOAD_ID: ${{ steps.evidence.outputs.artifact-id }}
+          CI_UPLOAD_DIGEST: sha256:${{ steps.evidence.outputs.artifact-digest }}
+          CI_UPLOAD_NAME: workspace-shard-evidence-windows-2022-${{ matrix.shard }}-${{ github.run_id }}-${{ github.run_attempt }}
+        run: python -B scripts/ci_workspace.py upload --os windows-2022
+
+  workspace:
+    name: Workspace checks and tests (${{ matrix.os }})
+    needs: [build_ubuntu, build_windows, shards_ubuntu, shards_windows]
+    if: ${{ !cancelled() && github.event.label.name == 'run-ci' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: '3.12'
+      - name: Authenticate all eight shards and emit only complete workspace evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/ci_workspace.py aggregate --os ${{ matrix.os }}
+      - name: Upload authenticated complete coverage or retain failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: workspace-test-evidence-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workspace-coverage.json
+          if-no-files-found: warn
           retention-days: 7
