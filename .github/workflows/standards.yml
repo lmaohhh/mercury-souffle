@@ -56,6 +56,7 @@ jobs:
           python -B scripts/check_crate_boundaries.py
           python -B scripts/test_standards.py
           python -B scripts/test_pr_triage.py
+          python -B scripts/test_platform_scope.py
       - name: Check the macOS notarization preflight
         run: sh scripts/test-notary-preflight.sh
       - &warlock

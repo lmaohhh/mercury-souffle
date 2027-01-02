@@ -14,7 +14,7 @@ Start with [first chat](first-chat.md) or [switch from Hermes](migrate-to-mercur
 
 Mercury’s updater is in **Settings › About**. When enabled, automatic checks run at startup and every six hours, including scheduled prereleases if selected. The app checks the downloaded package’s SHA-256 before opening it; you finish installation. See [upgrade and recovery](local-runtime.md#upgrade-an-existing-installation).
 
-The tag-triggered [Build workflow](../.github/workflows/build.yml) currently packages Windows. Separate [PR checks and focused workflows](development.md#what-ci-runs) supply their own platform-specific evidence; a successful workflow title does not establish that every platform or packaged window was tested. Windows and macOS signing depend on the release credentials available to CI. macOS notarization also requires a notary key. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
+The tag-triggered [Build workflow](../.github/workflows/build.yml) is check-only; the gated Zen 4 workflow owns the Windows installer. Separate [PR checks and focused workflows](development.md#what-ci-runs) supply Windows/Linux evidence; a successful workflow title does not establish that a packaged window was tested. macOS CI and release packages are deferred in this fork. Its implementation and local signing/notarization scripts remain in source, not a current release promise. Windows signing depends on the release credentials available to CI. For the Linux tar archive, install WebKitGTK 4.1, GTK 3, and the X11 keyboard library (`libxkbcommon-x11-0` on Ubuntu). The Debian package declares these dependencies.
 
 Soufflé does not collect or upload activity counters or frame timings. Token and cost totals stay in the local usage ledger. The Teams access-control library remains covered by the [governance notice](../RELIQUARY-NOTICE); the native memory engine and its stores are not part of Soufflé.
 
@@ -418,9 +418,9 @@ Run the workspace tests in the same shell after setting up Python:
 cargo test --locked --workspace
 ```
 
-The packaging scripts are `scripts/package-macos.sh`, `scripts/package-linux.sh` and `scripts/package-windows.ps1`. Pushing a `v*` tag builds all three platforms and publishes them as a GitHub Release. Tags containing a hyphen (such as `v0.2.0-rc.1`) publish prereleases; other `v*` tags publish full releases.
+The local packaging scripts are `scripts/package-linux.sh` and `scripts/package-windows.ps1`; `scripts/package-macos.sh` is retained for deferred macOS source builds. Tag pushes run the check-only [Build workflow](../.github/workflows/build.yml), not three-platform publication. The Windows x64 `znver4` installer is produced and published only through the explicitly dispatched, exact-source-gated [Zen 4 workflow](../.github/workflows/zen4-windows.yml).
 
-The [prerelease workflow](../.github/workflows/daily-prerelease.yml) is scheduled for 9:15 a.m. and 9:15 p.m. Pacific. It publishes packages from the latest passing `main` build if there is a newer build to ship.
+The [manual prerelease workflow](../.github/workflows/daily-prerelease.yml) is opt-in and unscheduled. It can consume eligible historical Windows/Linux artifacts, but the current tag-only Build workflow does not produce its required artifact names. See [what CI runs](development.md#what-ci-runs) for this existing producer/consumer limitation; it is not the Zen 4 release path.
 
 ## Layout
 
