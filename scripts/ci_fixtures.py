@@ -222,6 +222,7 @@ def restore(workspace, archive_path):
                     break
                 require(not parent.is_symlink() and not (parent.exists() and getattr(parent.lstat(), "st_file_attributes", 0) & 0x400),
                         "Fixture destination crosses a symlink/reparse point")
+                require(not os.path.lexists(parent) or parent.is_dir(), "Fixture destination ancestor is not a directory")
             if os.path.lexists(path):
                 regular(path)
                 require(digest(path) == row["sha256"], "Existing fixture destination differs; refusing overwrite")

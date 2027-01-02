@@ -90,6 +90,73 @@ class WorkspaceOrchestration(unittest.TestCase):
                     ci.run_shard(1)
             phase.assert_not_called()
 
+    def diagnostic_scenario(self, *, first_exit=0, listing_exit=0, listing_names=None, first_summary=None):
+        cases = ("output::single_delta_retains_exact_raw_entry_without_rejected_live_text",
+                 "output::redirected_request_retains_failed_piece_on_its_original_entry_only")
+        calls = []
+        def response(argv, **kwargs):
+            calls.append((list(argv), kwargs))
+            case = next(arg for arg in argv if arg.startswith("output::"))
+            listing = "--list" in argv
+            first = case == cases[0]
+            code = listing_exit if listing and first else first_exit if first and not listing else 0
+            if listing:
+                names = listing_names if first and listing_names is not None else [case]
+                output = "".join(name + ": test\n" for name in names)
+                if code:
+                    output += "SYNTHETIC_LISTING_FAILURE\n"
+            else:
+                summary = first_summary if first and first_summary is not None else (
+                    "FAILED. 0 passed; 1 failed; 0 ignored;" if code else "ok. 1 passed; 0 failed; 0 ignored;")
+                output = ("SYNTHETIC_FIRST_ASSERTION\n" if first else "SYNTHETIC_SECOND_OBSERVATION\n") + "test result: " + summary + "\n"
+            return subprocess.CompletedProcess(argv, code, output)
+        def check_output(argv, **kwargs):
+            result = response(argv, **kwargs)
+            if result.returncode:
+                raise subprocess.CalledProcessError(result.returncode, argv, output=result.stdout)
+            return result.stdout
+        error = None
+        with patch.object(ci.subprocess, "run", side_effect=response), \
+             patch.object(ci.subprocess, "check_output", side_effect=check_output), redirect_stdout(io.StringIO()) as output:
+            try:
+                ci.diagnostics()
+            except (ValueError, subprocess.SubprocessError) as caught:
+                error = caught
+        return cases, calls, output.getvalue(), error
+
+    def test_diagnostics_retain_failed_output_and_continue_both_exact_observations(self):
+        cases, calls, output, error = self.diagnostic_scenario(first_exit=101)
+        self.assertIsNotNone(error, "A failed diagnostic must still fail the producer")
+        executed = [next(arg for arg in argv if arg.startswith("output::")) for argv, _ in calls if "--nocapture" in argv]
+        self.assertEqual(executed, list(cases))
+        self.assertIn("SYNTHETIC_FIRST_ASSERTION", output)
+        self.assertIn("SYNTHETIC_SECOND_OBSERVATION", output)
+
+    def test_diagnostics_merge_and_print_listing_and_execution_output(self):
+        cases, calls, output, error = self.diagnostic_scenario()
+        self.assertIsNone(error)
+        self.assertEqual(len(calls), 4)
+        self.assertTrue(all(kwargs.get("stdout") == subprocess.PIPE and kwargs.get("stderr") == subprocess.STDOUT
+                            for _, kwargs in calls))
+        for case in cases:
+            self.assertIn(case + ": test", output)
+        self.assertIn("SYNTHETIC_SECOND_OBSERVATION", output)
+
+    def test_diagnostics_listing_failure_preserves_output_and_continues_next_case(self):
+        cases, calls, output, error = self.diagnostic_scenario(listing_exit=101)
+        self.assertIsNotNone(error)
+        executed = [next(arg for arg in argv if arg.startswith("output::")) for argv, _ in calls if "--nocapture" in argv]
+        self.assertEqual(executed, [cases[1]])
+        self.assertIn("SYNTHETIC_LISTING_FAILURE", output)
+        self.assertIn("SYNTHETIC_SECOND_OBSERVATION", output)
+
+    def test_diagnostics_wrong_selector_or_partial_summary_remains_failure(self):
+        for options in ({"listing_names": ["unrelated"]}, {"first_summary": "ok. 0 passed; 0 failed; 0 ignored;"}):
+            with self.subTest(options=options):
+                cases, calls, output, error = self.diagnostic_scenario(**options)
+                self.assertIsNotNone(error)
+                self.assertIn("SYNTHETIC_SECOND_OBSERVATION", output)
+
     def test_compiler_stdout_bytes_and_line_endings_are_preserved(self):
         fixture = toolchain_fixture()
         fixture["rustc_vv"] = fixture["rustc_vv"].replace("\n", "\r\n")

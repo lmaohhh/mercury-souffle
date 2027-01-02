@@ -236,15 +236,22 @@ def diagnostics():
              "output::redirected_request_retains_failed_piece_on_its_original_entry_only")
     prefix = ["cargo", "+stable", "test", "--locked", "--workspace", "--features", applicability.NORMAL_FEATURE,
               "--test", "loop_guards", "--"]
+    failed = False
     for case in cases:
-        output = subprocess.check_output(prefix + [case, "--exact", "--list", "--format=terse"],
-                                         encoding="utf-8", errors="strict")
-        names = [line[:-6] for line in output.splitlines() if line.endswith(": test")]
-        require(names == [case], "Missing exact output diagnostic selector")
-        output = subprocess.check_output(prefix + [case, "--exact", "--nocapture"], encoding="utf-8", errors="strict")
-        print(output, flush=True)
-        require(re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", output) == [("1", "0", "0")],
-                "Partial exact output diagnostic")
+        listing = subprocess.run(prefix + [case, "--exact", "--list", "--format=terse"],
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, encoding="utf-8", errors="strict")
+        print(listing.stdout, flush=True)
+        names = [line[:-6] for line in listing.stdout.splitlines() if line.endswith(": test")]
+        if listing.returncode or names != [case]:
+            failed = True
+            continue
+        result = subprocess.run(prefix + [case, "--exact", "--nocapture"], stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, encoding="utf-8", errors="strict")
+        print(result.stdout, flush=True)
+        summaries = re.findall(r"test result: ok\. (\d+) passed; (\d+) failed; (\d+) ignored;", result.stdout)
+        if result.returncode or summaries != [("1", "0", "0")]:
+            failed = True
+    require(not failed, "An exact output diagnostic failed or selected a partial inventory")
 
 
 def aggregate(os_label):

@@ -174,7 +174,18 @@ class FixtureTransport(unittest.TestCase):
         with tarfile.open(self.archive) as archive:
             self.assertEqual(archive.getnames().count(name), 1)
 
+    def select_windows_transport(self):
+        # Exercise the Windows path contract on either hosted OS, not the host's default branch.
+        from types import SimpleNamespace
+        for key in ("MERCURY_PYTHON_HOST", "MERCURY_TEST_DESKTOP_EXE"):
+            source = Path(self.env[key])
+            target = source if source.suffix == ".exe" else source.with_suffix(".exe")
+            target.write_bytes(source.read_bytes())
+            self.env[key] = str(target)
+        self.enterContext(patch.object(transport, "sys", SimpleNamespace(platform="win32")))
+
     def test_source_case_aliases_are_refused_before_archive_creation(self):
+        self.select_windows_transport()
         original = transport.source_files
         first, second = self.home / "first", self.home / "second"
         first.write_bytes(b"first")
@@ -228,6 +239,7 @@ class FixtureTransport(unittest.TestCase):
         return self.rewrite(change)
 
     def test_windows_case_alias_and_file_parent_collisions_reject_before_writes(self):
+        self.select_windows_transport()
         self.bundle()
         for names in (("target/case", "target/CASE"), ("target/file", "target/file/child")):
             with self.subTest(names=names):
@@ -236,6 +248,22 @@ class FixtureTransport(unittest.TestCase):
                      self.assertRaises(ValueError):
                     transport.restore(self.workspace, archive)
                 self.assertFalse((self.workspace / names[0]).exists())
+
+    def test_existing_regular_file_as_destination_parent_rejects_before_any_new_bytes(self):
+        self.bundle()
+        blocker = self.workspace / "target/existing-parent"
+        blocker.write_bytes(b"keep existing regular file")
+        archive = self.add_payloads([("target/new-before-conflict", b"new"), ("target/existing-parent/child", b"child")])
+        error = None
+        try:
+            transport.restore(self.workspace, archive)
+        except (OSError, ValueError) as caught:
+            error = caught
+        self.assertIsNotNone(error)
+        self.assertFalse((self.workspace / "target/ci-fixtures").exists(), "Existing ancestor conflict was checked after fixture writes")
+        self.assertFalse((self.workspace / "target/new-before-conflict").exists())
+        self.assertEqual(blocker.read_bytes(), b"keep existing regular file")
+        self.assertIsInstance(error, ValueError)
 
     def test_windows_reserved_or_ambiguous_components_are_rejected_without_opening(self):
         with patch.object(transport, "sys", type("Platform", (), {"platform": "win32"})):
