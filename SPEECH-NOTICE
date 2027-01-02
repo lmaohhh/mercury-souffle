@@ -1,0 +1,59 @@
+TinyASR and Silero VAD — source and license notice
+
+Mercury links the TinyASR runtime for Windows/Linux microphone recognition
+and gateway voice-note recognition on Windows, Linux and macOS. Language
+packs and the shared VAD are separate explicit installations; this notice
+does not mean model payloads are bundled in every application package.
+macOS microphone recognition remains Apple Speech.
+
+TinyASR runtime
+  Source: https://github.com/dkaraush/tinyasr
+  Pinned revision: 82df8aaa266baacd80f54f80459028dd24e55b31
+  License: Apache License, Version 2.0
+  Full license: licenses/TinyASR-Runtime-Apache-2.0 in the source tree;
+  TinyASR-Runtime-Apache-2.0 in packaged notice directories.
+  Pinned license source:
+  https://raw.githubusercontent.com/dkaraush/tinyasr/82df8aaa266baacd80f54f80459028dd24e55b31/LICENSE
+
+TinyASR language packs
+  Source: https://huggingface.co/TelegramMessenger/TinyASR
+  Pinned revision: 688bb321efd4609a4ff1378647faba0a6ce4e48e
+  License: Apache License, Version 2.0
+  Full license: licenses/TinyASR-Models-Apache-2.0 in the source tree;
+  TinyASR-Models-Apache-2.0 in packaged notice directories.
+  Pinned license source:
+  https://huggingface.co/TelegramMessenger/TinyASR/raw/688bb321efd4609a4ff1378647faba0a6ce4e48e/LICENSE
+
+Shared Silero VAD
+  Upstream project: https://github.com/snakers4/silero-vad
+  Supplied by TinyASR at model repository revision
+  688bb321efd4609a4ff1378647faba0a6ce4e48e as models/silero_vad.onnx.gz.
+  Compressed asset SHA-256:
+  4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13
+  License: MIT
+  Copyright (c) 2020-present Silero Team
+  Full license: licenses/Silero-VAD-MIT in the source tree;
+  Silero-VAD-MIT in packaged notice directories.
+  Immutable upstream license-text source:
+  https://raw.githubusercontent.com/snakers4/silero-vad/caddb3b7ce1dee88a14d5621a0e9a8fdeb2c2c48/LICENSE
+  This license-text revision does not identify the originating Silero model
+  revision of TinyASR's republished ONNX asset.
+
+Upstream training-data and collaborator attribution
+  The pinned TinyASR README says that models were trained primarily on
+  YODAS v3 (ESPnet, CC BY 3.0), a corpus of Creative Commons-licensed YouTube
+  audio, and points to the dataset card for per-source attribution:
+  https://huggingface.co/datasets/espnet/yodas3
+  https://creativecommons.org/licenses/by/3.0/
+  It also credits kotib.ai for collaborating on the Uzbek model's dataset
+  collection and benchmarking: https://kotib.ai/
+  These are upstream provenance statements, not a claim that Mercury
+  distributes the training dataset, changes the model-weight license to
+  CC BY, or is endorsed by those organizations.
+  Pinned attribution source:
+  https://raw.githubusercontent.com/dkaraush/tinyasr/82df8aaa266baacd80f54f80459028dd24e55b31/README.md
+
+Retain the full applicable license texts and notices with redistributed
+application/model copies. Mercury's own MIT license and all unrelated
+third-party notices are unchanged. The executable's --licenses entry
+also includes the speech license texts for standalone binary recipients.

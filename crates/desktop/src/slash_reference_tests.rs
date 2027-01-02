@@ -1,6 +1,33 @@
 use super::*;
 use std::{path::{Path, PathBuf}, sync::Arc};
 
+#[test]
+fn wake_status_uses_applied_language_override_or_localized_default() {
+    crate::interaction_tests::isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        let dir = app.library.as_ref().unwrap().root().to_path_buf();
+        std::fs::create_dir_all(&dir).unwrap();
+        for (custom, expected) in [("Custom Vietnamese wake", "Custom Vietnamese wake"), ("", "Hey Sâu Phé")] {
+            let settings = serde_json::json!({
+                "locale": "vi-VN",
+                "tinyasr_language": "vi",
+                "wake_phrase": "Unassigned legacy fallback",
+                "wake_phrase_explicit": true,
+                "wake_phrase_overrides": {"vi": custom}
+            });
+            std::fs::write(dir.join("voice-settings.json"), serde_json::to_vec(&settings).unwrap()).unwrap();
+            app.voice = crate::voice::State::open();
+            // A pending gateway-pack choice must not change the active phrase.
+            drop(app.voice_update(crate::voice::Action::TinyAsrLanguage("en".into())));
+            drop(wake_command(&mut app, ""));
+            let banner = app.banner.as_ref().expect("/wake status notice");
+            assert!(!banner.error);
+            assert!(banner.text.contains(expected), "{}", banner.text);
+            assert!(!banner.text.contains("Unassigned legacy fallback"));
+        }
+    });
+}
+
 fn local_composer() -> (Mercury, PathBuf) {
     let (mut app, _boot) = Mercury::new();
     let session = app

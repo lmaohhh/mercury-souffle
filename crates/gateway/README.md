@@ -1151,4 +1151,6 @@ The Rust transport test additionally connects this client to the real native Rus
 
 ### Local speech recognition
 
-The default voice-note service uses the [local Rust speech recognizer](../../docs/native-voice.md). It still requires an authorized media read and normalized PCM WAV. The recognizer downloads pinned weights on first use and transcribes locally, without the Python plugin host.
+The default voice-note service uses the [local Rust TinyASR recognizer](../../docs/native-voice.md#gateway-voice-notes) on Windows, Linux and macOS. It still requires an authorized media read and normalized PCM WAV. The gateway uses the profile's applied TinyASR language and requires its extracted language pack plus the shared Silero VAD already installed in that profile on the gateway machine. Recognition never downloads or repairs assets, and an unavailable pack or VAD does not select another backend.
+
+Use **Settings → Voice → Download & Apply** for a local profile before sending a voice note. The supported nonempty `tinyasr_language` in `voice-settings.json` takes precedence; supported legacy `locale`, saved app language and system language are migration fallbacks. On macOS, `locale` remains independent for Apple Speech microphone recognition. A pack installed on another desktop does not prepare a remote or headless gateway. No unattended installation CLI or remote installation API is documented here. See the [speech source and license notices](../../SPEECH-NOTICE).

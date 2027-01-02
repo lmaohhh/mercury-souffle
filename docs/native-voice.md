@@ -4,69 +4,75 @@
 
 ## Purpose
 
-Dictate, have a voice conversation, or turn on a wake phrase without a Python recognizer.
+Dictate, have a voice conversation, or turn on a wake phrase without sending the captured audio to a recognition service.
 
 ## Overview
 
-Windows and Linux use Mercury's Rust recognizer for dictation and conversation input. It runs quantized Whisper base on the CPU, without taking graphics memory. macOS desktop uses the system's on-device speech recognizer. The gateway uses the Rust recognizer for eligible voice notes. None of these paths use the Python plugin host.
+Windows and Linux use the Rust TinyASR recognizer for microphone dictation, voice conversations and wake listening. macOS microphone recognition continues to use Apple Speech and its installed on-device dictation language. Gateway voice notes use TinyASR on **Windows, Linux and macOS**; their language-pack controls are available in **Settings → Voice** on every platform. No recognizer is hosted by the Python plugin process.
 
-While the Rust recorder is listening for dictation or a conversation, the composer shows a small level meter beside the microphone, so you can tell whether sound is reaching Mercury. During dictation it also shows the words heard so far. These words are temporary: they come from the same recording and the same local model, appear only once the model is installed, and are replaced by the transcript when you finish. A preview never downloads or repairs the model: if a file is missing or damaged there are no previews, and the final transcript fetches it as usual. When the recording ends, by you or because the microphone stopped, a preview still being recognized is cancelled so the final transcript does not wait for it. A preview is never added to your draft or sent. Stopping, cancelling, changing chats or switching microphones clears it. Silence asks for no preview, one preview runs at a time at most every two seconds, and a recording longer than thirty seconds keeps its level meter and leaves the words to the final transcript.
+While a TinyASR microphone recording is listening on Windows or Linux, the composer shows an input-level meter. Dictation also shows provisional words from the same local recognizer. A preview runs only when the selected TinyASR pack and shared Silero VAD are already installed. It never downloads or repairs assets, is cancelled when capture ends, and is never placed in the draft. Without those assets, Mercury does not open the microphone for TinyASR recognition. This pack requirement does not change macOS Apple Speech microphone recognition.
 
-## Get started
+## Choose and install a language
 
-1. Review **Settings → Voice** and use the microphone button in chat. On Windows and Linux, Mercury downloads about 77 MiB of model files on first use and verifies them before loading. Subsequent recognition works offline.
-2. On Windows or Linux, leave **Wake phrase** blank for the language default or enter a custom phrase. Select **Save voice settings**, then turn on **Listen for a wake phrase**. Mercury listens at startup only if you enabled this option.
-3. Say the phrase on its own to start a voice conversation, or continue with your request in the same breath. If you already have a draft, the request is appended without sending it. On macOS, enable `/wake on`, say the default phrase, then wait for recording to start before speaking your request.
+1. Open **Settings → Voice**, choose a language in the TinyASR list, then press **Download & Apply**. The recommended group includes English, Chinese and Vietnamese, followed by a divider and the other supported languages. Chinese has separate Simplified and Traditional script choices.
+2. Download and extraction happen only after that button press. Mercury verifies the pinned gzip asset, extracts it to a plain `.tzf` model file, validates the model and every language routed to that pack together with the shared Silero VAD, and discards the compressed temporary file. Recognition never downloads or silently repairs an asset.
+3. A pending picker choice is not applied until installation and validation succeed. Previously installed language packs remain available. TinyASR microphone dictation and wake detection on Windows/Linux, and gateway voice notes on every platform, use the profile's applied TinyASR language. A missing or damaged pack or VAD makes TinyASR recognition unavailable; inference does not fetch replacements or switch to another backend.
 
-Leave **Language** blank to follow the app language. In English, Whisper detects the dictation language and uses English for wake detection. macOS uses its system recognizer. Enter a locale such as `fr` to override these defaults.
+The applied choice is stored as `tinyasr_language` in the profile's `voice-settings.json`. A supported, nonempty value takes precedence. Older profiles fall back through a supported legacy `locale`, the saved app language and then the system language. On macOS, `locale` still controls Apple Speech microphone recognition; applying a TinyASR gateway language does not change that microphone locale. Use the settings controls rather than editing this file during recognition.
 
-On Windows and Linux, the **Hey Mercury** default saved by older versions follows the app language when **Language** is blank. To keep that exact phrase across language changes, type **Hey Mercury** in **Wake phrase** and save. Clear the field and save to restore the automatic choice.
+TinyASR's pinned model repository revision is `688bb321efd4609a4ff1378647faba0a6ce4e48e`. One `.tzf` pack may serve multiple language/script codes; for example, English, Russian and Ukrainian share one pack, while Simplified and Traditional Chinese share `zh.tzf` but use distinct language codes. Only the chosen pack and shared VAD are needed for first setup.
 
-## Chinese speech · 中文语音 / 中文語音
+## Gateway voice notes
 
-The Simplified and Traditional Chinese interfaces default to `zh-CN` and `zh-TW` respectively. Both use **你好水星** as the default wake phrase. Windows and Linux accept a continuous request such as **你好水星打开笔记** or **你好水星打開筆記**.
+The gateway resolves the language from its own profile settings and requires that language's extracted pack plus the shared Silero VAD **already installed on the gateway machine**. This applies on macOS too, independently of Apple Speech microphone availability. The gateway never downloads or repairs models during voice-note recognition. A language selection by itself is not an installation.
 
-Whisper uses the same Chinese model token for both locales and may transcribe either script. For macOS, install the appropriate on-device dictation language. Read-aloud prefers an installed Mandarin voice for the selected region, then another Mandarin voice, then the system default. Choosing a specific voice overrides this selection.
+For a local gateway, apply the pack in **Settings → Voice** for the same profile before sending a voice note. A remote or headless gateway needs the assets and applied setting in that gateway's profile; installing a pack on a different desktop does not prepare it. This guide does not promise an unattended install command or a remote installation API. See the [gateway speech contract](../crates/gateway/README.md#local-speech-recognition) for its authorized-media requirements.
 
-If a microphone disconnects, cannot open, or loses permission, Mercury turns off wake listening. **Settings → Voice** shows the reason. Reconnect the device or grant permission, then choose **Retry wake listening** or enter `/wake on`. Changing chats and restarting the app leave listening off. A quiet recording or a temporary recognizer error can still rearm automatically. If this app build cannot start dictation, automatic listening pauses for this launch and your saved preference stays intact.
+## Dictation and wake phrases
 
-The recognizer works in memory. Only the model files are downloaded. Audio is not uploaded by the recognizer. Once you submit a transcribed command, its text is handled like any other message and may be sent to your configured model provider.
+Use the microphone button for a manual take. Provisional words are temporary; the final transcript is what may be inserted in the draft. Text is not sent until you send the message.
 
-Turn off **Read replies aloud** to stop automatic playback and clear a reply waiting for dictation to finish. The read button on an individual message remains available. **Stop speaking** cancels the current and queued audio. In a voice conversation, starting another spoken turn interrupts the previous reply. Switching chats or signing out ends playback. Turning off automatic reading during a spoken reply ends the conversation so the microphone stays off. A speaker failure ends the conversation without reopening the microphone. Changing speakers during playback also ends the conversation. A manual recording keeps running.
+On Windows and Linux, the default wake phrase follows the applied TinyASR language unless you enter and save a custom phrase. English defaults to **Hey Souffle** and Vietnamese to **Hey Sâu Phé**. Other authored localizations, including the Chinese candidate **嘿，舒芙蕾**, are candidate phrases awaiting language review; they have not been native-speaker validated. Check the displayed phrase or save your own. Custom phrases are saved separately for each applied language; switching languages restores that language's saved phrase. Clear the field and save to use its localized default. Older global custom phrases are retained as a visibly unassigned fallback, not guessed into a language entry; use **Use legacy phrase for this language** and Save to adopt one explicitly. Applying a language never relabels or deletes another language's custom phrase. Without the required language pack and shared VAD, wake listening stops with an explanation rather than switching models or downloading in the background. Wake requests respect any text already in the draft.
 
-Starting a voice conversation needs an installed speech voice. Without one Mercury explains the missing output instead of starting a silent conversation: ordinary dictation still works, and a wake request goes to the end of the draft and preserves selected text. A conversation whose speech output disappears ends with the reason.
+macOS microphone recognition and its platform-specific wake behavior continue to use system dictation languages. Install the appropriate on-device dictation language in macOS settings when needed. Separately select and apply the TinyASR pack for macOS gateway voice notes as described above.
+
+If a microphone disconnects, cannot open or loses permission, Mercury turns off wake listening and shows the reason in **Settings → Voice**. Reconnect the device or grant permission, then choose **Retry wake listening** or enter `/wake on`. Changing chats and restarting the app leave listening off. A quiet recording or a transient recognizer error can rearm automatically when the selected pack is available.
+
+## Privacy and speech output
+
+TinyASR recognition runs on the computer handling it: the desktop for Windows/Linux microphone capture, and the gateway host for gateway voice notes. Explicit setup downloads model files; TinyASR itself does not upload captured audio to a recognition service. A voice note still arrives through its messaging service or authorized media transport. Submitted transcribed text follows the same message and provider path as typed text.
+
+Turn off **Read replies aloud** to stop automatic playback and clear a reply waiting for dictation to finish. The read button on an individual message remains available. **Stop speaking** cancels current and queued audio. Starting another spoken turn interrupts the previous reply. Switching chats or signing out ends playback. Turning off automatic reading during a spoken reply ends the conversation so the microphone stays off. A speaker failure ends the conversation without reopening the microphone. Changing speakers during playback also ends the conversation; a manual recording keeps running.
+
+Starting a voice conversation needs an installed system speech voice. Without one, Mercury explains the missing output instead of starting a silent conversation. Ordinary dictation still works, and a wake request is appended to the draft while preserving selected text.
 
 ## Choose audio devices
 
 Open **Voice & Audio** and choose **Refresh devices**. Choose **System default** to follow the operating system, or select a microphone by name. Dictation, conversations and wake listening use the same input. The active input and sample rate appear while listening. Selections are saved on this computer outside profile settings.
 
-If the microphone stops during a manual recording on Windows or Linux, Mercury transcribes what it had already heard, adds those words to the draft and shows why the recording ended. Nothing is sent until you send it. A recording with no speech shows only the failure. If the words it had heard cannot be transcribed, both reasons are shown and it is still treated as a microphone failure, so wake listening stays off until you enable it again. If the microphone is missing or several inputs share its name, recording stops. Reconnect or rename the device, refresh the list, and select a unique input. Changing the microphone turns off wake listening. Enable it again when ready. When dictation is already finishing, Mercury keeps the transcript and uses the new input for the next recording.
+If a microphone stops during a manual recording on Windows or Linux, Mercury transcribes what it had already heard, adds those words to the draft and shows why the recording ended. Nothing is sent until you send it. A recording with no speech shows only the failure. If the words it heard cannot be transcribed, both reasons are shown and it remains a microphone failure, so wake listening stays off until re-enabled. If the microphone is missing or several inputs share its name, recording stops. Reconnect or rename the device, refresh the list, and select a unique input. Changing the microphone turns off wake listening. If dictation is already finishing, Mercury keeps the transcript and uses the new input for the next recording.
 
-On Linux you can also select a speaker. Mercury routes local eSpeak audio to the selected output. On macOS and Windows the system speech service manages the speaker. Use the operating system sound settings to switch it.
-
-## Offline setup
-
-You can preinstall the three pinned files below under `speech-models/whisper-base-q8` in the active profile data directory, or set `MERCURY_NATIVE_VOICE_MODEL` to a directory containing them. Rename the downloaded weights file to `model.gguf`. Mercury verifies all three checksums before loading them.
-
-| File | Source | SHA-256 |
-| --- | --- | --- |
-| `config.json` | [OpenAI Whisper base](https://huggingface.co/openai/whisper-base/tree/e37978b90ca9030d5170a5c07aadb050351a65bb) | `a153c53883a6799b6f056b4a8d1a515c9926d03994682ba88a7616618d7da0c1` |
-| `tokenizer.json` | [OpenAI Whisper base](https://huggingface.co/openai/whisper-base/tree/e37978b90ca9030d5170a5c07aadb050351a65bb) | `27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566` |
-| `model.gguf` | [Whisper base Q8_0 conversion](https://huggingface.co/oxide-lab/whisper-base-GGUF/blob/f4721d8552658ff921f4a572eb19f7fa5739e4cc/whisper-base-q8_0.gguf) | `7073e51db7ab02b38cc4fceeac39adc2d7a19beb98badf66aa708f4f0ac71aa9` |
+On Linux you can also select a speaker. Mercury routes local eSpeak audio to the selected output. On macOS and Windows the system speech service manages the speaker; use the operating system sound settings to switch it.
 
 ## Test it
 
-- Recognizer: `cargo test --locked -p mercury-native-speech`.
+- TinyASR adapter helpers: `cargo test --locked -p mercury-native-speech --lib`.
+- Language catalog and installer tests: `cargo test --locked -p mercury-engine --lib transcribe::`.
 - Desktop voice: `cargo test --locked -p mercury-desktop --lib voice::`.
-- Warm-model probe: `cargo run --locked --release -p mercury-native-speech --example wake_probe -- MODEL_DIR "Hey Jerry" CLIP.pcm ...`. Use 16 kHz signed 16-bit little-endian mono PCM. The probe reports each transcript, match and inference time. Compare first-use setup and a warm recognizer separately.
+- Warm-model probe: `cargo run --locked --release -p mercury-native-speech --example wake_probe -- MODEL.tzf VAD.onnx LANGUAGE "Hey Jerry" CLIP.pcm ...`. Use 16 kHz signed 16-bit little-endian mono PCM. The probe reports each transcript, wake match and inference time. `Hey Jerry` belongs to the checked-in synthetic fixture; it is not the product's default wake phrase.
+
+The **TinyASR focused checks** workflow runs these speech tests on Linux, Windows and macOS without packaging the app. It explicitly provisions the pinned English pack and VAD, checks the ignored fixture-test inventory, and runs the native, engine and gateway inference selectors with `--exact --ignored`. To run those opt-in tests manually, provision the fixture with `bash scripts/fetch-native-voice-test-model.sh DIRECTORY`, set `MERCURY_TEST_TINYASR_DIR` to that absolute directory, and use the selectors in [the workflow](../.github/workflows/tinyasr-checks.yml). Normal tests do not silently substitute for inference coverage.
+
+These commands describe checks to run on the final implementation; this guide is not evidence that a platform build, inference run, microphone test or accuracy/performance comparison has passed.
 
 ## Related docs
 
 - [Run your first chat](first-chat.md)
 - [Desktop verification](verification.md)
+- [Speech source and license notices](../SPEECH-NOTICE)
 
 ## Notes
 
-Windows and Linux match the wake phrase at the start of an utterance, ignoring punctuation and case. They wait for a pause before processing the request. The quantized model stays in RAM after first use. macOS looks for the greeting anywhere in the live transcript.
+Windows and Linux match the wake phrase at the start of an utterance, ignoring punctuation and case, and wait for a pause before processing the request. TinyASR loads the applied pack and shared VAD into memory for recognition. macOS checks its live system-recognizer transcript using its existing microphone behavior.
 
-Wake listening pauses during inference, dictation and speech playback. Quiet or very long utterances and names that the model spells differently can still be missed. Turn off the wake listener with `/wake off` or, on Windows and Linux, under **Settings → Voice**.
+Wake listening pauses during inference, dictation and speech playback. Quiet or very long utterances and names the recognizer spells differently can still be missed. Turn off wake listening with `/wake off` or, on Windows and Linux, under **Settings → Voice**.

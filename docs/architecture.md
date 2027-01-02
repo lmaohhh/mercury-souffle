@@ -40,6 +40,12 @@ Plugin prompt text joins this snapshot before the first model request. A fresh s
 
 The [engine route resolver](../crates/engine/src/inference.rs) keeps endpoint, model, group, and transport together for native and nested inference. The [gateway](../crates/gateway/src/provider_catalog.rs) supplies the saved profile or session choice and fences queued work against changed endpoint authority. Each provider request shares classified recovery for a rejected managed credential, a short transient failure, or a pre-output input-size refusal. Explicit context/input overflow can compact once and update the learned token window; whole-request byte caps can compact once without changing that window. Response/output or component-specific caps, malformed requests, authentication, quota, rate-limit and unrelated 4xx failures do not trigger compaction. The conversation driver checks a fallback's context window before sending and retains partial output in the terminal receipt when a turn stops.
 
+## Local speech ownership
+
+Windows/Linux microphone recognition and gateway voice notes on every platform use the engine's [TinyASR speech service](../crates/engine/src/transcribe.rs) and the [native adapter](../crates/native-speech/src/lib.rs). Desktop Voice settings own explicit language-pack installation and application; the gateway only recognizes with the applied language's extracted pack and shared VAD already available in its profile. Inference does not download, repair assets or choose another backend.
+
+The applied `tinyasr_language` in `voice-settings.json` is separate from macOS Apple Speech microphone `locale`. Supported nonempty TinyASR selection takes precedence; supported legacy locale, saved app language and system language are migration fallbacks. macOS Voice settings expose TinyASR pack management for gateway notes without replacing Apple Speech microphones. See [local voice setup](native-voice.md), the [gateway contract](../crates/gateway/README.md#local-speech-recognition) and [speech notices](../SPEECH-NOTICE).
+
 ## Responses model-turn-limit recovery
 
 A conversation can fit the token window and still reach the provider's limit

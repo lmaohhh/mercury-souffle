@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Stage the license texts for embedded Reliquary and verify the copies in release archives."""
+"""Stage required application/speech notices and verify exact copies in release archives."""
 
 import argparse
 import json
@@ -36,6 +36,10 @@ def notices(check_source=True):
     sources = {
         "Mercury-LICENSE": Path("LICENSE"),
         "Upstream-LICENSE": Path("LICENSE-UPSTREAM-AGENT"),
+        "SPEECH-NOTICE": Path("SPEECH-NOTICE"),
+        "TinyASR-Runtime-Apache-2.0": Path("licenses/TinyASR-Runtime-Apache-2.0"),
+        "TinyASR-Models-Apache-2.0": Path("licenses/TinyASR-Models-Apache-2.0"),
+        "Silero-VAD-MIT": Path("licenses/Silero-VAD-MIT"),
         "Compaction-Donor-MIT": Path("licenses/Compaction-Donor-MIT"),
         "Reliquary-NOTICE": notice,
         # Governance inherits the MPL text from the locked repository root.

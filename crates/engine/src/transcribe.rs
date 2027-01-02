@@ -1,456 +1,365 @@
-//! Shared local speech recognition for desktop capture and gateway voice notes.
-//! Only pinned model files ever go over the network; inference takes PCM in memory.
-use anyhow::{Context, Result, ensure};
+//! Shared local TinyASR recognition for desktop capture and gateway voice notes.
+//! Downloads are explicit UI actions; inference never fetches or repairs model files.
+use anyhow::{Context, Result};
 use mercury_native_speech::Recognizer;
 pub use mercury_native_speech::{speech_separator, wake_command};
-use ring::digest::{Context as Hasher, SHA256};
 use std::{
     fmt,
-    fs::{self, File},
-    io::{Read, Write},
-    path::{Path, PathBuf},
+    path::Path,
+    path::PathBuf,
     sync::{Arc, Mutex},
-    time::Duration,
 };
 use tokio_util::sync::CancellationToken;
 
-struct Asset {
-    name: &'static str,
-    bytes: u64,
-    sha256: &'static str,
-    url: &'static str,
+pub mod catalog;
+mod install;
+pub use install::{InstallOutcome, install_language};
+
+struct Loaded {
+    asr: PathBuf,
+    recognizer: Recognizer,
 }
-const ASSETS: &[Asset] = &[
-    Asset {
-        name: "config.json",
-        url: concat!(
-            "https://huggingface.co/openai/whisper-base/resolve/e37978b90ca9030d5170a5c07aadb050351a65bb",
-            "/config.json"
-        ),
-        bytes: 1983,
-        sha256: "a153c53883a6799b6f056b4a8d1a515c9926d03994682ba88a7616618d7da0c1",
-    },
-    Asset {
-        name: "tokenizer.json",
-        url: concat!(
-            "https://huggingface.co/openai/whisper-base/resolve/e37978b90ca9030d5170a5c07aadb050351a65bb",
-            "/tokenizer.json"
-        ),
-        bytes: 2480466,
-        sha256: "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566",
-    },
-    Asset {
-        name: "model.gguf",
-        url: "https://huggingface.co/oxide-lab/whisper-base-GGUF/resolve/f4721d8552658ff921f4a572eb19f7fa5739e4cc/whisper-base-q8_0.gguf",
-        bytes: 78_067_328,
-        sha256: "7073e51db7ab02b38cc4fceeac39adc2d7a19beb98badf66aa708f4f0ac71aa9",
-    },
-];
 
-/// Each desktop or gateway speech service loads the recognizer once, on demand.
+/// Each desktop or gateway speech service caches at most one loaded ASR pack.
 #[derive(Clone, Default)]
-pub struct Speech(Arc<Mutex<Option<Recognizer>>>);
+pub struct Speech(Arc<Mutex<Option<Loaded>>>);
 
-/// The local model could not be prepared or loaded.
+/// The selected local TinyASR pack or shared Silero VAD is not installed or could not load.
 #[derive(Debug)]
 pub struct ModelUnavailable;
 
 impl fmt::Display for ModelUnavailable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("The local speech model is unavailable")
+        formatter.write_str("The selected TinyASR language pack is unavailable")
     }
 }
 
+impl std::error::Error for ModelUnavailable {}
+
 impl Speech {
-    /// Recognize speech, fetching the pinned model first when it is missing or damaged.
+    /// Recognize with the selected language. This method never downloads or repairs models.
     pub async fn transcribe(
         &self,
         data: PathBuf,
         samples: Vec<i16>,
-        locale: String,
+        language: String,
         cancelled: CancellationToken,
     ) -> Result<String> {
-        self.recognize(data, samples, locale, cancelled, true).await
+        self.recognize(data, samples, language, cancelled).await
     }
 
-    /// Recognize speech with the model already on this computer. A missing or damaged file is
-    /// an error: nothing is downloaded, created or repaired.
+    /// Recognize with the selected model already on this computer; never download or repair it.
     pub async fn transcribe_installed(
         &self,
         data: PathBuf,
         samples: Vec<i16>,
-        locale: String,
+        language: String,
         cancelled: CancellationToken,
     ) -> Result<String> {
-        self.recognize(data, samples, locale, cancelled, false).await
+        self.recognize(data, samples, language, cancelled).await
     }
 
     async fn recognize(
         &self,
         data: PathBuf,
         samples: Vec<i16>,
-        locale: String,
+        language: String,
         cancelled: CancellationToken,
-        fetch: bool,
     ) -> Result<String> {
         if samples.is_empty() || cancelled.is_cancelled() {
             return Ok(String::new());
         }
+        let language = catalog::normalize_language_code(&language)
+            .ok_or_else(|| anyhow::anyhow!("Unsupported TinyASR language code {language:?}"))?
+            .to_owned();
+        let (asr, vad) = install::model_paths(&data, &language)
+            .filter(|(asr, vad)| {
+                install::is_language_installed(&data, &language) && asr.is_file() && vad.is_file()
+            })
+            .ok_or_else(|| anyhow::Error::new(ModelUnavailable))?;
         let cache = self.0.clone();
-        let runtime = tokio::runtime::Handle::current();
         tokio::task::spawn_blocking(move || {
-            let mut recognizer = cache
-                .lock()
-                .map_err(|_| anyhow::anyhow!("Speech worker stopped"))?;
             if cancelled.is_cancelled() {
                 return Ok(String::new());
             }
-            if recognizer.is_none() {
-                let dir = if fetch {
-                    runtime.block_on(prepare_model(&data, &cancelled))
-                } else {
-                    installed_model(&model_dir(&data), &cancelled)
+            with_active_cache(&cache, &cancelled, |cache| {
+                if cache.as_ref().is_none_or(|loaded| loaded.asr != asr) {
+                    let recognizer = Recognizer::load(&asr, &vad).context(ModelUnavailable)?;
+                    // Reject a loadable wrong pack before it can poison the path-keyed cache.
+                    let pack = catalog::pack_for_language(&language)
+                        .expect("normalization returns a manifest language");
+                    for routed in pack.languages {
+                        recognizer
+                            .validate_language(routed)
+                            .context(ModelUnavailable)?;
+                    }
+                    *cache = Some(Loaded {
+                        asr: asr.clone(),
+                        recognizer,
+                    });
                 }
-                .context(ModelUnavailable)?;
                 if cancelled.is_cancelled() {
                     return Ok(String::new());
                 }
-                *recognizer = Some(Recognizer::load(&dir).context(ModelUnavailable)?);
-            }
-            recognizer
-                .as_mut()
-                .expect("speech model initialized")
-                .transcribe(&samples, &locale, || cancelled.is_cancelled())
+                cache
+                    .as_mut()
+                    .expect("TinyASR model was just initialized")
+                    .recognizer
+                    .transcribe(&samples, &language, || cancelled.is_cancelled())
+                    .context(ModelUnavailable)
+            })
         })
         .await?
     }
 }
 
-fn model_dir(data: &Path) -> PathBuf {
-    std::env::var_os("MERCURY_NATIVE_VOICE_MODEL")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| data.join("speech-models").join("whisper-base-q8"))
-}
-
-/// Cheap check for the first-use banner. Actual loads verify every checksum.
-pub fn installed(data: &Path) -> bool {
-    assets_installed(&model_dir(data))
-}
-
-fn assets_installed(dir: &Path) -> bool {
-    ASSETS.iter().all(|asset| {
-        fs::metadata(dir.join(asset.name))
-            .is_ok_and(|meta| meta.is_file() && meta.len() == asset.bytes)
-    })
-}
-
-/// The model directory, when every pinned file in it is present and intact.
-fn installed_model(dir: &Path, cancelled: &CancellationToken) -> Result<PathBuf> {
-    for asset in ASSETS {
-        ensure!(
-            valid(&dir.join(asset.name), asset, cancelled)?,
-            "Invalid or missing {} in {}",
-            asset.name,
-            dir.display()
-        );
-    }
-    Ok(dir.to_owned())
-}
-
-async fn prepare_model(data: &Path, cancelled: &CancellationToken) -> Result<PathBuf> {
-    let dir = model_dir(data);
-    let overridden = std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_some();
-    if overridden {
-        return installed_model(&dir, cancelled);
-    }
-    fs::create_dir_all(&dir)?;
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(".model.lock"))?;
-    while !model_lock_acquired(fs2::FileExt::try_lock_exclusive(&lock))? {
-        tokio::select! {
-            _ = cancelled.cancelled() => anyhow::bail!("Speech setup cancelled"),
-            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
-        }
-    }
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(15))
-        .read_timeout(Duration::from_secs(30))
-        .timeout(Duration::from_secs(600))
-        .https_only(true)
-        .build()?;
-    prepare_model_assets(&dir, ASSETS, cancelled, async |asset, path| {
-        download(&client, asset.url, asset, path, cancelled).await
-    })
-    .await?;
-    Ok(dir)
-}
-
-async fn prepare_model_assets(
-    dir: &Path,
-    assets: &[Asset],
+fn with_active_cache<T>(
+    cache: &Mutex<T>,
     cancelled: &CancellationToken,
-    mut fetch: impl AsyncFnMut(&Asset, &Path) -> Result<()>,
-) -> Result<()> {
-    for asset in assets {
-        let path = dir.join(asset.name);
-        if !valid(&path, asset, cancelled)? {
-            fetch(asset, &path).await.with_context(|| {
-                format!(
-                    "Could not download {} for local speech recognition",
-                    asset.name
-                )
-            })?;
-        }
+    operation: impl FnOnce(&mut T) -> Result<String>,
+) -> Result<String> {
+    let mut cache = cache
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Speech worker stopped"))?;
+    // A waiter can be cancelled after admission, before the current owner releases it.
+    if cancelled.is_cancelled() {
+        return Ok(String::new());
     }
-    Ok(())
-}
-
-fn model_lock_acquired(result: std::io::Result<()>) -> Result<bool> {
-    match result {
-        Ok(()) => Ok(true),
-        Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-            Ok(false)
-        }
-        Err(error) => Err(error).context("Could not lock the local speech model"),
-    }
-}
-
-fn matches_hash(hash: Hasher, wanted: &str) -> bool {
-    let actual: String = hash
-        .finish()
-        .as_ref()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    actual == wanted
-}
-
-fn valid(path: &Path, asset: &Asset, cancelled: &CancellationToken) -> Result<bool> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(error.into()),
-    };
-    if file.metadata()?.len() != asset.bytes {
-        return Ok(false);
-    }
-    let mut digest = Hasher::new(&SHA256);
-    let mut buf = [0; 65_536];
-    loop {
-        ensure!(!cancelled.is_cancelled(), "Speech setup cancelled");
-        let read = file.read(&mut buf)?;
-        if read == 0 {
-            break;
-        }
-        digest.update(&buf[..read]);
-    }
-    Ok(matches_hash(digest, asset.sha256))
-}
-
-async fn download(
-    client: &reqwest::Client,
-    url: &str,
-    asset: &Asset,
-    path: &Path,
-    cancelled: &CancellationToken,
-) -> Result<()> {
-    let request = client.get(url).send();
-    let response = tokio::select! {
-        _ = cancelled.cancelled() => anyhow::bail!("Speech setup cancelled"),
-        response = request => response?.error_for_status()?,
-    };
-    store_download(response, asset, path, cancelled).await
-}
-
-async fn store_download(
-    mut response: reqwest::Response,
-    asset: &Asset,
-    path: &Path,
-    cancelled: &CancellationToken,
-) -> Result<()> {
-    let mut staged =
-        tempfile::NamedTempFile::new_in(path.parent().context("Missing model directory")?)?;
-    let mut digest = Hasher::new(&SHA256);
-    let mut bytes = 0u64;
-    loop {
-        let next = tokio::select! {
-            _ = cancelled.cancelled() => anyhow::bail!("Speech setup cancelled"),
-            chunk = response.chunk() => chunk?,
-        };
-        let Some(chunk) = next else { break };
-        bytes += u64::try_from(chunk.len())?;
-        ensure!(
-            bytes <= asset.bytes,
-            "Speech model file exceeds its expected size"
-        );
-        digest.update(&chunk);
-        staged.write_all(&chunk)?;
-    }
-    ensure!(
-        bytes == asset.bytes && matches_hash(digest, asset.sha256),
-        "Speech model checksum mismatch"
-    );
-    ensure!(!cancelled.is_cancelled(), "Speech setup cancelled");
-    staged.as_file().sync_all()?;
-    staged.persist(path)?;
-    Ok(())
+    operation(&mut cache)
 }
 
 #[cfg(test)]
+mod lifecycle_tests;
+
+/// Cheap on-disk readiness check for one exact TinyASR language code.
+pub fn installed(data: &Path, language: &str) -> bool {
+    install::is_language_installed(data, language)
+}
+
+/// All language codes whose extracted pack and shared VAD appear installed.
+pub fn installed_languages(data: &Path) -> Vec<&'static str> {
+    install::installed_languages(data)
+}
+
+/// Gateway voice notes on every platform use the profile's selected TinyASR language.
+/// Keep the native macOS microphone locale independent. Older profiles fall back
+/// through their supported voice locale, saved app language, then system language.
+pub fn profile_language(data: &Path) -> String {
+    saved_language(data, "voice-settings.json", "tinyasr_language")
+        .or_else(|| saved_language(data, "voice-settings.json", "locale"))
+        .or_else(|| saved_language(data, "appearance-preferences.json", "language"))
+        .unwrap_or_else(|| {
+            catalog::normalize_language_code(crate::language::Language::detect().speech_locale())
+                .unwrap_or("en")
+        })
+        .to_owned()
+}
+
+fn saved_language(data: &Path, file: &str, key: &str) -> Option<&'static str> {
+    let bytes = std::fs::read(data.join(file)).ok()?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    catalog::normalize_language_code(value.get(key)?.as_str()?)
+}
+#[cfg(test)]
 mod tests {
     use super::*;
-    const FIXTURE: Asset = Asset {
-        name: "model",
-        url: "",
-        bytes: 3,
-        sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
-    };
+    use std::fs;
 
-    /// A same-size model that fails its checksum passes the cheap `installed` check. The
-    /// installed-only path refuses it and a missing model alike, and leaves both as it found
-    /// them: nothing is created, replaced or fetched.
-    #[tokio::test]
-    async fn installed_only_recognition_refuses_a_damaged_or_missing_model_without_touching_it() {
-        if std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_some() {
-            return;
-        }
-        let home = tempfile::tempdir().unwrap();
-        let dir = model_dir(home.path());
-        fs::create_dir_all(&dir).unwrap();
-        for asset in ASSETS {
-            File::create(dir.join(asset.name)).unwrap().set_len(asset.bytes).unwrap();
-        }
-        assert!(installed(home.path()));
-        let listing = |dir: &Path| {
-            let mut names: Vec<_> = fs::read_dir(dir).unwrap().map(|entry| entry.unwrap().file_name()).collect();
-            names.sort();
-            names
-        };
-        let before = listing(&dir);
-        let speech = Speech::default();
-        let live = CancellationToken::new();
-        let error = speech
-            .transcribe_installed(home.path().to_owned(), vec![1, 2], String::new(), live.clone())
-            .await
-            .unwrap_err();
-        assert!(error.downcast_ref::<ModelUnavailable>().is_some(), "{error:#}");
-        assert!(format!("{error:#}").contains("Invalid or missing config.json"), "{error:#}");
-        assert_eq!(listing(&dir), before, "no lock, download or replacement appeared");
-        assert!(speech.0.lock().unwrap().is_none());
-
-        // The model is removed during a take: still no preview and no download.
-        fs::remove_dir_all(&dir).unwrap();
-        assert!(!installed(home.path()));
-        let error = speech
-            .transcribe_installed(home.path().to_owned(), vec![1, 2], String::new(), live)
-            .await
-            .unwrap_err();
-        assert!(error.downcast_ref::<ModelUnavailable>().is_some(), "{error:#}");
-        assert!(!dir.exists(), "the model folder is not recreated");
+    #[test]
+    fn pinned_pack_layout_is_profile_scoped_and_chinese_scripts_share_one_model() {
+        let data = Path::new("profile");
+        let hans = install::model_paths(data, "zh-Hans").unwrap();
+        let hant = install::model_paths(data, "zh-Hant").unwrap();
+        assert_eq!(hans, hant);
+        assert!(hans.0.ends_with("speech-models/tinyasr/packs/zh.tzf"));
+        assert!(hans.1.ends_with("speech-models/tinyasr/silero_vad.onnx"));
     }
 
     #[test]
-    fn installed_requires_every_asset_to_be_a_regular_file_of_the_pinned_size() {
+    fn selected_language_is_not_reported_installed_when_any_required_file_is_missing() {
         let home = tempfile::tempdir().unwrap();
-        let dir = home.path().join("assets");
-        fs::create_dir_all(&dir).unwrap();
-        assert!(!assets_installed(&dir));
-        for asset in ASSETS {
-            File::create(dir.join(asset.name))
-                .unwrap()
-                .set_len(asset.bytes)
+        assert!(!installed(home.path(), "en"));
+        let (asr, vad) = install::model_paths(home.path(), "en").unwrap();
+        fs::create_dir_all(asr.parent().unwrap()).unwrap();
+        fs::write(&asr, b"TZF3 model").unwrap();
+        assert!(!installed(home.path(), "en"));
+        fs::write(&vad, b"onnx").unwrap();
+        assert!(installed(home.path(), "en"));
+        assert!(!installed(home.path(), "xx"));
+    }
+
+    #[test]
+    fn gateway_language_follows_the_profile_voice_setting_and_defaults_to_english() {
+        let home = tempfile::tempdir().unwrap();
+        let fallback = crate::language::Language::detect().speech_locale();
+        assert_eq!(
+            profile_language(home.path()),
+            catalog::normalize_language_code(fallback).unwrap_or("en")
+        );
+        std::fs::write(
+            home.path().join("appearance-preferences.json"),
+            r#"{"language":"en"}"#,
+        )
+        .unwrap();
+        assert_eq!(profile_language(home.path()), "en");
+        std::fs::write(
+            home.path().join("appearance-preferences.json"),
+            r#"{"language":"zh-Hans"}"#,
+        )
+        .unwrap();
+        assert_eq!(profile_language(home.path()), "zh-Hans");
+        std::fs::write(
+            home.path().join("voice-settings.json"),
+            r#"{"locale":"zh-TW"}"#,
+        )
+        .unwrap();
+        assert_eq!(profile_language(home.path()), "zh-Hant");
+        std::fs::write(
+            home.path().join("voice-settings.json"),
+            r#"{"locale":"fr-CA"}"#,
+        )
+        .unwrap();
+        assert_eq!(profile_language(home.path()), "fr");
+        std::fs::write(
+            home.path().join("voice-settings.json"),
+            r#"{"locale":"unsupported"}"#,
+        )
+        .unwrap();
+        assert_eq!(profile_language(home.path()), "zh-Hans");
+        std::fs::write(home.path().join("voice-settings.json"), r#"{"locale":""}"#).unwrap();
+        assert_eq!(profile_language(home.path()), "zh-Hans");
+    }
+
+    #[test]
+    fn explicit_tinyasr_language_wins_without_changing_native_macos_locale() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("appearance-preferences.json"),
+            r#"{"language":"zh-Hans"}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.path().join("voice-settings.json"),
+            r#"{"locale":"en-US","tinyasr_language":"vi"}"#,
+        )
+        .unwrap();
+        assert_eq!(profile_language(home.path()), "vi");
+        let saved: serde_json::Value =
+            serde_json::from_slice(&fs::read(home.path().join("voice-settings.json")).unwrap())
                 .unwrap();
+        assert_eq!(saved["locale"], "en-US");
+        fs::write(
+            home.path().join("voice-settings.json"),
+            r#"{"locale":"fr-CA","tinyasr_language":"zh_TW"}"#,
+        )
+        .unwrap();
+        assert_eq!(profile_language(home.path()), "zh-Hant");
+    }
+
+    #[test]
+    fn empty_or_unsupported_explicit_selection_preserves_legacy_fallback() {
+        let home = tempfile::tempdir().unwrap();
+        fs::write(
+            home.path().join("appearance-preferences.json"),
+            r#"{"language":"zh-Hans"}"#,
+        )
+        .unwrap();
+        for selected in ["", "unsupported"] {
+            let voice = serde_json::json!({"locale":"vi-VN", "tinyasr_language":selected});
+            fs::write(
+                home.path().join("voice-settings.json"),
+                serde_json::to_vec(&voice).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(profile_language(home.path()), "vi");
         }
-        assert!(assets_installed(&dir));
-        let path = dir.join(ASSETS[0].name);
-        fs::write(&path, b"partial").unwrap();
-        assert!(!assets_installed(&dir));
-        fs::remove_file(&path).unwrap();
-        fs::create_dir(&path).unwrap();
-        assert!(!assets_installed(&dir));
+        fs::write(
+            home.path().join("voice-settings.json"),
+            r#"{"locale":"unsupported","tinyasr_language":"unsupported"}"#,
+        )
+        .unwrap();
+        assert_eq!(profile_language(home.path()), "zh-Hans");
+        fs::write(home.path().join("voice-settings.json"), b"not JSON").unwrap();
+        assert_eq!(profile_language(home.path()), "zh-Hans");
     }
 
     #[tokio::test]
-    async fn empty_and_cancelled_speech_never_need_a_model() {
+    async fn empty_or_cancelled_recognition_never_creates_or_downloads_models() {
         let home = tempfile::tempdir().unwrap();
         let speech = Speech::default();
-        for samples in [vec![], vec![512; 500]] {
-            let cancel = CancellationToken::new();
-            if !samples.is_empty() {
-                cancel.cancel();
-            }
-            let transcript = speech
-                .transcribe(home.path().to_path_buf(), samples, "en".into(), cancel)
+        assert_eq!(
+            speech
+                .transcribe(
+                    home.path().to_owned(),
+                    vec![],
+                    "en".into(),
+                    CancellationToken::new()
+                )
                 .await
-                .unwrap();
-            assert_eq!(transcript, "");
-        }
-        assert_eq!(fs::read_dir(home.path()).unwrap().count(), 0);
+                .unwrap(),
+            ""
+        );
+        let cancelled = CancellationToken::new();
+        cancelled.cancel();
+        assert_eq!(
+            speech
+                .transcribe(
+                    home.path().to_owned(),
+                    vec![512; 500],
+                    "en".into(),
+                    cancelled
+                )
+                .await
+                .unwrap(),
+            ""
+        );
+        assert!(!home.path().join("speech-models").exists());
     }
 
     #[tokio::test]
-    async fn model_setup_errors_keep_their_kind_and_diagnostic() -> Result<()> {
-        if std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_some() {
-            return Ok(());
-        }
-        let home = tempfile::tempdir()?;
-        fs::write(home.path().join("speech-models"), b"blocked model directory")?;
-        // Setup itself fails: no model directory is reported for one that cannot exist.
-        assert!(prepare_model(home.path(), &CancellationToken::new()).await.is_err());
+    async fn recognition_never_downloads_a_missing_selected_language() {
+        let home = tempfile::tempdir().unwrap();
         let error = Speech::default()
             .transcribe(
-                home.path().to_path_buf(),
+                home.path().to_owned(),
                 vec![512; 500],
                 "en".into(),
                 CancellationToken::new(),
             )
             .await
             .unwrap_err();
-        assert!(error.is::<ModelUnavailable>());
-        assert_eq!(error.to_string(), "The local speech model is unavailable");
-        assert!(error.chain().any(|cause| cause.is::<std::io::Error>()));
-        Ok(())
+        assert!(
+            error.downcast_ref::<ModelUnavailable>().is_some(),
+            "{error:#}"
+        );
+        assert!(!home.path().join("speech-models").exists());
     }
 
     #[tokio::test]
-    async fn pinned_speech_model_transcribes_pcm_without_writing_a_recording() -> Result<()> {
-        let Some(dir) = std::env::var_os("MERCURY_TEST_WHISPER_MODEL") else {
-            return Ok(());
-        };
+    #[ignore = "requires the pinned TinyASR pack and VAD fixture; run explicitly in CI"]
+    async fn pinned_tinyasr_speech_transcribes_pcm_and_matches_a_custom_wake_phrase() -> Result<()>
+    {
+        let source = PathBuf::from(
+            std::env::var_os("MERCURY_TEST_TINYASR_DIR")
+                .context("Provision the pinned TinyASR fixture before running this test")?,
+        );
         let home = tempfile::tempdir()?;
-        let profile_model = home.path().join("speech-models").join("whisper-base-q8");
-        let use_profile = std::env::var_os("MERCURY_NATIVE_VOICE_MODEL").is_none();
-        let speech = if use_profile {
-            assert_eq!(model_dir(home.path()), profile_model);
-            assert!(!installed(home.path()));
-            fs::create_dir_all(&profile_model)?;
-            for asset in ASSETS {
-                fs::copy(
-                    Path::new(&dir).join(asset.name),
-                    profile_model.join(asset.name),
-                )?;
-            }
-            assert!(installed(home.path()));
-            Speech::default()
-        } else {
-            let model = Recognizer::load(Path::new(&dir))?;
-            Speech(Arc::new(Mutex::new(Some(model))))
-        };
+        let (asr, vad) = install::model_paths(home.path(), "en").expect("pinned en route");
+        fs::create_dir_all(asr.parent().context("pack dir")?)?;
+        fs::copy(source.join("en-ru-uk.tzf"), &asr)?;
+        fs::copy(source.join("silero_vad.onnx"), &vad)?;
         let samples = include_bytes!("../../native-speech/tests/fixtures/1.pcm")
             .chunks_exact(2)
             .map(|sample| i16::from_le_bytes([sample[0], sample[1]]))
             .collect();
-        let cancelled = CancellationToken::new();
-        let _cancel_on_drop = cancelled.clone().drop_guard();
-        let transcript = tokio::time::timeout(
-            Duration::from_secs(60),
-            speech.transcribe(home.path().to_path_buf(), samples, "en".into(), cancelled),
-        )
-        .await??;
+        let transcript = Speech::default()
+            .transcribe(
+                home.path().to_owned(),
+                samples,
+                "en".into(),
+                CancellationToken::new(),
+            )
+            .await?;
         let command = wake_command("hey jerry", &transcript)
             .with_context(|| format!("expected the fixture wake phrase in {transcript:?}"))?;
         assert_eq!(
@@ -459,118 +368,104 @@ mod tests {
                 .to_ascii_lowercase(),
             "turn down the volume"
         );
-        assert_eq!(fs::read_dir(home.path())?.count(), usize::from(use_profile));
-        if use_profile {
-            assert_eq!(fs::read_dir(profile_model)?.count(), ASSETS.len() + 1);
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn model_lock_retries_only_contention() {
-        assert!(model_lock_acquired(Ok(())).unwrap());
-        assert!(!model_lock_acquired(Err(fs2::lock_contended_error())).unwrap());
-        assert!(model_lock_acquired(Err(std::io::Error::other("lock unavailable"))).is_err());
-    }
-
-    #[tokio::test]
-    async fn model_preparation_fetches_only_unverified_assets() -> Result<()> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join(FIXTURE.name);
-        let cancel = CancellationToken::new();
-        for (bytes, expected_fetches) in [(b"abc", 0), (b"xyz", 1)] {
-            fs::write(&path, bytes)?;
-            let fetches = std::cell::Cell::new(0);
-            prepare_model_assets(
-                dir.path(),
-                std::slice::from_ref(&FIXTURE),
-                &cancel,
-                async |_, target| {
-                    fetches.set(fetches.get() + 1);
-                    fs::write(target, b"abc")?;
-                    Ok(())
-                },
+        assert_eq!(installed_languages(home.path()), ["en", "ru", "uk"]);
+        let service = Speech::default();
+        let pcm = || {
+            include_bytes!("../../native-speech/tests/fixtures/1.pcm")
+                .chunks_exact(2)
+                .map(|word| i16::from_le_bytes([word[0], word[1]]))
+                .collect()
+        };
+        let original = service
+            .transcribe(
+                home.path().to_owned(),
+                pcm(),
+                "en".into(),
+                CancellationToken::new(),
             )
             .await?;
-            assert_eq!(fetches.get(), expected_fetches);
-            assert_eq!(fs::read(&path)?, b"abc");
-        }
-        Ok(())
-    }
-
-    #[test]
-    fn validation_distinguishes_missing_bad_cancelled_and_unreadable_assets() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join(FIXTURE.name);
-        let cancel = CancellationToken::new();
-        assert!(!valid(&dest, &FIXTURE, &cancel).unwrap());
-        std::fs::write(&dest, b"ab").unwrap();
-        assert!(!valid(&dest, &FIXTURE, &cancel).unwrap());
-        std::fs::write(&dest, b"abc").unwrap();
-        assert!(valid(&dest, &FIXTURE, &cancel).unwrap());
-        cancel.cancel();
-        assert!(valid(&dest, &FIXTURE, &cancel).is_err());
-
-        let not_a_directory = dest.join("nested");
-        #[cfg(unix)]
-        assert!(valid(&not_a_directory, &FIXTURE, &CancellationToken::new()).is_err());
-        #[cfg(not(unix))]
-        let _ = not_a_directory;
-    }
-
-    #[tokio::test]
-    async fn only_verified_complete_model_assets_are_published() {
-        use axum::{Router, routing::get};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let base = format!("http://{}", listener.local_addr().unwrap());
-        tokio::spawn(async move {
-            axum::serve(
-                listener,
-                Router::new()
-                    .route("/good", get(|| async { "abc" }))
-                    .route("/wrong", get(|| async { "xyz" }))
-                    .route("/oversize", get(|| async { "abcd" })),
+        let other = tempfile::tempdir()?;
+        let missing = service
+            .transcribe(
+                other.path().to_owned(),
+                pcm(),
+                "en".into(),
+                CancellationToken::new(),
             )
             .await
-            .unwrap();
-        });
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join(FIXTURE.name);
-        let client = reqwest::Client::new();
-        let cancel = CancellationToken::new();
-        for endpoint in ["wrong", "oversize"] {
-            assert!(
-                download(
-                    &client,
-                    &format!("{base}/{endpoint}"),
-                    &FIXTURE,
-                    &target,
-                    &cancel
+            .unwrap_err();
+        assert!(missing.is::<ModelUnavailable>());
+        let (other_asr, other_vad) = install::model_paths(other.path(), "en").unwrap();
+        fs::create_dir_all(other_asr.parent().unwrap())?;
+        fs::write(&other_asr, b"TZF3 malformed but installed-looking fixture")?;
+        fs::write(&other_vad, b"malformed ONNX fixture")?;
+        let invalid = service
+            .transcribe(
+                other.path().to_owned(),
+                pcm(),
+                "en".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(invalid.is::<ModelUnavailable>());
+        assert_eq!(
+            service
+                .transcribe(
+                    home.path().to_owned(),
+                    pcm(),
+                    "en".into(),
+                    CancellationToken::new()
                 )
-                .await
-                .is_err()
-            );
-            assert!(!target.exists());
-        }
-        assert!(
-            download(
-                &client,
-                &format!("{base}/missing"),
-                &FIXTURE,
-                &target,
-                &cancel
+                .await?,
+            original
+        );
+        // A loadable wrong-language pair must not replace the working cache. A
+        // later explicit repair uses the same path, so retaining this pair would
+        // otherwise keep recognition broken after successful Download & Apply.
+        let wrong_pack = tempfile::tempdir()?;
+        let (wrong_asr, wrong_vad) = install::model_paths(wrong_pack.path(), "vi").unwrap();
+        fs::create_dir_all(wrong_asr.parent().unwrap())?;
+        fs::copy(source.join("en-ru-uk.tzf"), &wrong_asr)?;
+        fs::copy(source.join("silero_vad.onnx"), &wrong_vad)?;
+        let wrong_language = service
+            .transcribe(
+                wrong_pack.path().to_owned(),
+                pcm(),
+                "vi".into(),
+                CancellationToken::new(),
             )
             .await
-            .is_err()
-        );
-        assert!(!target.exists());
+            .unwrap_err();
+        assert!(wrong_language.is::<ModelUnavailable>());
         assert!(
-            download(&client, &format!("{base}/good"), &FIXTURE, &target, &cancel)
-                .await
-                .is_ok()
+            format!("{wrong_language:#}").contains("does not have the language given"),
+            "expected the capability rejection, got {wrong_language:#}"
         );
-        assert!(valid(&target, &FIXTURE, &cancel).unwrap());
-        fs::write(&target, "xyz").unwrap();
-        assert!(!valid(&target, &FIXTURE, &cancel).unwrap());
+        {
+            let cache = service.0.lock().expect("speech cache mutex");
+            assert_eq!(
+                cache.as_ref().expect("working English cache").asr,
+                asr,
+                "a loadable unsupported pack must not replace the working cache"
+            );
+        }
+        let absent_vi = service
+            .transcribe(
+                home.path().to_owned(),
+                pcm(),
+                "vi".into(),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap_err();
+        assert!(absent_vi.is::<ModelUnavailable>());
+        assert!(
+            !home
+                .path()
+                .join("speech-models/tinyasr/packs/vi.tzf")
+                .exists()
+        );
+        Ok(())
     }
 }

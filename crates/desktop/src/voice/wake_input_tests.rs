@@ -75,6 +75,7 @@ fn retry_accepts_one_current_listener_and_stale_failures_cannot_stop_it() {
         #[cfg(not(target_os = "macos"))]
         {
             app.voice.microphone = recorder::SILENT_MICROPHONE;
+            tinyasr_tests::installed_fixture(app.voice.preferences.tinyasr_language());
             let _ = app.voice_update(Action::WakeArm);
             assert!(app.voice.input.is_some());
         }
@@ -175,7 +176,7 @@ fn the_watchdog_only_stops_the_current_listener_and_conversation_stop_is_final()
         app.running = true; // Retry without opening the microphone.
         let _ = app.voice_update(Action::Wake(true));
         assert!(app.voice.preferences.wake_word && app.voice.wake_failure.is_none());
-        assert!(app.banner.as_ref().unwrap().text.contains("请说“你好水星”"));
+        assert!(app.banner.as_ref().unwrap().text.contains("请说“嘿，舒芙蕾”"));
         crate::i18n::activate(None);
 
         let mut idle = listening();

@@ -9,7 +9,7 @@
 - [Run and troubleshoot the app](local-runtime.md) for startup, configuration, profiles, logs, and backups.
 - [Build, test, and ship](development.md) to see what CI checks and how to run the relevant parts.
 
-- [Use local voice](native-voice.md) with local Rust transcription and a custom wake phrase.
+- [Use local voice](native-voice.md) for TinyASR pack setup, all-platform gateway voice notes, Windows/Linux microphone recognition and custom wake phrases; macOS microphones retain Apple Speech.
 - [Computer use foundation](computer-use.md) for the pinned, fail-closed CUA adapter and its authority boundaries.
 
 - [Use Warlock](warlock.md) to index a project, trace a refactor, and review architecture policy.
@@ -21,6 +21,7 @@
 Start with [the workflow tracker](https://github.com/itsflownium/mercury-hermes-rust-rewrite/issues/326) for dependencies and acceptance tests. The [first milestone](https://github.com/itsflownium/mercury-hermes-rust-rewrite/milestone/1) covers profile migration and restart. Review [the backend plan](../BACKEND_PARITY_PLAN.md) for implementation order and [the verification map](verification.md) for tests already in the tree.
 
 - [Client feature coverage](../FEATURE_PARITY.md), [desktop comparisons](../crates/desktop/FEATURE_PARITY.md) and [gateway method inventory](../API_PARITY_REPORT.md) record different baselines. Check the comparison version before relying on a method count.
+- [TinyASR integration notes](native-voice-asr-investigation.md) preserve pinned feasibility context and verification limits; the [local voice guide](native-voice.md) describes the replacement contract.
 - [Native Exa tools and profile key storage](architecture.md#send-run-and-save) and their [synthetic verification coverage](verification.md#implementation-coverage).
 - [Messaging rollout](../BACKEND_PARITY_PLAN.md#messaging-implementation-order) covers bundled transports and proposed additions. [Package migration](../crates/library/README.md#review-messaging-connections) covers existing catalog and Labs connections separately.
 - [CLIProxyAPI qualification](../crates/providers/cliproxyapi/PARITY_SPEC.md#open-plugin-acceptance) distinguishes local fixtures from live vendor and billing checks.

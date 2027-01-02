@@ -25,19 +25,9 @@ incremental = false
 inherits = "dev"
 incremental = true
 
-# Keep real-model neural speech fixtures practical for each mutation.
-[profile.mutants.package.candle-core]
+# Pure Rust TinyASR kernels in explicit fixture and mutation tests.
+[profile.mutants.package.tinyasr]
 opt-level = 2
-
-[profile.mutants.package.candle-nn]
-opt-level = 2
-
-[profile.mutants.package.candle-transformers]
-opt-level = 2
-
-[profile.mutants.package.rustfft]
-opt-level = 2
-
 [profile.release]
 opt-level = 3
 lto = "fat"

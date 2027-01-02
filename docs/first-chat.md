@@ -215,7 +215,7 @@ Open **Connections → Webhooks** to see the profile’s subscriptions or create
 
 ## Voice
 
-On Windows and Linux, Mercury provides [local Rust dictation and a personalized wake phrase](native-voice.md).
+On Windows and Linux, Mercury provides [local TinyASR dictation and a personalized wake phrase](native-voice.md). Gateway voice notes use TinyASR on Windows, Linux and macOS: select a language under **Settings → Voice**, then press **Download & Apply** before use. The selected pack and shared VAD must already be installed on the gateway machine; recognition never downloads or repairs them. macOS microphone recognition remains Apple Speech and uses its separate system dictation locale.
 
 ## Move and resize the window on Linux and Windows
 

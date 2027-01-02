@@ -1,0 +1,169 @@
+name: TinyASR focused checks
+
+# Focused speech verification only: no installers, packaging or releases.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'crates/native-speech/**'
+      - 'crates/engine/src/transcribe*'
+      - 'crates/engine/src/transcribe/**'
+      - 'crates/desktop/src/voice*'
+      - 'crates/desktop/src/voice/**'
+      - 'crates/desktop/src/slash.rs'
+      - 'crates/desktop/src/slash_reference_tests.rs'
+      - 'crates/gateway/src/messaging/media*'
+      - 'crates/gateway/src/messaging/media/**'
+      - 'crates/native-speech/Cargo.toml'
+      - 'crates/engine/Cargo.toml'
+      - 'crates/gateway/Cargo.toml'
+      - 'crates/desktop/Cargo.toml'
+      - '.gitattributes'
+      - 'scripts/python-runtime.sh'
+      - 'scripts/python-runtime.ps1'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'scripts/fetch-native-voice-test-model.sh'
+      - '.github/workflows/tinyasr-checks.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tinyasr-focused-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  tinyasr:
+    name: TinyASR (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_BACKTRACE: '1'
+      # Do not inherit release-only Zen 4 flags on hosted Windows runners.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Record exact source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          git show -s --format='commit=%H%ntree=%T%nparents=%P' HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check fixture checksum verification before compilation
+        run: |
+          set -euo pipefail
+          source scripts/fetch-native-voice-test-model.sh
+          probe="$RUNNER_TEMP/tinyasr-checksum-preflight"
+          mkdir "$probe.dir"
+          trap 'rm -f "$probe" "$probe.gz" "$probe.dir/fixture.tzf" "$probe.dir/fixture.tzf.gz.part" "$probe.dir/fixture.tzf.part"; rmdir "$probe.dir"' EXIT
+          printf abc > "$probe"
+          expected=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+          verify_sha256 "$probe" "$expected"
+          printf changed >> "$probe"
+          if verify_sha256 "$probe" "$expected"; then
+            echo 'Corrupted fixture checksum was accepted' >&2
+            exit 1
+          fi
+          # Tiny authored gzip, local transport only: exercise the real setup tools.
+          printf '%b' '\037\213\010\000\000\000\000\000\002\377\013\211\162\063\116\054\055\311\310\057\112\115\321\055\050\112\115\313\311\114\317\050\321\365\363\017\321\115\324\315\315\117\111\315\001\000\310\176\253\202\042\000\000\000' > "$probe.gz"
+          curl() {
+            local output=
+            while (( $# )); do
+              case "$1" in
+                -o) output=$2; shift 2 ;;
+                *) shift ;;
+              esac
+            done
+            test -n "$output"
+            cp "$probe.gz" "$output"
+          }
+          dir="$probe.dir"
+          # A conditional caller must not suppress setup failures via errexit.
+          if fetch_extract fixture.tzf.gz fixture.tzf 54 "$expected" https://unused.invalid/authored.gz; then
+            echo 'Fixture with a wrong compressed checksum was accepted' >&2
+            exit 1
+          fi
+          test ! -e "$dir/fixture.tzf"
+          fetch_extract fixture.tzf.gz fixture.tzf 54 74ac076f221ab3d166083d3d666130386941e8bf4bcc8e62546589a9bec5e5ac https://unused.invalid/authored.gz
+          test "$(head -c 4 "$dir/fixture.tzf")" = TZF3
+          echo 'Fixture checksum preflight passed'
+      - name: Use stable Rust and record the tested compiler
+        run: |
+          rustup update stable
+          rustc -vV
+          uname -m
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
+      - name: Install Linux compile prerequisites
+        if: runner.os == 'Linux'
+        run: >-
+          scripts/ci-apt-install.sh
+          libxkbcommon-dev libwayland-dev libdbus-1-dev libasound2-dev libfontconfig1-dev
+          libgtk-3-dev libwebkit2gtk-4.1-dev libsoup-3.0-dev libjavascriptcoregtk-4.1-dev libxdo-dev
+      - name: Select pinned Python runtime on Unix
+        if: runner.os != 'Windows'
+        run: scripts/python-runtime.sh >> "$GITHUB_ENV"
+      - name: Select pinned Python runtime on Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $python = ./scripts/python-runtime.ps1
+          if ($LASTEXITCODE -ne 0) { throw 'Pinned Python setup failed' }
+          "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
+          Split-Path $python >> $env:GITHUB_PATH
+      - name: Compile the speech adapter, settings, and shared consumers
+        run: >-
+          cargo test --locked --profile mutants --no-run --lib
+          -p mercury-native-speech -p mercury-engine -p mercury-gateway -p mercury-gateway-core -p mercury-desktop
+      - name: Run normal focused tests, including no-model cases
+        run: |
+          set -euo pipefail
+          cargo test --locked --profile mutants -p mercury-native-speech --lib
+          cargo test --locked --profile mutants -p mercury-engine --lib transcribe::
+          cargo test --locked --profile mutants -p mercury-gateway-core --lib messaging::media::local_audio_tests::
+          cargo test --locked --profile mutants -p mercury-desktop --lib voice::
+          wake_status=slash::reference_tests::wake_status_uses_applied_language_override_or_localized_default
+          cargo test --locked --profile mutants -p mercury-desktop --lib "$wake_status" -- --exact --list --format terse > "$RUNNER_TEMP/wake-status.inventory"
+          tr -d '\r' < "$RUNNER_TEMP/wake-status.inventory" | grep -Fx -- "$wake_status: test"
+          cargo test --locked --profile mutants -p mercury-desktop --lib "$wake_status" -- --exact
+      # Deliberately unconditional: macOS gateway uses TinyASR too. Setup owns
+      # downloads; inference tests below must neither fetch nor repair packs.
+      - name: Provision pinned English pack and shared VAD on every OS
+        run: |
+          set -euo pipefail
+          fixture="$RUNNER_TEMP/tinyasr-v10"
+          bash scripts/fetch-native-voice-test-model.sh "$fixture"
+          test -s "$fixture/en-ru-uk.tzf"
+          test -s "$fixture/silero_vad.onnx"
+          test ! -e "$fixture/vi.tzf"
+          printf 'MERCURY_TEST_TINYASR_DIR=%s\n' "$fixture" >> "$GITHUB_ENV"
+      - name: Run exact explicit native, engine, and gateway fixture tests
+        run: |
+          set -euo pipefail
+          test -n "$MERCURY_TEST_TINYASR_DIR"
+          run_fixture() {
+            local crate=$1 selector=$2 inventory
+            inventory=$(cargo test --locked --profile mutants -p "$crate" --lib "$selector" -- --exact --ignored --list --format terse)
+            printf '%s\n' "$inventory"
+            # --exact plus this inventory witness rejects a zero-test "pass".
+            printf '%s\n' "$inventory" | tr -d '\r' | grep -Fx -- "$selector: test"
+            cargo test --locked --profile mutants -p "$crate" --lib "$selector" -- --exact --ignored
+          }
+          run_fixture mercury-native-speech lifecycle_regressions::pinned_tinyasr_native_preserves_pcm_and_wake_contract
+          run_fixture mercury-engine transcribe::tests::pinned_tinyasr_speech_transcribes_pcm_and_matches_a_custom_wake_phrase
+          run_fixture mercury-engine transcribe::install::final_review_regressions::pinned_tinyasr_pair_rejects_missing_routed_language
+          run_fixture mercury-gateway-core messaging::media::local_audio_tests::pinned_tinyasr_gateway_honors_profile_selection_without_other_pack_fallback

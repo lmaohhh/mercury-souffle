@@ -1,5 +1,12 @@
 /.standards/** -text whitespace=cr-at-eol
 
+# Keep the cross-platform TinyASR fixture setup executable by Bash.
+/scripts/fetch-native-voice-test-model.sh text eol=lf
+
+# License snapshots retain the exact supplier bytes on every checkout.
+/licenses/* -text
+/SPEECH-NOTICE -text
+
 # Preserve the copied compaction donor's complete notice byte-for-byte.
 /licenses/Compaction-Donor-MIT -text whitespace=cr-at-eol
 
