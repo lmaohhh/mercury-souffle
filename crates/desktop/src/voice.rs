@@ -531,12 +531,21 @@ impl Mercury {
         match action {
             Action::Wake(on) => return self.set_wake(on),
             Action::CancelRecord | Action::StopRecord if self.voice.wake_listening => return self.set_wake(false),
-            Action::WakePhrase(value) => {
-                let language = self.voice.preferences.wake_language();
-                self.voice.edit_wake_phrase(language, value);
-            }
-            Action::WakePhraseFor(language, value) => self.voice.edit_wake_phrase(Some(&language), value),
-            Action::SaveWakePhrase(language) => return self.save_wake_settings(Some(language)),
+            action @ Action::WakeArm => return self.voice_arm_action(action),
+            action @ Action::Signal(_, _) => return self.voice_signal_action(action),
+            action @ Action::Conversation(_) => return self.voice_conversation_action(action),
+            Action::Speak(id, body) => return self.play_speech(id, body, Origin::Message),
+            Action::PollSpeech(epoch) => return self.poll_speech(epoch),
+            Action::StopSpeaking => self.voice.interrupt_speech(),
+            #[cfg(any(target_os = "macos", test))]
+            action @ Action::CheckInputStream(_) => return self.voice_capture_action(action),
+            action @ (Action::StopRecord | Action::FinishTimeout(_) | Action::Silence(_, _) | Action::CancelRecord) => return self.voice_capture_action(action),
+            action => return self.voice_settings_action(action),
+        }
+        Task::none()
+    }
+    fn voice_arm_action(&mut self, action: Action) -> Task<Message> {
+        match action {
             Action::WakeArm => {
                 if self.voice.wake_is_blocked(self.running, std::time::Instant::now()) {
                     return Task::none();
@@ -572,50 +581,14 @@ impl Mercury {
                     return record;
                 }
             }
-            #[cfg(any(target_os = "macos", test))]
-            Action::CheckInputStream(epoch) if self.voice.recording && epoch == self.voice.epoch => {
-                #[cfg(target_os = "macos")]
-                if self.voice.input.as_ref().is_some_and(mac::Recording::active) {
-                    return wake::check_stream(epoch);
-                }
-                self.input_failed(tr("The microphone disconnected.").into());
-            }
+            _ => {}
+        }
+        Task::none()
+    }
+    fn voice_signal_action(&mut self, action: Action) -> Task<Message> {
+        match action {
             Action::Signal(epoch, Signal::Transcript(text, final_result)) if epoch == self.voice.epoch && self.voice.wake_listening => {
-                #[cfg(not(target_os = "macos"))]
-                {
-                    if !final_result { return Task::none(); }
-                    self.voice.wake_listening = false;
-                    let _ = self.voice_update(Action::CancelRecord);
-                    if let Some(command) = mercury_engine::transcribe::wake_command(self.voice.preferences.active_wake_phrase(), &text)
-                        && !self.running
-                    {
-                        if command.is_empty() {
-                            let action = self.wake_action();
-                            return self.voice_update(action);
-                        }
-                        self.voice.transcript = command.to_owned();
-                        if !self.voice.begin_conversation() {
-                            // A wake request must never replace a selection in a typed draft.
-                            self.protect_voice_draft();
-                        }
-                        return self.finish_voice_turn();
-                    }
-                    return self.voice_update(Action::WakeArm);
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    if wake_phrase(self.voice.preferences.active_wake_phrase(), &text) {
-                        self.voice.wake_listening = false;
-                        let _ = self.voice_update(Action::CancelRecord);
-                        let action = self.wake_action();
-                        return self.voice_update(action);
-                    }
-                    if wake_restart_due(final_result, text.len()) {
-                        // A system recognition session ends after about a minute.
-                        self.voice.cancel_input();
-                        return Task::perform(async { tokio::time::sleep(Duration::from_millis(300)).await; }, |_| Message::Voice(Action::WakeArm));
-                    }
-                }
+                return self.voice_wake_transcript(text, final_result);
             }
             Action::Signal(epoch, Signal::Failure(error)) if epoch == self.voice.epoch && self.voice.wake_listening => {
                 #[cfg(target_os = "macos")]
@@ -627,67 +600,130 @@ impl Mercury {
                 self.voice.error = Some(error);
                 self.voice.wake_retry_after = Some(std::time::Instant::now() + Duration::from_secs(30));
             }
-            Action::Signal(epoch, signal) if epoch == self.voice.epoch => match signal {
-                Signal::InputOpened(name, rate) if self.voice.recording || self.voice.wake_listening => {
-                    self.voice.devices.active_input = Some(format!("{name} · {rate} Hz"));
+            Action::Signal(epoch, signal) if epoch == self.voice.epoch => return self.voice_recording_signal(epoch, signal),
+            _ => {}
+        }
+        Task::none()
+    }
+    fn voice_wake_transcript(&mut self, text: String, final_result: bool) -> Task<Message> {
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !final_result { return Task::none(); }
+            self.voice.wake_listening = false;
+            let _ = self.voice_update(Action::CancelRecord);
+            if let Some(command) = mercury_engine::transcribe::wake_command(self.voice.preferences.active_wake_phrase(), &text)
+                && !self.running
+            {
+                if command.is_empty() {
+                    let action = self.wake_action();
+                    return self.voice_update(action);
                 }
-                Signal::InputFailure(error) => self.input_failed(error),
-                Signal::SpeechPermission(true) if self.voice.authorizing => {
-                    #[cfg(target_os = "macos")]
-                    if let Err(error) = mac::authorize_microphone(epoch, self.voice.sender.clone())
-                    {
-                        self.input_failed(error);
-                    }
+                self.voice.transcript = command.to_owned();
+                if !self.voice.begin_conversation() {
+                    // A wake request must never replace a selection in a typed draft.
+                    self.protect_voice_draft();
                 }
-                Signal::SpeechPermission(false) => {
-                    self.input_failed(tr("Speech recognition permission was denied. You can allow Mercury in System Settings → Privacy & Security → Speech Recognition.").into());
+                return self.finish_voice_turn();
+            }
+            return self.voice_update(Action::WakeArm);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if wake_phrase(self.voice.preferences.active_wake_phrase(), &text) {
+                self.voice.wake_listening = false;
+                let _ = self.voice_update(Action::CancelRecord);
+                let action = self.wake_action();
+                return self.voice_update(action);
+            }
+            if wake_restart_due(final_result, text.len()) {
+                // A system recognition session ends after about a minute.
+                self.voice.cancel_input();
+                return Task::perform(async { tokio::time::sleep(Duration::from_millis(300)).await; }, |_| Message::Voice(Action::WakeArm));
+            }
+        }
+        #[cfg(target_os = "macos")]
+        Task::none()
+    }
+    fn voice_recording_signal(&mut self, epoch: u64, signal: Signal) -> Task<Message> {
+        match signal {
+            Signal::InputOpened(name, rate) if self.voice.recording || self.voice.wake_listening => {
+                self.voice.devices.active_input = Some(format!("{name} · {rate} Hz"));
+            }
+            Signal::InputFailure(error) => self.input_failed(error),
+            Signal::SpeechPermission(true) if self.voice.authorizing => {
+                #[cfg(target_os = "macos")]
+                if let Err(error) = mac::authorize_microphone(epoch, self.voice.sender.clone())
+                {
+                    self.input_failed(error);
                 }
-                Signal::MicrophonePermission(true) if self.voice.authorizing => {
-                    self.voice.authorizing = false;
-                    #[cfg(target_os = "macos")]
-                    {
-                        match mac::Recording::start(
-                            self.voice.preferences.speech_locale(),
-                            match self.voice.devices.input() {
-                                Ok(device) => device,
-                                Err(reason) => { self.input_failed(reason.into()); return Task::none(); }
-                            },
-                            epoch,
-                            self.voice.sender.clone(),
-                        ) {
-                            Ok(input) => {
-                                self.voice.input = Some(input);
-                                self.voice.recording = true;
-                                return wake::check_stream(epoch);
-                            }
-                            Err(signal) => return self.voice_update(Action::Signal(epoch, signal)),
-                        }
-                    }
+            }
+            Signal::SpeechPermission(false) => {
+                self.input_failed(tr("Speech recognition permission was denied. You can allow Mercury in System Settings → Privacy & Security → Speech Recognition.").into());
+            }
+            Signal::MicrophonePermission(true) if self.voice.authorizing => {
+                return self.voice_start_authorized_input(epoch);
+            }
+            Signal::MicrophonePermission(false) => {
+                self.input_failed(tr("Microphone permission was denied. You can allow Mercury in System Settings → Privacy & Security → Microphone.").into());
+            }
+            Signal::Transcript(text, final_result) => {
+                if self.voice.conversation && !text.trim().is_empty() {
+                    self.voice.stop_automatic_reading();
                 }
-                Signal::MicrophonePermission(false) => {
-                    self.input_failed(tr("Microphone permission was denied. You can allow Mercury in System Settings → Privacy & Security → Microphone.").into());
+                self.voice.transcript_revision = self.voice.transcript_revision.wrapping_add(1);
+                self.voice.transcript = text;
+                if final_result {
+                    return self.finish_voice_turn();
                 }
-                Signal::Transcript(text, final_result) => {
-                    if self.voice.conversation && !text.trim().is_empty() {
-                        self.voice.stop_automatic_reading();
-                    }
-                    self.voice.transcript_revision = self.voice.transcript_revision.wrapping_add(1);
-                    self.voice.transcript = text;
-                    if final_result {
-                        return self.finish_voice_turn();
-                    }
-                    // In a voice conversation a 1.5s pause ends the utterance.
-                    if self.voice.conversation && self.voice.recording {
-                        let (epoch, revision) = (self.voice.epoch, self.voice.transcript_revision);
-                        return Task::perform(async { tokio::time::sleep(Duration::from_millis(1500)).await; }, move |_| Message::Voice(Action::Silence(epoch, revision)));
-                    }
+                // In a voice conversation a 1.5s pause ends the utterance.
+                if self.voice.conversation && self.voice.recording {
+                    let (epoch, revision) = (self.voice.epoch, self.voice.transcript_revision);
+                    return Task::perform(async { tokio::time::sleep(Duration::from_millis(1500)).await; }, move |_| Message::Voice(Action::Silence(epoch, revision)));
                 }
-                Signal::Failure(error) => {
-                    self.voice.error = Some(error);
-                    self.finish_dictation();
+            }
+            Signal::Failure(error) => {
+                self.voice.error = Some(error);
+                self.finish_dictation();
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+    fn voice_start_authorized_input(&mut self, epoch: u64) -> Task<Message> {
+        self.voice.authorizing = false;
+        #[cfg(target_os = "macos")]
+        {
+            match mac::Recording::start(
+                self.voice.preferences.speech_locale(),
+                match self.voice.devices.input() {
+                    Ok(device) => device,
+                    Err(reason) => { self.input_failed(reason.into()); return Task::none(); }
+                },
+                epoch,
+                self.voice.sender.clone(),
+            ) {
+                Ok(input) => {
+                    self.voice.input = Some(input);
+                    self.voice.recording = true;
+                    return wake::check_stream(epoch);
                 }
-                _ => {}
-            },
+                Err(signal) => return self.voice_update(Action::Signal(epoch, signal)),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = epoch;
+        Task::none()
+    }
+    fn voice_capture_action(&mut self, action: Action) -> Task<Message> {
+        match action {
+            #[cfg(any(target_os = "macos", test))]
+            Action::CheckInputStream(epoch) if self.voice.recording && epoch == self.voice.epoch => {
+                #[cfg(target_os = "macos")]
+                if self.voice.input.as_ref().is_some_and(mac::Recording::active) {
+                    return wake::check_stream(epoch);
+                }
+                self.input_failed(tr("The microphone disconnected.").into());
+            }
             Action::StopRecord if self.voice.recording => {
                 self.voice.recording = false;
                 self.voice.finishing = true;
@@ -712,6 +748,13 @@ impl Mercury {
             Action::Silence(epoch, revision) if epoch == self.voice.epoch && self.voice.recording && self.voice.transcript_revision == revision && !self.voice.transcript.trim().is_empty() => {
                 return self.voice_update(Action::StopRecord);
             }
+            Action::CancelRecord => self.voice.cancel_input(),
+            _ => {}
+        }
+        Task::none()
+    }
+    fn voice_conversation_action(&mut self, action: Action) -> Task<Message> {
+        match action {
             Action::Conversation(on) => {
                 if self.voice.wake_listening { self.voice.wake_listening = false; let _ = self.voice_update(Action::CancelRecord); }
                 if on {
@@ -724,10 +767,18 @@ impl Mercury {
                 let stop = self.voice_update(Action::StopSpeaking);
                 return Task::batch([stop, Task::perform(async { tokio::time::sleep(Duration::from_millis(800)).await; }, |_| Message::Voice(Action::WakeArm))]);
             }
-            Action::CancelRecord => self.voice.cancel_input(),
-            Action::Speak(id, body) => return self.play_speech(id, body, Origin::Message),
-            Action::PollSpeech(epoch) => return self.poll_speech(epoch),
-            Action::StopSpeaking => self.voice.interrupt_speech(),
+            _ => {}
+        }
+        Task::none()
+    }
+    fn voice_settings_action(&mut self, action: Action) -> Task<Message> {
+        match action {
+            Action::WakePhrase(value) => {
+                let language = self.voice.preferences.wake_language();
+                self.voice.edit_wake_phrase(language, value);
+            }
+            Action::WakePhraseFor(language, value) => self.voice.edit_wake_phrase(Some(&language), value),
+            Action::SaveWakePhrase(language) => return self.save_wake_settings(Some(language)),
             Action::SelectVoice(voice) => {
                 self.voice.preferences.voice_id = voice.id.clone();
                 self.voice.selected_voice = Some(voice);
@@ -752,6 +803,13 @@ impl Mercury {
                     self.voice.error = Some(error);
                 }
             }
+            Action::Save => return self.save_wake_settings(None),
+            action => return self.voice_language_action(action),
+        }
+        Task::none()
+    }
+    fn voice_language_action(&mut self, action: Action) -> Task<Message> {
+        match action {
             #[cfg(target_os = "macos")]
             Action::Language(value) => {
                 if value.len() <= 64 {
@@ -790,7 +848,6 @@ impl Mercury {
                     Err(error) => self.voice.error = Some(error),
                 }
             }
-            Action::Save => return self.save_wake_settings(None),
             _ => {}
         }
         Task::none()

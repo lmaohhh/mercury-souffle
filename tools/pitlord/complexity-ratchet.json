@@ -49,7 +49,6 @@
     "crates/desktop/src/ui.rs#view": 62,
     "crates/desktop/src/updates.rs#update": 29,
     "crates/desktop/src/vault.rs#update": 45,
-    "crates/desktop/src/voice.rs#voice_update_rest": 88,
     "crates/desktop/src/webhooks.rs#update": 37,
     "crates/engine/src/accounts.rs#poll": 26,
     "crates/engine/src/bot_desktop/rfb.rs#read": 29,
