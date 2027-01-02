@@ -35,7 +35,27 @@ def safe_name(name):
     path = PurePosixPath(name)
     require(not path.is_absolute() and all(p not in ("", ".", "..") for p in path.parts)
             and str(path) == name, "Unsafe fixture archive path")
+    if sys.platform == "win32":
+        devices = {"CON", "PRN", "AUX", "NUL", *(f"COM{i}" for i in range(1, 10)), *(f"LPT{i}" for i in range(1, 10))}
+        for component in path.parts:
+            require(component == component.rstrip(" .") and not any(ord(c) < 32 or c in '<>"|?*' for c in component)
+                    and component.split(".", 1)[0].upper() not in devices, "Ambiguous or reserved Windows fixture path")
     return path
+
+
+def reserve_destination(name, names, directories):
+    parts = safe_name(name).parts
+    key = tuple(part.casefold() for part in parts) if sys.platform == "win32" else parts
+    require(key not in names and key not in directories and not any(key[:i] in names for i in range(1, len(key))),
+            "Colliding fixture destination")
+    names.add(key)
+    directories.update(key[:i] for i in range(1, len(key)))
+
+
+def require_executable_mode(path, row):
+    if sys.platform != "win32" and row["mode"] & 0o111:
+        require(path.stat().st_mode & row["mode"] & 0o111 == row["mode"] & 0o111,
+                "Existing fixture lacks required execute permission")
 
 
 def regular(path):
@@ -87,10 +107,9 @@ def bundle(workspace, output, environment=None):
     warlock = values["WARLOCK_MCP_TEST_EXE"]
     require(warlock.parent.name == "bin" and values["LEXICON_ADAPTERS"] == warlock.parent.parent / "adapters",
             "Warlock executable and adapters must remain together")
-    files = {}
+    files, destination_names, destination_directories = {}, set(), set()
     def add(source, name):
-        safe_name(name)
-        require(name not in files, "Duplicate fixture destination")
+        reserve_destination(name, destination_names, destination_directories)
         regular(source.resolve(strict=True))
         files[name] = source
     for path, relative in source_files(python_root):
@@ -101,7 +120,11 @@ def bundle(workspace, output, environment=None):
         config = Path(environment.get("PYO3_CONFIG_FILE", ""))
         require(config.is_absolute() and config.resolve(strict=True).is_relative_to(runtime), "Missing pinned Python config")
         restored["PYO3_CONFIG_FILE"] = config.relative_to(workspace).as_posix()
-        add(config, restored["PYO3_CONFIG_FILE"])
+        name = restored["PYO3_CONFIG_FILE"]
+        if name in files:
+            require(files[name].resolve(strict=True) == config.resolve(strict=True), "Duplicate fixture config differs")
+        else:
+            add(config, name)
     for key in ("MERCURY_PYTHON_HOST", "MERCURY_TEST_DESKTOP_EXE"):
         add(values[key], restored[key])
     for dirname in ("bin", "adapters"):
@@ -113,12 +136,14 @@ def bundle(workspace, output, environment=None):
     add(values["MERCURY_MCP_NATIVE_PEER"], peer_name)
     restored["MERCURY_CI_PEER_INPUT"] = peer_name
     require(0 < len(files) <= MAX_FILES, "Fixture archive file count exceeded")
+    sizes = {name: source.stat().st_size for name, source in files.items()}
+    require(sum(sizes.values()) <= MAX_TOTAL, "Fixture archive byte limit exceeded")
     metadata = {}
     for name, source in files.items():
         info = source.stat()
+        require(info.st_size == sizes[name], "Fixture source changed before hashing")
         executable = bool(info.st_mode & 0o111) or source.suffix.lower() == ".exe"
         metadata[name] = {"sha256": digest(source), "size": info.st_size, "mode": 0o755 if executable else 0o644}
-    require(sum(row["size"] for row in metadata.values()) <= MAX_TOTAL, "Fixture archive byte limit exceeded")
     manifest = {"version": 1, "workspace": str(workspace), "system": sys.platform,
                 "environment": restored, "files": metadata}
     raw = json.dumps(manifest, sort_keys=True, separators=(",", ":")).encode()
@@ -139,14 +164,17 @@ def bundle(workspace, output, environment=None):
 
 
 def _manifest(archive, workspace):
-    members = archive.getmembers()
-    require(0 < len(members) <= MAX_FILES + 1, "Invalid fixture archive member count")
-    names = set()
-    for member in members:
-        safe_name(member.name)
+    members, names, destination_names, directories, total = [], set(), set(), set(), 0
+    for member in archive:
+        require(len(members) < MAX_FILES + 1, "Invalid fixture archive member count")
+        reserve_destination(member.name, destination_names, directories)
         require(member.isfile() and member.name not in names and 0 <= member.size <= MAX_TOTAL,
                 "Duplicate or nonregular fixture archive member")
         names.add(member.name)
+        members.append(member)
+        if member.name != "fixtures.json":
+            total += member.size
+            require(total <= MAX_TOTAL, "Fixture archive byte limit exceeded")
     require("fixtures.json" in names, "Missing fixture manifest")
     require(archive.getmember("fixtures.json").size <= MAX_MANIFEST, "Oversized fixture manifest")
     manifest = ci_inventory.load_json(archive.extractfile("fixtures.json").read().decode("utf-8"))
@@ -163,10 +191,11 @@ def _manifest(archive, workspace):
                 and type(row["mode"]) is int and row["mode"] in (0o644, 0o755)
                 and type(row["sha256"]) is str and re.fullmatch("[0-9a-f]{64}", row["sha256"]), "Invalid fixture metadata")
         require(archive.getmember(name).size == row["size"], "Fixture archive size mismatch")
-        stream = archive.extractfile(name)
-        require(hashlib.file_digest(stream, "sha256").hexdigest() == row["sha256"], "Fixture digest mismatch")
         total += row["size"]
     require(total <= MAX_TOTAL, "Fixture archive byte limit exceeded")
+    for name, row in files.items():
+        with archive.extractfile(name) as stream:
+            require(hashlib.file_digest(stream, "sha256").hexdigest() == row["sha256"], "Fixture digest mismatch")
     env = manifest["environment"]
     expected = {"PYO3_PYTHON", "MERCURY_PYTHON_HOST", "MERCURY_TEST_DESKTOP_EXE",
                 "WARLOCK_MCP_TEST_EXE", "LEXICON_ADAPTERS", "MERCURY_CI_PEER_INPUT"}
@@ -196,6 +225,7 @@ def restore(workspace, archive_path):
             if os.path.lexists(path):
                 regular(path)
                 require(digest(path) == row["sha256"], "Existing fixture destination differs; refusing overwrite")
+                require_executable_mode(path, row)
         for name, row in manifest["files"].items():
             path = workspace / name
             if not path.exists():
@@ -205,6 +235,7 @@ def restore(workspace, archive_path):
                         destination.write(chunk)
                 path.chmod(row["mode"])
             require(path.stat().st_size == row["size"] and digest(path) == row["sha256"], "Restored fixture digest mismatch")
+            require_executable_mode(path, row)
     env = {key: str(workspace / name) for key, name in manifest["environment"].items()}
     env["MERCURY_CI_PEER_SHA256"] = manifest["files"][manifest["environment"]["MERCURY_CI_PEER_INPUT"]]["sha256"]
     paths = [str(Path(env["PYO3_PYTHON"]).parent)] if sys.platform == "win32" else []

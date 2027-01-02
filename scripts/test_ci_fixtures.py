@@ -148,6 +148,47 @@ class FixtureTransport(unittest.TestCase):
             self.bundle()
         self.assertEqual(self.archive.read_bytes(), b"keep")
 
+    def test_clean_target_restores_full_runtime_and_hosts_at_identical_absolute_root(self):
+        import shutil
+        manifest = self.bundle()
+        shutil.rmtree(self.workspace / "target")
+        environment, paths = transport.restore(self.workspace, self.archive)
+        for name, item in manifest["files"].items():
+            self.assertEqual(hashlib.sha256((self.workspace / name).read_bytes()).hexdigest(), item["sha256"])
+        self.assertEqual(environment["MERCURY_TEST_DESKTOP_EXE"], self.env["MERCURY_TEST_DESKTOP_EXE"])
+
+    def test_posix_config_already_inside_python_tree_is_not_added_twice(self):
+        from types import SimpleNamespace
+        for key in ("MERCURY_PYTHON_HOST", "MERCURY_TEST_DESKTOP_EXE"):
+            source = Path(self.env[key])
+            path = source.with_suffix("") if source.suffix == ".exe" else source
+            path.write_bytes(source.read_bytes())
+            self.env[key] = str(path)
+        config = self.python_root / "pyo3-config.txt"
+        config.write_bytes(b"synthetic admitted in-runtime config")
+        self.env["PYO3_CONFIG_FILE"] = str(config)
+        with patch.object(transport, "sys", SimpleNamespace(platform="linux")):
+            manifest = self.bundle()
+        name = config.relative_to(self.workspace).as_posix()
+        self.assertIn(name, manifest["files"])
+        with tarfile.open(self.archive) as archive:
+            self.assertEqual(archive.getnames().count(name), 1)
+
+    def test_source_case_aliases_are_refused_before_archive_creation(self):
+        original = transport.source_files
+        first, second = self.home / "first", self.home / "second"
+        first.write_bytes(b"first")
+        second.write_bytes(b"second")
+        root = Path(self.env["WARLOCK_MCP_TEST_EXE"]).parent
+        def aliases(directory):
+            yield from original(directory)
+            if directory == root:
+                yield first, "case"
+                yield second, "CASE"
+        with patch.object(transport, "source_files", aliases), self.assertRaisesRegex(ValueError, "Colliding"):
+            self.bundle()
+        self.assertFalse(self.archive.exists())
+
     def test_command_files_publish_only_validated_values(self):
         self.bundle()
         envfile, pathfile = self.home / "env", self.home / "path"
@@ -172,6 +213,79 @@ class FixtureTransport(unittest.TestCase):
             return result
         with self.assertRaisesRegex(ValueError, "platform"):
             transport.restore(self.workspace, self.rewrite(alter))
+
+
+    def add_payloads(self, additions, edit=None):
+        def change(entries):
+            document = json.loads(next(raw for member, raw in entries if member.name == "fixtures.json"))
+            for name, raw in additions:
+                document["files"][name] = {"sha256": hashlib.sha256(raw).hexdigest(), "size": len(raw), "mode": 0o644}
+            if edit:
+                edit(document)
+            result = [(member, json.dumps(document).encode() if member.name == "fixtures.json" else raw)
+                      for member, raw in entries]
+            return result + [(tarfile.TarInfo(name), raw) for name, raw in additions]
+        return self.rewrite(change)
+
+    def test_windows_case_alias_and_file_parent_collisions_reject_before_writes(self):
+        self.bundle()
+        for names in (("target/case", "target/CASE"), ("target/file", "target/file/child")):
+            with self.subTest(names=names):
+                archive = self.add_payloads([(name, b"equal") for name in names])
+                with patch.object(transport, "sys", type("Platform", (), {"platform": "win32"})), \
+                     self.assertRaises(ValueError):
+                    transport.restore(self.workspace, archive)
+                self.assertFalse((self.workspace / names[0]).exists())
+
+    def test_windows_reserved_or_ambiguous_components_are_rejected_without_opening(self):
+        with patch.object(transport, "sys", type("Platform", (), {"platform": "win32"})):
+            for name in ("target/a./child", "target/a /child", "target/NUL", "target/CON.txt", "target/a?b"):
+                with self.subTest(name=name), self.assertRaises(ValueError):
+                    transport.safe_name(name)
+
+    def test_member_limit_stops_header_enumeration_before_all_headers(self):
+        self.bundle()
+        original, seen = tarfile.TarFile.next, set()
+        def counted(archive):
+            member = original(archive)
+            if member is not None:
+                seen.add(member.offset)
+            return member
+        with patch.object(transport, "MAX_FILES", 2), patch.object(tarfile.TarFile, "next", counted):
+            with self.assertRaises(ValueError):
+                transport.restore(self.workspace, self.archive)
+        self.assertLessEqual(len(seen), 4)
+
+    def test_aggregate_byte_limit_precedes_any_payload_hashing(self):
+        self.bundle()
+        archive = self.add_payloads([("target/large%d" % i, b"x" * 2048) for i in range(3)])
+        with patch.object(transport, "MAX_TOTAL", 4096), patch.object(hashlib, "file_digest", wraps=hashlib.file_digest) as hashed:
+            with self.assertRaisesRegex(ValueError, "byte limit"):
+                transport.restore(self.workspace, archive)
+        hashed.assert_not_called()
+
+    def test_existing_posix_host_without_required_execute_mode_is_refused(self):
+        self.bundle()
+        host = Path(self.env["MERCURY_PYTHON_HOST"])
+        name = host.relative_to(self.workspace).as_posix()
+        archive = self.add_payloads([], lambda document: document["files"][name].update(mode=0o755,))
+        original_stat = Path.stat
+        def mode_missing(path, *args, **kwargs):
+            value = original_stat(path, *args, **kwargs)
+            if path == host:
+                from types import SimpleNamespace
+                return SimpleNamespace(st_mode=0o100644, st_size=value.st_size)
+            return value
+        from types import SimpleNamespace
+        with patch.object(transport, "sys", SimpleNamespace(platform="linux")), patch.object(Path, "stat", mode_missing):
+            with self.assertRaisesRegex(ValueError, "execute"):
+                transport.require_executable_mode(host, {"mode": 0o755})
+        # Independently require restore to invoke that permission seam before exports.
+        with patch.object(transport, "require_executable_mode", create=True) as checker:
+            checker.side_effect = ValueError("Existing fixture lacks required execute permission")
+            with self.assertRaisesRegex(ValueError, "execute"):
+                transport.restore(self.workspace, archive)
+        self.assertEqual(host.read_bytes(), ("synthetic-file:MERCURY_PYTHON_HOST").encode())
 
 
 if __name__ == "__main__":
