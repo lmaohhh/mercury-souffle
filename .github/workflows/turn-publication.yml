@@ -67,7 +67,8 @@ jobs:
           persist-credentials: false
       - name: Install focused Linux test dependencies
         run: scripts/ci-apt-install.sh libasound2-dev strace
-      - run: |
+      - shell: bash
+        run: |
           rustup update stable
           rustc -vV
           cargo -V

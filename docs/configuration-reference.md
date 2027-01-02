@@ -365,7 +365,7 @@ Reinstall a legacy plugin from a reviewed catalog pin to record its evidence. Ba
 
 ## Build from source
 
-Install a recent stable Rust (`rustup update stable`), Git, and [Zig 0.16.0](https://ziglang.org/download/). Put `zig` on `PATH`, or set `ZIG` to its absolute executable path. The `embedded-herdr` feature builds the pinned Herdr terminal core into Mercury; the Python plugin host is a separate binary that must be built beside the desktop executable.
+Install the latest stable Rust (`rustup update stable`), Git, and [Zig 0.16.0](https://ziglang.org/download/). Put `zig` on `PATH`, or set `ZIG` to its absolute executable path. The `embedded-herdr` feature builds the pinned Herdr terminal core into Mercury; the Python plugin host is a separate binary that must be built beside the desktop executable.
 
 Platform prerequisites:
 

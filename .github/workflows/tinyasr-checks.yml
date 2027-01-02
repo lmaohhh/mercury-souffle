@@ -107,6 +107,7 @@ jobs:
         run: |
           rustup update stable
           rustc -vV
+          cargo -V
           uname -m
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'

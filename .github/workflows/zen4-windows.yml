@@ -188,7 +188,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          & $env:PYO3_PYTHON -B scripts/release_gate.py gate --output "$env:RUNNER_TEMP/preproduction-gate.json"
+          & $env:PYO3_PYTHON -B scripts/release_gate.py gate --match-workspace-toolchain --output "$env:RUNNER_TEMP/preproduction-gate.json"
           if ($LASTEXITCODE -ne 0) { throw 'Exact merged-source release gate changed before production' }
       - name: Build the Zen 4 installer payload
         # package-windows.ps1 builds with an explicit --target, so the znver4 target

@@ -80,6 +80,22 @@ class WorkflowContract(unittest.TestCase):
                         "--retries 0 --no-tests fail", "--junit target/nextest/ci/junit.xml"):
             self.assertIn(command, pr)
 
+    def test_workspace_applicability_matches_executed_pr_recipe(self):
+        import workspace_applicability as applicability
+        pr = (ROOT / ".github/workflows/pr-check-tests.yml").read_text(encoding="utf-8")
+        flat = " ".join(pr.split())
+        for command in (applicability.CHECK_COMMAND, applicability.COMPILE_COMMAND,
+                        applicability.LIST_COMMAND, applicability.RUN_COMMAND, applicability.DOCTEST_COMMAND):
+            self.assertIn(" ".join(command), flat)
+        self.assertIn("          fetch-depth: 2", pr)
+        self.assertIn("scripts/release_gate.py workspace", pr)
+        self.assertLess(pr.index("Run the full workspace doctests separately"),
+                        pr.index("scripts/release_gate.py workspace"))
+        for name, value in applicability.PORTABLE_ENV.items():
+            self.assertIn(f"{name}: {value}", pr)
+        release = (ROOT / ".github/workflows/zen4-windows.yml").read_text(encoding="utf-8")
+        self.assertIn("--match-workspace-toolchain", release)
+
     def test_release_downloads_use_manifest_derived_staging(self):
         for workflow in ("zen4-windows.yml", "build.yml"):
             with self.subTest(workflow=workflow):

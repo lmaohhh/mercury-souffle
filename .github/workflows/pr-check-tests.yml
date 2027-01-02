@@ -25,6 +25,10 @@ jobs:
         os: [ubuntu-24.04, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
+    env:
+      RUSTFLAGS: -C target-cpu=x86-64
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=x86-64
+      RUSTDOCFLAGS: -C target-cpu=x86-64
     defaults:
       run:
         shell: bash
@@ -32,6 +36,7 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: 1.4.5
@@ -227,6 +232,9 @@ jobs:
           "$PYO3_PYTHON" -B scripts/ci_timed.py --name workspace-doctests
           --report "$RUNNER_TEMP/workspace-phases.jsonl" --
           cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --doc --no-fail-fast
+      - name: Record successful Windows workspace applicability
+        if: runner.os == 'Windows'
+        run: '"$PYO3_PYTHON" -B scripts/release_gate.py workspace --output "$RUNNER_TEMP/workspace-source.json"'
       - name: Upload truthful phase timings and full coverage evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

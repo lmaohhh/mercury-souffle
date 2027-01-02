@@ -16,6 +16,7 @@ import unittest
 import zipfile
 
 import release_gate as gate
+import workspace_applicability as applicability
 
 PUBLISH = runpy.run_path(str(Path(__file__).with_name("publish-windows-release.py")))
 STAGE = runpy.run_path(str(Path(__file__).with_name("stage-windows-release.py")))
@@ -190,6 +191,38 @@ RECORDED54_JOBS = {
 }
 
 
+SYNTHETIC_WORKSPACE_TOOLCHAIN = {
+    "channel": "stable",
+    "rustc_vv": "rustc 1.101.0 (aaaaaaaaa 2026-12-22)\nbinary: rustc\ncommit-hash: " + "a" * 40
+                + "\ncommit-date: 2026-12-22\nhost: x86_64-pc-windows-msvc\nrelease: 1.101.0\nLLVM version: 23.1.8\n",
+    "cargo_v": "cargo 1.101.0 (bbbbbbbbb 2026-12-16)\n",
+}
+
+
+def workspace_log_record(identity):
+    contract = dict(schema_version=1, identity=identity,
+                    toolchain=copy.deepcopy(SYNTHETIC_WORKSPACE_TOOLCHAIN),
+                    recipe=copy.deepcopy(applicability.NORMAL_RECIPE))
+    return (applicability.MARKER + json.dumps(contract, separators=(",", ":")) + "\n").encode()
+
+
+def update_workspace_log(api, path, **identity_changes):
+    prefix, separator, raw = api.bytes[path].partition(applicability.MARKER.encode())
+    if separator:
+        contract = json.loads(raw)
+        contract["identity"].update(identity_changes)
+        api.bytes[path] = prefix + separator + json.dumps(contract).encode() + b"\n"
+
+
+def renumber_workspace_logs(api, old, new):
+    for path, raw in list(api.bytes.items()):
+        if applicability.MARKER.encode() in raw:
+            contract = json.loads(raw.split(applicability.MARKER.encode(), 1)[1])
+            ref = contract["identity"]["workflow_ref"]
+            if f"/pull/{old}/merge" in ref:
+                update_workspace_log(api, path, workflow_ref=ref.replace(f"/pull/{old}/merge", f"/pull/{new}/merge"))
+
+
 def gate_fixture(*, recorded54=False, exclusions=False, compaction_last=False,
                  selected_performance=False, final_integration=False):
     api = FakeGithub()
@@ -264,6 +297,12 @@ def gate_fixture(*, recorded54=False, exclusions=False, compaction_last=False,
             api.bytes[f"{gate.API_ROOT}/actions/jobs/{job_id}/logs"] = (
                 f'2026-12-30T01:00:00Z [command]"C:/Program Files/Git/bin/git.exe" log -1 --format=%H\n'
                 f'2026-12-30T01:00:00Z {actual_checkout}\n').encode()
+            if merge == R and name == applicability.WINDOWS_JOB_NAME:
+                identity = dict(commit=actual_checkout, tree=T,
+                    parents=[p["sha"] for p in api.objects[f"{gate.API_ROOT}/git/commits/{actual_checkout}"]["parents"]],
+                    event_head=head, base=base, repository_id=1503297397, run_id=run_id, run_attempt=1,
+                    workflow_ref=f"lmaohhh/mercury-souffle/{workflow}@refs/pull/{number}/merge", job="workspace")
+                api.bytes[f"{gate.API_ROOT}/actions/jobs/{job_id}/logs"] += workspace_log_record(identity)
             proof["checks"].append(row)
     if exclusions:
         assert recorded54
@@ -311,6 +350,56 @@ def gate_actual(api, row, head):
 def gate_job(api, row):
     return next(j for j in api.objects[f"{gate.API_ROOT}/actions/runs/{row['run_id']}/attempts/1/jobs"]
                 if j["check_run_url"].endswith(f"/check-runs/{row['check_id']}"))
+
+
+class WorkspaceReuseGate(unittest.TestCase):
+    def final_workspace(self, api, proof):
+        number = proof.get("integration_pr") or next(
+            number for number in (proof["migration_pr"], proof["compaction_pr"])
+            if api.objects[f"{gate.API_ROOT}/pulls/{number}"]["merge_commit_sha"] == proof["source"])
+        row = gate_row(proof, "Workspace checks and tests (windows-2022)", number)
+        job = gate_job(api, row)
+        return f"{gate.API_ROOT}/actions/jobs/{job['id']}/logs"
+
+    def test_only_final_windows_row_requires_new_evidence_in_both_orders(self):
+        for order in (False, True):
+            for integrated in (False, True):
+                with self.subTest(order=order, integrated=integrated):
+                    api, proof, context = gate_fixture(compaction_last=order, final_integration=integrated)
+                    self.assertEqual(gate.validate_gate(api, proof, context), {"commit": R, "tree": T})
+                    path = self.final_workspace(api, proof)
+                    api.bytes[path] = api.bytes[path].split(applicability.MARKER.encode())[0]
+                    with self.assertRaisesRegex(ValueError, "Missing/ambiguous applicability"):
+                        gate.validate_gate(api, proof, context)
+                    self.assertEqual(api.writes, [])
+
+    def test_release_updated_compiler_must_match_exact_final_windows_evidence(self):
+        api, proof, context = gate_fixture(final_integration=True)
+        with mock.patch.object(applicability, "record_toolchain", return_value=SYNTHETIC_WORKSPACE_TOOLCHAIN):
+            self.assertEqual(gate.validate_gate(api, proof, context, match_workspace_toolchain=True),
+                             {"commit": R, "tree": T})
+        changed = dict(SYNTHETIC_WORKSPACE_TOOLCHAIN,
+                       cargo_v="cargo 1.101.0 (ccccccccc 2026-12-16)\n")
+        with mock.patch.object(applicability, "record_toolchain", return_value=changed), \
+             self.assertRaisesRegex(ValueError, "differs from updated local stable"):
+            gate.validate_gate(api, proof, context, match_workspace_toolchain=True)
+        self.assertEqual(api.writes, [])
+
+    def test_final_marker_cannot_change_recipe_run_attempt_or_tree(self):
+        for replacement in (lambda c: c["recipe"].update(features=[]),
+                            lambda c: c["recipe"].update(target="x86_64-unknown-linux-gnu"),
+                            lambda c: c["identity"].update(run_attempt=2),
+                            lambda c: c["identity"].update(tree="9" * 40)):
+            with self.subTest(mutation=replacement):
+                api, proof, context = gate_fixture(final_integration=True)
+                path = self.final_workspace(api, proof)
+                prefix, raw = api.bytes[path].split(applicability.MARKER.encode())
+                contract = json.loads(raw)
+                replacement(contract)
+                api.bytes[path] = prefix + applicability.MARKER.encode() + json.dumps(contract).encode() + b"\n"
+                with self.assertRaises(ValueError):
+                    gate.validate_gate(api, proof, context)
+                self.assertEqual(api.writes, [])
 
 
 class ExplicitHeadGate(unittest.TestCase):
@@ -865,8 +954,11 @@ class HistoricalGateIdentity(unittest.TestCase):
             api, proof, context = gate_fixture(selected_performance=True)
             row = gate_row(proof,name)
             row["test_commit"] = H55
-            api.bytes[f"{gate.API_ROOT}/actions/jobs/{gate_job(api,row)['id']}/logs"] = (
-                f"[command]git log -1 --format=%H\n{H55}\n").encode()
+            log_path = f"{gate.API_ROOT}/actions/jobs/{gate_job(api,row)['id']}/logs"
+            original = api.bytes[log_path]
+            marker = original.partition(applicability.MARKER.encode())[1:]
+            api.bytes[log_path] = f"[command]git log -1 --format=%H\n{H55}\n".encode() + b"".join(marker)
+            update_workspace_log(api, log_path, commit=H55, parents=[B55])
             self.assertEqual(gate.validate_gate(api,proof,context),{"commit":R,"tree":T})
             for mutation in ("tree", "base", "pr_base", "unrelated_commit"):
                 bad_api, bad_proof = copy.deepcopy(api), copy.deepcopy(proof)
@@ -1402,6 +1494,7 @@ class BothDependencyGate(unittest.TestCase):
                     pr = api.objects.pop(f"{gate.API_ROOT}/pulls/{old}")
                     pr["number"] = new
                     api.objects[f"{gate.API_ROOT}/pulls/{new}"] = pr
+                    renumber_workspace_logs(api, old, new)
                     for row in proof["checks"]:
                         if row["pr"] == old: row["pr"] = new
                 proof.update(migration_pr=migration, compaction_pr=compaction)
@@ -1669,6 +1762,7 @@ class CheckedFinalIntegrationGate(unittest.TestCase):
             pr = api.objects.pop(f"{gate.API_ROOT}/pulls/842")
             pr["number"] = proof["integration_pr"] = number
             api.objects[f"{gate.API_ROOT}/pulls/{number}"] = pr
+            renumber_workspace_logs(api, 842, number)
             for row in proof["checks"]:
                 if row["pr"] == 842: row["pr"] = number
             result = gate.validate_gate(api, proof, context, include_dependencies=True)
@@ -1687,6 +1781,7 @@ class VisiblePublicationProvenance(unittest.TestCase):
         migration = api.objects.pop(f"{gate.API_ROOT}/pulls/55")
         migration["number"] = proof["migration_pr"] = 811
         api.objects[f"{gate.API_ROOT}/pulls/811"] = migration
+        renumber_workspace_logs(api, 55, 811)
         for row in proof["checks"]:
             if row["pr"] == 55: row["pr"] = 811
         api.objects.update(TrustedArtifact().fixture().objects)
@@ -2068,7 +2163,11 @@ def coalesce_fixture_runs(api, proof):
             row["run_id"] = run_id
             head = api.objects[f"{gate.API_ROOT}/pulls/{row['pr']}"]["head"]["sha"]
             gate_actual(api,row,head)["check_suite"]["id"] = run_id+1
-        for job in jobs: job["run_id"] = run_id
+        for job in jobs:
+            job["run_id"] = run_id
+            path = f"{gate.API_ROOT}/actions/jobs/{job['id']}/logs"
+            if path in api.bytes:
+                update_workspace_log(api, path, run_id=run_id)
         api.objects[f"{gate.API_ROOT}/actions/runs/{run_id}/attempts/1/jobs"] = jobs
     return api
 
@@ -2146,7 +2245,7 @@ class ValidationReadCache(unittest.TestCase):
             count = len(api.reads)+len(api.downloads)
             scenarios.append(dict(artifact_path=artifact_path,json_gets=len(api.reads),downloads=len(api.downloads),
                 per_gate=count,publisher_three_gates=count*3,workflow_five_gates=count*5))
-            self.assertEqual(len(api.downloads),57)
+            self.assertEqual(len(api.downloads), 58 if artifact_path else 57)  # Final workspace still needs its exact log.
             self.assertEqual(fake.writes,[])
         print("SYNTHETIC_CONSERVATIVE_COUNTS="+json.dumps(scenarios),flush=True)
 

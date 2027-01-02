@@ -11,6 +11,7 @@ import subprocess
 SUITES = ("slash", "local_search", "code_execution")
 LANES = {"all": SUITES, "desktop": ("slash", "local_search"), "code_execution": ("code_execution",)}
 SHARED_PATHS = (
+    "rust-toolchain.toml",
     ".github/workflows/desktop-regressions.yml",
     "scripts/ci_focused.py",
     "scripts/test_ci_focused.py",

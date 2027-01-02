@@ -159,7 +159,8 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
-      - run: |
+      - shell: bash
+        run: |
           rustup update stable
           rustc -vV
           cargo -V
@@ -213,7 +214,8 @@ jobs:
         with:
           version: 0.16.0
           use-cache: false # a cache written elsewhere must not reach a release build
-      - run: |
+      - shell: bash
+        run: |
           rustup update stable
           rustc -vV
           cargo -V
@@ -555,7 +557,8 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - run: |
+      - shell: bash
+        run: |
           rustup update stable
           rustc -vV
           cargo -V

@@ -33,7 +33,8 @@ jobs:
         with:
           version: 0.16.0
           use-cache: false
-      - run: |
+      - shell: bash
+        run: |
           rustup update stable
           rustc -vV
           cargo -V

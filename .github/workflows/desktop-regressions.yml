@@ -305,6 +305,8 @@ jobs:
         if: success() && steps.plan.outputs.any_selected == 'true'
         run: |
           rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         if: success() && steps.plan.outputs.any_selected == 'true' && runner.os == 'Windows'
         shell: pwsh

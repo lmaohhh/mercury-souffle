@@ -26,6 +26,10 @@ Run the validator tests with `rustc --edition=2021 --test scripts/port-publisher
 
 ## What CI runs
 
+### Rust toolchain selection
+
+The repository selects the rolling `stable` channel in [rust-toolchain.toml](../rust-toolchain.toml). Rust-consuming workflows explicitly set `RUSTUP_TOOLCHAIN=stable` and update that channel before use; updating it alone would not override a hosted runner's older default compiler. CI records the resolved compiler and Cargo identity. Do not replace this with a fixed numeric compiler pin. Keep `Cargo.lock` locked; a minimum supported Rust version is a compatibility floor, not the build compiler selection. Local source builds should run `rustup update stable` before compiling. The Docker builder follows stable on Bookworm; use a fresh builder pull rather than a cached numeric-version image.
+
 The [PR checks and tests](../.github/workflows/pr-check-tests.yml) workflow runs only for a pull request labeled `run-ci`. It checks the normal locked workspace configuration on Ubuntu 24.04 and Windows 2022, builds the provider host, and validates release-file contracts with synthetic payloads. It uses ordinary dev-profile code for the hosted CPU: no tuned release payload, installer packaging, tag, publication or installation. It is separate from the tag-only Build workflow and from the path-filtered focused checks. See [test execution and evidence scope](#full-test-execution-and-timing-evidence). The [0.5.6 rebuild note](rebuild-notes/0.5.6.md) records historical validation limits and packaging holds, not current authorization guidance.
 
 The complete workspace jobs also build the locked, runner-safe `mercury` native executable and pass its absolute path in `MERCURY_TEST_DESKTOP_EXE`. The cold local-owner regression spawns it in gateway mode with an isolated profile, then verifies saved Chat/Responses/Messages wire selection after shutdown/restart. A package-only run must build and pass the same host explicitly; a missing host is an unmet test prerequisite, not a skipped assertion. This baseline fixture host is not the later Zen 4 release payload and does not enable packaging or publication.
@@ -448,7 +452,16 @@ Both Windows builds and the Zen 4 publisher compare the checked-out commit
 and tree with the reviewed pair before running any repository code.
 
 The gated Zen 4 production path targets `x86_64-pc-windows-msvc` with
-`-C target-cpu=znver4`. Tag Build retains that package-target identity, but its
+`-C target-cpu=znver4`. It reuses the final integrated tree's successful Windows
+PR workspace evidence rather than repeating a full development-profile workspace
+check/test in the release job. Reuse requires the same resolved compiler/Cargo
+identity and normal locked gateway-feature recipe; missing or mismatched evidence
+requires fresh PR validation. This does not certify the optimized payload's
+runtime behavior. The release still builds a clean tuned payload, separately
+builds the runner-safe Python probe host, checks package layout/receipts, stages
+checksums and provenance, and verifies publication. Test-only MCP/Warlock and
+desktop fixture builds stay in PR CI, not in the Zen 4 package job.
+ Tag Build retains that package-target identity, but its
 ordinary Cargo check, fixture-host build, workspace tests and optional composer
 fixture build explicitly override execution to portable `x86-64`; it produces
 no Windows package. After an authorized production build,

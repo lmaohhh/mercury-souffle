@@ -17,6 +17,7 @@ from urllib.request import Request, HTTPRedirectHandler, build_opener
 import zipfile
 
 from cua_payload import strict_json, zip_members
+import workspace_applicability as applicability
 
 REPOSITORY = "lmaohhh/mercury-souffle"
 REPOSITORY_ID = 1503297397
@@ -239,7 +240,8 @@ def require_head_association(run, pr):
                 and part["repo"]["id"] == REPOSITORY_ID, f"Wrong PR-head run association: {side}")
 
 
-def test_identity(api, row, run, pr, expected_tree, merge, job):
+def test_identity(api, row, run, pr, expected_tree, merge, job, *, workspace_contract=False, local_toolchain=None):
+    job_log = None
     workflow_ref = (f"refs/pull/{pr['number']}/merge" if run["event"] == "pull_request"
                     else f"refs/heads/{pr['head']['ref']}")
     if "artifact_id" in row:
@@ -264,6 +266,7 @@ def test_identity(api, row, run, pr, expected_tree, merge, job):
         # Existing completed checks need not be re-run merely to add an artifact emitter.
         # Parse only the uniquely logged final checkout SHA from the exact successful check job.
         raw = api.download(f"{API_ROOT}/actions/jobs/{job['id']}/logs", maximum=8 * 1024 * 1024)
+        job_log = raw
         actual = checkout_from_log(raw)
         require(actual == row["test_commit"], "Actual checkout log differs from reviewed test commit")
         tested = commit(api, actual)
@@ -283,6 +286,16 @@ def test_identity(api, row, run, pr, expected_tree, merge, job):
     require(is_head or parents == [base, pr["head"]["sha"]], "Wrong tested merge parents")
     require(run["event"] != "workflow_dispatch" or is_head,
             "Manual check did not test the exact reviewed head")
+    if workspace_contract:
+        if job_log is None:
+            job_log = api.download(f"{API_ROOT}/actions/jobs/{job['id']}/logs", maximum=8 * 1024 * 1024)
+        expected = dict(commit=proof["commit"], tree=expected_tree, parents=parents,
+            event_head=pr["head"]["sha"], base=base, repository_id=REPOSITORY_ID,
+            run_id=run["id"], run_attempt=run["run_attempt"],
+            workflow_ref=f"{REPOSITORY}/{row['workflow']}@{workflow_ref}", job="workspace")
+        contract = applicability.parse_contract(job_log, expected)
+        if local_toolchain is not None:
+            applicability.compare_toolchain(contract, local_toolchain)
 
 
 def check_run_identity(run, row, check, pr, *, conclusion, event):
@@ -489,7 +502,7 @@ def main_policy(api, proof):
     return policy_names
 
 
-def validate_selected_check(api, row, actual, pr, merge):
+def validate_selected_check(api, row, actual, pr, merge, *, workspace_contract=False, local_toolchain=None):
     reviewed, expected_tree = pr["head"]["sha"], merge["tree"]["sha"]
     workflow = expected_workflow(row["name"])
     require(workflow is None or row["workflow"] == workflow, "Wrong required-check workflow path")
@@ -511,10 +524,11 @@ def validate_selected_check(api, row, actual, pr, merge):
     job = check_job(api, row, run, conclusion="success")
     # Every native focused/payload/perf job needs actual checkout/tree proof, not run.head_sha inference.
     if row["name"] in NATIVE_TESTS:
-        test_identity(api, row, run, pr, expected_tree, merge, job)
+        test_identity(api, row, run, pr, expected_tree, merge, job,
+                      workspace_contract=workspace_contract, local_toolchain=local_toolchain)
 
 
-def validate_gate(api, proof, context, *, include_dependencies=False):
+def validate_gate(api, proof, context, *, include_dependencies=False, match_workspace_toolchain=False):
     api = ValidationReads(api)
     roles = reviewed_dependencies(proof)
     require(context == dict(repository=REPOSITORY, repository_id=REPOSITORY_ID, event="workflow_dispatch",
@@ -522,6 +536,7 @@ def validate_gate(api, proof, context, *, include_dependencies=False):
     repository = api.get(API_ROOT)
     require(repository["id"] == REPOSITORY_ID and repository["full_name"] == REPOSITORY
             and repository["default_branch"] == "main", "Wrong repository identity")
+    local_toolchain = applicability.record_toolchain() if match_workspace_toolchain else None
     source = commit(api, proof["source"])
     require(source["tree"]["sha"] == proof["tree"], "Release source tree mismatch")
     main = api.get(f"{API_ROOT}/git/ref/heads/main")
@@ -551,7 +566,10 @@ def validate_gate(api, proof, context, *, include_dependencies=False):
         for row in rows:
             require((number, row["name"]) not in seen, "Duplicate check proof")
             seen.add((number, row["name"]))
-            validate_selected_check(api, row, actual, pr, merge)
+            final_windows = (merge["sha"] == proof["source"]
+                             and row["name"] == applicability.WINDOWS_JOB_NAME)
+            validate_selected_check(api, row, actual, pr, merge,
+                                    workspace_contract=final_windows, local_toolchain=local_toolchain)
         omitted = [r for r in exclusions if r["pr"] == number]
         allowed = excluded_checks(api, omitted, actual, pr, rows, policy_names)
         seen_exclusions.update((number, check_id) for check_id in allowed)
@@ -588,17 +606,22 @@ def release_proof_bytes():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("identity", "gate"))
+    parser.add_argument("action", choices=("identity", "workspace", "gate"))
+    parser.add_argument("--match-workspace-toolchain", action="store_true",
+                        help="Windows preproduction: compare updated stable with final PR evidence")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        if args.action == "identity":
+        if args.action in ("identity", "workspace"):
+            require(not args.match_workspace_toolchain, "Toolchain comparison belongs to the Windows gate")
             result = identity()
+            if args.action == "workspace":
+                print(applicability.emit_contract(result), flush=True)
         else:
             proof = strict_json(release_proof_bytes())
             context = dict(repository=os.environ["GITHUB_REPOSITORY"], repository_id=int(os.environ["GITHUB_REPOSITORY_ID"]),
                            event=os.environ["GITHUB_EVENT_NAME"], ref=os.environ["GITHUB_REF"], sha=os.environ["GITHUB_SHA"])
-            result = validate_gate(Api(), proof, context)
+            result = validate_gate(Api(), proof, context, match_workspace_toolchain=args.match_workspace_toolchain)
             with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as output:
                 output.writelines(f"{key}={value}\n" for key, value in result.items())
         with args.output.open("x", encoding="utf-8", newline="\n") as output:

@@ -76,6 +76,10 @@ jobs:
         run: |
           rustup update stable
           if ($LASTEXITCODE -ne 0) { throw 'Rust toolchain setup failed' }
+          rustc -vV
+          if ($LASTEXITCODE -ne 0) { throw 'Rust compiler query failed' }
+          cargo -V
+          if ($LASTEXITCODE -ne 0) { throw 'Cargo version query failed' }
       - name: Test the metadata-only catalog oracle
         shell: pwsh
         run: |
