@@ -5,10 +5,14 @@
 # nor an arbitrary nonempty ONNX file authenticates an existing raw cache.
 set -euo pipefail
 
-dir=${1:?destination directory required}
-mkdir -p -- "$dir"
-revision=688bb321efd4609a4ff1378647faba0a6ce4e48e
-base="https://huggingface.co/TelegramMessenger/TinyASR/resolve/$revision/models"
+# Sourcing defines helpers only, so CI can check its tools before compiling.
+verify_sha256() {
+  local file=$1 expected=$2 actual
+  # Match python-runtime.sh: file hashing is portable; checksum-list mode is not.
+  actual=$( (sha256sum "$file" 2>/dev/null || shasum -a 256 "$file") | cut -d' ' -f1) || return 1
+  [[ "$actual" == "$expected" ]] || { echo "$file checksum mismatch" >&2; return 1; }
+  printf '%s: OK\n' "$file"
+}
 
 fetch_extract() {
   local compressed=$1 raw=$2 bytes=$3 sha=$4 url=$5
@@ -19,7 +23,7 @@ fetch_extract() {
   actual_size=$(wc -c < "$archive")
   actual_size=${actual_size//[[:space:]]/}
   [[ "$actual_size" == "$bytes" ]] || { echo "$compressed size mismatch" >&2; exit 1; }
-  (cd -- "$dir" && printf '%s  %s.part\n' "$sha" "$compressed" | sha256sum -c)
+  (cd -- "$dir" && verify_sha256 "$compressed.part" "$sha")
   gzip -t -- "$archive"
   gzip -dc -- "$archive" > "$output"
   [[ -s "$output" ]] || { echo "$raw extracted empty" >&2; exit 1; }
@@ -35,5 +39,15 @@ fetch_extract() {
   rm -f -- "$archive"
 }
 
-fetch_extract en-ru-uk.tzf.gz en-ru-uk.tzf 33400935 5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53 "$base/en-ru-uk.tzf.gz"
-fetch_extract silero_vad.onnx.gz silero_vad.onnx 1936861 4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13 "$base/silero_vad.onnx.gz"
+main() {
+  local dir=${1:?destination directory required}
+  mkdir -p -- "$dir"
+  local revision=688bb321efd4609a4ff1378647faba0a6ce4e48e
+  local base="https://huggingface.co/TelegramMessenger/TinyASR/resolve/$revision/models"
+  fetch_extract en-ru-uk.tzf.gz en-ru-uk.tzf 33400935 5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53 "$base/en-ru-uk.tzf.gz"
+  fetch_extract silero_vad.onnx.gz silero_vad.onnx 1936861 4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13 "$base/silero_vad.onnx.gz"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

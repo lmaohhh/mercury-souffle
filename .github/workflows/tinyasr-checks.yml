@@ -61,6 +61,38 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           git show -s --format='commit=%H%ntree=%T%nparents=%P' HEAD | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Check fixture checksum verification before compilation
+        run: |
+          set -euo pipefail
+          source scripts/fetch-native-voice-test-model.sh
+          probe="$RUNNER_TEMP/tinyasr-checksum-preflight"
+          mkdir "$probe.dir"
+          trap 'rm -f "$probe" "$probe.gz" "$probe.dir/fixture.tzf" "$probe.dir/fixture.tzf.gz.part" "$probe.dir/fixture.tzf.part"; rmdir "$probe.dir"' EXIT
+          printf abc > "$probe"
+          expected=ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
+          verify_sha256 "$probe" "$expected"
+          printf changed >> "$probe"
+          if verify_sha256 "$probe" "$expected"; then
+            echo 'Corrupted fixture checksum was accepted' >&2
+            exit 1
+          fi
+          # Tiny authored gzip, local transport only: exercise the real setup tools.
+          printf '%b' '\037\213\010\000\000\000\000\000\002\377\013\211\162\063\116\054\055\311\310\057\112\115\321\055\050\112\115\313\311\114\317\050\321\365\363\017\321\115\324\315\315\117\111\315\001\000\310\176\253\202\042\000\000\000' > "$probe.gz"
+          curl() {
+            local output=
+            while (( $# )); do
+              case "$1" in
+                -o) output=$2; shift 2 ;;
+                *) shift ;;
+              esac
+            done
+            test -n "$output"
+            cp "$probe.gz" "$output"
+          }
+          dir="$probe.dir"
+          fetch_extract fixture.tzf.gz fixture.tzf 54 74ac076f221ab3d166083d3d666130386941e8bf4bcc8e62546589a9bec5e5ac https://unused.invalid/authored.gz
+          test "$(head -c 4 "$dir/fixture.tzf")" = TZF3
+          echo 'Fixture checksum preflight passed'
       - name: Use stable Rust and record the tested compiler
         run: |
           rustup update stable
