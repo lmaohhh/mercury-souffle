@@ -29,6 +29,34 @@ class WorkspaceOrchestration(unittest.TestCase):
         self.process = self.enterContext(patch.object(ci.subprocess, "run", side_effect=AssertionError("Unexpected process execution")))
         self.enterContext(patch.object(ci.subprocess, "check_output", side_effect=AssertionError("Unexpected compiler query")))
 
+    def test_stage_timing_records_real_callback_result_and_duration_without_new_artifact(self):
+        self.assertTrue(callable(getattr(ci, "timed_stage", None)), "Missing fine-grained receive-stage clock")
+        expected = object()
+        callback = Mock(return_value=expected)
+        with patch.object(ci.time, "perf_counter", side_effect=[100.0, 102.5]), redirect_stdout(io.StringIO()) as output:
+            actual = ci.timed_stage("fixture-restore", callback, "arg", named="value")
+        self.assertIs(actual, expected)
+        callback.assert_called_once_with("arg", named="value")
+        lines = output.getvalue().splitlines()
+        self.assertEqual(len(lines), 1)
+        self.assertTrue(lines[0].startswith("MERCURY_CI_STAGE "))
+        self.assertEqual(json.loads(lines[0].removeprefix("MERCURY_CI_STAGE ")),
+            {"schema_version": 1, "stage": "fixture-restore", "elapsed_seconds": 2.5,
+             "success": True, "run_id": "123456789", "run_attempt": "2"})
+        self.assertFalse((self.temp / "workspace-shard-evidence").exists())
+
+    def test_stage_timing_preserves_original_failure_and_reports_failure(self):
+        self.assertTrue(callable(getattr(ci, "timed_stage", None)), "Missing fine-grained receive-stage clock")
+        problem = ValueError("SYNTHETIC_RESTORE_FAILURE")
+        with patch.object(ci.time, "perf_counter", side_effect=[10.0, 11.25]), redirect_stdout(io.StringIO()) as output:
+            with self.assertRaises(ValueError) as caught:
+                ci.timed_stage("fixture-restore", Mock(side_effect=problem))
+        self.assertIs(caught.exception, problem)
+        row = json.loads(output.getvalue().removeprefix("MERCURY_CI_STAGE "))
+        self.assertFalse(row["success"])
+        self.assertEqual(row["elapsed_seconds"], 1.25)
+        self.assertNotIn("SYNTHETIC_RESTORE_FAILURE", output.getvalue())
+
     def test_archive_retains_locked_normal_features_without_second_test_build(self):
         with patch.object(ci.applicability, "validate_build_inputs"), patch.object(ci, "phase") as phase:
             ci.archive_tests()
