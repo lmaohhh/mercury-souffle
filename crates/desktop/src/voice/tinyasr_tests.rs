@@ -215,7 +215,7 @@ fn tinyasr_settings_render_even_when_microphone_capture_is_unavailable() {
 }
 
 #[test]
-fn explicit_custom_legacy_phrases_survive_migration_and_language_changes() {
+fn raw_preferences_retain_unassigned_legacy_fallback_when_migration_is_called_explicitly() {
     for phrase in [
         "Hey Hermes",
         "Hey Mercury",
@@ -227,7 +227,9 @@ fn explicit_custom_legacy_phrases_survive_migration_and_language_changes() {
             "tinyasr_language":"vi", "locale":"en-US",
             "wake_phrase":phrase, "wake_phrase_explicit":true,
         });
+        // Raw serde does not run State::open migration or infer a language.
         let mut prefs: Preferences = serde_json::from_value(value).unwrap();
+        assert_eq!(prefs.wake_phrase_overrides.get("vi"), None);
         migrate_automatic_wake_phrase(&mut prefs);
         assert_eq!(prefs.active_wake_phrase(), phrase);
         prefs.tinyasr_language = "zh-Hant".into();
@@ -404,5 +406,339 @@ fn desktop_applied_resolution_matches_the_gateway_profile_contract_for_saved_ui_
                 expected
             );
         }
+    });
+}
+
+/// Change the actual wake language through its real update boundary. Install
+/// tasks are deliberately not polled; completion fixtures exercise settings only.
+fn switch_wake_language(app: &mut Mercury, language: &str) {
+    #[cfg(not(target_os = "macos"))]
+    {
+        let request = begin_apply(app, language);
+        let _ = app.voice_update(Action::LanguageApplied(request, Ok(outcome(language))));
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app.voice_update(Action::Language(language.into()));
+        let _ = app.voice_update(Action::Save);
+    }
+    assert_eq!(app.voice.preferences.wake_language(), Some(language));
+}
+
+#[test]
+fn all_94_codes_round_trip_distinct_overrides_and_empty_selects_each_authored_default() {
+    let mut prefs = Preferences::default();
+    for code in catalog::PACKS.iter().flat_map(|pack| pack.languages) {
+        prefs
+            .wake_phrase_overrides
+            .set(code, &format!("Wake {code}"))
+            .unwrap();
+    }
+    let bytes = serde_json::to_vec(&prefs).unwrap();
+    let mut reopened: Preferences = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()["wake_phrase_overrides"]
+            .as_object()
+            .unwrap()
+            .len(),
+        94
+    );
+    for code in catalog::PACKS.iter().flat_map(|pack| pack.languages) {
+        reopened.tinyasr_language = (*code).into();
+        reopened.locale = (*code).into();
+        assert_eq!(reopened.wake_language(), Some(*code));
+        assert_eq!(reopened.active_wake_phrase(), format!("Wake {code}"));
+        reopened.wake_phrase_overrides.set(code, " ").unwrap();
+        assert_eq!(
+            reopened.active_wake_phrase(),
+            wake_phrases::default_phrase(code)
+        );
+        assert_eq!(reopened.wake_phrase_overrides.get(code), Some(""));
+    }
+}
+
+#[test]
+fn bounded_override_schema_rejects_oversize_unknown_and_normalized_duplicate_entries() {
+    for json in [
+        r#"{"wake_phrase_overrides":{"unsupported":"Wake"}}"#.to_owned(),
+        r#"{"wake_phrase_overrides":{"vi":"!"}}"#.to_owned(),
+        r#"{"wake_phrase_overrides":{"zh-TW":"Wake one","zh-Hant":"Wake two"}}"#.to_owned(),
+        r#"{"wake_phrase_overrides":{"en":"Wake one","en":"Wake two"}}"#.to_owned(),
+        serde_json::json!({"wake_phrase_overrides":{"en":"a".repeat(129)}}).to_string(),
+        format!(
+            "{{\"wake_phrase_overrides\":{{{}}}}}",
+            std::iter::repeat_n("\"en\":\"Wake\"", 95)
+                .collect::<Vec<_>>()
+                .join(",")
+        ),
+    ] {
+        assert!(
+            serde_json::from_str::<Preferences>(&json).is_err(),
+            "{json}"
+        );
+    }
+    let mut prefs = Preferences::default();
+    prefs
+        .wake_phrase_overrides
+        .set(" VI_vn ", &"a".repeat(128))
+        .unwrap();
+    assert_eq!(prefs.wake_phrase_overrides.get("vi").unwrap().len(), 128);
+    assert!(
+        prefs
+            .wake_phrase_overrides
+            .set("en", &"â".repeat(65))
+            .is_err()
+    );
+}
+
+#[test]
+fn switching_saving_reopening_and_clearing_keep_language_overrides_separate() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        switch_wake_language(&mut app, "en");
+        let _ = app.voice_update(Action::WakePhrase("  English custom  ".into()));
+        let _ = app.voice_update(Action::Save);
+        switch_wake_language(&mut app, "vi");
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "Hey Sâu Phé");
+        assert_eq!(app.voice.wake_phrase_text(), "");
+        let _ = app.voice_update(Action::WakePhrase("  Vietnamese custom  ".into()));
+        let _ = app.voice_update(Action::Save);
+        app.voice = State::open();
+        assert_eq!(
+            app.voice.preferences.active_wake_phrase(),
+            "Vietnamese custom"
+        );
+        switch_wake_language(&mut app, "en");
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "English custom");
+        assert_eq!(app.voice.wake_phrase_text(), "English custom");
+        let _ = app.voice_update(Action::WakePhrase(" ".into()));
+        let _ = app.voice_update(Action::Save);
+        app.voice = State::open();
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "Hey Souffle");
+        assert_eq!(
+            app.voice.preferences.wake_phrase_overrides.get("en"),
+            Some("")
+        );
+        switch_wake_language(&mut app, "vi");
+        assert_eq!(
+            app.voice.preferences.active_wake_phrase(),
+            "Vietnamese custom"
+        );
+        assert_eq!(
+            app.voice.preferences.wake_phrase_overrides.get("en"),
+            Some("")
+        );
+    });
+}
+
+#[test]
+fn scoped_gestures_and_unsaved_edits_remain_bound_when_wake_language_switches() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        switch_wake_language(&mut app, "en");
+        let _ = app.voice_update(Action::WakePhrase("unsaved English".into()));
+        switch_wake_language(&mut app, "vi");
+        let _ = app.voice_update(Action::WakePhrase("unsaved Vietnamese".into()));
+        // A queued English editor event/save arrives after the switch.
+        let _ = app.voice_update(Action::WakePhraseFor("en".into(), "late English".into()));
+        assert_eq!(app.voice.wake_phrase_text(), "unsaved Vietnamese");
+        let _ = app.voice_update(Action::SaveWakePhrase("en".into()));
+        assert_eq!(app.voice.wake_phrase_text(), "unsaved Vietnamese");
+        assert_eq!(
+            app.voice.preferences.wake_phrase_overrides.get("en"),
+            Some("late English")
+        );
+        assert_eq!(app.voice.preferences.wake_phrase_overrides.get("vi"), None);
+        let _ = app.voice_update(Action::Save);
+        app.voice = State::open();
+        assert_eq!(
+            app.voice.preferences.active_wake_phrase(),
+            "unsaved Vietnamese"
+        );
+        switch_wake_language(&mut app, "en");
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "late English");
+    });
+}
+
+#[test]
+fn state_open_preserves_explicit_legacy_data_without_guessing_a_language_and_clear_is_scoped() {
+    isolated_ui_test(|| {
+        let file = Session::default_dir().unwrap().join("voice-settings.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let original = br#"{"locale":"en-US","tinyasr_language":"en","wake_phrase":"Hey Hermes","wake_phrase_explicit":true}"#;
+        std::fs::write(&file, original).unwrap();
+        let (mut app, _) = Mercury::new();
+        app.voice = State::open();
+        assert_eq!(app.voice.preferences.wake_phrase, "Hey Hermes");
+        assert!(app.voice.preferences.wake_phrase_explicit);
+        assert_eq!(app.voice.preferences.wake_phrase_overrides.get("en"), None);
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        let _ = app.voice_update(Action::Save);
+        assert_eq!(
+            State::open().preferences.wake_phrase_overrides.get("en"),
+            None,
+            "Save without an edit cannot silently assign legacy data"
+        );
+        switch_wake_language(&mut app, "vi");
+        assert_eq!(
+            app.voice.preferences.active_wake_phrase(),
+            "Hey Hermes",
+            "unassigned legacy fallback is preserved and visibly disclosed"
+        );
+        assert_eq!(app.voice.preferences.wake_phrase_overrides.get("vi"), None);
+        let _ = app.voice_update(Action::WakePhrase(" ".into()));
+        let _ = app.voice_update(Action::Save);
+        app.voice = State::open();
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "Hey Sâu Phé");
+        assert_eq!(app.voice.preferences.wake_phrase, "Hey Hermes");
+        assert!(app.voice.preferences.wake_phrase_explicit);
+        assert_eq!(
+            app.voice.preferences.wake_phrase_overrides.get("vi"),
+            Some("")
+        );
+        switch_wake_language(&mut app, "en");
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "Hey Hermes");
+        // Assign only after an explicit per-language UI edit, not during migration.
+        let _ = app.voice_update(Action::WakePhraseFor("en".into(), "Hey Hermes".into()));
+        let _ = app.voice_update(Action::SaveWakePhrase("en".into()));
+        assert_eq!(
+            State::open().preferences.wake_phrase_overrides.get("en"),
+            Some("Hey Hermes")
+        );
+    });
+}
+
+#[test]
+fn state_open_migrates_only_automatic_legacy_sentinels_while_raw_preferences_do_not() {
+    isolated_ui_test(|| {
+        let file = Session::default_dir().unwrap().join("voice-settings.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        for (phrase, explicit, expected) in [
+            ("Hey Mercury", false, "Hey Sâu Phé"),
+            ("Hey Hermes", false, "Hey Sâu Phé"),
+            ("你好水星", false, "Hey Sâu Phé"),
+            ("Hey Mercury", true, "Hey Mercury"),
+            ("Hey Hermes", true, "Hey Hermes"),
+            ("你好水星", true, "你好水星"),
+            ("Old custom", false, "Old custom"),
+        ] {
+            let bytes = serde_json::to_vec(&serde_json::json!({"locale":"vi-VN","tinyasr_language":"vi","wake_phrase":phrase,"wake_phrase_explicit":explicit})).unwrap();
+            let raw: Preferences = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(
+                raw.wake_phrase, phrase,
+                "raw serde is not the persisted State migration"
+            );
+            std::fs::write(&file, &bytes).unwrap();
+            let state = State::open();
+            assert_eq!(state.preferences.active_wake_phrase(), expected);
+            assert_eq!(state.preferences.wake_phrase_overrides.get("vi"), None);
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                bytes,
+                "State::open does not rewrite historical data"
+            );
+        }
+    });
+}
+
+#[test]
+fn another_window_language_entry_survives_a_scoped_save_and_failed_save_keeps_edits() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        switch_wake_language(&mut app, "en");
+        let _ = app.voice_update(Action::WakePhrase("English custom".into()));
+        State::save(|saved| {
+            saved
+                .wake_phrase_overrides
+                .set("vi", "other window Vietnamese")
+                .unwrap()
+        })
+        .unwrap();
+        let _ = app.voice_update(Action::Save);
+        let saved = State::open();
+        assert_eq!(
+            saved.preferences.wake_phrase_overrides.get("vi"),
+            Some("other window Vietnamese")
+        );
+        assert_eq!(
+            saved.preferences.wake_phrase_overrides.get("en"),
+            Some("English custom")
+        );
+        let file = Session::default_dir().unwrap().join("voice-settings.json");
+        let _ = app.voice_update(Action::WakePhrase("retry English".into()));
+        std::fs::write(&file, b"{invalid fixture").unwrap();
+        let _ = app.voice_update(Action::Save);
+        assert!(app.voice.error.is_some());
+        assert_eq!(app.voice.wake_phrase_text(), "retry English");
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "English custom");
+        assert_eq!(std::fs::read(&file).unwrap(), b"{invalid fixture");
+    });
+}
+
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn picker_selection_failure_and_save_never_move_the_applied_wake_key() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        switch_wake_language(&mut app, "en");
+        let _ = app.voice_update(Action::WakePhrase("English custom".into()));
+        let _ = app.voice_update(Action::Save);
+        let _ = app.voice_update(Action::TinyAsrLanguage("vi".into()));
+        assert_eq!(app.voice.preferences.wake_language(), Some("en"));
+        assert_eq!(app.voice.wake_phrase_text(), "English custom");
+        let _ = app.voice_update(Action::Save);
+        let failed = begin_apply(&mut app, "vi");
+        let _ = app.voice_update(Action::LanguageApplied(
+            failed,
+            Err("fixture failure".into()),
+        ));
+        assert_eq!(app.voice.preferences.wake_language(), Some("en"));
+        assert_eq!(State::open().preferences.tinyasr_language, "en");
+        switch_wake_language(&mut app, "vi");
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "Hey Sâu Phé");
+        assert_eq!(app.voice.wake_phrase_text(), "");
+    });
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn mac_wake_overrides_follow_native_locale_not_gateway_pack_and_unknown_locale_is_unassigned() {
+    isolated_ui_test(|| {
+        let (mut app, _) = Mercury::new();
+        switch_wake_language(&mut app, "en");
+        let _ = app.voice_update(Action::WakePhrase("English custom".into()));
+        let _ = app.voice_update(Action::Save);
+        let request = begin_apply(&mut app, "vi");
+        let _ = app.voice_update(Action::LanguageApplied(request, Ok(outcome("vi"))));
+        assert_eq!(app.voice.preferences.wake_language(), Some("en"));
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "English custom");
+        switch_wake_language(&mut app, "vi");
+        assert_eq!(app.voice.preferences.active_wake_phrase(), "Hey Sâu Phé");
+        let _ = app.voice_update(Action::Language("unsupported-native-locale".into()));
+        assert_eq!(app.voice.preferences.wake_language(), None);
+        let _ = app.voice_update(Action::WakePhrase("cannot assign".into()));
+        let _ = app.voice_update(Action::Save);
+        assert_eq!(
+            app.voice.preferences.wake_phrase_overrides.get("en"),
+            Some("English custom")
+        );
+        assert_eq!(app.voice.preferences.wake_phrase_overrides.get("vi"), None);
+    });
+}
+
+#[test]
+fn persisted_state_rejects_invalid_override_maps_without_rewriting_legacy_data() {
+    isolated_ui_test(|| {
+        let file = Session::default_dir().unwrap().join("voice-settings.json");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let bytes = br#"{"wake_phrase":"Hey Hermes","wake_phrase_explicit":true,"wake_phrase_overrides":{"unsupported":"Wake"}}"#;
+        std::fs::write(&file, bytes).unwrap();
+        let state = State::open();
+        assert_eq!(
+            state.error.as_deref(),
+            Some("Saved voice settings could not be read.")
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), bytes);
+        assert_eq!(state.preferences.wake_phrase_overrides.get("en"), None);
     });
 }

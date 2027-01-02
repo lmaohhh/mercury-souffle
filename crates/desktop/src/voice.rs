@@ -15,6 +15,7 @@ mod system;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod recorder;
 mod wake;
+mod wake_preferences;
 mod tinyasr;
 mod wake_phrases;
 mod playback;
@@ -62,6 +63,8 @@ pub(super) enum Action {
     /// Turn the wake word on or off (saved).
     Wake(bool),
     WakePhrase(String),
+    WakePhraseFor(String, String),
+    SaveWakePhrase(String),
     /// Start (or restart) listening for the wake word when idle.
     WakeArm,
     #[cfg(any(target_os = "macos", test))]
@@ -123,6 +126,9 @@ pub(super) struct Preferences {
     /// Older settings saved "Hey Mercury" even when no override was chosen.
     #[serde(default)]
     wake_phrase_explicit: bool,
+    /// Legacy fields remain an unassigned fallback; entries here are language-specific.
+    #[serde(default)]
+    wake_phrase_overrides: wake_preferences::Overrides,
     /// Listen on-device for the wake phrase and start a voice conversation.
     #[serde(default)]
     pub wake_word: bool,
@@ -152,6 +158,7 @@ impl Default for Preferences {
             wake_word: false,
             wake_phrase: default_wake_phrase(),
             wake_phrase_explicit: false,
+            wake_phrase_overrides: wake_preferences::Overrides::default(),
         }
     }
 }
@@ -195,35 +202,14 @@ impl Preferences {
         )
     }
 
-    fn default_phrase(&self) -> &'static str {
-        #[cfg(target_os = "macos")]
-        {
-            let language = mercury_engine::transcribe::catalog::normalize_language_code(self.speech_locale()).unwrap_or("en");
-            wake_phrases::default_phrase(language)
-        }
-        #[cfg(not(target_os = "macos"))]
-        {
-            wake_phrases::default_phrase(self.tinyasr_language())
-        }
-    }
 
-    fn automatic_wake_phrase(&self) -> bool {
-        !self.wake_phrase_explicit && self.wake_phrase == WAKE_PHRASE
-    }
-
-    pub(super) fn active_wake_phrase(&self) -> &str {
-        if self.automatic_wake_phrase() {
-            self.default_phrase()
-        } else {
-            self.wake_phrase.trim()
-        }
-    }
 }
 
 pub(super) struct State {
     devices: devices::Devices,
     pub preferences: Preferences,
     wake_phrase_draft: String,
+    wake_phrase_edits: std::collections::BTreeMap<String, String>,
     language_draft: String,
     installing_language: Option<(u64, String)>,
     pub voices: Vec<Voice>,
@@ -269,6 +255,7 @@ impl Default for State {
             devices: devices::Devices::default(),
             preferences: Preferences::default(),
             wake_phrase_draft: String::new(),
+            wake_phrase_edits: std::collections::BTreeMap::new(),
             language_draft: "en".into(),
             installing_language: None,
             voices: Vec::new(),
@@ -327,9 +314,7 @@ impl State {
             }
         }
         state.language_draft = state.preferences.tinyasr_language().to_owned();
-        if !state.preferences.automatic_wake_phrase() {
-            state.wake_phrase_draft.clone_from(&state.preferences.wake_phrase);
-        }
+        state.refresh_wake_phrase_draft();
         #[cfg(target_os = "macos")]
         {
             state.voices = mac::voices();
@@ -547,10 +532,11 @@ impl Mercury {
             Action::Wake(on) => return self.set_wake(on),
             Action::CancelRecord | Action::StopRecord if self.voice.wake_listening => return self.set_wake(false),
             Action::WakePhrase(value) => {
-                if value.len() <= 128 {
-                    self.voice.wake_phrase_draft = value;
-                }
+                let language = self.voice.preferences.wake_language();
+                self.voice.edit_wake_phrase(language, value);
             }
+            Action::WakePhraseFor(language, value) => self.voice.edit_wake_phrase(Some(&language), value),
+            Action::SaveWakePhrase(language) => return self.save_wake_settings(Some(language)),
             Action::WakeArm => {
                 if self.voice.wake_is_blocked(self.running, std::time::Instant::now()) {
                     return Task::none();
@@ -770,6 +756,7 @@ impl Mercury {
             Action::Language(value) => {
                 if value.len() <= 64 {
                     self.voice.preferences.locale = value;
+                    self.voice.refresh_wake_phrase_draft();
                 }
             }
             Action::TinyAsrLanguage(value) => {
@@ -793,6 +780,7 @@ impl Mercury {
                             Ok(()) => {
                                 self.voice.preferences.tinyasr_language = language.clone();
                                 self.voice.language_draft = language;
+                                self.voice.refresh_wake_phrase_draft();
                                 self.voice.error = None;
                             }
                             Err(error) => self.voice.error = Some(error),
@@ -802,33 +790,7 @@ impl Mercury {
                     Err(error) => self.voice.error = Some(error),
                 }
             }
-            Action::Save => {
-                let (phrase, explicit) = match self.voice.wake_phrase_draft.trim() {
-                    "" => (default_wake_phrase(), false),
-                    phrase => (phrase.to_owned(), true),
-                };
-                if !phrase.chars().any(char::is_alphanumeric) {
-                    self.voice.error = Some(tr("Enter a wake phrase with at least one word.").into());
-                    return Task::none();
-                }
-                match State::save(|saved| {
-                    saved.locale.clone_from(&self.voice.preferences.locale);
-                    saved.wake_phrase.clone_from(&phrase);
-                    saved.wake_phrase_explicit = explicit;
-                }) {
-                    Ok(()) => {
-                        self.voice.preferences.wake_phrase = phrase;
-                        self.voice.preferences.wake_phrase_explicit = explicit;
-                        self.voice.error = None;
-                        self.note(tr("Voice settings saved"));
-                        if self.voice.wake_listening {
-                            self.voice.wake_listening = false;
-                            let _ = self.voice_update(Action::CancelRecord);
-                        }
-                    }
-                    Err(error) => self.voice.error = Some(error),
-                }
-            },
+            Action::Save => return self.save_wake_settings(None),
             _ => {}
         }
         Task::none()
@@ -979,17 +941,7 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
         |choice| Message::Voice(Action::TinyAsrLanguage(choice.code().unwrap_or_default().to_owned())),
         Message::Voice(Action::ApplyLanguage),
     ));
-    {
-        body = body
-            .push(checkbox(app.voice.preferences.wake_word).label(tr("Listen for a wake phrase"))
-                .on_toggle(|value| Message::Voice(Action::Wake(value))).text_size(12))
-            .push(row![text(tr("Wake phrase")).size(13).width(110),
-                text_input(app.voice.preferences.default_phrase(), &app.voice.wake_phrase_draft)
-                    .on_input(|value| Message::Voice(Action::WakePhrase(value)))
-                    .on_submit(Message::Voice(Action::Save)).size(12).padding(8)]
-                .spacing(12).align_y(Alignment::Center))
-            .push(button(text(tr("Save voice settings")).size(12)).on_press(Message::Voice(Action::Save)).padding([6,12]));
-    }
+    body = body.push(wake_preferences::phrase_settings(app));
     body = body
         .push(Space::new().height(18))
         .push(text(tr("Speech output")).size(14));
@@ -1707,7 +1659,7 @@ mod conversation_tests {
     }
 
     #[test]
-    fn custom_wake_and_voice_survive_language_changes_until_cleared() {
+    fn per_language_wake_and_voice_survive_language_changes_until_cleared() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
             let _ = app.voice_update(Action::WakePhrase(" 早安水星 ".into()));
@@ -1718,8 +1670,9 @@ mod conversation_tests {
             crate::i18n::activate(Some(crate::i18n::Language::Traditional));
             app.voice = State::open();
             assert_eq!(app.voice.preferences.speech_locale(), "zh-TW");
-            assert_eq!(app.voice.wake_phrase_draft, "早安水星");
-            assert_eq!(app.voice.preferences.active_wake_phrase(), "早安水星");
+            assert!(app.voice.wake_phrase_draft.is_empty());
+            assert_eq!(app.voice.preferences.active_wake_phrase(), "嘿，舒芙蕾");
+            assert_eq!(app.voice.preferences.wake_phrase_overrides.get("en"), Some("早安水星"));
             assert_eq!(app.voice.preferences.output_voice_id(&[]), "missing-fixture");
             assert!(app.voice.selected_voice.is_none());
             assert_eq!(app.voice.error.as_deref(), Some(tr("Your saved speech voice is not installed. Choose an installed voice to use speech output.")));
@@ -1741,7 +1694,8 @@ mod conversation_tests {
             assert_eq!(saved.preferences.active_wake_phrase(), "嘿，舒芙蕾");
             assert!(saved.preferences.voice_id.is_empty());
             crate::i18n::activate(None);
-            assert_eq!(saved.preferences.active_wake_phrase(), "Hey Souffle");
+            assert_eq!(saved.preferences.active_wake_phrase(), "早安水星");
+            assert_eq!(saved.preferences.wake_phrase_overrides.get("zh-Hant"), Some(""));
         });
     }
 
