@@ -90,6 +90,12 @@ jobs:
             cp "$probe.gz" "$output"
           }
           dir="$probe.dir"
+          # A conditional caller must not suppress setup failures via errexit.
+          if fetch_extract fixture.tzf.gz fixture.tzf 54 "$expected" https://unused.invalid/authored.gz; then
+            echo 'Fixture with a wrong compressed checksum was accepted' >&2
+            exit 1
+          fi
+          test ! -e "$dir/fixture.tzf"
           fetch_extract fixture.tzf.gz fixture.tzf 54 74ac076f221ab3d166083d3d666130386941e8bf4bcc8e62546589a9bec5e5ac https://unused.invalid/authored.gz
           test "$(head -c 4 "$dir/fixture.tzf")" = TZF3
           echo 'Fixture checksum preflight passed'
