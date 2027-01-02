@@ -5571,7 +5571,7 @@ dependencies = [
  "block2 0.6.2",
  "cap-std",
  "chrono",
- "core-foundation 0.9.4",
+ "core-foundation 0.10.1",
  "cpal",
  "directories",
  "dispatch",
