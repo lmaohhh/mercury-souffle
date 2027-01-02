@@ -76,8 +76,7 @@ def zip_members(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
         if stat.S_ISLNK(mode) or (item.flag_bits & 1):
             raise ValueError("Links/encrypted members are not permitted")
         if not item.is_dir():
-            if item.file_size <= 0:
-                raise ValueError(f"Empty archive member: {name}")
+            # Empty package/data files are valid; required sizes are checked by consumers.
             result[name] = item
     return result
 
@@ -263,7 +262,8 @@ def verify_portable(path: Path) -> dict:
     with zipfile.ZipFile(path) as archive:
         members = zip_members(archive)
         required = {"Mercury/Mercury.exe", "Mercury/mercury-python-host.exe", "Mercury/python/Lib/os.py"}
-        if not required <= members.keys():
+        if (not required <= members.keys()
+                or any(members[name].file_size <= 0 for name in required)):
             raise ValueError("Portable application/Python launch layout is incomplete")
         prefix = "Mercury/cua-driver/"
         for name in members:

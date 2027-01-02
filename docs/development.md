@@ -162,8 +162,11 @@ hide the parents even when the tree matches. The metadata job fetches two
 levels of history; an empty parent list is not merge evidence.
 
 By contrast, `scripts/smoke-windows.ps1 -Archive PATH -CheckOnly` validates the
-portable ZIP's receipt/layout without launching anything. The full smoke mode
-is a separate product check. Offline `scripts/test_cua_payload.py`,
+portable ZIP's receipt/layout without launching anything. Empty ordinary package
+files, such as Python's `pydoc_data/__init__.py`, are valid ZIP members; required
+application/Python launch files and pinned CUA payloads remain nonempty. Archive
+path, duplicate/case-collision, symlink/encrypted-member and receipt/pin checks
+still apply. The full smoke mode is a separate product check. Offline `scripts/test_cua_payload.py`,
 `scripts/test_windows_release.py`, and `scripts/test_release_publication.py`
 exercise synthetic file/API fixtures; they cannot certify real signatures,
 Windows process cleanup, successful publication or an actual driver. The native
