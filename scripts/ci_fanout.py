@@ -130,7 +130,10 @@ def _os(os_label):
 def _identity(identity, os_label, role):
     suffix, _ = _os(os_label)
     _require(type(identity) is dict, "Invalid source identity")
-    expected_job = "workspace" if role == "aggregate" else ("build_" if role == "build" else "shards_") + suffix
+    if role == "aggregate":
+        expected_job = "workspace" if os_label == "windows-2022" else "workspace_ubuntu"
+    else:
+        expected_job = ("build_" if role == "build" else "shards_") + suffix
     _require(identity.get("job") == expected_job, "Wrong producer identity job key")
     applicability._validate_identity({**identity, "job": "workspace"})
 

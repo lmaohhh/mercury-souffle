@@ -23,7 +23,7 @@ def job_sources(source):
 
 def validate_workflow(source):
     jobs = job_sources(source)
-    require(set(jobs) == {"build_ubuntu", "build_windows", "shards_ubuntu", "shards_windows", "workspace"}, "Wrong workspace job graph")
+    require(set(jobs) == {"build_ubuntu", "build_windows", "shards_ubuntu", "shards_windows", "workspace", "workspace_ubuntu"}, "Wrong workspace job graph")
     require("continue-on-error" not in source and "max-parallel:" not in source, "Shard execution may not hide failures or silently reduce fan-out")
     for key, value in (("RUSTUP_TOOLCHAIN", "stable"), ("RUSTFLAGS", "-C target-cpu=x86-64"),
                        ("RUSTDOCFLAGS", "-C target-cpu=x86-64"),
@@ -57,15 +57,26 @@ def validate_workflow(source):
             require("fetch-depth: 2" in block and "ref: ${{ github.sha }}" in block and "persist-credentials: false" in block,
                     "Exact checked-out source and ordered parents required")
             require("bash scripts/install-ci-nextest.sh" in block and "bun-version: 1.4.5" in block, "Missing pinned runtime tools")
-    aggregate = jobs["workspace"]
-    require("name: Workspace checks and tests (${{ matrix.os }})" in aggregate, "Preserve real aggregate release-facing names")
-    require("needs: [build_ubuntu, build_windows, shards_ubuntu, shards_windows]" in aggregate
-            and "!cancelled()" in aggregate, "Aggregate must inspect failed/incomplete upstream work")
-    require("os: [ubuntu-24.04, windows-2022]" in aggregate and "macos" not in source.lower(), "No new macOS workspace lane")
-    require("python -B scripts/ci_workspace.py aggregate --os ${{ matrix.os }}" in aggregate,
-            "Only verified aggregation may emit applicability")
-    require("actions: read" in aggregate and "checks: read" in aggregate and "fetch-depth: 2" in aggregate,
-            "Aggregate needs authenticated job/artifact/source metadata")
+    for key, tag, label in (("workspace", "windows", "windows-2022"),
+                            ("workspace_ubuntu", "ubuntu", "ubuntu-24.04")):
+        aggregate = jobs[key]
+        require(f"    name: Workspace checks and tests ({label})" in aggregate.splitlines(),
+                "Preserve real aggregate release-facing names")
+        require(f"    needs: [build_{tag}, shards_{tag}]" in aggregate.splitlines(),
+                "Aggregate must depend only on its own producer and eight shards")
+        require("    if: ${{ !cancelled() && github.event.label.name == 'run-ci' }}" in aggregate.splitlines(),
+                "Aggregate must inspect failed/incomplete upstream work")
+        require(f"    runs-on: {label}" in aggregate.splitlines() and "strategy:" not in aggregate,
+                "Exactly one aggregate per OS required")
+        require(f"python -B scripts/ci_workspace.py aggregate --os {label}" in aggregate,
+                "Only verified aggregation may emit applicability")
+        require("actions: read" in aggregate and "checks: read" in aggregate and "fetch-depth: 2" in aggregate
+                and "ref: ${{ github.sha }}" in aggregate and "persist-credentials: false" in aggregate,
+                "Aggregate needs authenticated job/artifact/source metadata")
+        require(f"name: workspace-test-evidence-{label}-${{{{ github.run_id }}}}-${{{{ github.run_attempt }}}}" in aggregate
+                and "if: always()" in aggregate, "Aggregate failure diagnostics must remain OS-scoped and collectible")
+    require("macos" not in source.lower() and "GITHUB_JOB" not in source,
+            "No new macOS lane or spoofed job identity")
     require("scripts/release_gate.py workspace --output" not in source, "Unverified legacy emitter cannot bypass aggregation")
     return jobs
 
@@ -74,21 +85,44 @@ class EightShardWorkflow(unittest.TestCase):
     def setUp(self):
         self.source = WORKFLOW.read_text(encoding="utf-8")
 
+    def test_aggregates_depend_only_on_own_os(self):
+        jobs = job_sources(self.source)
+        for key, tag in (("workspace_ubuntu", "ubuntu"), ("workspace", "windows")):
+            with self.subTest(aggregate=key):
+                self.assertIn(key, set(jobs), "Each OS requires its own aggregate job")
+                needs = re.search(r"^    needs: (.+)$", jobs[key], re.MULTILINE)
+                self.assertIsNotNone(needs)
+                self.assertEqual(needs.group(1), f"[build_{tag}, shards_{tag}]")
+
     def test_real_workflow_preserves_complete_eight_shard_contract(self):
-        self.assertEqual(len(validate_workflow(self.source)), 5)
+        jobs = validate_workflow(self.source)
+        self.assertEqual(len(jobs), 6)
+        self.assertEqual(sum(8 if key.startswith("shards_") else 1 for key in jobs), 20)
 
     def test_plan_reduction_or_extra_macos_or_hidden_failures_rejected(self):
         for old, new in (("shard: [1, 2, 3, 4, 5, 6, 7, 8]", "shard: [1, 2, 3, 4]"),
-                         ("os: [ubuntu-24.04, windows-2022]", "os: [ubuntu-24.04, windows-2022, macos-15]"),
+                         ("runs-on: windows-2022", "runs-on: macos-15"),
                          ("fail-fast: false", "fail-fast: true"),
                          ("timeout-minutes: 90", "continue-on-error: true\n    timeout-minutes: 90")):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 validate_workflow(self.source.replace(old, new, 1))
 
     def test_compile_only_marker_or_wrong_aggregate_role_rejected(self):
-        for old, new in (("name: Workspace checks and tests (${{ matrix.os }})", "name: All done"),
-                         ("needs: [build_ubuntu, build_windows, shards_ubuntu, shards_windows]", "needs: [build_ubuntu, build_windows]"),
+        for old, new in (("name: Workspace checks and tests (windows-2022)", "name: All done"),
+                         ("needs: [build_windows, shards_windows]", "needs: [build_windows]"),
                          ("scripts/ci_workspace.py record-build --os ubuntu-24.04", "scripts/release_gate.py workspace --output unsafe.json")):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                validate_workflow(self.source.replace(old, new, 1))
+
+    def test_cross_os_barriers_wrong_os_and_spoofed_job_rejected(self):
+        for old, new in (
+                ("needs: [build_ubuntu, shards_ubuntu]", "needs: [build_ubuntu, shards_ubuntu, shards_windows]"),
+                ("needs: [build_windows, shards_windows]", "needs: [build_windows, shards_windows, build_ubuntu]"),
+                ("aggregate --os ubuntu-24.04", "aggregate --os windows-2022"),
+                ("name: Workspace checks and tests (ubuntu-24.04)", "name: Workspace checks and tests (windows-2022)"),
+                ("  workspace_ubuntu:", "  workspace_linux:"),
+                ("  workspace:", "  workspace_windows:"),
+                ("      checks: read", "      checks: read\n      GITHUB_JOB: workspace")):
             with self.subTest(old=old), self.assertRaises(ValueError):
                 validate_workflow(self.source.replace(old, new, 1))
 

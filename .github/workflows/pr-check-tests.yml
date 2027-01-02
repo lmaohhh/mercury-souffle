@@ -465,14 +465,10 @@ jobs:
         run: python -B scripts/ci_workspace.py upload --os windows-2022
 
   workspace:
-    name: Workspace checks and tests (${{ matrix.os }})
-    needs: [build_ubuntu, build_windows, shards_ubuntu, shards_windows]
+    name: Workspace checks and tests (windows-2022)
+    needs: [build_windows, shards_windows]
     if: ${{ !cancelled() && github.event.label.name == 'run-ci' }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2022]
-    runs-on: ${{ matrix.os }}
+    runs-on: windows-2022
     timeout-minutes: 15
     permissions:
       contents: read
@@ -493,12 +489,47 @@ jobs:
       - name: Authenticate all eight shards and emit only complete workspace evidence
         env:
           GH_TOKEN: ${{ github.token }}
-        run: python -B scripts/ci_workspace.py aggregate --os ${{ matrix.os }}
+        run: python -B scripts/ci_workspace.py aggregate --os windows-2022
       - name: Upload authenticated complete coverage or retain failure diagnostics
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
-          name: workspace-test-evidence-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: workspace-test-evidence-windows-2022-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/workspace-coverage.json
+          if-no-files-found: warn
+          retention-days: 7
+
+  workspace_ubuntu:
+    name: Workspace checks and tests (ubuntu-24.04)
+    needs: [build_ubuntu, shards_ubuntu]
+    if: ${{ !cancelled() && github.event.label.name == 'run-ci' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      actions: read
+      checks: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: '3.12'
+      - name: Authenticate all eight shards and emit only complete workspace evidence
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python -B scripts/ci_workspace.py aggregate --os ubuntu-24.04
+      - name: Upload authenticated complete coverage or retain failure diagnostics
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: workspace-test-evidence-ubuntu-24.04-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/workspace-coverage.json
           if-no-files-found: warn
           retention-days: 7
