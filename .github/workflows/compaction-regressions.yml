@@ -62,6 +62,7 @@ jobs:
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
       - name: Update stable Rust
+        shell: bash
         run: |
           rustup update stable
           rustc -vV

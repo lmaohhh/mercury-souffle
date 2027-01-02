@@ -459,8 +459,10 @@ The gated Zen 4 production path targets `x86_64-pc-windows-msvc` with
 PR workspace evidence rather than repeating a full development-profile workspace
 check/test in the release job. Reuse requires the same resolved compiler/Cargo
 identity and normal locked gateway-feature recipe; missing or mismatched evidence
-requires fresh PR validation. This does not certify the optimized payload's
-runtime behavior. The release still builds a clean tuned payload, separately
+requires fresh PR validation. Before compiling and before emitting that record,
+CI rejects compiler/target/profile overrides from workspace, ancestor and Cargo-home
+configuration or environment; transport/registry-only Cargo tables are permitted.
+This does not certify the optimized payload's runtime behavior. The release still builds a clean tuned payload, separately
 builds the runner-safe Python probe host, checks package layout/receipts, stages
 checksums and provenance, and verifies publication. Test-only MCP/Warlock and
 desktop fixture builds stay in PR CI, not in the Zen 4 package job.

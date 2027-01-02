@@ -86,6 +86,7 @@ jobs:
           version: 0.16.0
           use-cache: false
       - name: Update stable Rust
+        shell: bash
         run: |
           rustup update stable
           rustc -vV

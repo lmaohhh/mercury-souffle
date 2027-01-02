@@ -33,6 +33,34 @@ class ReleaseMetadata(unittest.TestCase):
 
 
 class WorkflowContract(unittest.TestCase):
+    def test_stable_update_failure_cannot_be_hidden_by_version_logging(self):
+        import os
+        import re
+        import shutil
+        bash = shutil.which("bash")
+        if os.name == "nt" and (git := shutil.which("git")):
+            root = Path(git).resolve().parent
+            bash = next((str(p) for p in (root / "bash.exe", root.parent / "bin/bash.exe") if p.is_file()), bash)
+        self.assertIsNotNone(bash, "Bash is required for the CI shell contract")
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            source = path.read_text(encoding="utf-8")
+            for step in re.split(r"(?m)^      - ", source)[1:]:
+                if "rustup update stable" not in step or "rustc -vV" not in step:
+                    continue
+                with self.subTest(workflow=path.name, step=step.splitlines()[0]):
+                    if "shell: pwsh" in step:
+                        lines = step.splitlines()
+                        update = next(i for i, line in enumerate(lines) if "rustup update stable" in line)
+                        self.assertIn("$LASTEXITCODE", lines[update + 1])
+                        continue
+                    self.assertIn("shell: bash", step, "multiline setup needs an explicit fail-fast shell")
+                    body = step.split("run: |\n", 1)[1]
+                    body = "\n".join(line[10:] for line in body.splitlines() if line.startswith("          "))
+                    stubs = "rustup() { return 73; }; rustc() { return 0; }; cargo() { return 0; }; "
+                    result = subprocess.run([bash, "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", stubs + body],
+                                            capture_output=True, text=True, timeout=10)
+                    self.assertEqual(result.returncode, 73, result.stdout + result.stderr)
+
     def test_future_builds_select_rolling_stable_not_the_runner_default(self):
         import re
         toolchain_path = ROOT / "rust-toolchain.toml"
@@ -89,6 +117,8 @@ class WorkflowContract(unittest.TestCase):
             self.assertIn(" ".join(command), flat)
         self.assertIn("          fetch-depth: 2", pr)
         self.assertIn("scripts/release_gate.py workspace", pr)
+        self.assertLess(pr.index("scripts/release_gate.py workspace-inputs"),
+                        pr.index("scripts/prepare-mcp-peer.py"))
         self.assertLess(pr.index("Run the full workspace doctests separately"),
                         pr.index("scripts/release_gate.py workspace"))
         for name, value in applicability.PORTABLE_ENV.items():

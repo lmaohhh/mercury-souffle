@@ -606,21 +606,28 @@ def release_proof_bytes():
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("identity", "workspace", "gate"))
+    parser.add_argument("action", choices=("identity", "workspace-inputs", "workspace", "gate"))
     parser.add_argument("--match-workspace-toolchain", action="store_true",
                         help="Windows preproduction: compare updated stable with final PR evidence")
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     try:
-        if args.action in ("identity", "workspace"):
+        if args.action == "workspace-inputs":
+            require(not args.match_workspace_toolchain, "Input validation does not compare compilers")
+            applicability.validate_build_inputs()
+            result = {"workspace_inputs": "supported"}
+        elif args.action in ("identity", "workspace"):
             require(not args.match_workspace_toolchain, "Toolchain comparison belongs to the Windows gate")
             result = identity()
             if args.action == "workspace":
+                applicability.validate_build_inputs()
                 print(applicability.emit_contract(result), flush=True)
         else:
             proof = strict_json(release_proof_bytes())
             context = dict(repository=os.environ["GITHUB_REPOSITORY"], repository_id=int(os.environ["GITHUB_REPOSITORY_ID"]),
                            event=os.environ["GITHUB_EVENT_NAME"], ref=os.environ["GITHUB_REF"], sha=os.environ["GITHUB_SHA"])
+            if args.match_workspace_toolchain:
+                applicability.validate_build_inputs()
             result = validate_gate(Api(), proof, context, match_workspace_toolchain=args.match_workspace_toolchain)
             with Path(os.environ["GITHUB_OUTPUT"]).open("a", encoding="utf-8", newline="\n") as output:
                 output.writelines(f"{key}={value}\n" for key, value in result.items())

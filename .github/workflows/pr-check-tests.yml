@@ -46,6 +46,7 @@ jobs:
           version: 0.16.0
           use-cache: false
       - name: Update stable Rust
+        shell: bash
         run: |
           rustup update stable
           rustc -vV
@@ -73,6 +74,8 @@ jobs:
           $python = ./scripts/python-runtime.ps1
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
+      - name: Reject unsupported Cargo compiler and profile overrides
+        run: '"$PYO3_PYTHON" -B scripts/release_gate.py workspace-inputs --output "$RUNNER_TEMP/workspace-inputs.json"'
       - name: Check the standalone native MCP fixture setup parser
         shell: bash
         run: '"$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py'

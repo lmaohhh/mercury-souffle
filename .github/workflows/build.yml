@@ -79,8 +79,10 @@ jobs:
           fi
           echo "macos=$macos" >> "$GITHUB_OUTPUT"
           echo "macOS build needed: $macos" >> "$GITHUB_STEP_SUMMARY"
-      - run: |
-          rustup update stable && rustup component add clippy
+      - shell: bash
+        run: |
+          rustup update stable
+          rustup component add clippy
           rustc -vV
           cargo -V
       # Pull requests reuse their own compiled dependencies between pushes. A tag or main build never

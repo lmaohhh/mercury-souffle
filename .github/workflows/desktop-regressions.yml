@@ -303,6 +303,7 @@ jobs:
           python -B -m unittest discover -s scripts -p test_ci_focused.py -v
       - name: Update stable Rust
         if: success() && steps.plan.outputs.any_selected == 'true'
+        shell: bash
         run: |
           rustup update stable
           rustc -vV

@@ -63,6 +63,7 @@ jobs:
       # Build only the small, dependency-free validator from protected main.
       # The incoming tree is never checked out, built or run.
       - name: Update and record stable Rust
+        shell: bash
         run: |
           rustup update stable
           rustc -vV

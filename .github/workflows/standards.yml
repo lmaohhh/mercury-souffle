@@ -46,6 +46,7 @@ jobs:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: python -B .standards/docs_policy/check.py --repo . --changed-from "$PR_BASE"
       - name: Update and record stable Rust for Cargo metadata
+        shell: bash
         run: |
           rustup update stable
           rustc -vV

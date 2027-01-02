@@ -50,6 +50,7 @@ jobs:
           version: 0.16.0
           use-cache: false
       - name: Configure stable Rust and pinned Python for portable checks
+        shell: pwsh
         run: |
           rustup update stable
           if ($LASTEXITCODE -ne 0) { throw 'Stable Rust setup failed' }

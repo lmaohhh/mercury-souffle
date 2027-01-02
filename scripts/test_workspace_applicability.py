@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 import unittest
 from unittest import mock
 
@@ -363,6 +365,47 @@ def portable_env_fixture():
         "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS": "-C target-cpu=x86-64",
         "RUSTDOCFLAGS": "-C target-cpu=x86-64",
     }
+
+
+class EffectiveCargoInputs(unittest.TestCase):
+    def test_rejects_workspace_ancestor_and_cargo_home_overrides(self):
+        with tempfile.TemporaryDirectory(prefix="mercury-cargo-inputs-") as temporary:
+            root = Path(temporary)
+            workspace = root / "ancestor/workspace"
+            workspace.mkdir(parents=True)
+            home = root / "home"
+            cargo_home = root / "cargo-home"
+            env = {"CARGO_HOME": str(cargo_home)}
+            roots = {workspace / ".cargo", workspace.parent / ".cargo", cargo_home}
+            self.assertTrue(roots <= applicability._configuration_roots(workspace, home, env))
+            self.enterContext(mock.patch.object(applicability, "_configuration_roots", return_value=roots))
+            for directory in (workspace / ".cargo", workspace.parent / ".cargo", cargo_home):
+                directory.mkdir(exist_ok=True)
+                for filename in ("config", "config.toml"):
+                    path = directory / filename
+                    for content in ('[build]\nrustc="another-compiler"\n',
+                                    '[profile.test]\nopt-level=3\n',
+                                    '[build]\ntarget="aarch64-pc-windows-msvc"\n',
+                                    '[env]\nRUSTC="another-compiler"\n'):
+                        path.write_text(content, encoding="utf-8")
+                        with self.subTest(path=path, content=content), self.assertRaisesRegex(
+                                applicability.ToolchainProbeError, "Cargo configuration"):
+                            applicability.validate_build_inputs(workspace, home, env)
+                    path.unlink()
+            applicability.validate_build_inputs(workspace, home, env)
+
+    def test_allows_transport_only_config_and_rejects_environment_profile_selection(self):
+        with tempfile.TemporaryDirectory(prefix="mercury-cargo-inputs-") as temporary:
+            root = Path(temporary)
+            cargo = root / "cargo"
+            cargo.mkdir()
+            (cargo / "config.toml").write_text('[net]\ngit-fetch-with-cli=true\n', encoding="utf-8")
+            env = {"CARGO_HOME": str(cargo)}
+            self.enterContext(mock.patch.object(applicability, "_configuration_roots", return_value={cargo}))
+            applicability.validate_build_inputs(root, root / "home", env)
+            for name in ("CARGO_BUILD_PROFILE", "CARGO_PROFILE_TEST_OPT_LEVEL", "RUSTC", "CARGO_BUILD_TARGET"):
+                with self.subTest(name=name), self.assertRaises(applicability.ToolchainProbeError):
+                    applicability.validate_build_inputs(root, root / "home", dict(env, **{name: "release"}))
 
 
 class ProbeAndEmitterTests(unittest.TestCase):

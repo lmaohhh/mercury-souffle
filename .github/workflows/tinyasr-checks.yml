@@ -104,6 +104,7 @@ jobs:
           test "$(head -c 4 "$dir/fixture.tzf")" = TZF3
           echo 'Fixture checksum preflight passed'
       - name: Use stable Rust and record the tested compiler
+        shell: bash
         run: |
           rustup update stable
           rustc -vV

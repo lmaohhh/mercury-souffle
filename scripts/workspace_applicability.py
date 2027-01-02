@@ -7,6 +7,8 @@ import json
 import os
 import re
 import subprocess
+from pathlib import Path
+import tomllib
 
 SCHEMA_VERSION = 1
 MARKER = "MERCURY_WORKSPACE_APPLICABILITY "
@@ -41,7 +43,7 @@ FORBIDDEN_OVERRIDES = (
     "RUSTC", "RUSTDOC", "RUSTC_WRAPPER", "RUSTC_WORKSPACE_WRAPPER", "RUSTC_BOOTSTRAP",
     "CARGO_BUILD_TARGET", "CARGO_BUILD_RUSTFLAGS", "CARGO_BUILD_RUSTDOCFLAGS",
     "CARGO_BUILD_RUSTC", "CARGO_BUILD_RUSTDOC", "CARGO_BUILD_RUSTC_WRAPPER",
-    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "CARGO_BUILD_PROFILE",
 )
 NORMAL_RECIPE = {
     "target": WINDOWS_TARGET, "locked": True, "workspace": True, "default_features": True,
@@ -192,6 +194,41 @@ def _unique_object(pairs):
 
 def _reject_number(value):
     raise ContractSchemaError("Nonfinite or floating-point contract JSON number")
+
+
+def _configuration_roots(workspace, home, environment):
+    cargo = Path(environment.get("CARGO_HOME") or home / ".cargo")
+    if not cargo.is_absolute():
+        cargo = workspace / cargo
+    return {parent / ".cargo" for parent in (workspace, *workspace.parents)} | {cargo}
+
+
+def validate_build_inputs(workspace=None, home=None, environment=None):
+    """Reject unbound compiler/target/profile config before builds and emission.
+
+    Transport/registry configuration does not select a compiler or build recipe.
+    It may remain; unknown or code-affecting tables require explicit support.
+    """
+    environment = os.environ if environment is None else environment
+    for name in (*EMPTY_FLAG_ENV, *FORBIDDEN_OVERRIDES):
+        if environment.get(name, ""):
+            raise ToolchainProbeError(f"Unsupported workspace environment override: {name}")
+    if any(name.startswith("CARGO_PROFILE_") for name in environment):
+        raise ToolchainProbeError("Unsupported CARGO_PROFILE_* workspace override")
+    workspace = Path.cwd().resolve() if workspace is None else Path(workspace).resolve()
+    home = Path.home() if home is None else Path(home)
+    for root in _configuration_roots(workspace, home, environment):
+        for filename in ("config", "config.toml"):
+            path = root / filename
+            if not path.exists():
+                continue
+            try:
+                with path.open("rb") as source:
+                    configuration = tomllib.load(source)
+            except (OSError, ValueError):
+                raise ToolchainProbeError("Unreadable/invalid Cargo configuration") from None
+            if set(configuration) - {"net", "http", "registry", "registries", "source"}:
+                raise ToolchainProbeError("Unsupported effective Cargo configuration")
 
 
 def record_toolchain():

@@ -45,6 +45,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Update stable Rust
+        shell: bash
         run: |
           rustup update stable
           rustc -vV
