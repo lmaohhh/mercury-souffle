@@ -1,9 +1,9 @@
 # Mercury gateway — multi-stage build.
-# Builder: Rust 1.100 toolchain matching the development host.
+# Builder: rolling stable Rust; pull the Bookworm builder when building.
 # Runtime: Debian slim with only the gateway binary, CA roots (for outbound
 # provider calls), and curl for the HEALTHCHECK probe. The gateway binary runs
 # unprivileged as `mercury` (uid 10001); state lives in the /data volume.
-FROM rust:1.100-bookworm AS builder
+FROM rust:bookworm AS builder
 # Build scripts in the dependency graph shell out to cmake/pkg-config.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends cmake pkg-config \

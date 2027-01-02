@@ -6,6 +6,7 @@ on:
       - .github/workflows/responses-deadline.yml
       - Cargo.lock
       - Cargo.toml
+      - rust-toolchain.toml
       - crates/engine/Cargo.toml
       - crates/engine/src/provider.rs
       - crates/engine/src/provider/responses_reasoning.rs
@@ -17,6 +18,7 @@ on:
       - .github/workflows/responses-deadline.yml
       - Cargo.lock
       - Cargo.toml
+      - rust-toolchain.toml
       - crates/engine/Cargo.toml
       - crates/engine/src/provider.rs
       - crates/engine/src/provider/responses_reasoning.rs
@@ -30,6 +32,9 @@ permissions:
 concurrency:
   group: responses-deadline-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   responses-deadline:
@@ -45,7 +50,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Update stable Rust
-        run: rustup update stable
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh

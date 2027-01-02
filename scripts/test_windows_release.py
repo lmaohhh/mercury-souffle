@@ -33,6 +33,53 @@ class ReleaseMetadata(unittest.TestCase):
 
 
 class WorkflowContract(unittest.TestCase):
+    def test_future_builds_select_rolling_stable_not_the_runner_default(self):
+        import re
+        toolchain_path = ROOT / "rust-toolchain.toml"
+        self.assertTrue(toolchain_path.is_file(), "the repository must select rolling stable")
+        toolchain = tomllib.loads(toolchain_path.read_text(encoding="utf-8"))
+        self.assertEqual(toolchain["toolchain"]["channel"], "stable")
+        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+            source = path.read_text(encoding="utf-8")
+            if not re.search(r"\b(?:cargo|rustc|rustup) ", source):
+                continue
+            with self.subTest(workflow=path.name):
+                self.assertRegex(source, r"(?m)^env:\n(?:  [^\n]*\n)*?  RUSTUP_TOOLCHAIN: stable$")
+                self.assertTrue("rustup update stable" in source or
+                                "rustup toolchain install stable" in source)
+        docker = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("FROM rust:bookworm AS builder", docker)
+        self.assertNotRegex(docker, r"FROM rust:\d")
+
+    def test_zen4_release_reuses_pr_workspace_tests_not_another_dev_suite(self):
+        source = (ROOT / ".github/workflows/zen4-windows.yml").read_text(encoding="utf-8")
+        for test_only in ("cargo +stable check --locked --workspace", "cargo +stable test --locked --workspace",
+                          "scripts/prepare-mcp-peer.py", "scripts/test_prepare_mcp_peer.py",
+                          "warlock-test", "MERCURY_TEST_DESKTOP_EXE"):
+            with self.subTest(test_only=test_only):
+                self.assertNotIn(test_only, source)
+        for retained in ("rustup update stable", "rustup target add --toolchain stable x86_64-pc-windows-msvc",
+                         "scripts/python-runtime.ps1", "scripts/test_windows_release.py",
+                         "scripts/test_cua_payload.py", "scripts/test_release_publication.py",
+                         "cargo build --locked -p mercury-python-host", "scripts/package-windows.ps1",
+                         "MERCURY_PYTHON_PROBE_HOST:", "-CheckOnly", "scripts/stage-windows-release.py",
+                         "scripts/publish-windows-release.py"):
+            with self.subTest(retained=retained):
+                self.assertIn(retained, source)
+        self.assertNotIn("Swatinem/rust-cache@", source)
+        self.assertNotIn("already compiled for the workspace tests", source)
+        payload = source.split("- name: Build the Zen 4 installer payload", 1)[1].split("      - ", 1)[0]
+        self.assertEqual(source.count("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4"), 1)
+        self.assertIn("CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-cpu=znver4", payload)
+        pr = (ROOT / ".github/workflows/pr-check-tests.yml").read_text(encoding="utf-8")
+        for command in ("cargo +stable check --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
+                        "cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --no-run",
+                        "cargo +stable nextest list --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
+                        "cargo +stable nextest run --locked --workspace --features mercury-cliproxyapi-launcher/gateway",
+                        "cargo +stable test --locked --workspace --features mercury-cliproxyapi-launcher/gateway --doc --no-fail-fast",
+                        "--retries 0 --no-tests fail", "--junit target/nextest/ci/junit.xml"):
+            self.assertIn(command, pr)
+
     def test_release_downloads_use_manifest_derived_staging(self):
         for workflow in ("zen4-windows.yml", "build.yml"):
             with self.subTest(workflow=workflow):

@@ -6,6 +6,7 @@ on:
       - .github/workflows/desktop-slash.yml
       - crates/desktop/assets/reading-greetings.tsv
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
@@ -132,6 +133,7 @@ on:
       - .github/workflows/desktop-slash.yml
       - crates/desktop/assets/reading-greetings.tsv
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
       - crates/desktop/Cargo.toml
       - crates/desktop/src/lib.rs
@@ -261,6 +263,9 @@ permissions:
 concurrency:
   group: desktop-regressions-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   focused:

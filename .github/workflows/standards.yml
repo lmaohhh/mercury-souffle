@@ -15,6 +15,9 @@ concurrency:
   group: standards-${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' }}
 
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   repository:
     name: ${{ github.event_name == 'pull_request' && github.event.label.name != 'run-ci' && 'Idle - ' || '' }}Documentation and crate direction
@@ -42,6 +45,11 @@ jobs:
         env:
           PR_BASE: ${{ github.event.pull_request.base.sha }}
         run: python -B .standards/docs_policy/check.py --repo . --changed-from "$PR_BASE"
+      - name: Update and record stable Rust for Cargo metadata
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Check production crate boundaries
         run: |
           python -B scripts/check_crate_boundaries.py

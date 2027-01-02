@@ -41,6 +41,7 @@ on:
       - crates/gateway/tests/websocket.rs
       - crates/gateway/tests/storage_failure.rs
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
       - crates/engine/Cargo.toml
       - crates/gateway/Cargo.toml
@@ -49,6 +50,9 @@ on:
 
 permissions:
   contents: read
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   turn-publication:
@@ -63,7 +67,10 @@ jobs:
           persist-credentials: false
       - name: Install focused Linux test dependencies
         run: scripts/ci-apt-install.sh libasound2-dev strace
-      - run: rustup update stable
+      - run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Check SQLite writer invariants
         run: 'cargo test --locked -p mercury-engine --lib history::storage_tests::'
       - name: Measure synthetic logical publication work

@@ -22,6 +22,7 @@ on:
       - 'scripts/python-runtime.sh'
       - 'scripts/python-runtime.ps1'
       - 'Cargo.toml'
+      - 'rust-toolchain.toml'
       - 'Cargo.lock'
       - 'scripts/fetch-native-voice-test-model.sh'
       - '.github/workflows/tinyasr-checks.yml'
@@ -33,6 +34,9 @@ permissions:
 concurrency:
   group: tinyasr-focused-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   tinyasr:

@@ -12,6 +12,9 @@ concurrency:
   group: cua-wrapper-perf-${{ github.run_id }}
   cancel-in-progress: false
 
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   matched:
     name: Matched CUA wrapper performance (windows-2022)

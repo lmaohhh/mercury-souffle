@@ -12,6 +12,9 @@ concurrency:
   group: pr-check-tests-${{ github.event.label.name == 'run-ci' && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event.label.name == 'run-ci' }}
 
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   workspace:
     name: Workspace checks and tests (${{ matrix.os }})
@@ -38,7 +41,10 @@ jobs:
           version: 0.16.0
           use-cache: false
       - name: Update stable Rust
-        run: rustup update stable
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh

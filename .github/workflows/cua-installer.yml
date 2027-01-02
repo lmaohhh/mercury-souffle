@@ -17,6 +17,9 @@ on:
 permissions:
   contents: read
 
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   gate:
     name: Exact merged-source release gate
@@ -83,7 +86,10 @@ jobs:
           version: 0.16.0
           use-cache: false
       - name: Update stable Rust
-        run: rustup update stable
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         shell: pwsh
         run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'

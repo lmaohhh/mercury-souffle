@@ -6,6 +6,7 @@ on:
       - .github/workflows/discord-delivery.yml
       - scripts/release_gate.py
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
       - crates/plugins/discord/Cargo.toml
       - crates/plugins/discord/src/delivery.rs
@@ -15,6 +16,7 @@ on:
     paths:
       - .github/workflows/discord-delivery.yml
       - Cargo.toml
+      - rust-toolchain.toml
       - Cargo.lock
       - crates/plugins/discord/Cargo.toml
       - crates/plugins/discord/src/delivery.rs
@@ -28,6 +30,9 @@ permissions:
 concurrency:
   group: discord-delivery-${{ github.ref }}
   cancel-in-progress: true
+
+env:
+  RUSTUP_TOOLCHAIN: stable
 
 jobs:
   delivery:
@@ -43,7 +48,10 @@ jobs:
         with:
           persist-credentials: false
       - name: Update stable Rust
-        run: rustup update stable
+        run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Keep Windows Cargo checkout paths short
         if: runner.os == 'Windows'
         shell: pwsh

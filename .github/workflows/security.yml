@@ -16,6 +16,9 @@ permissions: {}
 concurrency:
   group: security-${{ (github.event_name == 'pull_request' && github.event.label.name != 'run-ci') && github.run_id || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && github.event.label.name == 'run-ci' }}
+env:
+  RUSTUP_TOOLCHAIN: stable
+
 jobs:
   # Dependencies the pull request adds: known vulnerabilities, and licences that cannot ship.
   dependencies:
@@ -45,7 +48,10 @@ jobs:
       - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup update stable
+      - run: |
+          rustup update stable
+          rustc -vV
+          cargo -V
       - name: Install cargo-deny 0.20.2
         run: |
           archive="cargo-deny-0.20.2-x86_64-unknown-linux-musl"
