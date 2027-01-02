@@ -8,8 +8,9 @@ set -euo pipefail
 # Sourcing defines helpers only, so CI can check its tools before compiling.
 verify_sha256() {
   local file=$1 expected=$2 actual
-  # Match python-runtime.sh: file hashing is portable; checksum-list mode is not.
-  actual=$( (sha256sum "$file" 2>/dev/null || shasum -a 256 "$file") | cut -d' ' -f1) || return 1
+  # Hash bytes, not filenames: Windows backslashes escape sha256sum output.
+  # Reopen the input for fallback in case the first tool consumed it.
+  actual=$( (sha256sum < "$file" 2>/dev/null || shasum -a 256 < "$file") | cut -d' ' -f1) || return 1
   [[ "$actual" == "$expected" ]] || { echo "$file checksum mismatch" >&2; return 1; }
   printf '%s: OK\n' "$file"
 }
