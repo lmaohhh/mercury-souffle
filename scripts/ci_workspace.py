@@ -219,8 +219,18 @@ def receive(os_label):
                 workspace, shard / "consumer-inventory.json")
     artifacts = [ci_inventory.load_json(line) for line in read(payload / "workspace-artifacts.jsonl").decode("utf-8").splitlines() if line.strip()]
     producer_selection = ci_inventory.selected_tests(json_read(payload / "workspace-inventory.json"), artifacts)
-    consumer_selection = ci_inventory.selected_tests(json_read(shard / "consumer-inventory.json"), artifacts)
+    consumer_inventory = json_read(shard / "consumer-inventory.json")
+    consumer_selection = ci_inventory.selected_tests(consumer_inventory, artifacts)
     require(consumer_selection == producer_selection, "Consumer full inventory differs from archived build selection")
+    if os_label == "ubuntu-24.04":
+        metadata = workspace / "target/nextest"
+        require((metadata / "cargo-metadata.json").is_file(), "Missing extracted Cargo metadata")
+        binaries = json_read(metadata / "binaries-metadata.json")
+        # nextest 0.9.154 stores original libdirs in the archive, but only remaps
+        # them in memory during extraction. Preserve that runtime mapping from
+        # the verified full listing, without dropping any compiled binaries.
+        binaries["rust-build-meta"]["platforms"] = consumer_inventory["rust-build-meta"]["platforms"]
+        write_new(metadata / "runtime-binaries-metadata.json", encode(binaries))
     restored = timed_stage("fixture-restore", ci_fixtures.restore, workspace, payload / "workspace-fixtures.tar.gz")
     timed_stage("fixture-publish", ci_fixtures.publish, *restored,
                 os.environ["GITHUB_ENV"], os.environ["GITHUB_PATH"])
@@ -234,8 +244,16 @@ def run_shard(index):
             "Missing explicit shard runtime fixture")
     require(not any(os.environ.get(key) for key in ("MERCURY_CI_LIST_ONLY", "MERCURY_TEST_REPORT_PROCESS", "GATEWAY_STATUS_REPORT_URL")),
             "Discovery-only poison environment leaked into test execution")
+    reuse = archive_options(payload / "workspace-archive.tar.zst", workspace)
+    if os.environ.get("RUNNER_OS") == "Linux":
+        metadata = workspace / "target/nextest"
+        cargo = metadata / "cargo-metadata.json"
+        binaries = metadata / "runtime-binaries-metadata.json"
+        require(cargo.is_file() and binaries.is_file(), "Missing extracted nextest reuse metadata")
+        reuse = ["--cargo-metadata", str(cargo), "--binaries-metadata", str(binaries),
+                 "--workspace-remap", str(workspace), "--target-dir-remap", str(workspace / "target")]
     phase("execute-workspace-shard", ["cargo-nextest", "nextest", "run",
-        *archive_options(payload / "workspace-archive.tar.zst", workspace), "--profile", "ci",
+        *reuse, "--profile", "ci",
         "--partition", f"slice:{index}/{SHARDS}", "--no-fail-fast", "--retries", "0", "--no-tests", "fail"], evidence=shard)
 
 

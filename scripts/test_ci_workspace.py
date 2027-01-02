@@ -91,7 +91,7 @@ class WorkspaceOrchestration(unittest.TestCase):
 
     def test_all_eight_execution_commands_reuse_only_the_archive_without_cargo_selectors(self):
         self.fixtures()
-        with patch.object(ci, "phase") as phase:
+        with patch.dict(os.environ, {"RUNNER_OS": "Windows"}), patch.object(ci, "phase") as phase:
             for index in range(1, 9):
                 ci.run_shard(index)
         self.assertEqual(phase.call_count, 8)
@@ -100,10 +100,169 @@ class WorkspaceOrchestration(unittest.TestCase):
             self.assertEqual(name, "execute-workspace-shard")
             self.assertEqual(argv[:3], ["cargo-nextest", "nextest", "run"])
             self.assertEqual(argv[argv.index("--partition") + 1], f"slice:{index}/8")
-            self.assertIn("--extract-overwrite", argv)
+            self.assertEqual(argv[3:10], ["--archive-file", str(self.temp / "workspace-payload/workspace-archive.tar.zst"),
+                "--extract-to", str(self.workspace), "--extract-overwrite", "--workspace-remap", str(self.workspace)])
+            self.assertNotIn("--cargo-metadata", argv)
+            self.assertNotIn("--binaries-metadata", argv)
             self.assertEqual(argv[-5:], ["--no-fail-fast", "--retries", "0", "--no-tests", "fail"])
             for forbidden in ("--workspace", "--features", "--locked", "--run-ignored", "--release"):
                 self.assertNotIn(forbidden, argv)
+
+    def extracted_metadata(self):
+        metadata = self.workspace / "target/nextest"
+        metadata.mkdir(parents=True, exist_ok=True)
+        archived = {"rust-build-meta": {"target-directory": "/producer/custom-target",
+            "linked-paths": ["debug/build/native/out"], "base-output-directories": ["debug"],
+            "platforms": {"host": {"libdir": {"status": "available", "path": "/producer/rust/lib"}}, "targets": []}},
+            "rust-binaries": {"kept-even-if-not-listed": {"binary-path": "/producer/custom-target/debug/test"}}}
+        runtime = {"target-directory": str(self.workspace / "target"),
+            "platforms": {"host": {"libdir": {"status": "available", "path": str(metadata / "libdirs/host")}},
+                "targets": [{"libdir": {"status": "unavailable", "reason": "not-in-archive"}}]}}
+        (metadata / "cargo-metadata.json").write_text("{}", encoding="utf-8")
+        (metadata / "binaries-metadata.json").write_text(json.dumps(archived), encoding="utf-8")
+        return archived, {"rust-build-meta": runtime}
+
+    def receive_scenario(self, *, mismatch=False, missing=None):
+        self.enterContext(patch.dict(os.environ, {"RUNNER_OS": "Linux", "CI_PAYLOAD_ID": "71",
+            "CI_PAYLOAD_DIGEST": "sha256:" + "a" * 64, "GITHUB_ENV": str(self.temp / "env"),
+            "GITHUB_PATH": str(self.temp / "path")}))
+        payload = self.temp / "workspace-payload"
+        payload.mkdir()
+        identity = identity_fixture()
+        identity["job"] = "build_ubuntu"
+        build = {"identity": identity, "os": "ubuntu-24.04", "workspace": str(self.workspace),
+            "archive_sha256": "a" * 64, "fixtures_sha256": "b" * 64}
+        for name, value in (("build.json", build), ("workspace-inventory.json", {})):
+            (payload / name).write_text(json.dumps(value), encoding="utf-8")
+        (payload / "workspace-artifacts.jsonl").write_text("{}\n", encoding="utf-8")
+        calls = Mock()
+        holder = {}
+        def extract(archive, workspace, output):
+            archived, consumer = self.extracted_metadata()
+            holder.update(archived=archived, consumer=consumer)
+            if missing:
+                (self.workspace / "target/nextest" / missing).unlink()
+            Path(output).write_text(json.dumps(consumer), encoding="utf-8")
+        for name, target, method, kwargs in (
+            ("download", ci, "download_payload", {}),
+            ("api", ci.release_gate, "Api", {}),
+            ("identity", ci.release_gate, "identity", {"return_value": identity}),
+            ("digest", ci.ci_fixtures, "digest", {"side_effect": ["a" * 64, "b" * 64]}),
+            ("extract", ci, "list_archive", {"side_effect": extract}),
+            ("select", ci.ci_inventory, "selected_tests", {"side_effect": ["full", "wrong" if mismatch else "full"]}),
+            ("restore", ci.ci_fixtures, "restore", {"return_value": ({"all": "fixtures"}, ["runtime"])}),
+            ("publish", ci.ci_fixtures, "publish", {})):
+            calls.attach_mock(self.enterContext(patch.object(target, method, **kwargs)), name)
+        return calls, holder
+
+    def test_linux_receive_keeps_one_full_extraction_and_complete_runtime_metadata(self):
+        calls, holder = self.receive_scenario()
+        with redirect_stdout(io.StringIO()):
+            ci.receive("ubuntu-24.04")
+        output = self.workspace / "target/nextest/runtime-binaries-metadata.json"
+        self.assertTrue(output.is_file(), "Linux must persist runtime metadata after authenticated inventory extraction")
+        actual = json.loads(output.read_text(encoding="utf-8"))
+        expected = holder["archived"]
+        expected["rust-build-meta"]["platforms"] = holder["consumer"]["rust-build-meta"]["platforms"]
+        self.assertEqual(actual, expected, "Keep every compiled binary and relative output; replace only remapped runtime libdirs")
+        self.assertEqual(calls.extract.call_count, 1)
+        self.assertEqual(calls.select.call_count, 2)
+        calls.restore.assert_called_once_with(self.workspace, self.temp / "workspace-payload/workspace-fixtures.tar.gz")
+        calls.publish.assert_called_once_with({"all": "fixtures"}, ["runtime"], str(self.temp / "env"), str(self.temp / "path"))
+        self.process.assert_not_called()
+
+    def test_linux_receive_missing_extracted_metadata_fails_before_fixture_publish(self):
+        for name in ("cargo-metadata.json", "binaries-metadata.json"):
+            with self.subTest(name=name):
+                # Each receive owns a fresh payload and shard directory.
+                with tempfile.TemporaryDirectory(dir=self.home) as temporary:
+                    previous = self.temp
+                    self.temp = Path(temporary)
+                    with patch.dict(os.environ, {"RUNNER_TEMP": temporary}):
+                        calls, _ = self.receive_scenario(missing=name)
+                        with redirect_stdout(io.StringIO()), self.assertRaises((ValueError, OSError)):
+                            ci.receive("ubuntu-24.04")
+                    calls.restore.assert_not_called()
+                    calls.publish.assert_not_called()
+                    self.temp = previous
+
+    def test_linux_malformed_metadata_fails_before_fixture_restore_or_publish(self):
+        calls, _ = self.receive_scenario()
+        extract = calls.extract.side_effect
+        def corrupt(*args):
+            extract(*args)
+            (self.workspace / "target/nextest/binaries-metadata.json").write_text("{", encoding="utf-8")
+        calls.extract.side_effect = corrupt
+        with redirect_stdout(io.StringIO()), self.assertRaises(ValueError):
+            ci.receive("ubuntu-24.04")
+        calls.restore.assert_not_called()
+        calls.publish.assert_not_called()
+
+    def test_linux_absent_runtime_platform_metadata_fails_closed(self):
+        calls, _ = self.receive_scenario()
+        extract = calls.extract.side_effect
+        def incomplete(*args):
+            extract(*args)
+            Path(args[2]).write_text('{"rust-build-meta": {}}', encoding="utf-8")
+        calls.extract.side_effect = incomplete
+        with redirect_stdout(io.StringIO()), self.assertRaises(KeyError):
+            ci.receive("ubuntu-24.04")
+        self.assertFalse((self.workspace / "target/nextest/runtime-binaries-metadata.json").exists())
+        calls.restore.assert_not_called()
+        calls.publish.assert_not_called()
+
+    def test_linux_inventory_mismatch_still_blocks_metadata_and_fixture_publish(self):
+        calls, _ = self.receive_scenario(mismatch=True)
+        with redirect_stdout(io.StringIO()), self.assertRaisesRegex(ValueError, "full inventory"):
+            ci.receive("ubuntu-24.04")
+        self.assertFalse((self.workspace / "target/nextest/runtime-binaries-metadata.json").exists())
+        calls.restore.assert_not_called()
+        calls.publish.assert_not_called()
+
+    def linux_run_metadata(self):
+        self.fixtures()
+        self.enterContext(patch.dict(os.environ, {"RUNNER_OS": "Linux"}))
+        metadata = self.workspace / "target/nextest"
+        metadata.mkdir(parents=True)
+        cargo = metadata / "cargo-metadata.json"
+        binaries = self.workspace / "target/nextest/runtime-binaries-metadata.json"
+        cargo.write_text("{}", encoding="utf-8")
+        binaries.write_text("{}", encoding="utf-8")
+        return cargo, binaries
+
+    def test_all_eight_linux_commands_reuse_metadata_without_extraction_or_cargo_build(self):
+        cargo, binaries = self.linux_run_metadata()
+        with patch.object(ci, "phase") as phase:
+            for index in range(1, 9):
+                ci.run_shard(index)
+        self.assertEqual(phase.call_count, 8)
+        for index, call in enumerate(phase.call_args_list, 1):
+            self.assertEqual(call.args, ("execute-workspace-shard", ["cargo-nextest", "nextest", "run",
+                "--cargo-metadata", str(cargo), "--binaries-metadata", str(binaries),
+                "--workspace-remap", str(self.workspace), "--target-dir-remap", str(self.workspace / "target"),
+                "--profile", "ci", "--partition", f"slice:{index}/8", "--no-fail-fast", "--retries", "0", "--no-tests", "fail"]))
+            self.assertEqual(call.kwargs, {"evidence": self.temp / "workspace-shard-evidence"})
+        self.process.assert_not_called()
+
+    def test_linux_run_missing_metadata_never_falls_back_to_cargo_or_archive(self):
+        cargo, binaries = self.linux_run_metadata()
+        for path in (cargo, binaries):
+            with self.subTest(path=path.name), patch.object(ci, "phase") as phase:
+                path.unlink()
+                with self.assertRaisesRegex(ValueError, "metadata"):
+                    ci.run_shard(1)
+                phase.assert_not_called()
+                path.write_text("{}", encoding="utf-8")
+        self.process.assert_not_called()
+
+    def test_linux_metadata_runner_failure_propagates_without_retry_or_rebuild(self):
+        self.linux_run_metadata()
+        problem = subprocess.CalledProcessError(101, ["cargo-nextest"])
+        with patch.object(ci, "phase", side_effect=problem) as phase, self.assertRaises(subprocess.CalledProcessError) as caught:
+            ci.run_shard(1)
+        self.assertIs(caught.exception, problem)
+        self.assertEqual(phase.call_count, 1)
+        self.process.assert_not_called()
 
     def test_shards_refuse_unapproved_plan_or_missing_runtime_or_discovery_poison(self):
         with patch.object(ci, "phase") as phase:
