@@ -1,5 +1,5 @@
 //! Per-language wake settings and legacy compatibility. No model/device work.
-use super::*;
+use super::{Preferences, State, WAKE_PHRASE, wake_phrases};
 use mercury_engine::transcribe::catalog;
 
 /// One canonical per-language override. A present empty value explicitly chooses
@@ -174,114 +174,35 @@ impl State {
     }
 }
 
-impl Mercury {
-    pub(super) fn save_wake_settings(&mut self, requested: Option<String>) -> Task<Message> {
-        let language = match requested {
-            Some(key) => match mercury_engine::transcribe::catalog::normalize_language_code(&key) {
-                Some(code) => Some(code),
-                None => {
-                    self.voice.error = Some("Choose a supported wake phrase language.".into());
-                    return Task::none();
-                }
-            },
-            None => self.voice.preferences.wake_language(),
-        };
+impl State {
+    /// Persist one captured wake language; application effects stay with the caller.
+    pub(super) fn save_wake_settings_at(
+        &mut self,
+        dir: &std::path::Path,
+        language: Option<&'static str>,
+    ) -> Result<(), String> {
         let edit = language.and_then(|key| {
-            self.voice
-                .wake_phrase_edits
+            self.wake_phrase_edits
                 .get(key)
                 .map(|value| (key, value.clone()))
         });
-        let result = Session::default_dir()
-            .map_err(|error| error.to_string())
-            .and_then(|dir| {
-                crate::credential_files::try_update_json::<Preferences>(
-                    &dir.join("voice-settings.json"),
-                    |saved| {
-                        saved.locale.clone_from(&self.voice.preferences.locale);
-                        if let Some((key, phrase)) = &edit {
-                            saved.wake_phrase_overrides.set(key, phrase)?;
-                        }
-                        // Deliberately retain wake_phrase and its explicit flag as unassigned legacy data.
-                        Ok(())
-                    },
-                )
-            });
-        match result {
-            Ok(saved) => {
-                self.voice.preferences.wake_phrase_overrides = saved.wake_phrase_overrides;
-                if let Some((key, _)) = edit {
-                    self.voice.wake_phrase_edits.remove(key);
+        let saved = crate::credential_files::try_update_json::<Preferences>(
+            &dir.join("voice-settings.json"),
+            |saved| {
+                saved.locale.clone_from(&self.preferences.locale);
+                if let Some((key, phrase)) = &edit {
+                    saved.wake_phrase_overrides.set(key, phrase)?;
                 }
-                self.voice.refresh_wake_phrase_draft();
-                self.voice.error = None;
-                self.note(tr("Voice settings saved"));
-                if self.voice.wake_listening {
-                    self.voice.cancel_input();
-                }
-            }
-            Err(error) => self.voice.error = Some(error),
+                // Deliberately retain wake_phrase and its explicit flag as unassigned legacy data.
+                Ok(())
+            },
+        )?;
+        self.preferences.wake_phrase_overrides = saved.wake_phrase_overrides;
+        if let Some((key, _)) = edit {
+            self.wake_phrase_edits.remove(key);
         }
-        Task::none()
+        self.refresh_wake_phrase_draft();
+        self.error = None;
+        Ok(())
     }
-}
-
-/// The legacy global value is disclosed, never silently assigned to a language.
-pub(super) fn phrase_settings(app: &Mercury) -> Element<'_, Message> {
-    let p = ui::palette(app.dark);
-    let mut body = column![
-        checkbox(app.voice.preferences.wake_word)
-            .label(tr("Listen for a wake phrase"))
-            .on_toggle(|value| Message::Voice(Action::Wake(value)))
-            .text_size(12)
-    ]
-    .spacing(12);
-    if let Some(legacy) = app.voice.preferences.legacy_wake_phrase() {
-        body = body.push(text(format!("Unassigned legacy wake phrase: {legacy}. It remains the fallback only for languages without an override; blank explicitly chooses that language's localized default.")).size(12).color(p.muted));
-    }
-    let Some(language) = app.voice.preferences.wake_language() else {
-        return body.push(text("Choose a supported microphone locale to edit its wake phrase. The legacy value is retained, not assigned to English.").size(12).color(p.muted)).into();
-    };
-    body = body
-        .push(
-            text(format!(
-                "Wake phrase language: {language} · empty uses its localized default"
-            ))
-            .size(12)
-            .color(p.muted),
-        )
-        .push(
-            row![
-                text(tr("Wake phrase")).size(13).width(110),
-                text_input(
-                    app.voice.preferences.default_phrase(),
-                    app.voice.wake_phrase_text()
-                )
-                .on_input(move |value| Message::Voice(Action::WakePhraseFor(
-                    language.to_owned(),
-                    value
-                )))
-                .on_submit(Message::Voice(Action::SaveWakePhrase(language.to_owned())))
-                .size(12)
-                .padding(8)
-            ]
-            .spacing(12)
-            .align_y(Alignment::Center),
-        )
-        .push(
-            button(text(tr("Save voice settings")).size(12))
-                .on_press(Message::Voice(Action::SaveWakePhrase(language.to_owned())))
-                .padding([6, 12]),
-        );
-    if let Some(legacy) = app.voice.preferences.legacy_wake_phrase() {
-        body = body.push(
-            button(text("Use legacy phrase for this language").size(12))
-                .on_press(Message::Voice(Action::WakePhraseFor(
-                    language.to_owned(),
-                    legacy.to_owned(),
-                )))
-                .padding([6, 12]),
-        );
-    }
-    body.into()
 }

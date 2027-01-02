@@ -468,7 +468,9 @@ pub fn is_recommended(code: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        HF_REVISION, PACKS, RECOMMENDED, VAD, normalize_language_code, pack_for_language,
+    };
     use std::collections::BTreeSet;
 
     #[test]

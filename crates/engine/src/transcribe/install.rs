@@ -1,4 +1,4 @@
-use crate::transcribe::catalog;
+use super::catalog::{CompressedAsset, PACKS, VAD, normalize_language_code, pack_for_language};
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use mercury_native_speech::Recognizer;
@@ -28,7 +28,7 @@ pub fn is_language_installed(data: &Path, language: &str) -> bool {
 }
 
 pub fn installed_languages(data: &Path) -> Vec<&'static str> {
-    catalog::PACKS
+    PACKS
         .iter()
         .flat_map(|pack| pack.languages.iter().copied())
         .filter(|code| is_language_installed(data, code))
@@ -36,8 +36,8 @@ pub fn installed_languages(data: &Path) -> Vec<&'static str> {
 }
 
 pub(crate) fn model_paths(data: &Path, language: &str) -> Option<(PathBuf, PathBuf)> {
-    let code = catalog::normalize_language_code(language)?;
-    let pack = catalog::pack_for_language(code)?;
+    let code = normalize_language_code(language)?;
+    let pack = pack_for_language(code)?;
     let root = data.join("speech-models").join("tinyasr");
     Some((
         root.join("packs").join(pack.asset.file),
@@ -75,11 +75,11 @@ async fn install_language_owned(
     language: String,
     cancelled: CancellationToken,
 ) -> Result<InstallOutcome> {
-    let language = catalog::normalize_language_code(&language)
+    let language = normalize_language_code(&language)
         .with_context(|| format!("Unsupported TinyASR language code {language:?}"))?
         .to_owned();
     let pack =
-        catalog::pack_for_language(&language).expect("normalization returns a manifest language");
+        pack_for_language(&language).expect("normalization returns a manifest language");
     let root = data.join("speech-models").join("tinyasr");
     let pack_dir = root.join("packs");
     fs::create_dir_all(&pack_dir)?;
@@ -117,7 +117,7 @@ async fn install_language_owned(
     let mut downloaded_vad = if valid_raw(&vad_path, false) {
         false
     } else {
-        download_extract(&client, &catalog::VAD, &vad_path, false, &cancelled).await?;
+        download_extract(&client, &VAD, &vad_path, false, &cancelled).await?;
         true
     };
     let mut downloaded_pack = if valid_raw(&pack_path, true) {
@@ -133,7 +133,7 @@ async fn install_language_owned(
     if validation.is_err() && had_existing_assets && !cancelled.is_cancelled() {
         // A previously cached file may have been truncated after installation. One
         // explicit repair attempt replaces only this pack and the shared VAD.
-        download_extract(&client, &catalog::VAD, &vad_path, false, &cancelled).await?;
+        download_extract(&client, &VAD, &vad_path, false, &cancelled).await?;
         download_extract(&client, &pack.asset, &pack_path, true, &cancelled).await?;
         downloaded_vad = true;
         downloaded_pack = true;
@@ -168,7 +168,7 @@ async fn validate_pair(
 
 async fn download_extract(
     client: &reqwest::Client,
-    asset: &catalog::CompressedAsset,
+    asset: &CompressedAsset,
     destination: &Path,
     expect_tzf: bool,
     cancelled: &CancellationToken,
@@ -321,7 +321,12 @@ fn matches_hash(hash: Hasher, expected: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{download_extract, extract_gzip, model_paths};
+    use super::super::catalog::{CompressedAsset, pack_for_language};
+    use ring::digest::SHA256;
+    use std::{fs, io::Write, path::Path, time::Duration};
+    use tempfile::NamedTempFile;
+    use tokio_util::sync::CancellationToken;
     use flate2::{Compression, write::GzEncoder};
 
     fn compressed(raw: &[u8], dir: &Path) -> NamedTempFile {
@@ -423,7 +428,7 @@ mod tests {
     }
 
     struct AssetServer {
-        asset: catalog::CompressedAsset,
+        asset: CompressedAsset,
         hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
         task: tokio::task::JoinHandle<()>,
     }
@@ -461,7 +466,7 @@ mod tests {
             axum::serve(listener, app).await.unwrap();
         });
         AssetServer {
-            asset: catalog::CompressedAsset {
+            asset: CompressedAsset {
                 file: "fixture.tzf",
                 url: Box::leak(url.into_boxed_str()),
                 bytes,
@@ -485,7 +490,7 @@ mod tests {
         let original = b"TZF3 previous complete asset";
         fs::write(&target, original).unwrap();
         for size in [server.asset.bytes - 1, server.asset.bytes + 1] {
-            let asset = catalog::CompressedAsset {
+            let asset = CompressedAsset {
                 bytes: size,
                 ..server.asset
             };
@@ -499,7 +504,7 @@ mod tests {
             assert_eq!(fs::read(&target).unwrap(), original);
             assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
         }
-        let asset = catalog::CompressedAsset {
+        let asset = CompressedAsset {
             sha256: "0000000000000000000000000000000000000000000000000000000000000000",
             ..server.asset
         };
@@ -559,7 +564,7 @@ mod tests {
         let hant = model_paths(data, "zh-Hant").unwrap();
         assert_eq!(hans, hant);
         let ids = ["en", "zh-Hans", "zh-Hant", "vi", "ru", "uk"]
-            .map(|code| catalog::pack_for_language(code).unwrap().id);
+            .map(|code| pack_for_language(code).unwrap().id);
         assert_eq!(
             ids.into_iter().collect::<std::collections::BTreeSet<_>>(),
             ["en-ru-uk", "vi", "zh"].into_iter().collect()
@@ -573,7 +578,9 @@ mod lifecycle_tests;
 
 #[cfg(test)]
 mod final_review_regressions {
-    use super::*;
+    use super::validate_pair;
+    use anyhow::{Context, Result};
+    use std::path::PathBuf;
 
     #[tokio::test]
     #[ignore = "requires explicitly provisioned pinned TinyASR/VAD; run exact selector in focused CI"]
