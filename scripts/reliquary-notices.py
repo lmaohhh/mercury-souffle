@@ -36,6 +36,7 @@ def notices(check_source=True):
     sources = {
         "Mercury-LICENSE": Path("LICENSE"),
         "Upstream-LICENSE": Path("LICENSE-UPSTREAM-AGENT"),
+        "Compaction-Donor-MIT": Path("licenses/Compaction-Donor-MIT"),
         "Reliquary-NOTICE": notice,
         # Governance inherits the MPL text from the locked repository root.
         "Reliquary-MPL-2.0": root("reliquary-governance").parents[1] / "LICENSE",

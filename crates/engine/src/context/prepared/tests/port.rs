@@ -457,3 +457,41 @@ async fn server_recovery_stale() {
 async fn server_recovery_failed() {
     exercise_rejection(State::Failed).await;
 }
+
+// Reuses the existing Fixture, automatic, long_history, unprice and active.
+// It tests the real signed preparation path, not a hand-built candidate.
+
+#[tokio::test]
+async fn server_recovery_ready_preserves_an_exhausted_foreground_allowance() {
+    let f = Fixture::new("Prepared prefix with a completed task snapshot.", true).await;
+    unprice(&f);
+    let (_store, mut history) = long_history(&f);
+    let job = SummaryPreparation {
+        plan: automatic(&f, 35_000, 60_000, 104).unwrap(),
+        session: f.session.clone(),
+        identity: f.identity(),
+        previous: None,
+    };
+    assert!(job.run(CancellationToken::new(), |_| true).await.unwrap());
+    assert_eq!(f.count(), 1, "one separately accounted preparation request");
+    assert!(f.history().active_summary().is_none(), "preparation is not a history commit");
+    history.turns.push(active());
+    let original = history.turns.clone();
+    let mut allowance = SummaryDispatchBudget::default();
+    assert!(allowance.take());
+    assert!(allowance.take());
+    assert!(!allowance.take());
+    assert!(compress_for_turn_limit(
+        &mut history, 105, &f.provider, 60_000, f.settings().redact_secrets,
+        &f.session, &mut allowance,
+    ).await.unwrap());
+    assert_eq!(history.turns, original);
+    assert_eq!(history.active_summary().unwrap().text,
+        "Prepared prefix with a completed task snapshot.");
+    assert_eq!(allowance.used, 2, "reuse neither spends nor resets the turn's foreground budget");
+    assert!(!allowance.take());
+    assert_eq!(f.count(), 1, "ready reuse must not make a fresh summary send");
+    let rendered = crate::provider::messages(&history, &f.session).unwrap();
+    assert_eq!(rendered.last().unwrap()["tool_call_id"], "effect");
+    assert_eq!(rendered.last().unwrap()["content"], "completed result");
+}

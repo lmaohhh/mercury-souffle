@@ -45,8 +45,10 @@ class GovernanceNotices(unittest.TestCase):
         self.package.mkdir(parents=True)
         self.license = self.upstream / "LICENSE"
         self.license.write_bytes(b"locked repository license\n")
-        for name in ("LICENSE", "LICENSE-UPSTREAM-AGENT"):
-            (self.repo / name).write_bytes(name.encode())
+        for name in ("LICENSE", "LICENSE-UPSTREAM-AGENT", "licenses/Compaction-Donor-MIT"):
+            fixture = self.repo / name
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+            fixture.write_bytes(name.encode())
         revision = "a" * 40
         self.offer = f"https://github.com/Lokee86/Reliquary/archive/{revision}.tar.gz"
         (self.repo / "RELIQUARY-NOTICE").write_text(self.offer, encoding="utf-8")
@@ -81,6 +83,7 @@ class GovernanceNotices(unittest.TestCase):
         with patch("sys.argv", command):
             self.audit["main"]()
         expected = {"Mercury-LICENSE": b"LICENSE", "Upstream-LICENSE": b"LICENSE-UPSTREAM-AGENT",
+                    "Compaction-Donor-MIT": b"licenses/Compaction-Donor-MIT",
                     "Reliquary-NOTICE": b"source notice retained", "Reliquary-MPL-2.0": self.license.read_bytes()}
         self.assertEqual({p.name: p.read_bytes() for p in destination.iterdir()}, expected)
 

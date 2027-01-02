@@ -1,4 +1,5 @@
 use super::*;
+mod compaction_opening;
 mod manual;
 mod turn;
 use crate::{
