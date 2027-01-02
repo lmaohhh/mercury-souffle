@@ -1,0 +1,210 @@
+name: Compaction source-port regressions
+
+# Focused check/test-only gate. No packaging, installers, release or product launch.
+on:
+  pull_request:
+    paths:
+      - .github/workflows/compaction-regressions.yml
+      - scripts/check_turn_limit_selection.py
+      - scripts/test_turn_limit_selection.py
+      - crates/engine/src/context.rs
+      - crates/engine/src/context/**
+      - crates/engine/src/provider.rs
+      - crates/engine/src/provider/**
+      - crates/engine/src/lib.rs
+      - crates/engine/src/turn_compaction.rs
+      - crates/engine/src/settings/compression_tests.rs
+      - crates/engine/tests/turn_limit_sync.rs
+      - crates/engine/tests/turn_limit_sync/**
+      - crates/engine/Cargo.toml
+      - Cargo.toml
+      - Cargo.lock
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: compaction-regressions-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compaction:
+    name: Exact compaction regressions (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: '1'
+    steps:
+      - uses: actions/checkout@f548e57e544e1ff5a4c46bf1e1b8685f8e4a348a # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v6
+        with:
+          python-version: '3.12'
+      - name: Keep Windows Cargo checkout paths short
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"CARGO_HOME=$env:RUNNER_TEMP\c" >> $env:GITHUB_ENV'
+      - name: Update stable Rust
+        run: rustup update stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: compaction-regressions
+      - name: Install focused Linux test dependencies
+        if: runner.os == 'Linux'
+        run: scripts/ci-apt-install.sh libasound2-dev
+      - name: Check existing inventory guard with synthetic tests
+        run: python -B scripts/test_turn_limit_selection.py
+      - name: Compile and execute exact compaction and full turn-limit inventories
+        run: |
+          set -euo pipefail
+          python -B - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import re
+          import subprocess
+          import sys
+
+          sys.stdout.reconfigure(encoding="utf-8")
+          evidence = Path(os.environ["RUNNER_TEMP"]) / "compaction-evidence"
+          evidence.mkdir(parents=True, exist_ok=True)
+          EXPECTED = {'wire_exact': ['provider::compaction_opening::tests::wire_parity_literal_sha256_and_unicode_vectors', 'provider::compaction_opening::tests::wire_parity_changes_exactly_one_selected_text_slot', 'provider::compaction_opening::tests::wire_parity_idempotence_including_noncanonical_existing_markers', 'provider::compaction_opening::tests::wire_parity_rejects_nonopening_or_unsupported_shapes_without_insertion', 'provider::tests::compaction_opening::wire_parity_final_request_gate_is_protocol_not_provider_brand_or_native_mode', 'provider::tests::compaction_opening::wire_parity_real_responses_translation_keeps_source_and_other_payload_fields_exact', 'provider::checkpoints::tests::compaction_opening::wire_parity_checkpoint_first_is_noop_and_never_stamps_unused_readable_fallback', 'provider::checkpoints::tests::compaction_opening::wire_parity_optional_attempt_stamps_only_selected_wire_then_eligible_fallback', 'provider::checkpoints::tests::compaction_opening::wire_parity_required_checkpoint_credential_change_keeps_refit_fence_before_stamp', 'provider::summary::compaction_opening_tests::wire_parity_summary_final_payload_is_responses_only_preserves_source_and_cap'], 'core_exact': ['context::active::tests::turn_limit_scaffold_seam_keeps_the_request_separate_without_a_bridge', 'context::active::tests::turn_limit_scaffold_seam_still_refuses_no_net_assistant_reduction', 'context::tests::turn_limit_third_summary_piece_is_not_sent_or_partially_committed', 'context::prepared::tests::port::server_recovery_ready_preserves_an_exhausted_foreground_allowance'], 'turn_library': ['context::active::tests::turn_limit_sync_phased_prior_answer_allows_refit', 'context::active::tests::turn_limit_sync_counts_supported_text_and_call_rows_once', 'context::active::tests::turn_limit_sync_ignores_empty_non_text_and_metadata_rows', 'context::active::tests::turn_limit_sync_refit_preserves_the_current_user_and_tool_sidecars', 'context::active::tests::turn_limit_sync_rejects_phased_no_progress_after_the_full_join', 'context::active::tests::turn_limit_sync_rejects_a_misaligned_phased_current_tail', 'provider::tests::turn_limit_sync::turn_limit_sync_commandcode_exact_forms_skip_catalog_and_alternate_wire', 'provider::tests::turn_limit_sync::turn_limit_sync_commandcode_api_error_forms_skip_same_body_retry', 'provider::tests::turn_limit_sync::turn_limit_sync_conflicting_code_keeps_the_typed_turn_limit', 'provider::tests::turn_limit_sync::turn_limit_sync_turn_limit_does_not_renew_a_rejected_credential', 'provider::tests::turn_limit_sync::turn_limit_sync_genuine_unsupported_model_still_corrects_the_protocol', 'provider::tests::turn_limit_sync::turn_limit_sync_ordinary_transient_retains_one_same_wire_retry', 'provider::tests::turn_limit_sync::turn_limit_sync_other_protocol_keeps_its_existing_transient_handling', 'provider::tests::turn_limit_sync::turn_limit_sync_commandcode_special_errors_preserve_limit_class_and_advice', 'provider::tests::turn_limit_sync::turn_limit_sync_overlapping_size_code_cannot_reenter_through_overflow', 'provider::tests::turn_limit_sync::turn_limit_sync_ordinary_size_and_direct_chat_keep_round_scoped_admission', 'provider::tests::turn_limit_sync::turn_limit_sync_active_checkpoint_rejection_yields_only_to_exact_limit', 'provider::tests::turn_limit_sync::turn_limit_sync_committed_sse_cannot_start_catalog_correction', 'provider::tests::turn_limit_sync::turn_limit_sync_corrected_limit_identifies_the_failing_wire_and_credential', 'provider::tests::turn_limit_sync::turn_limit_sync_precommit_sse_still_allows_genuine_protocol_correction', 'provider::tests::turn_limit_sync::turn_limit_sync_corrected_chat_limit_does_not_compact_saved_responses', 'provider::tests::turn_limit_sync::turn_limit_sync_corrected_responses_runs_summary_and_retry_on_that_wire', 'provider::tests::turn_limit_sync::turn_limit_sync_compacted_correction_does_not_discover_again', 'provider::tests::turn_limit_sync::turn_limit_sync_repeated_transient_limit_is_terminal_before_fallback', 'provider::tests::turn_limit_sync::turn_limit_sync_non_limit_transient_still_reaches_configured_alternate'], 'turn_session': ['turn_limit_sync_phased_full_105_preserves_serialized_tail_and_one_effect', 'turn_limit_sync_phased_full_100_preserves_serialized_tail_and_one_effect', 'turn_limit_sync_phased_short_100_preserves_serialized_tail_and_one_effect', 'turn_limit_sync_phased_short_105_api_error_still_has_one_recovery_retry', 'turn_limit_sync_repeated_exact_rejection_stops_after_one_summary_and_retry', 'turn_limit_sync_delivered_current_text_blocks_later_rejection_recovery', 'turn_limit_sync_cancel_during_gated_summary_keeps_history_and_effect', 'turn_limit_sync_opt_out_during_gated_summary_keeps_history_and_effect', 'turn_limit_sync_delivered_text_blocks_request_too_large_overlap', 'turn_limit_sync_one_recovery_survives_tool_round_and_second_size_rejection', 'turn_limit_sync_repeated_api_error_limit_never_sends_to_fallback', 'turn_limit_sync_ordinary_api_error_after_recovery_reaches_fallback', 'turn_limit_sync_delivered_text_blocks_api_error_limit_fallback', 'turn_limit_sync_ordinary_api_error_after_delivery_reaches_fallback']}
+
+          receipt = {"complete": False, "commands": [], "groups": {}, "expected_cases": 0}
+
+          def save():
+              (evidence / "receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+
+          def command(label, argv, show=True):
+              print("+", *argv, flush=True)
+              chunks = []
+              with (evidence / (label + ".stdout.txt")).open("w", encoding="utf-8") as log:
+                  # Keep Cargo stderr on the job log; it is never libtest-summary evidence.
+                  with subprocess.Popen(argv, stdout=subprocess.PIPE, encoding="utf-8", errors="replace") as child:
+                      for line in child.stdout:
+                          log.write(line)
+                          chunks.append(line)
+                          if show:
+                              print(line, end="", flush=True)
+                      status = child.wait()
+              receipt["commands"].append({"label": label, "argv": argv, "exit_code": status})
+              save()
+              if status != 0:
+                  raise subprocess.CalledProcessError(status, argv)
+              return "".join(chunks)
+
+
+          def inventory(output):
+              result = set()
+              for line in output.splitlines():
+                  if not line:
+                      continue
+                  if not line.endswith(": test"):
+                      raise ValueError("Malformed libtest inventory: " + repr(line))
+                  name = line[:-6]
+                  if not name or name in result:
+                      raise ValueError("Empty or duplicate test: " + repr(name))
+                  result.add(name)
+              return result
+
+
+          def equal_inventory(label, observed, expected):
+              expected = set(expected)
+              if not expected or observed != expected:
+                  raise ValueError(label + ": missing=" + repr(sorted(expected - observed))
+                                   + " unexpected=" + repr(sorted(observed - expected)))
+
+
+          SUMMARY = re.compile(
+              r"test result: ok\. ([0-9]+) passed; 0 failed; 0 ignored; 0 measured; "
+              r"([0-9]+) filtered out(?:; finished in [0-9]+(?:\.[0-9]+)?s)?"
+          )
+
+
+          def verify_execution(label, argv, passed, filtered):
+              output = command(label, argv)
+              summaries = [line for line in output.splitlines() if "test result:" in line]
+              result = SUMMARY.fullmatch(summaries[0]) if len(summaries) == 1 else None
+              if result is None or result.groups() != (str(passed), str(filtered)):
+                  raise ValueError(label + ": missing, partial, ignored or ambiguous libtest result")
+              receipt["groups"][label] = {"passed": passed, "filtered_out": filtered, "failed": 0, "ignored": 0}
+              save()
+
+
+          try:
+              for label, names in EXPECTED.items():
+                  if len(names) != len(set(names)):
+                      raise ValueError("Duplicate expected test in " + label)
+              all_expected = [name for names in EXPECTED.values() for name in names]
+              if len(all_expected) != len(set(all_expected)):
+                  raise ValueError("Overlapping selected groups")
+              receipt["expected_cases"] = len(all_expected)
+              receipt["os"] = os.environ["RUNNER_OS"]
+              receipt["head"] = command("source-head", ["git", "rev-parse", "HEAD"]).strip()
+              receipt["tree"] = command("source-tree", ["git", "rev-parse", "HEAD^{tree}"]).strip()
+              receipt["parents"] = command("source-parents", ["git", "show", "-s", "--format=%P", "HEAD"]).split()
+              save()
+              cargo = ["cargo", "+stable", "test", "--locked", "-p", "mercury-engine"]
+              # Engine tests only: no desktop binary, Python host, packaging or release build.
+              command("compile-targets", cargo + ["--lib", "--test", "turn_limit_sync", "--no-run",
+                                                 "--message-format=json-render-diagnostics"], show=False)
+              library = cargo + ["--lib"]
+              session = cargo + ["--test", "turn_limit_sync"]
+              listing = ["--list", "--format=terse"]
+              all_library = inventory(command("inventory-library-full", library + ["--"] + listing, show=False))
+              all_session = inventory(command("inventory-session-full", session + ["--"] + listing))
+              # The session target is executed unfiltered, not a substring-selected subset.
+              equal_inventory("entire session target", all_session, EXPECTED["turn_session"])
+              wire_found = {name for name in all_library if "wire_parity_" in name}
+              equal_inventory("wire names in full library", wire_found, EXPECTED["wire_exact"])
+              wire_selected = inventory(command("inventory-wire-filter", library + ["wire_parity_", "--"] + listing))
+              equal_inventory("wire filter", wire_selected, EXPECTED["wire_exact"])
+              turn_found = {name for name in all_library if "turn_limit_sync_" in name}
+              equal_inventory("turn names in full library", turn_found, EXPECTED["turn_library"])
+              turn_selected = inventory(command("inventory-turn-filter", library + ["turn_limit_sync_", "--"] + listing))
+              equal_inventory("turn filter", turn_selected, EXPECTED["turn_library"])
+              for name in EXPECTED["core_exact"]:
+                  if name not in all_library:
+                      raise ValueError("New regression absent from full library: " + name)
+              # Prove every requested exact selector resolves to one case, then run it once.
+              for index, name in enumerate(EXPECTED["wire_exact"] + EXPECTED["core_exact"], 1):
+                  prefix = library + [name, "--", "--exact"]
+                  exact = inventory(command("inventory-exact-" + str(index), prefix + listing))
+                  equal_inventory("exact " + name, exact, [name])
+                  verify_execution("exact-" + str(index), prefix, 1, len(all_library) - 1)
+              verify_execution("turn-library", library + ["turn_limit_sync_"],
+                               len(EXPECTED["turn_library"]), len(all_library) - len(EXPECTED["turn_library"]))
+              verify_execution("turn-session-full", session, len(all_session), 0)
+              receipt["complete"] = True
+              receipt["verified_passes"] = sum(group["passed"] for group in receipt["groups"].values())
+              if receipt["verified_passes"] != receipt["expected_cases"]:
+                  raise ValueError("Completed count does not equal requested cases")
+              save()
+              print(json.dumps(receipt, indent=2), flush=True)
+          except Exception as error:
+              receipt["complete"] = False
+              receipt["error"] = str(error)
+              save()
+              raise
+          PY
+      - name: Upload source identity, inventories and authoritative results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: compaction-evidence-${{ matrix.os }}
+          path: ${{ runner.temp }}/compaction-evidence/
+          if-no-files-found: error
+          retention-days: 7
