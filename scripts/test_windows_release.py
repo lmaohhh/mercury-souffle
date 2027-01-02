@@ -120,7 +120,7 @@ class WorkflowContract(unittest.TestCase):
         self.assertLess(pr.index("scripts/release_gate.py workspace-inputs"),
                         pr.index("scripts/prepare-mcp-peer.py"))
         self.assertLess(pr.index("Run the full workspace doctests separately"),
-                        pr.index("scripts/release_gate.py workspace"))
+                        pr.index("scripts/release_gate.py workspace --output"))
         for name, value in applicability.PORTABLE_ENV.items():
             self.assertIn(f"{name}: {value}", pr)
         release = (ROOT / ".github/workflows/zen4-windows.yml").read_text(encoding="utf-8")
