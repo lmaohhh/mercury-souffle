@@ -65,7 +65,8 @@ class SyntheticApi:
         self.reads = []
         self.identity = dict(commit="a" * 40, tree="b" * 40, parents=["c" * 40, "d" * 40],
             event_head="d" * 40, base="c" * 40, repository_id=REPO_ID, run_id=42, run_attempt=2,
-            workflow_ref="lmaohhh/mercury-souffle/.github/workflows/pr-check-tests.yml@refs/pull/7/merge", job="workspace")
+            workflow_ref="lmaohhh/mercury-souffle/.github/workflows/pr-check-tests.yml@refs/pull/7/merge",
+            job="workspace" if os_label == "windows-2022" else "workspace_ubuntu")
         self.values, self.downloads, self.jobs, self.artifacts, self.files = {}, {}, [], [], {}
         self.run = dict(id=42, run_attempt=2, path=".github/workflows/pr-check-tests.yml", event="pull_request",
             head_sha="d" * 40, repository={"id": REPO_ID}, head_repository={"id": REPO_ID}, check_suite_id=77,
@@ -187,6 +188,51 @@ class AuthenticationTests(unittest.TestCase):
                 self.assertTrue(all(method == "GET" for method, _ in api.reads))
                 self.assertIn(("GET", f"{ROOT}/actions/runs/42/attempts/2/jobs"), api.reads)
         self.probe.assert_not_called()
+
+    def test_aggregate_job_key_is_strictly_os_specific(self):
+        for os_label, wrong_jobs in (
+                ("windows-2022", ("workspace_ubuntu", "build_windows", "shards_windows", "other")),
+                ("ubuntu-24.04", ("workspace", "build_ubuntu", "shards_ubuntu", "other"))):
+            for wrong_job in wrong_jobs:
+                with self.subTest(os=os_label, job=wrong_job):
+                    api = SyntheticApi(os_label)
+                    api.identity["job"] = wrong_job
+                    self.reject(api, "identity job key")
+                    self.assertEqual(api.reads, [], "Wrong local role must fail before API reads")
+
+    def test_own_os_complete_aggregate_ignores_other_os_job_state(self):
+        for os_label, other in (("ubuntu-24.04", "windows-2022"),
+                                ("windows-2022", "ubuntu-24.04")):
+            for status, conclusion in (("queued", None), ("in_progress", None),
+                                       ("completed", "failure"), ("completed", "skipped")):
+                with self.subTest(os=os_label, other_status=status, other_conclusion=conclusion):
+                    api = SyntheticApi(os_label)
+                    names = [f"Workspace checks and tests ({other})", f"Workspace build ({other})"]
+                    names += [f"Workspace shard ({other}, {index}/8)" for index in range(1, 9)]
+                    forbidden = set()
+                    for job_id, name in enumerate(names, 900):
+                        api.add_job(job_id, name, ())
+                        api.jobs[-1].update(status=status, conclusion=conclusion)
+                        api.values[f"{ROOT}/check-runs/{job_id + 1000}"].update(status=status, conclusion=conclusion)
+                        forbidden.update({f"{ROOT}/actions/jobs/{job_id}",
+                                          f"{ROOT}/actions/jobs/{job_id}/logs",
+                                          f"{ROOT}/check-runs/{job_id + 1000}"})
+                    self.assertEqual(len(api.jobs), 20)
+                    try:
+                        result = self.validate(api)
+                    except ValueError as error:
+                        self.fail(f"Complete own-OS evidence must aggregate independently: {error}")
+                    self.assertEqual(result["coverage"]["executed"], 8)
+                    self.assertEqual(result["inputs"]["identity"], api.identity)
+                    self.assertFalse(forbidden.intersection(path for _, path in api.reads))
+
+    def test_failed_own_producer_is_not_certified_by_os_independence(self):
+        for os_label in ("ubuntu-24.04", "windows-2022"):
+            with self.subTest(os=os_label):
+                api = SyntheticApi(os_label)
+                api.jobs[1]["conclusion"] = "failure"
+                api.values[f"{ROOT}/check-runs/1101"]["conclusion"] = "failure"
+                self.reject(api, "success|complete")
 
     def mutate_receipt(self, api, artifact_id, callback, *, link_build=False):
         member = "build.json" if artifact_id == 501 else "shard.json"
