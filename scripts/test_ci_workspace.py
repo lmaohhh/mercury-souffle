@@ -22,6 +22,9 @@ class WorkspaceOrchestration(unittest.TestCase):
         self.home = Path(self.enterContext(tempfile.TemporaryDirectory(prefix="mercury-ci-workspace-")))
         self.workspace = self.home / "repo"
         self.workspace.mkdir()
+        # Match ci_workspace.roots(), which resolves GITHUB_WORKSPACE. Windows
+        # may report this temp path by its 8.3 name (RUNNER~1) instead.
+        self.workspace = self.workspace.resolve(strict=True)
         self.temp = self.home / "tmp"
         self.temp.mkdir()
         self.enterContext(patch.dict(os.environ, {"GITHUB_WORKSPACE": str(self.workspace), "RUNNER_TEMP": str(self.temp),
