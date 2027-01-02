@@ -1,44 +1,38 @@
-# Evaluate TinyASR for local voice
+# TinyASR integration notes
 
 [Mercury documentation](INDEX.md) · [Current local voice behavior](native-voice.md)
 
 ## Purpose
 
-Investigate Telegram's TinyASR as a candidate for Mercury's local speech recognition. This is a research proposal, not a backend switch. Whisper remains the implementation until a separately approved change is built and verified.
+This page preserves the TinyASR feasibility context. It is not the product specification; the [current local voice guide](native-voice.md) describes the replacement design. The implementation draft is not yet compiled, exercised, or accepted by hosted CI. Do not read an upstream feasibility result as proof of Mercury accuracy or performance.
 
 ## Overview
 
-The 0.5.6 production release is intentionally paused for this investigation. Production run `53154274252` was cancelled before publication; no `v0.5.6` tag or release was present at the cancellation readback. Do not restart that run or schedule a replacement merely because its CI was cancelled.
+### Pinned sources
 
-The investigation compares TinyASR with **Mercury's actual Candle CPU implementation of multilingual Whisper base Q8_0**. A benchmark against whisper.cpp, faster-whisper, a different quantization, or a GPU is useful context—not a measured result for Mercury.
-
-The TinyASR model card describes quantized language packs, streaming recognition and a full-context second pass. It currently identifies the models as Apache-2.0; the runtime and individual asset notices still need to be checked at the pinned revisions before adoption.[1] The model card links the Rust runtime and its integration guide.[2]
-
-## Pinned baseline
-
-- Mercury: commit `e6bcdfc69c6f44c35fab31995a183effecf6564c`, tree `52c17e44c563b03bbcd84915abce40176fbed853`.
+- Prior Mercury baseline: commit `e6bcdfc69c6f44c35fab31995a183effecf6564c`.
 - TinyASR runtime: commit `82df8aaa266baacd80f54f80459028dd24e55b31`.
 - TinyASR model repository: revision `688bb321efd4609a4ff1378647faba0a6ce4e48e`.
 
-The current implementation lives in [native-speech](../crates/native-speech/src/lib.rs), its [incremental decoder](../crates/native-speech/src/decoder.rs), and the engine's [speech service and verified model downloader](../crates/engine/src/transcribe.rs). Windows/Linux desktop and gateway voice notes share the native recognizer; macOS desktop uses system speech. Inference takes PCM in memory. The installed-only preview path must not download, create or repair model files.
+At those pins, source inspection found a native Rust API and language packs. That establishes integration feasibility in principle only. Platform compilation, real inference in Mercury, microphone behavior, model validity on supported targets and runtime performance still need executable checks.
 
-## Questions to settle before adoption
+## Current product decisions
 
-| Question | Evidence required |
-| --- | --- |
-| Can Mercury use TinyASR directly as Rust on Windows and Linux? | Exact public API, target/build dependencies, CPU dispatch, ownership and thread/session rules—not just a README claim. |
-| Does it preserve current behavior? | Cancellation and preview ownership, locale/automatic language selection, Chinese scripts, wake phrases, silence, long clips and gateway voice-note handling. |
-| What must be downloaded and retained? | Exact runtime-compatible ASR/VAD/LID/formatting assets, immutable revisions, sizes, checksums, licenses and verified atomic publication. |
-| Is it better for Mercury's input? | Same audio, CPU/thread budget and scoring; separate cold setup, warm inference, memory and transcript quality. |
-| What would change for users? | Explicitly compare replacement, optional selection and retaining Whisper; do not silently choose a new default. |
+- TinyASR replaces the prior Rust recognition backend and handles gateway voice notes on Windows, Linux and macOS. macOS Apple Speech microphone recognition remains separate; macOS Voice settings expose TinyASR language-pack selection/install for gateway notes.
+- Voice settings select one profile language. Its pack and shared Silero VAD must be installed before recognition; only an explicit **Download & Apply** action may fetch model data.
+- Downloads are checksum-verified, extracted to plain files, validated, and not retained as gzip archives. Existing extracted packs are retained when another language is applied.
+- Windows/Linux microphone recognition and gateway voice notes on every platform share the applied profile `tinyasr_language`. A supported nonempty value wins; supported legacy `locale`, app language and system language are migration fallbacks. On macOS, `locale` remains independent for Apple Speech microphones. Missing assets do not trigger background downloads or backend fallback.
+- The approved exact wake phrases are English **Hey Souffle** and Vietnamese **Hey Sâu Phé**. Other authored localizations, including the Chinese script candidates, remain candidates pending language review. No native-speaker validation or recognition-accuracy result is established for them. Preserve existing custom phrases when applying a language.
 
-## Verification status
+## Notes
 
-- **PASS:** the production cancellation was read back from GitHub; the release remains held.
-- **Source inspection in progress:** Mercury contracts, upstream runtime/asset compatibility and reproducible comparison methods.
-- **NOT RUN:** TinyASR build, model or dataset download, inference, microphone capture, comparative latency/memory/accuracy tests, and backend migration.
+### What has not been established
 
-No speedup or accuracy improvement is established by this document yet. Published benchmark scores must keep their corpus, language pack, decoder, normalization and hardware attached; a smaller model does not by itself prove lower working memory or better recognition.
+- No TinyASR-vs-previous-backend accuracy, latency, memory or speed result on Mercury workloads.
+- No platform build, local inference, microphone run or supported-target packaging check from this note.
+- No current publication or cancellation state for the held 0.5.6 production workflow. Consult exact live run state before making a release claim; this note does not authorize restarting it.
+
+External benchmarks use different corpora, model settings, decoders and hardware. They are context, not a Mercury comparative result.
 
 ## Related docs
 
@@ -46,11 +40,7 @@ No speedup or accuracy improvement is established by this document yet. Publishe
 - [Development and verification](development.md)
 - [0.5.6 packaging hold](rebuild-notes/0.5.6.md)
 
-## Notes
-
-This investigation does not alter microphone permissions, profile data, existing Whisper assets, transcription privacy, macOS system speech or read-aloud behavior. Any implementation and benchmark execution need their actual scope agreed separately; the release hold stays in force until the owner resumes it.
-
 ## Sources
 
-[1] https://huggingface.co/TelegramMessenger/TinyASR — Telegram TinyASR model card
-[2] https://github.com/dkaraush/tinyasr — TinyASR upstream runtime
+- https://huggingface.co/TelegramMessenger/TinyASR — model repository and model card
+- https://github.com/dkaraush/tinyasr — upstream runtime

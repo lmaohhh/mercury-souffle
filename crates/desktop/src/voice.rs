@@ -15,6 +15,8 @@ mod system;
 #[cfg_attr(target_os = "macos", allow(dead_code))]
 mod recorder;
 mod wake;
+mod tinyasr;
+mod wake_phrases;
 mod playback;
 mod devices;
 use playback::{Origin, PendingSpeech};
@@ -22,6 +24,8 @@ use playback::{Origin, PendingSpeech};
 mod dictation_tests;
 #[cfg(test)]
 mod wake_input_tests;
+#[cfg(test)]
+mod tinyasr_tests;
 
 #[cfg(target_os = "macos")]
 use mac::dictation_unavailable as platform_dictation_unavailable;
@@ -45,7 +49,11 @@ pub(super) enum Action {
     SelectVoice(Voice),
     Rate(f32),
     AutoRead(bool),
+    #[cfg(target_os = "macos")]
     Language(String),
+    TinyAsrLanguage(String),
+    ApplyLanguage,
+    LanguageApplied(u64, Result<mercury_engine::transcribe::InstallOutcome, String>),
     Save,
     /// Voice conversation mode: listen, send, read the reply aloud, listen again.
     Conversation(bool),
@@ -53,7 +61,6 @@ pub(super) enum Action {
     Silence(u64, u64),
     /// Turn the wake word on or off (saved).
     Wake(bool),
-    #[cfg(not(target_os = "macos"))]
     WakePhrase(String),
     /// Start (or restart) listening for the wake word when idle.
     WakeArm,
@@ -108,7 +115,10 @@ pub(super) struct Preferences {
     pub auto_read: bool,
     #[serde(default)]
     pub locale: String,
-    #[serde(default = "default_wake_phrase", deserialize_with = "read_wake_phrase")]
+    /// TinyASR gateway language on every platform; empty retains legacy/default fallback.
+    #[serde(default)]
+    pub tinyasr_language: String,
+    #[serde(default = "default_wake_phrase")]
     pub wake_phrase: String,
     /// Older settings saved "Hey Mercury" even when no override was chosen.
     #[serde(default)]
@@ -117,12 +127,16 @@ pub(super) struct Preferences {
     #[serde(default)]
     pub wake_word: bool,
 }
-const WAKE_PHRASE: &str = "Hey Mercury";
-const CHINESE_WAKE_PHRASE: &str = "你好水星";
+const WAKE_PHRASE: &str = "Hey Souffle";
 fn default_wake_phrase() -> String { WAKE_PHRASE.into() }
-fn read_wake_phrase<'de, D: serde::Deserializer<'de>>(input: D) -> Result<String, D::Error> {
-    let phrase = String::deserialize(input)?;
-    Ok(if phrase == "Hey Hermes" { default_wake_phrase() } else { phrase })
+
+fn migrate_automatic_wake_phrase(preferences: &mut Preferences) {
+    // Migrate known automatic sentinels only after the explicit flag is available.
+    if !preferences.wake_phrase_explicit
+        && matches!(preferences.wake_phrase.as_str(), "Hey Hermes" | "Hey Mercury" | "你好水星")
+    {
+        preferences.wake_phrase = default_wake_phrase();
+    }
 }
 fn default_speed() -> f32 {
     1.0
@@ -134,6 +148,7 @@ impl Default for Preferences {
             speed: 1.0,
             auto_read: false,
             locale: String::new(),
+            tinyasr_language: String::new(),
             wake_word: false,
             wake_phrase: default_wake_phrase(),
             wake_phrase_explicit: false,
@@ -172,8 +187,24 @@ impl Preferences {
             .map_or("", |(_, voice)| voice.id.as_str())
     }
 
+    fn tinyasr_language(&self) -> &'static str {
+        tinyasr::resolve_language(
+            &self.tinyasr_language,
+            &self.locale,
+            crate::i18n::language().speech_locale(),
+        )
+    }
+
     fn default_phrase(&self) -> &'static str {
-        if mandarin_locale(self.speech_locale()).is_some() { CHINESE_WAKE_PHRASE } else { WAKE_PHRASE }
+        #[cfg(target_os = "macos")]
+        {
+            let language = mercury_engine::transcribe::catalog::normalize_language_code(self.speech_locale()).unwrap_or("en");
+            wake_phrases::default_phrase(language)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            wake_phrases::default_phrase(self.tinyasr_language())
+        }
     }
 
     fn automatic_wake_phrase(&self) -> bool {
@@ -181,7 +212,7 @@ impl Preferences {
     }
 
     pub(super) fn active_wake_phrase(&self) -> &str {
-        if cfg!(target_os = "macos") || self.automatic_wake_phrase() {
+        if self.automatic_wake_phrase() {
             self.default_phrase()
         } else {
             self.wake_phrase.trim()
@@ -192,8 +223,9 @@ impl Preferences {
 pub(super) struct State {
     devices: devices::Devices,
     pub preferences: Preferences,
-    #[cfg(not(target_os = "macos"))]
     wake_phrase_draft: String,
+    language_draft: String,
+    installing_language: Option<(u64, String)>,
     pub voices: Vec<Voice>,
     pub selected_voice: Option<Voice>,
     pub recording: bool,
@@ -236,8 +268,9 @@ impl Default for State {
         Self {
             devices: devices::Devices::default(),
             preferences: Preferences::default(),
-            #[cfg(not(target_os = "macos"))]
             wake_phrase_draft: String::new(),
+            language_draft: "en".into(),
+            installing_language: None,
             voices: Vec::new(),
             selected_voice: None,
             recording: false,
@@ -276,11 +309,13 @@ impl State {
         if let Ok(dir) = Session::default_dir() {
             match std::fs::read(dir.join("voice-settings.json")) {
                 Ok(bytes) => match serde_json::from_slice::<Preferences>(&bytes) {
-                    Ok(p)
+                    Ok(mut p)
                         if (0.5..=2.0).contains(&p.speed)
                             && p.locale.len() <= 64
+                            && p.tinyasr_language.len() <= 64
                             && p.wake_phrase.len() <= 128 =>
                     {
+                        migrate_automatic_wake_phrase(&mut p);
                         state.preferences = p
                     }
                     Ok(_) | Err(_) => {
@@ -291,7 +326,7 @@ impl State {
                 Err(error) => state.error = Some(error.to_string()),
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        state.language_draft = state.preferences.tinyasr_language().to_owned();
         if !state.preferences.automatic_wake_phrase() {
             state.wake_phrase_draft.clone_from(&state.preferences.wake_phrase);
         }
@@ -319,9 +354,16 @@ impl State {
             || self.finishing
             || self.conversation
             || self.wake_listening
+            || (!cfg!(target_os = "macos") && self.installing_language.is_some())
             || self.speaking.is_some()
             || running
             || self.wake_retry_after.is_some_and(|retry| now < retry)
+    }
+
+    fn can_apply_language(&self) -> bool {
+        self.installing_language.is_none()
+            && (cfg!(target_os = "macos")
+                || (!self.has_active_input() && !self.finishing && !self.wake_listening))
     }
 
     /// Show feedback from the recording that is capturing now. Anything from
@@ -433,7 +475,9 @@ impl Mercury {
                 if self.voice.recording {
                     return self.voice_update(Action::StopRecord);
                 }
-                if self.voice.authorizing || self.voice.finishing {
+                if self.voice.authorizing || self.voice.finishing
+                    || (!cfg!(target_os = "macos") && self.voice.installing_language.is_some())
+                {
                     return Task::none();
                 }
                 if let Some(reason) = self.voice.dictation_unavailable() {
@@ -475,12 +519,15 @@ impl Mercury {
             Ok(data) => data,
             Err(error) => { self.voice.error = Some(error.to_string()); return; }
         };
-        if !mercury_engine::transcribe::installed(&data) {
-            self.note(tr("Local speech recognition downloads its model the first time (about 77 MiB). No audio is uploaded."));
+        let language = self.voice.preferences.tinyasr_language();
+        if !mercury_engine::transcribe::installed(&data, language) {
+            self.voice.error = Some(tr("The selected TinyASR language pack is not installed. Download and apply it in Voice settings first.").into());
+            self.voice.conversation = false;
+            return;
         }
         self.voice.error = None;
         self.voice.input = Some(recorder::Recording::start(
-            data, self.voice.speech.clone(), self.voice.preferences.speech_locale().to_owned(), mode, epoch, self.voice.sender.clone(), self.voice.microphone,
+            data, self.voice.speech.clone(), language.to_owned(), mode, epoch, self.voice.sender.clone(), self.voice.microphone,
             device,
         ));
         self.voice.recording = mode != recorder::Mode::Wake;
@@ -499,7 +546,6 @@ impl Mercury {
         match action {
             Action::Wake(on) => return self.set_wake(on),
             Action::CancelRecord | Action::StopRecord if self.voice.wake_listening => return self.set_wake(false),
-            #[cfg(not(target_os = "macos"))]
             Action::WakePhrase(value) => {
                 if value.len() <= 128 {
                     self.voice.wake_phrase_draft = value;
@@ -518,7 +564,16 @@ impl Mercury {
                 }
                 #[cfg(not(target_os = "macos"))]
                 {
-                    if !self.voice.preferences.wake_phrase.chars().any(char::is_alphanumeric) {
+                    let language = self.voice.preferences.tinyasr_language();
+                    let installed = Session::default_dir().is_ok_and(|data| mercury_engine::transcribe::installed(&data, language));
+                    if !installed {
+                        let reason = tr("The selected TinyASR language pack is not installed. Download and apply it in Voice settings first.").to_owned();
+                        self.voice.preferences.wake_word = false;
+                        self.voice.wake_failure = Some(reason.clone());
+                        self.voice.error = State::save(|saved| saved.wake_word = false).err().or(Some(reason));
+                        return Task::none();
+                    }
+                    if !self.voice.preferences.active_wake_phrase().chars().any(char::is_alphanumeric) {
                         return Task::none();
                     }
                     self.voice.epoch = self.voice.epoch.wrapping_add(1);
@@ -655,8 +710,8 @@ impl Mercury {
                     input.finish();
                 }
                 let epoch = self.voice.epoch;
-                // A platform recognizer has been listening all along. The other transcribes now,
-                // after a download the first time.
+                // Apple Speech has been listening all along; TinyASR transcribes now
+                // using the already installed applied language pack and shared VAD.
                 let wait = if cfg!(target_os = "macos") { 3 } else { 900 };
                 return Task::perform(
                     async move {
@@ -674,6 +729,7 @@ impl Mercury {
             Action::Conversation(on) => {
                 if self.voice.wake_listening { self.voice.wake_listening = false; let _ = self.voice_update(Action::CancelRecord); }
                 if on {
+                    if !cfg!(target_os = "macos") && self.voice.installing_language.is_some() { return Task::none(); }
                     if !self.voice.begin_conversation() { return Task::none(); }
                     return self.voice_update(Action::Record);
                 }
@@ -710,20 +766,48 @@ impl Mercury {
                     self.voice.error = Some(error);
                 }
             }
+            #[cfg(target_os = "macos")]
             Action::Language(value) => {
                 if value.len() <= 64 {
                     self.voice.preferences.locale = value;
                 }
             }
+            Action::TinyAsrLanguage(value) => {
+                if self.voice.installing_language.is_none()
+                    && let Some(code) = mercury_engine::transcribe::catalog::normalize_language_code(&value)
+                {
+                    self.voice.language_draft = code.to_owned();
+                    self.voice.error = None;
+                }
+            }
+            Action::ApplyLanguage => return self.apply_tinyasr_language(),
+            Action::LanguageApplied(request, result) => {
+                // An old result cannot consume a newer pending request, even for the same code.
+                if self.voice.installing_language.as_ref().map(|(id, _)| *id) != Some(request) {
+                    return Task::none();
+                }
+                let (_, language) = self.voice.installing_language.take().unwrap();
+                match result {
+                    Ok(outcome) if outcome.language == language => {
+                        match State::save(|saved| saved.tinyasr_language = language.clone()) {
+                            Ok(()) => {
+                                self.voice.preferences.tinyasr_language = language.clone();
+                                self.voice.language_draft = language;
+                                self.voice.error = None;
+                            }
+                            Err(error) => self.voice.error = Some(error),
+                        }
+                    }
+                    Ok(_) => self.voice.error = Some(tr("The downloaded TinyASR pack did not match the selected language.").into()),
+                    Err(error) => self.voice.error = Some(error),
+                }
+            }
             Action::Save => {
-                #[cfg(not(target_os = "macos"))]
                 let (phrase, explicit) = match self.voice.wake_phrase_draft.trim() {
                     "" => (default_wake_phrase(), false),
                     phrase => (phrase.to_owned(), true),
                 };
-                #[cfg(target_os = "macos")]
-                let (phrase, explicit) = (self.voice.preferences.wake_phrase.clone(), self.voice.preferences.wake_phrase_explicit);
-                if !cfg!(target_os = "macos") && !phrase.chars().any(char::is_alphanumeric) {
+                if !phrase.chars().any(char::is_alphanumeric) {
                     self.voice.error = Some(tr("Enter a wake phrase with at least one word.").into());
                     return Task::none();
                 }
@@ -749,6 +833,41 @@ impl Mercury {
         }
         Task::none()
     }
+    fn apply_tinyasr_language(&mut self) -> Task<Message> {
+        if !self.voice.can_apply_language() {
+            return Task::none();
+        }
+        let Some(language) = mercury_engine::transcribe::catalog::normalize_language_code(&self.voice.language_draft)
+            .map(str::to_owned)
+        else {
+            self.voice.error = Some(tr("Choose a supported TinyASR language.").into());
+            return Task::none();
+        };
+        let data = match Session::default_dir() {
+            Ok(data) => data,
+            Err(error) => {
+                self.voice.error = Some(error.to_string());
+                return Task::none();
+            }
+        };
+        static NEXT_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let request = NEXT_REQUEST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.voice.installing_language = Some((request, language.clone()));
+        self.voice.error = None;
+        Task::perform(
+            async move {
+                mercury_engine::transcribe::install_language(
+                    data,
+                    language,
+                    tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .map_err(|error| format!("{error:#}"))
+            },
+            move |result| Message::Voice(Action::LanguageApplied(request, result)),
+        )
+    }
+
     fn protect_voice_draft(&mut self) -> bool {
         use iced::widget::text_editor;
         if self.composer_has_payload() || self.draft_files.pending > 0 {
@@ -825,29 +944,41 @@ pub(super) fn view(app: &Mercury) -> Element<'_, Message> {
     if let Some(reason) = app.voice.dictation_unavailable() {
         body = body.push(text(reason).size(12).color(p.muted));
     } else {
-        let language = text_input(
-            match crate::i18n::language().speech_locale() {
-                "" => tr("System default (or locale, e.g. en-US)"),
-                locale => locale,
-            },
-            &app.voice.preferences.locale,
-        )
-        .on_input(|value| Message::Voice(Action::Language(value)))
-        .size(12)
-        .padding(8);
-        let help = if cfg!(target_os = "macos") {
-            tr("Use the microphone button to dictate into your draft. macOS needs an installed on-device speech model.")
-        } else {
-            tr("Use the microphone button to dictate into your draft. Mercury downloads its local speech model the first time; audio stays on this computer.")
-        };
-        body=body.push(text(help).size(12).color(p.muted))
-            .push(row![text(tr("Language")).size(13).width(110),language].spacing(12).align_y(Alignment::Center));
         #[cfg(target_os = "macos")]
         {
-            body = body.push(button(text(tr("Save")).size(12)).on_press(Message::Voice(Action::Save)).padding([6,12]));
+            let language = text_input(
+                match crate::i18n::language().speech_locale() {
+                    "" => tr("System default (or locale, e.g. en-US)"),
+                    locale => locale,
+                },
+                &app.voice.preferences.locale,
+            )
+            .on_input(|value| Message::Voice(Action::Language(value)))
+            .size(12)
+            .padding(8);
+            let help = tr("Use the microphone button to dictate into your draft. macOS needs an installed on-device speech model.");
+            body = body
+                .push(text(help).size(12).color(p.muted))
+                .push(row![text(tr("Language")).size(13).width(110), language].spacing(12).align_y(Alignment::Center))
+                .push(button(text(tr("Save")).size(12)).on_press(Message::Voice(Action::Save)).padding([6, 12]));
         }
     }
-    #[cfg(not(target_os = "macos"))]
+    let installed = Session::default_dir().is_ok_and(|data| {
+        mercury_engine::transcribe::installed(&data, &app.voice.language_draft)
+    });
+    body = body.push(tinyasr::settings(
+        tinyasr::Settings {
+            draft: &app.voice.language_draft,
+            applied: app.voice.preferences.tinyasr_language(),
+            installed,
+            installing: app.voice.installing_language.is_some(),
+            can_apply: app.voice.can_apply_language(),
+            native_microphone: cfg!(target_os = "macos"),
+        },
+        p.muted,
+        |choice| Message::Voice(Action::TinyAsrLanguage(choice.code().unwrap_or_default().to_owned())),
+        Message::Voice(Action::ApplyLanguage),
+    ));
     {
         body = body
             .push(checkbox(app.voice.preferences.wake_word).label(tr("Listen for a wake phrase"))
@@ -1208,18 +1339,23 @@ mod mac {
 }
 
 #[cfg(any(target_os = "macos", test))]
-/// Whether a live transcript contains the wake phrase (and its common mis-hearings).
+/// Apple Speech streams cumulative text; match the chosen phrase, not a fixed product name.
 fn wake_phrase(phrase: &str, text: &str) -> bool {
-    if phrase == CHINESE_WAKE_PHRASE {
-        // macOS streams a cumulative transcript, including speech before the greeting.
-        return text.chars().filter(|c| c.is_alphanumeric()).collect::<String>().contains(phrase);
+    let compact = |value: &str| value.chars().filter(|ch| ch.is_alphanumeric()).flat_map(char::to_lowercase).collect::<String>();
+    if phrase.chars().any(|ch| matches!(ch, '\u{2e80}'..='\u{9fff}' | '\u{f900}'..='\u{faff}' | '\u{20000}'..='\u{2ffff}')) {
+        let target = compact(phrase);
+        return !target.is_empty() && compact(text).contains(&target);
     }
-    let mut greeting = false;
-    for word in text.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()) {
-        if greeting && word.eq_ignore_ascii_case("mercury") { return true; }
-        greeting = ["hey", "hi", "hay"].iter().any(|prefix| word.eq_ignore_ascii_case(prefix));
-    }
-    false
+    let words = |value: &str| value.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()).map(str::to_lowercase).collect::<Vec<_>>();
+    let (target, heard) = (words(phrase), words(text));
+    if target.is_empty() { return false; }
+    heard.windows(target.len()).any(|window| {
+        if target.len() == 2 && target[0] == "hey" && matches!(target[1].as_str(), "souffle" | "mercury") {
+            ["hey", "hi", "hay"].contains(&window[0].as_str()) && window[1] == target[1]
+        } else {
+            window == target.as_slice()
+        }
+    })
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -1231,16 +1367,22 @@ fn wake_restart_due(final_result: bool, transcript_bytes: usize) -> bool {
 mod wake_tests {
     #[test]
     fn older_settings_keep_the_wake_preference_and_default_phrase() {
+        crate::i18n::activate(Some(crate::i18n::Language::English));
         let prefs: super::Preferences = serde_json::from_str(r#"{"wake_word":true}"#).unwrap();
         assert!(prefs.wake_word);
-        assert_eq!(prefs.active_wake_phrase(), "Hey Mercury");
-        let saved: super::Preferences = serde_json::from_str(r#"{"wake_phrase":"Hey Hermes"}"#).unwrap();
-        assert_eq!(saved.wake_phrase, "Hey Mercury");
+        assert_eq!(prefs.active_wake_phrase(), super::WAKE_PHRASE);
+        let mut saved: super::Preferences = serde_json::from_str(r#"{"wake_phrase":"Hey Hermes"}"#).unwrap();
+        super::migrate_automatic_wake_phrase(&mut saved);
+        assert_eq!(saved.wake_phrase, super::WAKE_PHRASE);
         let custom: super::Preferences = serde_json::from_str(r#"{"wake_phrase":"Hey Jerry"}"#).unwrap();
         assert_eq!(custom.wake_phrase, "Hey Jerry");
         assert!(!custom.automatic_wake_phrase());
-        let old: super::Preferences = serde_json::from_str(r#"{"locale":"zh-CN","wake_phrase":"Hey Mercury"}"#).unwrap();
-        assert_eq!(old.active_wake_phrase(), "你好水星");
+        let mut old: super::Preferences = serde_json::from_str(r#"{"locale":"zh-CN","wake_phrase":"Hey Mercury"}"#).unwrap();
+        super::migrate_automatic_wake_phrase(&mut old);
+        let expected = "嘿，舒芙蕾";
+        assert_eq!(old.active_wake_phrase(), expected);
+        let explicit: super::Preferences = serde_json::from_str(r#"{"wake_phrase":"Hey Mercury","wake_phrase_explicit":true}"#).unwrap();
+        assert_eq!(explicit.active_wake_phrase(), "Hey Mercury");
     }
 
     #[cfg(target_os = "macos")]
@@ -1269,7 +1411,7 @@ mod wake_tests {
         });
         let mut prefs = super::Preferences { locale: " zh_Hant ".into(), ..Default::default() };
         assert_eq!(prefs.speech_locale(), "zh-TW");
-        assert_eq!(prefs.active_wake_phrase(), "你好水星");
+        assert_eq!(prefs.active_wake_phrase(), "嘿，舒芙蕾");
         assert_eq!(prefs.output_voice_id(&voices), "zh-TW");
         assert_eq!(prefs.output_voice_id(&voices[..2]), "cmn");
         assert_eq!(prefs.output_voice_id(&voices[..1]), "");
@@ -1280,16 +1422,16 @@ mod wake_tests {
         assert_eq!(prefs.output_voice_id(&voices), "en-US");
         prefs.locale = "fr-CA".into();
         assert_eq!(prefs.speech_locale(), "fr-CA");
-        assert_eq!(prefs.active_wake_phrase(), "Hey Mercury");
+        assert_eq!(prefs.active_wake_phrase(), "Hé, Souffle");
         for (language, expected) in [(crate::i18n::Language::Simplified, "zh-CN"), (crate::i18n::Language::Traditional, "zh-TW")] {
             crate::i18n::activate(Some(language));
             let automatic = super::Preferences::default();
             assert_eq!(automatic.speech_locale(), expected);
             assert_eq!(automatic.output_voice_id(&voices), expected);
-            assert_eq!(automatic.active_wake_phrase(), "你好水星");
+            assert_eq!(automatic.active_wake_phrase(), "嘿，舒芙蕾");
             assert_eq!(prefs.speech_locale(), "fr-CA");
             assert_eq!(prefs.output_voice_id(&voices), "en-US");
-            assert_eq!(prefs.active_wake_phrase(), "Hey Mercury");
+            assert_eq!(prefs.active_wake_phrase(), "Hé, Souffle");
         }
         prefs.voice_id.clear();
         assert_eq!(prefs.output_voice_id(&voices), "");
@@ -1302,14 +1444,14 @@ mod wake_tests {
     #[test]
     fn spots_the_wake_phrase() {
         let matches = |text| super::wake_phrase(super::WAKE_PHRASE, text);
-        assert!(matches("Hey, Mercury! What's up"));
-        assert!(matches("ok so hey mercury"));
-        assert!(matches("HI, MERCURY"));
-        assert!(matches("hay Mercury"));
+        assert!(matches("Hey, Souffle! What's up"));
+        assert!(matches("ok so hey souffle"));
+        assert!(matches("HI, SOUFFLE"));
+        assert!(matches("hay Souffle"));
         assert!(!matches("Mercury is a planet"));
         assert!(!matches("Okay, Mercury"));
         assert!(!matches("a mercury thermometer"));
-        assert!(!matches("hey mercuryish"));
+        assert!(!matches("hey souffleish"));
         assert!(!matches("hey there"));
         assert!(super::wake_phrase("你好水星", "你好，水星！"));
         assert!(super::wake_phrase("你好水星", "嗯，你好 水星，打开笔记"));
@@ -1383,6 +1525,7 @@ mod conversation_tests {
             for invalid in [
                 Preferences { speed: 2.5, ..Preferences::default() },
                 Preferences { locale: "a".repeat(65), ..Preferences::default() },
+                Preferences { tinyasr_language: "a".repeat(65), ..Preferences::default() },
                 Preferences { wake_phrase: "a".repeat(129), ..Preferences::default() },
             ] {
                 std::fs::write(&file, serde_json::to_vec(&invalid).unwrap()).unwrap();
@@ -1400,7 +1543,7 @@ mod conversation_tests {
 
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn native_wake_and_manual_dictation_start_the_intended_capture() {
+    fn native_wake_and_manual_dictation_require_the_selected_pack_before_opening_a_microphone() {
         crate::interaction_tests::isolated_ui_test(|| {
             let (mut app, _boot) = Mercury::new();
             app.voice.microphone = recorder::SILENT_MICROPHONE;
@@ -1409,26 +1552,37 @@ mod conversation_tests {
             assert_eq!(app.voice.error.as_deref(), Some("fixture dictation unavailable"));
             assert!(app.voice.input.is_none());
             app.voice.dictation_check = || None;
-            app.voice.preferences.wake_word = true;
-            app.voice.preferences.wake_phrase = "!".into();
-            let idle_epoch = app.voice.epoch;
-            let _ = app.voice_update(Action::WakeArm);
-            assert_eq!(app.voice.epoch, idle_epoch);
-            assert!(app.voice.input.is_none());
 
-            app.banner = None;
-            let installed = mercury_engine::transcribe::installed(&Session::default_dir().unwrap());
+            app.voice.preferences.locale = "fr".into();
+            app.voice.language_draft = "fr".into();
+            let language = app.voice.preferences.tinyasr_language();
+            assert_eq!(language, "fr");
+            let idle_epoch = app.voice.epoch;
             let _ = app.voice_update(Action::Record);
             assert_eq!(app.voice.epoch, idle_epoch.wrapping_add(1));
+            assert!(!app.voice.recording && app.voice.input.is_none());
+            assert!(app.voice.error.as_deref().unwrap().contains("not installed"));
+
+            app.voice.preferences.wake_word = true;
+            let _ = app.voice_update(Action::WakeArm);
+            assert!(!app.voice.preferences.wake_word && !app.voice.wake_listening);
+            assert!(app.voice.input.is_none());
+            assert!(app.voice.wake_failure.as_deref().unwrap().contains("not installed"));
+
+            let data = Session::default_dir().unwrap();
+            let pack_dir = data.join("speech-models/tinyasr/packs");
+            std::fs::create_dir_all(&pack_dir).unwrap();
+            std::fs::write(pack_dir.join("fr-de.tzf"), b"TZF3fixture").unwrap();
+            std::fs::write(data.join("speech-models/tinyasr/silero_vad.onnx"), b"onnx-fixture").unwrap();
+            assert!(mercury_engine::transcribe::installed(&data, language));
+
+            app.voice.error = None;
+            let _ = app.voice_update(Action::Record);
             assert!(app.voice.recording && !app.voice.wake_listening);
             assert!(app.voice.input.is_some());
-            if installed {
-                assert!(app.banner.is_none());
-            } else {
-                assert!(app.banner.as_ref().unwrap().text.contains("downloads its model"));
-            }
             let _ = app.voice_update(Action::CancelRecord);
 
+            app.voice.preferences.wake_word = true;
             app.voice.preferences.wake_phrase = "Hey Jerry".into();
             let _ = app.voice_update(Action::WakeArm);
             assert!(!app.voice.recording && app.voice.wake_listening);
@@ -1515,13 +1669,15 @@ mod conversation_tests {
             let _ = app.voice_update(Action::WakePhrase(phrase.clone()));
             let _ = app.voice_update(Action::WakePhrase("a".repeat(129)));
             assert_eq!(app.voice.wake_phrase_draft, phrase);
-            let locale = "en-x".to_owned() + &"a".repeat(60);
-            let _ = app.voice_update(Action::Language(locale.clone()));
-            let _ = app.voice_update(Action::Language("a".repeat(65)));
+            let _ = app.voice_update(Action::TinyAsrLanguage("zh-TW".into()));
+            assert_eq!(app.voice.language_draft, "zh-Hant");
+            let _ = app.voice_update(Action::TinyAsrLanguage("unsupported".into()));
+            assert_eq!(app.voice.language_draft, "zh-Hant");
             let _ = app.voice_update(Action::Save);
             assert!(app.voice.error.is_none());
             let stored = State::open();
-            assert_eq!(stored.preferences.locale, locale);
+            assert_eq!(stored.preferences.locale, "");
+            assert_eq!(stored.language_draft, "en");
             assert_eq!(stored.wake_phrase_draft, phrase);
             assert_eq!(stored.preferences.active_wake_phrase(), phrase);
             assert!(!stored.preferences.wake_word);
@@ -1550,7 +1706,6 @@ mod conversation_tests {
         });
     }
 
-    #[cfg(not(target_os = "macos"))]
     #[test]
     fn custom_wake_and_voice_survive_language_changes_until_cleared() {
         crate::interaction_tests::isolated_ui_test(|| {
@@ -1583,10 +1738,10 @@ mod conversation_tests {
             let saved = State::open();
             assert!(saved.error.is_none());
             assert!(saved.wake_phrase_draft.is_empty());
-            assert_eq!(saved.preferences.active_wake_phrase(), "你好水星");
+            assert_eq!(saved.preferences.active_wake_phrase(), "嘿，舒芙蕾");
             assert!(saved.preferences.voice_id.is_empty());
             crate::i18n::activate(None);
-            assert_eq!(saved.preferences.active_wake_phrase(), "Hey Mercury");
+            assert_eq!(saved.preferences.active_wake_phrase(), "Hey Souffle");
         });
     }
 
@@ -1600,7 +1755,7 @@ mod conversation_tests {
             app.composer = iced::widget::text_editor::Content::with_text("请帮我");
             let epoch = app.voice.epoch;
             let _ = app.voice_update(Action::Signal(
-                epoch, Signal::Transcript("你好水星打开笔记。".into(), true),
+                epoch, Signal::Transcript("嘿，舒芙蕾打开笔记。".into(), true),
             ));
             assert_eq!(app.composer.text(), "请帮我打开笔记。");
             assert!(!app.voice.conversation && !app.running);
@@ -1651,6 +1806,7 @@ mod conversation_tests {
             app.draft_files.files = vec![file];
             app.voice.microphone = recorder::SILENT_MICROPHONE;
             app.voice.dictation_check = || None;
+            tinyasr_tests::installed_fixture(app.voice.preferences.tinyasr_language());
             app.voice.wake_listening = true;
             let epoch = app.voice.epoch;
             let _ = app.voice_update(Action::Signal(

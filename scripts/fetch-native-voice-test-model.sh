@@ -1,18 +1,39 @@
 #!/usr/bin/env bash
-# Provision exactly the same model triplet as the runtime installer before the
-# offline synthetic speech tests. Keep this in sync with engine/src/transcribe.rs.
+# Provision the immutable TinyASR model fixture for explicit hosted tests.
+# This is explicit test setup, never an inference-time download path.
+# Re-establish the compressed pin on every invocation: neither a TZF header
+# nor an arbitrary nonempty ONNX file authenticates an existing raw cache.
 set -euo pipefail
+
 dir=${1:?destination directory required}
 mkdir -p -- "$dir"
-whisper=https://huggingface.co/openai/whisper-base/resolve/e37978b90ca9030d5170a5c07aadb050351a65bb
-verify_and_get() {
-  local name=$1 checksum=$2 url=$3
-  if ! (cd -- "$dir" && printf '%s  %s\n' "$checksum" "$name" | sha256sum --check --status); then
-    curl --fail --silent --show-error --location --retry 3 --max-time 180 -o "$dir/$name.part" "$url"
-    (cd -- "$dir" && printf '%s  %s.part\n' "$checksum" "$name" | sha256sum --check)
-    mv -- "$dir/$name.part" "$dir/$name"
+revision=688bb321efd4609a4ff1378647faba0a6ce4e48e
+base="https://huggingface.co/TelegramMessenger/TinyASR/resolve/$revision/models"
+
+fetch_extract() {
+  local compressed=$1 raw=$2 bytes=$3 sha=$4 url=$5
+  local archive="$dir/$compressed.part"
+  local output="$dir/$raw.part"
+  curl --fail --silent --show-error --location --retry 3 --max-time 180 -o "$archive" "$url"
+  local actual_size
+  actual_size=$(wc -c < "$archive")
+  actual_size=${actual_size//[[:space:]]/}
+  [[ "$actual_size" == "$bytes" ]] || { echo "$compressed size mismatch" >&2; exit 1; }
+  (cd -- "$dir" && printf '%s  %s.part\n' "$sha" "$compressed" | sha256sum --check)
+  gzip -t -- "$archive"
+  gzip -dc -- "$archive" > "$output"
+  [[ -s "$output" ]] || { echo "$raw extracted empty" >&2; exit 1; }
+  if [[ "$raw" == *.tzf ]]; then
+    # Match the pinned runtime's accepted TZF family; do not assume that its
+    # v10 API requires a TZF3 file. The full gzip hash above pins the bytes.
+    case "$(head -c 4 "$output")" in
+      TZF[1-7]) ;;
+      *) echo "$raw has an unsupported TinyASR header" >&2; exit 1 ;;
+    esac
   fi
+  mv -f -- "$output" "$dir/$raw"
+  rm -f -- "$archive"
 }
-verify_and_get config.json a153c53883a6799b6f056b4a8d1a515c9926d03994682ba88a7616618d7da0c1 "$whisper/config.json"
-verify_and_get tokenizer.json 27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566 "$whisper/tokenizer.json"
-verify_and_get model.gguf 7073e51db7ab02b38cc4fceeac39adc2d7a19beb98badf66aa708f4f0ac71aa9 https://huggingface.co/oxide-lab/whisper-base-GGUF/resolve/f4721d8552658ff921f4a572eb19f7fa5739e4cc/whisper-base-q8_0.gguf
+
+fetch_extract en-ru-uk.tzf.gz en-ru-uk.tzf 33400935 5215d4e6c90b9c119f1267862d83833ba5b6ea9c28c5df4ebefe4265e26f2f53 "$base/en-ru-uk.tzf.gz"
+fetch_extract silero_vad.onnx.gz silero_vad.onnx 1936861 4f4fd094f7d05a852d037c5c190c91fd2c0b87047f4f788da63ad7322e7fbc13 "$base/silero_vad.onnx.gz"

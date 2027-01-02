@@ -147,6 +147,9 @@ pub trait AudioService: Send + Sync {
     }
 }
 
+#[cfg(test)]
+mod local_audio_tests;
+
 #[derive(Default)]
 struct LocalAudio(mercury_engine::transcribe::Speech);
 
@@ -161,7 +164,8 @@ impl AudioService for LocalAudio {
                 .map(|word| i16::from_le_bytes([word[0], word[1]])).collect();
             let token = tokio_util::sync::CancellationToken::new();
             let _cancel_on_drop = token.clone().drop_guard();
-            let result = self.0.transcribe(profile.to_path_buf(), samples, String::new(), token).await;
+            let language = mercury_engine::transcribe::profile_language(profile);
+            let result = self.0.transcribe(profile.to_path_buf(), samples, language, token).await;
             match result {
                 Err(error) if error.is::<mercury_engine::transcribe::ModelUnavailable>() => {
                     Err(GatewayError::Unsupported)

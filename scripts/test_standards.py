@@ -45,8 +45,12 @@ class GovernanceNotices(unittest.TestCase):
         self.package.mkdir(parents=True)
         self.license = self.upstream / "LICENSE"
         self.license.write_bytes(b"locked repository license\n")
-        for name in ("LICENSE", "LICENSE-UPSTREAM-AGENT"):
-            (self.repo / name).write_bytes(name.encode())
+        for name in ("LICENSE", "LICENSE-UPSTREAM-AGENT", "SPEECH-NOTICE",
+                     "licenses/TinyASR-Runtime-Apache-2.0",
+                     "licenses/TinyASR-Models-Apache-2.0", "licenses/Silero-VAD-MIT"):
+            fixture = self.repo / name
+            fixture.parent.mkdir(parents=True, exist_ok=True)
+            fixture.write_bytes(name.encode())
         revision = "a" * 40
         self.offer = f"https://github.com/Lokee86/Reliquary/archive/{revision}.tar.gz"
         (self.repo / "RELIQUARY-NOTICE").write_text(self.offer, encoding="utf-8")
@@ -81,6 +85,10 @@ class GovernanceNotices(unittest.TestCase):
         with patch("sys.argv", command):
             self.audit["main"]()
         expected = {"Mercury-LICENSE": b"LICENSE", "Upstream-LICENSE": b"LICENSE-UPSTREAM-AGENT",
+                    "SPEECH-NOTICE": b"SPEECH-NOTICE",
+                    "TinyASR-Runtime-Apache-2.0": b"licenses/TinyASR-Runtime-Apache-2.0",
+                    "TinyASR-Models-Apache-2.0": b"licenses/TinyASR-Models-Apache-2.0",
+                    "Silero-VAD-MIT": b"licenses/Silero-VAD-MIT",
                     "Reliquary-NOTICE": b"source notice retained", "Reliquary-MPL-2.0": self.license.read_bytes()}
         self.assertEqual({p.name: p.read_bytes() for p in destination.iterdir()}, expected)
 
@@ -99,6 +107,42 @@ class GovernanceNotices(unittest.TestCase):
         (self.repo / "RELIQUARY-NOTICE").write_text("wrong revision", encoding="utf-8")
         with self.assertRaisesRegex(SystemExit, "must offer the locked source"):
             self.audit["notices"]()
+
+    def test_release_archives_require_exact_speech_notices(self):
+        import tarfile
+        import zipfile
+
+        _, sources = self.audit["notices"]()
+        for kind in ("zip", "tar.gz"):
+            for variant in ("complete", "missing", "changed", "duplicate"):
+                with self.subTest(kind=kind, variant=variant):
+                    archive = self.repo / f"{variant}.{kind}"
+                    entries = []
+                    for name, source in sources.items():
+                        if variant == "missing" and name == "Silero-VAD-MIT":
+                            continue
+                        content = source.read_bytes()
+                        if variant == "changed" and name == "TinyASR-Runtime-Apache-2.0":
+                            content = b"incorrect license text"
+                        entries.append((f"Mercury/Notices/{name}", content))
+                    if variant == "duplicate":
+                        entries.append(("other/SPEECH-NOTICE", sources["SPEECH-NOTICE"].read_bytes()))
+                    if kind == "zip":
+                        with zipfile.ZipFile(archive, "w") as bundle:
+                            for name, content in entries:
+                                bundle.writestr(name, content)
+                    else:
+                        with tarfile.open(archive, "w:gz") as bundle:
+                            for name, content in entries:
+                                member = tarfile.TarInfo(name)
+                                member.size = len(content)
+                                bundle.addfile(member, io.BytesIO(content))
+                    if variant == "complete":
+                        with redirect_stdout(io.StringIO()):
+                            self.audit["verify"](archive, sources)
+                    else:
+                        with self.assertRaisesRegex(SystemExit, "missing|duplicate or incorrect"):
+                            self.audit["verify"](archive, sources)
 
 
 class Naming(unittest.TestCase):

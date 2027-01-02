@@ -82,7 +82,7 @@ impl Recording {
             discard: discard.clone(),
         };
         std::thread::spawn(move || {
-            let previews = shows_previews(mode, mercury_engine::transcribe::installed(&data))
+            let previews = shows_previews(mode, mercury_engine::transcribe::installed(&data, &locale))
                 .then(|| {
                     Previews::start(
                         recognizer(&data, &speech, &locale),
@@ -96,7 +96,7 @@ impl Recording {
                     .build()
                     .map_err(|e| e.to_string())?;
                 runtime
-                    .block_on(speech.transcribe(data, samples, locale, discard.clone()))
+                    .block_on(speech.transcribe_installed(data, samples, locale, discard.clone()))
                     .map_err(|e| format!("{e:#}"))
             };
             run(&stop, &discard, mode, microphone, &device, locale, epoch, &sender, previews, transcribe);
@@ -128,6 +128,10 @@ fn run(
     previews: Option<Previews>,
     transcribe: impl FnOnce(Vec<i16>, String) -> Result<String, String>,
 ) {
+    // A take discarded before its worker starts must not open a microphone.
+    if discard.is_cancelled() {
+        return;
+    }
     let mut feedback = Feedback::new(mode);
     let take = record(
         stop,
@@ -190,8 +194,8 @@ struct Take {
     interrupted: Option<String>,
 }
 
-/// Whether a recording shows provisional words. Only dictation does, and only with a model
-/// already on this computer: the final transcript is what may fetch it, once.
+/// Whether a recording shows provisional words. Only dictation does, and only with the selected
+/// TinyASR pack and shared VAD already installed; recognition never downloads model files.
 fn shows_previews(mode: Mode, installed: bool) -> bool {
     mode == Mode::Dictation && installed
 }
@@ -605,6 +609,22 @@ fn resample(samples: &[f32], rate: u32) -> Vec<i16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_take_cancelled_before_its_worker_runs_never_opens_a_microphone() {
+        for mode in [Mode::Dictation, Mode::Conversation, Mode::Wake] {
+            let discard = CancellationToken::new();
+            discard.cancel();
+            let (sender, receiver) = async_channel::unbounded();
+            run(
+                &AtomicBool::new(true), &discard, mode,
+                Microphone(|_, _, _| panic!("a cancelled take opened its microphone")),
+                &Choice::Default, "vi".into(), 42, &sender, None,
+                |_, _| panic!("a cancelled take reached recognition"),
+            );
+            assert!(receiver.is_empty(), "a cancelled take publishes no feedback or result");
+        }
+    }
 
     #[test]
     fn every_local_capture_mode_uses_the_resolved_device_and_its_own_rate() {

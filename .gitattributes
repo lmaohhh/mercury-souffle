@@ -1,5 +1,12 @@
 /.standards/** -text whitespace=cr-at-eol
 
+# Keep the cross-platform TinyASR fixture setup executable by Bash.
+/scripts/fetch-native-voice-test-model.sh text eol=lf
+
+# License snapshots retain the exact supplier bytes on every checkout.
+/licenses/* -text
+/SPEECH-NOTICE -text
+
 # Match the byte hashes used by the CUA overlay and its common test peer.
 /crates/engine/src/mcp/native_peer.rs text eol=lf
 /crates/gateway/src/cua/perf_alloc.rs text eol=lf

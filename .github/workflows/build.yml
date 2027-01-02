@@ -234,11 +234,8 @@ jobs:
           "PYO3_PYTHON=$python" >> $env:GITHUB_ENV
           Split-Path $python >> $env:GITHUB_PATH
       - if: runner.os == 'Linux'
-        name: Run native voice tests with neural speech fixtures
-        run: |
-          bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
-          MERCURY_TEST_WHISPER_MODEL="$RUNNER_TEMP/whisper-base-q8" RAYON_NUM_THREADS=2 \
-            cargo test --locked --profile mutants -p mercury-native-speech --lib
+        name: Run native TinyASR adapter unit tests
+        run: cargo test --locked --profile mutants -p mercury-native-speech --lib
       - name: Check the standalone native MCP fixture setup parser
         shell: bash
         run: '"$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py'
@@ -590,11 +587,11 @@ jobs:
       # cargo-mutants tests each package in a copy without the workspace's other binaries. Build
       # the host the engine tests spawn and point them at it from the copy.
       - run: cargo build --locked -p mercury-python-host
-      - name: Provision the pinned native voice model for mutation tests
+      - name: Provision the pinned TinyASR model for mutation tests
         if: runner.os == 'Linux'
         run: |
-          bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/whisper-base-q8"
-          echo "MERCURY_TEST_WHISPER_MODEL=$RUNNER_TEMP/whisper-base-q8" >> "$GITHUB_ENV"
+          bash scripts/fetch-native-voice-test-model.sh "$RUNNER_TEMP/tinyasr-v10"
+          echo "MERCURY_TEST_TINYASR_DIR=$RUNNER_TEMP/tinyasr-v10" >> "$GITHUB_ENV"
       - name: Check the standalone native MCP fixture setup parser
         shell: bash
         run: '"$PYO3_PYTHON" -B scripts/test_prepare_mcp_peer.py'
